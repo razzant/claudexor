@@ -173,10 +173,16 @@ enum TurnPresentation {
     }
 
     /// "Input warning" on the receipt row when an engine receipt warns (e.g. an
-    /// isolated copy with nothing copied or a selected path not found), so a
-    /// collapsed or restored turn still says so; the text is one click away.
+    /// isolated copy with nothing copied or a selected path not found), and
+    /// "Previous run warning" when an earlier run may still have a process in the
+    /// folder, so a collapsed or restored turn still says so; the text is one click away.
     static func noticeSummary(blocks: [TranscriptBlock]) -> String? {
         let warnings = blocks.filter { if case .notice(_, let notice) = $0 { notice.warning } else { false } }
-        return warnings.isEmpty ? nil : warnings.count == 1 ? "Input warning" : "\(warnings.count) input warnings"
+        let inputs = warnings.filter { $0.id != TranscriptNotice.previousRunId }.count
+        let parts = [
+            inputs < warnings.count ? "Previous run warning" : nil,
+            inputs == 0 ? nil : inputs == 1 ? "Input warning" : "\(inputs) input warnings",
+        ].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }

@@ -1,5 +1,5 @@
 {
-  "generatedBy": ["WorkspacePreparedPayload", "timelineEvents"],
+  "generatedBy": ["WorkspacePreparedPayload", "previousRunUnconfirmed", "timelineEvents"],
   "cases": [
     {
       "name": "nothing-selected",
@@ -344,5 +344,39 @@
         "rawRef": "events.jsonl"
       }
     }
-  ]
+  ],
+  "previousRun": {
+    "event": {
+      "type": "harness.event",
+      "ts": "2026-11-01T00:00:00.000Z",
+      "payload": {
+        "type": "status",
+        "source": "claudexor",
+        "phase": "workspace.previous_run_unconfirmed",
+        "title": "Previous run not confirmed stopped",
+        "text": "Claudexor could not rule out that run run-earlier, from before the engine restarted, left a process working in this folder. If so, it may still change files here."
+      }
+    },
+    "row": {
+      "type": "harness.event",
+      "ts": "2026-11-01T00:00:00.000Z",
+      "harnessId": null,
+      "attemptId": null,
+      "messageId": null,
+      "outcome": null,
+      "title": "Previous run not confirmed stopped",
+      "detail": "Claudexor could not rule out that run run-earlier, from before the engine restarted, left a process working in this folder. If so, it may still change files here.",
+      "textKind": null,
+      "textDelta": false,
+      "speechKey": null,
+      "speechOp": null,
+      "textFinal": false,
+      "severity": "warning",
+      "toolName": null,
+      "target": null,
+      "errorSummary": null,
+      "ignoredSettings": [],
+      "rawRef": "events.jsonl"
+    }
+  }
 }

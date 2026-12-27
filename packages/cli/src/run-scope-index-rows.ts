@@ -6,9 +6,11 @@
  */
 import {
   birthEpochSeconds,
+  NO_GROUP_BASIS,
   type CapturedProcess,
   type RunScopeEntry,
   type RunScopeOutcomeSummary,
+  type ScopeReapOptions,
   type ScopeReapOutcome,
 } from "@claudexor/core";
 
@@ -19,6 +21,50 @@ export {
   type RunScopeOutcomeSummary,
   type RunScopeRootGroup,
 } from "@claudexor/core";
+
+export type ScopeReap = (opts: ScopeReapOptions) => Promise<ScopeReapOutcome>;
+
+/** Rows a reap added that no write has carried to disk yet. */
+const unwritten = new WeakSet<CapturedProcess>();
+
+/**
+ * `reap` for the rows an earlier daemon life left. It keeps each process it proves on its scope's
+ * row, by pid and birth alone, and signals it only once that is on disk. On its first signal the
+ * process may drop the marker and leave the group it was found by, and nothing else would tell a
+ * later attempt that it is the run's, the next daemon's after a crash included. Whatever group it
+ * is in then proves nothing about anybody else. A write that failed leaves it to the next attempt,
+ * which writes again. Nothing would last on a row that has left the index meanwhile, so what is
+ * found for that one is not signalled: `entries` are the rows of the index at the moment asked.
+ * This daemon's own runs are reaped without it, at their end and later: there a write that fails
+ * must not keep a process running.
+ */
+export function keepingProven(
+  reap: ScopeReap,
+  entries: () => readonly RunScopeEntry[],
+  publish: (what: string) => Promise<boolean>,
+): ScopeReap {
+  return (opts) =>
+    reap({
+      ...opts,
+      onProven: (pid, birth) => {
+        const entry = entries().find((item) => item.marker === opts.marker);
+        if (!entry) return Promise.resolve(false); // no row to keep it on
+        let row = entry.captured.find((item) => item.pid === pid && item.birth === birth);
+        if (!row) {
+          row = { pid, pgid: NO_GROUP_BASIS, birth };
+          unwritten.add(row);
+          entry.captured.unshift(row); // first: `orderCaptured`
+        }
+        const kept = row;
+        if (!unwritten.has(kept)) return undefined;
+        return publish(`process ${pid} of ${entry.run_id}`).then((written) => {
+          const lasts = written && entries().includes(entry);
+          if (lasts) unwritten.delete(kept);
+          return lasts;
+        });
+      },
+    });
+}
 
 export function summarize(outcome: ScopeReapOutcome): RunScopeOutcomeSummary {
   return {

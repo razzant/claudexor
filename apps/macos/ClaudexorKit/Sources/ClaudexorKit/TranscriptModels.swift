@@ -157,6 +157,9 @@ public struct TranscriptReducer: Sendable {
                       let speech = payload["speech"]?["key"]?.stringValue {
                 streams[StreamKey(payload)]?.abandon(speech)
             }
+            if let warning = TranscriptNotice.previousRun(payload) {
+                return applyNotice(id: TranscriptNotice.previousRunId, warning)
+            }
             return applyRefinement(payload)
         case "thinking":
             guard let text = payload["text"]?.stringValue, !text.isEmpty else { return false }

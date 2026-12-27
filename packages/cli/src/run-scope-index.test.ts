@@ -667,7 +667,12 @@ describe("DaemonRunScopeIndex", () => {
     const busy = markers[70]!;
     const captured = markers[90]!;
     const dead = known(4242, "4242");
-    const rows: ProcessTableRow[] = [{ pid: 900, ppid: 1, pgid: 900, birth: T1 }];
+    const rows: ProcessTableRow[] = [800, 900].map((pid) => ({
+      pid,
+      ppid: 1,
+      pgid: pid,
+      birth: T1,
+    }));
     const environs: Record<number, string> = { 800: `${busy}=1\0`, 900: "PATH=/x\0" };
     writeFileSync(
       path,

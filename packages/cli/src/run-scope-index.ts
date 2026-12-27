@@ -28,8 +28,10 @@
  */
 import { join } from "node:path";
 import {
+  compareProcessBirth,
   compareProcessIdentity,
   createProcessTableReader,
+  createScopeCensusReader,
   defaultAsyncProcessIdentityReader,
   descendantProcessRows,
   liveChildProcesses,
@@ -43,17 +45,18 @@ import {
   type KnownProcessIdentity,
   type LiveChildProcess,
   type ProcessTableReader,
-  type ScopeReapOptions,
   type ScopeReapOutcome,
 } from "@claudexor/core";
 import type { RunScopeCustodian } from "@claudexor/orchestrator";
 import {
   earlierBirth,
+  keepingProven,
   orderCaptured,
   reapSources,
   retireOrKeepRow,
   type RunScopeEntry,
   type RunScopeRootGroup,
+  type ScopeReap,
 } from "./run-scope-index-rows.js";
 import {
   loadRunScopeIndex,
@@ -62,6 +65,7 @@ import {
 } from "./run-scope-index-file.js";
 import { RunScopeOwner } from "./run-scope-owner.js";
 import { settleRowsAtStart } from "./run-scope-start.js";
+import { nameFolder, recheckRows, type PlaceUnrecorded } from "./run-scope-recheck.js";
 import { LateScopeSettlement, type LaterSettlementListener } from "./run-scope-late-settlement.js";
 import { daemonDir, logPath } from "@claudexor/daemon";
 import { logLine } from "./log-line.js";
@@ -74,7 +78,7 @@ export interface DaemonRunScopeIndexOptions {
   owner?: () => Promise<KnownProcessIdentity | null>;
   identity?: AsyncProcessIdentityReader;
   table?: ProcessTableReader;
-  reap?: (opts: ScopeReapOptions) => Promise<ScopeReapOutcome>;
+  reap?: ScopeReap;
   /** Live harness roots with their markers (default: the process registry,
    * whose registrations also seed each root's group at spawn). */
   roots?: () => ReadonlyArray<LiveChildProcess>;
@@ -97,7 +101,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   private capturing: Promise<void> | null = null;
   private readonly identity: AsyncProcessIdentityReader;
   private readonly table: ProcessTableReader | null;
-  private readonly reap: (opts: ScopeReapOptions) => Promise<ScopeReapOutcome>;
+  private readonly reap: ScopeReap;
   private readonly roots: () => ReadonlyArray<LiveChildProcess>;
   private readonly deadlineMs: number;
   /** In-flight seed refinements per marker (a settle waits only for its own run's). */
@@ -109,6 +113,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Per capture pass in flight: the groups proven empty since its snapshot began. */
   private readonly capturePasses = new Set<Set<number>>();
   private unsubscribe: (() => void) | null = null;
+  /** False where the host's processes cannot be looked through (Windows): no folder is recorded. */
+  readonly checksFolders = createScopeCensusReader() !== null;
   /** Observers of rows retired once settled (run-deadline/1 keeps them in the run's record). */
   private readonly retiredListeners = new Set<(entry: RunScopeEntry) => void>();
   /** Set when the index file had to be preserved aside; surfaced as a startup action. */
@@ -201,7 +207,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
    * group. The index holds the bases in force, not a history. Changed in memory
    * at once (before anything is awaited); resolves once persisted.
    */
-  retireRootGroup(child: LiveChildProcess): Promise<void> {
+  async retireRootGroup(child: LiveChildProcess): Promise<void> {
     this.emptied.add(child);
     const entry = this.load().find((item) => item.marker === child.scopeMarker);
     const pgid = child.processGroup.pgid;
@@ -213,12 +219,12 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
           g.leader_identity !== undefined &&
           compareProcessIdentity(g.leader_identity, child.processGroup.leader) === "same",
       ) ?? -1;
-    if (!entry || at < 0) return Promise.resolve();
+    if (!entry || at < 0) return;
     entry.root_groups.splice(at, 1);
     for (const row of entry.captured) if (row.pgid === pgid) row.pgid = NO_GROUP_BASIS;
     orderCaptured(entry.captured);
     for (const pass of this.capturePasses) pass.add(pgid);
-    return this.persistQuietly(`emptied group of ${child.pid}`);
+    await this.persistQuietly(`emptied group of ${child.pid}`);
   }
 
   /**
@@ -303,17 +309,19 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return job;
   }
 
-  private async persistQuietly(what: string): Promise<void> {
+  private readonly persistQuietly = async (what: string): Promise<boolean> => {
     try {
       await this.persist();
+      return true;
     } catch (error) {
       this.log(
         `run-scope index: ${what} could not be persisted (${
           error instanceof Error ? error.message : String(error)
         })`,
       );
+      return false;
     }
-  }
+  };
 
   /**
    * Awaited by settle so THIS run's seed refinement in flight (the optional
@@ -493,15 +501,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     }
     if (!changed) return;
     for (const entry of entries) orderCaptured(entry.captured); // a stale row never follows a live one
-    try {
-      await this.persist();
-    } catch (error) {
-      this.log(
-        `run-scope index: capture could not be persisted (${
-          error instanceof Error ? error.message : String(error)
-        })`,
-      );
-    }
+    await this.persistQuietly("capture");
   }
 
   /**
@@ -521,7 +521,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     actions.push(
       ...(await settleRowsAtStart([...entries], {
         ownerLive: this.owner.liveness(),
-        reap: (opts) => this.reap(opts),
+        reap: keepingProven(this.reap, () => this.load(), this.persistQuietly),
         table: this.table,
         record: (entry, outcome) => this.retireOrKeep(entry, outcome),
       })),
@@ -534,6 +534,31 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       );
     }
     return actions;
+  }
+
+  /** Record a folder that the run works in and a later start may be given. */
+  recordFolder(marker: string, folder: string): Promise<void> | undefined {
+    const entry = this.checksFolders && this.load().find((item) => item.marker === marker);
+    return entry ? nameFolder(entry, folder, this.persistQuietly) : undefined;
+  }
+
+  /** Another agent is about to get `folder`: end what a dead daemon's runs left in it. */
+  recheckFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
+    return recheckRows(this.owner.earlier(), folder, {
+      signal,
+      deadlineMs: this.deadlineMs,
+      place,
+      ownerLive: this.owner.liveness(compareProcessBirth),
+      entries: () => this.load(),
+      reap: this.options.reap,
+      table: this.table,
+      record: (entry, outcome) => {
+        this.log(this.retireOrKeep(entry, outcome));
+        void this.persistQuietly(`recheck of ${entry.run_id}`);
+      },
+      publish: this.persistQuietly,
+      log: this.log,
+    });
   }
 
   /** Retire or keep the entry (`retireOrKeepRow`); returns the disclosure. */

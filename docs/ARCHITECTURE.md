@@ -3213,6 +3213,11 @@ earlier block not shown; a copied empty directory or link is present,
 never missing, and a missing path is reported as possible new output, not an
 error or a refusal. Each executor prompt in that copy carries the same fact,
 worded for the copy's creation. Live directory work records no such event.
+The warning that an earlier run may still have a process in the folder
+(`workspace.previous_run_unconfirmed`) is the same kind of notice, local and remote, once
+per run; its collapsed row says "Previous run warning". Thread history rows carry neither
+notice, so the card of a settled turn has them only if the app followed the run live or
+has loaded its details since; the run's own timeline and CLI `follow` have them.
 
 Read-only live directory Agents keep the source root and existing harness HOME
 selection, but skip write-oriented input inventory, baseline hashing and output
@@ -5554,11 +5559,13 @@ not retry automatically.
   time, bounded actions and redacted structured context. Clients show the
   message and actions. Causes include the full-access trust gate, preflight,
   enqueue failure, `plan_not_ready` (open questions without an explicit
-  override), `delegated_workspace_unavailable` (missing bound workspace) and
-  `daemon_restarted_before_start` (an accepted command interrupted before
-  start). Stopping a queued job also records a refusal. It carries the Stop's
-  reason code (`user_cancelled` if it named none) and commits with the job's
-  cancellation. Plan readiness is enforced at run start through the same durable
+  override), `delegated_workspace_unavailable` (missing bound workspace),
+  `workspace_still_in_use` (a process an earlier run left in the folder could not
+  be confirmed stopped), `access_default_changed` (the project's default access
+  changed after that folder was checked) and `daemon_restarted_before_start` (an
+  accepted command interrupted before start). Stopping a queued job also records a refusal. It
+  carries the Stop's reason code (`user_cancelled` if it named none) and commits
+  with the job's cancellation. Plan readiness is enforced at run start through the same durable
   path. Missing or unreadable mandatory files report the execution root and
   affected paths. The caller must repair the files before retrying.
 - Turn create and Exact Retry require `Idempotency-Key`. Replaying a key returns
@@ -7448,9 +7455,10 @@ three seconds later without awaiting the group's exit, and a child spawned after
 the last two-second snapshot is not recorded at all. A run the restart
 terminalized as `interrupted` (`resumable.cause: host_restart`, with its
 `workspace` root) therefore has unknown process custody; a caller that owns
-that workspace keeps it and reconciles quiescence itself before refreshing or
-reusing it. An in-run cancel reaps its own process tree and discloses any
-unconfirmed death as `termination_unconfirmed` on the harness's completion
+that workspace keeps it and reconciles quiescence itself before refreshing it
+or working there outside Claudexor, which looks again only before it starts
+another agent there (below). An in-run cancel reaps its own process tree and
+discloses any unconfirmed death as `termination_unconfirmed` on the harness's completion
 event: `{survivors, unresolved}` (groups proven alive; `{pgid, reason}` it could
 not read); a stopped preparation uses the same shape plus its own `reason`. That reap
 (`process-tree.ts`) reads identities and `ps` synchronously. When those reads use up
@@ -7479,13 +7487,15 @@ the same clock at the same moment and zones or DST cannot hide a member; a
 minute of slack absorbs small backward wall-clock steps, and a larger one
 during the run can hide a marker-only member (recorded groups and captured
 descendants do not use the filter); a failed listing falls back to the full
-read, and `ps -p` exiting 1 counts as "every selected pid vanished" only with
-nothing on stderr —
+read, and `ps -p` exiting 1, here and in every read of one process, counts as
+"every selected pid vanished" only with nothing on stderr —
 `/proc/<pid>/environ` on Linux), members of recorded process groups under the
-pgid-reuse rule and recorded descendants, TERM then a bounded KILL, each signal
-after a fresh birth read (a member is the same process by its kernel birth even
-after it moved to another process group; signalling a whole group still requires
-its recorded leader in that group) — and attempted to write `final/process_scope.yaml` (what was
+pgid-reuse rule, recorded descendants and the recorded leaders themselves, TERM then
+a bounded KILL, each signal after a fresh birth read (a member is the same process by
+its kernel birth even after it moved to another process group, and a Linux process has
+ended once one read of its `/proc/<pid>/stat` shows a zombie with no other thread, since
+state `Z` alone tells only of the main thread; signalling a whole group still requires its
+recorded leader in that group) — and attempted to write `final/process_scope.yaml` (what was
 ended, what survived, what was unreadable, which recorded groups were skipped
 as reused (another birth at the group id proves the recorded group gone; any other
 skip lists its possibly owned live members as unreadable, unsignalled, so the scope
@@ -7541,7 +7551,30 @@ longer live BEFORE this sweep and never touches a marker absent from the index
 nobody, first answers for all these entries at once: the ones with nothing alive are retired by
 it, however many a life left. Only an entry the look found somebody alive for is reaped, one
 after another, each with its own settlement deadline. Where the look failed or ran out of its
-30 s and saw nobody, the entry stays `unresolved` for the start after it.
+30 s and saw nobody, the entry stays `unresolved` for the check before its folder is given to
+another agent (below) and for the start after it.
+A process of an earlier daemon's run that this start or that check finds, by its marker or
+by a recorded group, and that is not on the entry yet is put there by pid and birth alone.
+It is signalled only once that write is on disk and a fresh read still shows the same
+process: on its first signal it may drop the marker and leave the group, and the next
+attempt, the next daemon's after a crash included, then knows it by this record. The group
+it is in by then proves nobody else. A write that fails, or that does not land within the
+settlement's deadline, leaves the process unsignalled and the entry `unresolved`, and the
+next attempt writes again. Nor is it signalled if the entry has left the index meanwhile:
+no record of it would last. Processes the entry already has do not wait for the
+write, and the wait takes nothing from the grace before KILL. On a host whose `ps` is
+missing or tells no births, as in a minimal container, there is nothing to record: a member
+found by its marker is signalled as it is, and no entry settles.
+One that is gone before its first signal, or whose number is another's by then, may have
+started others that this look did not see. The look is then repeated within its usual bound,
+and an entry whose last look still lost somebody stays `unresolved`.
+The orphan fallback over `daemon/pids.json` (above) is a separate, earlier step of the same
+start: it has by then sent SIGTERM to the recorded groups whose leader is still the recorded
+process, and it puts nothing on these entries first.
+The daemon's own runs are settled without this record, at their terminal and in later attempts:
+what is found is signalled at once, also while the index cannot be written. A process that then
+drops the marker and leaves the group is known to a later attempt only if the entry already had
+it by pid and birth.
 Limits are disclosed, never failures: Windows has no environment census
 (`tree_only`, and such entries are retired after disclosure); on macOS SIP
 hides Apple platform-binary environments, so a system binary started in the
@@ -7568,6 +7601,123 @@ serialized index equals the last successful publication needs no filesystem writ
 A host cancel that arrives during the settlement barrier does not rewrite a
 completed run as cancelled: the cancellation decision is frozen when the
 strategy's terminal is held.
+
+**Reusing a folder after a restart.** An entry the daemon start could not settle may still
+have a live process in its run's folder, so Claudexor looks again before it gives that
+folder to another agent (`reused-folder.ts`, `run-scope-recheck.ts`): the thread's own tree,
+a caller-owned root, the live project of in-place and read-only work, or the kept envelope a
+continuation adopts. A turn that needs its thread's tree gets the one its preparation
+addresses: a writing turn of an isolated thread, and the turn that gives an in-place thread
+a tree of its own because the project protects paths. A read-only turn gets the tree the
+thread records. That can be another one, once the project's path leads to another folder,
+and a tree can be ready before its thread records it, when a start was cut between the two.
+So the preparation asks about its tree by the address it uses, before it releases, makes or
+runs anything there. The project that an in-place thread leaves this way is looked through
+when work starts in it again. For every other folder the runner asks, after its cheaper
+refusals and before it prepares a workspace, adopts the envelope or launches anything.
+
+Candidates are the entries no run of this daemon's life opened whose `folders` name that
+folder. An entry names each folder as the disk does, or as its run was given it until the
+disk has told. While no entry of an earlier life is on record, and for work that only gets
+fresh copies or has no project, nothing is asked and nobody waits. With some on record,
+those that name the folder by the start's own path are looked through at once. Meanwhile the
+check asks the disk what this folder is really called, and then the folders of the entries
+still unmatched. Each entry that turns out to be for this folder is looked through as well,
+so a link on either side leads to it, and so does a second path of the same directory, as a
+macOS firmlink gives it: one device with one inode number is one folder. A folder that no
+longer exists goes by the real name of its parent. Only a `..` is never resolved that way:
+where it leads is told by the link before it, and if that is gone, the name stays as it was
+given. With no entry for this folder, no process is read. Whether an entry is for this
+folder stays open while the disk does not tell where a name leads, or when two paths differ
+and one of them has no inode number, is no directory, cannot be looked at or is gone: a
+folder that is gone may have been moved to where the start is. Each start says so (below).
+Two cases are told all the same. A start whose own folder is not made yet does not get one
+that exists, and an engine copy that is gone was removed by the engine, so it counts as moved
+only for a start in a folder that lies where such copies do.
+
+At most two such questions, about names and about the files of runs (below), are open at a
+time, for all starts together: each holds one of the few threads the daemon reads files
+with. One that the disk does not answer keeps its place until it does, also after its start
+has gone on. While only such questions are in the way, a check asks nothing and waits for
+nothing, so a volume that is away holds up one start. The later ones say what they could not
+find out. An entry that names the folder by the start's own path needs no answer.
+
+An entry of an engine that recorded no folder is placed by the records of its own run,
+whatever the start that checks it is about. The folder its request asked for is used at once,
+with access the request left out taken for writing. The run's own files are read after that, off
+the main thread and within the check's deadline (`copiesOfRun`): every copy the run holds, every
+copy made for its task, whoever went on in it since, and the access the run got if its request
+left that out, because work that only read by default was in the project itself. Live work is
+placed in its own folder and in the copy its checks ran in. A continuation that took a copy over
+and handed it on has neither, and is placed by the folder its session ran in. That counts only
+if the custody record there shows a copy of the run's own project at its own address, in the
+project's runtime or the one-shot one, and if the access the run got is on record.
+The first check writes these folders on the entries, whichever folder it is for, before its
+start goes on, because a start may give a thread another tree. While the files of a run
+cannot be read, its entry keeps what the request told and says `copies_unread`: the next
+check reads them again, also one of a later daemon life. Until then the entry is open too
+for a start in a folder that lies where such copies do, or whose real name the disk does not
+tell, and for one in the project itself if the request left its access out. Nothing is
+guessed where the evidence is gone: the command of the run or its thread, the access its
+request left out if it has no copy to show either, or, for a continuation that handed its
+copy on, the session record. The daemon log says once how many entries no record can place.
+An entry whose own daemon still runs is left to it, and one whose daemon cannot be read is
+not reaped either; a daemon that ended and was never collected runs no more.
+
+One settlement deadline covers the whole check: the records, the names, the owner reads,
+every reap and the writes it waits for. Those are the write of the folders it learned, and
+that of a newly found process, which must be on disk before its first signal (above). Past
+the deadline, or once the start is stopped, nothing more is read or signalled, and a stop
+records nothing but what was proven before it. What a reap came to is on the entry at once
+and is written after that, without holding up the start: if the daemon ends before that
+write lands, the next one finds the entry as it was and settles it again by identity. The
+reaps go by the identity, group and birth rules above; nothing is ended by its folder, name or
+pid alone. Starts that reach one entry at once share one look at it and what that comes to, a
+refusal included: a look beside it could find nobody and retire an entry of which the other
+knows a process. Each waits only until its own stop or deadline, and at its deadline goes by
+the processes proven so far. If the look was cut short by the stop of its start, or by its
+deadline with nobody found, the next start looks for itself in the time it has left, and one
+with no time for that goes by what the stopped look knew. An entry that was retired is not
+looked through again under another name. The new run records its folder as it was given before an
+agent starts, and as the disk calls it once that is told, which no start waits for. What was
+found decides about the start:
+
+- Nobody is left: the entry is retired and the start goes on.
+- A process proven to be the earlier run's could not be confirmed stopped: the start is
+  refused before its run exists, with a retryable 409 `workspace_still_in_use` that names
+  the first ten such processes with their runs, ahead of the folder, and counts the others.
+  That is a process that outlived its signals, one that could not be signalled, one that could
+  not be put on record first, and one whose exact marker, recorded pid and birth or recorded
+  identity was just read while its present identity could not be measured. The last two are
+  never signalled. A refused continuation holds no claim on its predecessor, and Turn Retry
+  looks again. A start that is stopped during the check ends at once, with a 409 whose code is
+  the Stop's reason (`user_cancelled` if it named none). A start that holds a deadline is never
+  replayed, so a turn it refused, or that was stopped during the check, offers no Retry and can
+  be sent again: a plan takes new answers.
+- Nothing was proven, because the check failed, ran out of time, could not tell whether the
+  entry's daemon runs or whether the entry is for this folder, lost a process before it
+  could prove it, or saw only one it cannot tie to the run: the start goes on and the entry
+  stays. The run records a warning before any executor starts, an engine status line
+  (`harness.event`, `source: claudexor`, `phase: workspace.previous_run_unconfirmed`) that
+  names the earlier runs in the run timeline, in CLI `follow` and in the macOS turn card. It
+  says that a process of theirs in this folder could not be ruled out, and never that they
+  worked there.
+
+Reading and writing work can get different folders, and the access of a request that names
+none goes by the project's trust when its run is announced. If that default changed between
+read-only and writing since the check, the start is refused with a retryable 409
+`access_default_changed` before the run is announced, a kept envelope is adopted or an
+agent starts; the next start goes by the new default.
+
+The check does not reach everything. Windows has no census, so there is none of this: its
+entries retire at daemon start without proof, no folder is recorded, and no start is warned
+about or refused. Only the same folder counts, so work in a subfolder is not checked. An
+entry is not found by another name of its folder while the disk does not tell what that is
+called: the start goes on with the warning, and the daemon log names the folder. An entry
+that still has a link as the given name follows it to where it leads now. An entry without
+`folders` whose thread got another tree before any check placed it is not found either. An
+entry whose marker the daemon itself inherited is never reaped and gives the warning.
+
 `daemon/run-scopes.json` is a stable contract a host may read directly when
 the daemon is dead. It is written compactly (no indentation) and coalesced: changes
 that arrive during a write share the next one, and each open, seed and settlement
@@ -7592,8 +7742,14 @@ uses while no `lstart` birth exists), `scope_start` (`lstart` text or null),
 (`leader_identity` is the daemon's opaque kernel birth token, comparable only
 by the daemon's own identity helper; `leader_birth` is filled once a table
 read confirmed the same leader; a group proven empty at its leader's own close
-leaves the rows) and `captured[{pid, pgid, birth}]` (`pgid: -1`: that group was
-proven empty, the row counts by pid and birth; a basis is a group id above 1); every
+leaves the rows), `captured[{pid, pgid, birth}]` (`pgid: -1`: the row counts by pid and
+birth alone, because its group was proven empty or because a settlement proved the process
+itself; a basis is a group id above 1) and optional
+`folders` (absolute paths of the folders the run works in that a later start may be given,
+each by its canonical name, or as it was given until the disk told that; empty when a check
+found that an older engine's run had none; absent when the run has only fresh copies, on
+Windows, and on rows no check has placed), with `copies_unread` (`true`) while an older
+engine's run has files that could not be read for the copies it worked in; every
 birth is `ps -o lstart=` text under the C locale in local time
 (`Mon Oct 12 14:08:47 2026`, 1 s resolution) and is only ever compared with
 another `lstart` reading, never with the identity token. A host without the

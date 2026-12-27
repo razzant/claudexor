@@ -426,6 +426,23 @@ describe.runIf(posix)("early thread preparation custody (#694)", () => {
     expect(existsSync(dirname(w.tree("th")))).toBe(false);
   });
 
+  it("tells which tree it is about to use before it releases, makes or runs anything, and a refusal there changes nothing (#888)", async () => {
+    const w = world(true);
+    const s = scope();
+    // What an earlier preparation left is looked at only after that answer.
+    mkdirSync(dirname(w.tree("th")), { recursive: true });
+    writeFileSync(w.record("th"), "an earlier preparation\n");
+    const beforeUse = vi.fn(async () => {
+      throw new Error("still in use");
+    });
+    await expect(ensureThreadWorktree(w.repo, "th", { ...s.options, beforeUse })).rejects.toThrow(
+      "still in use",
+    );
+    expect(beforeUse.mock.calls).toEqual([[w.tree("th")]]);
+    expect([s.opened(), s.order]).toEqual([0, []]);
+    expect(readFileSync(w.record("th"), "utf8")).toBe("an earlier preparation\n");
+  });
+
   it("the project's initialization stopped without a proven end keeps its partial receipt beside the hold; Retry refuses, then finishes it", async () => {
     const w = world(true); // a plain folder: initialization's `add` cleans y.held
     const first = scope(undefined, shortQuiet);

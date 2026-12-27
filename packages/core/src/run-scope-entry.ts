@@ -55,8 +55,16 @@ export interface RunScopeEntry {
   /** The harness roots' groups in force: seeded at spawn (fix round 1 item 2),
    * and gone again once proven empty at the root's own close. */
   root_groups: RunScopeRootGroup[];
-  /** Recorded descendants; `pgid` -1 (`NO_GROUP_BASIS`): by pid and birth only. */
+  /** Recorded descendants, and what a reap proved; `pgid` -1 (`NO_GROUP_BASIS`): by pid and
+   * birth only. */
   captured: CapturedProcess[];
+  /** Folders this run works in that a later start may be given, each by its canonical name, or
+   * as it was given until the disk told that. None on a run with only fresh copies, on Windows,
+   * and on an older engine's row until a check has placed it (then empty if it had none). */
+  folders?: string[];
+  /** `folders` holds only what the run's request told: its own files are still to be read for the
+   * copies it worked in. */
+  copies_unread?: true;
   outcome?: RunScopeOutcomeSummary;
   /** Later, separately bounded attempts this owner made after the terminal (#613). */
   late_attempts?: number;
@@ -124,7 +132,14 @@ export function parseEntry(value: unknown): RunScopeEntry | null {
       return null;
     captured.push({ pid: row.pid as number, pgid: row.pgid as number, birth: row.birth });
   }
-  // Later-attempt facts (#613) likewise: a present malformed one is never normalized away.
+  // Folders and later-attempt facts (#613) likewise: a present malformed one is never normalized away.
+  const { folders, copies_unread: unread } = entry;
+  if (unread !== undefined && unread !== true) return null;
+  if (
+    folders !== undefined &&
+    !(Array.isArray(folders) && folders.every((f) => typeof f === "string"))
+  )
+    return null;
   const attempts = entry.late_attempts;
   if (attempts !== undefined && !(Number.isSafeInteger(attempts) && attempts >= 0)) return null;
   if (entry.last_attempt_at !== undefined && typeof entry.last_attempt_at !== "string") return null;
@@ -139,6 +154,8 @@ export function parseEntry(value: unknown): RunScopeEntry | null {
     scope_start: typeof entry.scope_start === "string" ? entry.scope_start : null,
     root_groups: rootGroups,
     captured,
+    ...(folders !== undefined ? { folders } : {}),
+    ...(unread ? { copies_unread: unread } : {}),
     ...(entry.outcome !== undefined ? { outcome: entry.outcome } : {}),
     ...(attempts !== undefined ? { late_attempts: attempts } : {}),
     ...(entry.last_attempt_at !== undefined ? { last_attempt_at: entry.last_attempt_at } : {}),

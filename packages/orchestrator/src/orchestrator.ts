@@ -536,6 +536,12 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
   /** Project Git initialization that had to happen before an isolated thread
    * worktree could be materialized. Announced immediately after run.created. */
   projectGitInitialization?: EnsureGitRepositoryResult | null;
+  /** Runs of an earlier daemon in the folder this run gets, whose leftover processes could
+   * not be looked for in time (#888). Announced as a warning right after run.created. */
+  unconfirmedPreviousRuns?: readonly string[];
+  /** Told the effective access of the contract before the run is announced (it goes by the
+   * trust file as it is then). A throw refuses the start. */
+  onAccessResolved?: (effective: AccessProfile) => void;
   prompt: string;
   /** Caller-supplied system-level instructions layered onto every task-producing
    *  lane (primary, candidate, planner, explorer, orchestrate-planner) — never
@@ -1905,18 +1911,18 @@ export class Orchestrator {
   }
 
   private buildContract(input: RunInput, taskId: string, mode: ModeKind): ActiveTaskContract {
-    return buildTaskContract(input, taskId, mode, this.deps);
+    const contract = buildTaskContract(input, taskId, mode, this.deps);
+    input.onAccessResolved?.(contract.access.effective_profile);
+    return contract;
   }
 
   /**
-   * The HarnessRunSpec fields every TASK-PRODUCING lane shares (primary,
-   * candidate, planner, explorer, orchestrate-planner). Extracting the identical
-   * block into ONE owner means a new task-producing field lands here once —
-   * never forgotten in one of the HarnessRunSpec.parse sites (the multi-path
-   * trap). Per-run `instructions` ride every task-producing lane but are withheld
-   * from `synthesize` (a merge of existing candidates, not a fresh task
-   * execution — owner Quiz-5a); reviewers and the auth smoke build their own
-   * specs and never call this.
+   * The HarnessRunSpec fields every TASK-PRODUCING lane shares (primary, candidate, planner,
+   * explorer, orchestrate-planner). ONE owner means a new task-producing field lands here once —
+   * never forgotten in one of the HarnessRunSpec.parse sites (the multi-path trap). Per-run
+   * `instructions` ride all of these lanes but are withheld from `synthesize` (a merge of existing
+   * candidates, not a fresh task execution); reviewers and the auth smoke build
+   * their own specs and never call this.
    */
   private harnessSpecKnobs(
     contract: ActiveTaskContract,
@@ -2893,11 +2899,8 @@ export class Orchestrator {
       announce,
     );
     input = withPlanBrief(input, store, paths, log, planBrief);
-    // The execution root is the tree the harness mutates: the project itself
-    // for in-place threads/ordinary runs, or the thread's persistent worktree
-    // for an isolated thread. Config/artifacts/contract stay anchored to
-    // repoRoot. Both the WorkspaceManager and the git boundary resolve against
-    // this SINGLE root.
+    // The ONE tree the harness mutates (see `RunInput.executionRoot`): the WorkspaceManager and the
+    // git boundary both resolve against it; config/artifacts/contract stay anchored to repoRoot.
     const execRoot = this.execRootOf(input);
     const projectRoot = input.repoRoot;
     const wsm = new WorkspaceManager(execRoot, { projectRoot, runtimeRoot: runRuntimeRoot(input) });
@@ -3030,7 +3033,10 @@ export class Orchestrator {
     let budgetDenial: BudgetDenial | null = null;
     let softWarned = false;
     const requestedSingleCandidate = adapters.length === 1;
-    const kept = custody.forRun(input, requestedSingleCandidate && mutatingRun, runId, paths, log);
+    const keepable = requestedSingleCandidate && mutatingRun;
+    const kept = custody.forRun(input, keepable, runId, paths, log, (folder) =>
+      this.deps.runScopes?.recordFolder?.(input.runScopeMarker!, folder),
+    );
     const reserveSlot = (
       routed: RoutedAdapter,
       attemptId: string,
@@ -3234,13 +3240,11 @@ export class Orchestrator {
           ),
         );
         log.emit("harness.completed", candidateCompletion(run, input.signal));
-        // D-16d one-shot continuation for an ENVELOPED candidate (parity with the
-        // read-only loop, which had the ONLY continuation wiring). An eligible
-        // terminal context exhaustion (repeated_refill, no completed report) gets
-        // ONE fresh-session re-run in the SAME envelope, re-grounded by a
-        // mechanical checkpoint packet; the exhausted candidate is superseded ONLY
-        // after the continuation completes. In-place candidates are excluded (a
-        // fresh session cannot safely resume mutation of the live tree).
+        // D-16d one-shot continuation for an ENVELOPED candidate, as in the read-only loop: an
+        // eligible terminal context exhaustion (repeated_refill, no completed report) gets ONE
+        // fresh-session re-run in the SAME envelope, re-grounded by a mechanical checkpoint packet;
+        // the exhausted candidate is superseded ONLY after the continuation completes. In-place
+        // candidates are excluded (a fresh session cannot safely resume mutation of the live tree).
         let effectiveRun = run;
         const envInPlace = envelope.worktree_path === envelope.repo_root;
         if (
@@ -3617,24 +3621,21 @@ export class Orchestrator {
         taskId,
       });
 
-    // Reviewers, synthesis, and arbitration only ever see candidates WITH
-    // work (a real diff or a completed stream). Attempts that died before
-    // producing anything are corpses: reviewing "(empty diff)" spends real
-    // reviewer money on nothing and buries the root cause behind an
-    // arbitration scoring string.
+    // Reviewers, synthesis, and arbitration only ever see candidates WITH work (a real diff or a
+    // completed stream). An attempt that died before producing anything is a corpse: reviewing its
+    // "(empty diff)" spends real money on nothing and buries the root cause behind an arbitration
+    // scoring string.
     const workingRuns = partitionCandidates(runs).working;
     if (workingRuns.length === 0) {
       await disposeReviewEnvelopes();
       return failedCandidatesResult({ ...raceTerminal, budgetDenial });
     }
 
-    // QA-025: only announce that review STARTED when the panel will actually
-    // run. A candidate that changed no files is skipped inside reviewRuns; a
-    // start event before that check falsely claims a paid review began (and its
-    // `review_verified` payload was the PRELIMINARY route-family count, not any
-    // real verification). Compute the reviewable set first and emit a typed
-    // `review.skipped` when nothing is reviewable, so every start has a matching
-    // terminal and the no-diff path records `not_run` consistently.
+    // QA-025: announce that review STARTED only when the panel will actually run. reviewRuns skips
+    // a candidate that changed no files, so an earlier start event would falsely claim paid review
+    // (`review_verified` would reflect only the preliminary route-family count).
+    // Compute the reviewable set first and emit a typed `review.skipped` when none is reviewable,
+    // so every start has a matching terminal and the no-diff path records `not_run` consistently.
     const reviewableRuns = workingRuns.filter((r) => secretDiff.hasCandidateChanges(r));
     const configuredFamilies = new Set(reviewers.map((r) => r.providerFamily)).size;
     if (reviewableRuns.length === 0 || reviewers.length === 0) {
@@ -3659,10 +3660,9 @@ export class Orchestrator {
     }
     let evidences: CandidateEvidence[];
     try {
-      // reviewRuns internally SKIPS the paid reviewer call for empty-diff
-      // candidates (a trivial greeting in agent mode no longer burns two reviewers on
-      // "(empty diff)"). Candidates still flow through arbitration/gates so the
-      // no_op/answer outcome and gate failures are unchanged.
+      // reviewRuns SKIPS the paid reviewer call for empty-diff candidates (a trivial greeting in
+      // agent mode buys no review). They still flow through arbitration/gates, so the no_op/answer
+      // outcome and gate failures are unchanged.
       evidences = await this.reviewRuns(
         workingRuns,
         reviewers,
@@ -4495,11 +4495,8 @@ export class Orchestrator {
       announce,
     );
     input = withPlanBrief(input, store, paths, log, planBrief);
-    // The execution root is the tree the harness mutates (thread worktree for an
-    // isolated thread, else the project). The WorkspaceManager AND the git
-    // boundary must resolve against the SAME root — the race path does so via the
-    // local `execRoot`; this path previously ensured the boundary on repoRoot,
-    // which for an isolated thread is the project, not the mutated worktree.
+    // As in runRace, the WorkspaceManager AND the git boundary resolve against the ONE mutated
+    // tree: input.executionRoot (the worktree for an isolated thread) or, by default, repoRoot.
     const execRoot = this.execRootOf(input);
     const wsm = new WorkspaceManager(execRoot, {
       projectRoot: input.repoRoot,
@@ -6224,11 +6221,10 @@ export class Orchestrator {
     // no lazy ContextPack section is attached here.
     const contextSection = "";
 
-    // W3.3: ONE resolved read-only context — the routing point-probe and every
-    // read-only attempt spawn consume the SAME scoped env (see routeContext.ts).
-    // A thread ASK turn is a chat turn: its native session is recorded per lane
-    // and the next lane turn resumes it (INV-034). Its doctor/model/spawn path
-    // shares that lane HOME; deep-scan and one-shot asks keep the disposable one.
+    // W3.3: ONE resolved read-only context — the routing point-probe and every read-only attempt
+    // spawn consume the SAME scoped env (see routeContext.ts). A thread ASK turn is a chat turn:
+    // the next turn of its lane resumes its recorded native session (INV-034); doctor/model/spawn
+    // share that lane's HOME; deep-scan and one-shot asks keep the disposable one.
     const laneRun = Boolean(input.threadId) && opts.mode === "ask" && !opts.deepScan;
     const roHome = scopedRouteContext(
       resolveReadOnlyRouteContext(

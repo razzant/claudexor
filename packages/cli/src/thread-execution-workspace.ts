@@ -77,6 +77,39 @@ export function threadRunStartRequiresGit(
   });
 }
 
+/**
+ * The folder a start gives its agents that an earlier run may have worked in: the thread's
+ * own tree, the caller-owned root, or the live project for in-place and read-only work.
+ * Null when they only get fresh copies. Undefined for a start that needs its thread's tree
+ * (by the project's `protectedPaths` too, which promote an in-place thread): its preparation
+ * tells the address (`beforeUse`). That is not the recorded one when the project's path leads
+ * to another folder since, and a tree can be ready before its thread has recorded it. For a
+ * run of the past, which goes without `protectedPaths`, it is the recorded one.
+ */
+export function reusedExecutionFolder(
+  request: Pick<ControlRunStartRequest, "mode" | "access" | "scope" | "execution">,
+  thread: Pick<Thread, "workspace"> | undefined,
+  accessDefault: AccessProfile,
+  protectedPaths?: readonly string[],
+): string | null | undefined {
+  if (request.scope.kind !== "project") return null;
+  const { isolation, workspaceKind, workspaceRoot } = request.execution;
+  const root = workspaceRoot ?? request.scope.root;
+  const readonly = resolveRunAccess(request, accessDefault).effective === "readonly";
+  if (thread && workspaceKind !== "directory") {
+    const { mode: kind, worktree_path: recorded } = thread.workspace;
+    if (kind === "delegated") return root;
+    const { mode = "agent", access } = request;
+    if (
+      protectedPaths &&
+      threadExecutionRequiresWorktree({ thread, mode, access, accessDefault, protectedPaths })
+    )
+      return undefined;
+    if (kind === "isolated") return recorded ?? (readonly ? root : null);
+  }
+  return readonly || isolation === "live" ? root : null;
+}
+
 function isolatedWorktreeUnavailable(path: string, detail: string): Error {
   return Object.assign(new Error(`isolated thread worktree is unavailable at ${path}: ${detail}`), {
     status: 409,
@@ -191,15 +224,18 @@ export async function resolveThreadExecutionWorkspace(input: {
       openScope?: () => Promise<{ marker: string }>;
       settleScope?: () => Promise<ScopeReapOutcome | null>;
       quiet?: PreparationQuietRead;
+      beforeUse?: (tree: string) => Promise<void>;
     },
   ) => Promise<ThreadWorktreeResult>;
   /** The accepted job's stop: its thread worktree preparation honours it. */
   signal?: AbortSignal;
-  /** The preparation's own process scope and release criterion (the runner's). */
+  /** The preparation's own process scope and release criterion (the runner's), and who is
+   * asked about its tree before it touches it. */
   preparation?: {
     openScope: () => Promise<{ marker: string }>;
     settleScope: () => Promise<ScopeReapOutcome | null>;
     quiet: PreparationQuietRead;
+    beforeUse?: (tree: string) => Promise<void>;
   };
 }): Promise<ThreadExecutionWorkspace> {
   const thread = input.threadId ? input.threads.getThread(input.threadId) : undefined;

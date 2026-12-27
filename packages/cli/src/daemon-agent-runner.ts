@@ -36,6 +36,7 @@ import {
   resolveThreadExecutionWorkspace,
   threadRunStartRequiresGit,
 } from "./thread-execution-workspace.js";
+import { reusedFolder } from "./reused-folder.js";
 import {
   reconcileClaudeThread,
   threadRunResumeInputs,
@@ -176,11 +177,26 @@ export function createDaemonAgentRunner(deps: {
         assertPlanImplementReady(planRef.runId, planRef.path);
       }
     }
+    const deadlineHeld = ctx.deadlineScope?.holds() === true;
+    // What a crashed daemon left running in the folder this start gets ends before
+    // anything is prepared there, or the start is refused with the process named (#888).
+    // Undefined on Windows, where nothing can be looked for: a start goes as it always did.
+    const workFolder = reusedFolder({
+      request: p,
+      continuation,
+      accessDefault: runConfig.trust.access_default,
+      protectedPaths: runConfig.project.constraints.protected_paths,
+      threads,
+      commands: deps.commands,
+      index: daemonRunScopeIndex(),
+      signal: ctx.signal,
+      deadlineHeld,
+    });
+    await workFolder?.recheck();
     // The preparation's own short process scope. A job with a run-deadline/1
     // record opens it first (its warden takes the marker over before any Git
     // child) and runs its whole preparation inside it; any other job opens it
     // only when a tree is really made, as before. Success settles it.
-    const deadlineHeld = ctx.deadlineScope?.holds() === true;
     const preparation = threadPreparationScope(
       daemonRunScopeIndex(),
       ctx.jobId,
@@ -221,7 +237,7 @@ export function createDaemonAgentRunner(deps: {
         threads,
         // This job is already running: Stop reaches its thread worktree preparation.
         signal: ctx.signal,
-        preparation,
+        preparation: { ...preparation, beforeUse: workFolder?.beforeUse },
       });
     });
     const executionRoot = p.execution.workspaceRoot ?? threadExecutionRoot;
@@ -303,6 +319,8 @@ export function createDaemonAgentRunner(deps: {
         continuation,
         retryOf: p.retryOf ?? null,
         projectGitInitialization,
+        unconfirmedPreviousRuns: workFolder?.unconfirmed,
+        onAccessResolved: workFolder?.assertAccess,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),
         ...(threadId && sessionCurrent
           ? threadSessionHooks(threads, threadId, threadTurnBinding, sessionCurrent)
@@ -336,9 +354,10 @@ export function createDaemonAgentRunner(deps: {
           ctx.onRunStart?.(info);
           timeLimit.started(info);
         },
-        onRunScopeOpened: ctx.deadlineScope
-          ? ({ marker }) => ctx.deadlineScope!.attach(marker)
-          : undefined,
+        onRunScopeOpened: async ({ marker }) => {
+          await ctx.deadlineScope?.attach(marker);
+          await workFolder?.record(marker, executionRoot);
+        },
       })
       .finally(() => {
         timeLimit.dispose();
