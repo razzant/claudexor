@@ -32,6 +32,7 @@ import {
   type ProcessingAdmission,
 } from "@claudexor/core";
 import {
+  boundAnswer,
   noFinalAnswerText,
   SUMMARY_BUDGET_BYTES,
   tailBytes,
@@ -133,12 +134,19 @@ function transcript(turns: ContinuityTurn[]): string {
       const text = t.outputText.trim();
       // A turn without a final answer keeps the end of its output, where its newest text is (#405).
       const output = !text
-        ? "(no recorded answer)"
-        : missing && Buffer.byteLength(text, "utf8") > half
-          ? `…${tailBytes(text, half)}`
-          : boundBytes(text, half);
+        ? t.noFinalAnswer === "unread"
+          ? "(missing here)"
+          : "(no recorded answer)"
+        : !missing
+          ? boundAnswer(text, half, "…")
+          : Buffer.byteLength(text, "utf8") > half
+            ? `…${tailBytes(text, half)}`
+            : text;
       const said = missing ? `Assistant (${missing.note})` : "Assistant";
-      return `Turn ${i + 1}\nUser: ${prompt}\n${said}: ${output}`;
+      const plan = t.implementedPlan
+        ? `\n(The turn implements the plan in ${t.implementedPlan})`
+        : "";
+      return `Turn ${i + 1}\nUser: ${prompt}${plan}\n${said}: ${output}`;
     })
     .join("\n\n");
 }

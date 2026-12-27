@@ -45,6 +45,11 @@ export interface StoreMiss {
   code: typeof CHANGED | typeof UNKNOWN;
 }
 
+const storeMiss = (adapter: StoreAdapter, code: StoreMiss["code"], why: string): StoreMiss => ({
+  code,
+  miss: `${adapter.id} could answer with an empty session under the saved id: ${why}; a new session starts instead`,
+});
+
 /** The recorded session as its store holds it now, or why a launch in `cwd` with `env` cannot
  * resume it there. */
 export async function heldSession(
@@ -53,10 +58,7 @@ export async function heldSession(
   cwd: string,
   env: EnvMap,
 ): Promise<SessionCapsule | StoreMiss> {
-  const refuse = (code: StoreMiss["code"], why: string): StoreMiss => ({
-    code,
-    miss: `${adapter.id} could answer with an empty session under the saved id: ${why}; a new session starts instead`,
-  });
+  const refuse = (code: StoreMiss["code"], why: string) => storeMiss(adapter, code, why);
   if (!record || record.file === null || record.mtimeMs === null)
     return refuse(UNKNOWN, "no settled turn recorded where its history is kept");
   const { nativeSessionId, file, mtimeMs } = record;
@@ -100,7 +102,10 @@ export async function heldThreadSession(
   };
   const record = laneRecord(input.threadContinuity, saved, store);
   const cwd = input.executionRoot ?? input.repoRoot;
-  const held = await heldSession(adapter, record, cwd, storeEnvFor(lane, row));
+  const held =
+    record === "unreadable"
+      ? storeMiss(adapter, UNKNOWN, "the record of its last turn could not be read")
+      : await heldSession(adapter, record, cwd, storeEnvFor(lane, row));
   if (!("miss" in held)) return sessionId;
   if (log)
     emitMoveCustodyStatus((type, data) => log.emit(type, data), adapter.id, held.miss, {
@@ -114,21 +119,29 @@ export async function heldThreadSession(
  * lane's checkpoint names (an exact retry is a new turn), wherever that run was recorded, and
  * there only from the session that carried its work, by Continue's rule (`continuationSource`).
  * When that run ended in another session or account, or left no record, the saved session missed
- * work its checkpoint counts as seen, whatever earlier turns recorded of it.
+ * work its checkpoint counts as seen, whatever earlier turns recorded of it. A session without a
+ * checkpoint has seen no turn, because its first one was stopped or failed, and is told them all:
+ * for that one the last turn's run is read. A run folder that is there and cannot be listed says
+ * nothing of the session: `unreadable`, which is no reason to fail the turn.
  */
 function laneRecord(
   thread: RunInput["threadContinuity"],
   saved: Pick<SessionCapsule, "harness" | "nativeSessionId" | "holderProfileId">,
   store: ArtifactStore,
-): SessionCapsule | null {
+): SessionCapsule | null | "unreadable" {
   const seen = thread?.laneCheckpoints.find(
     (lane) => lane.harness === saved.harness && lane.profileId === saved.holderProfileId,
   );
-  const runId = thread?.priorTurns.find((turn) => turn.id === seen?.turnId)?.runId;
-  const last =
-    thread && runId
-      ? continuationSource(priorRunDir(thread, runId, store)).held?.capsule
-      : undefined;
+  const turns = thread?.priorTurns;
+  const runId = (seen ? turns?.find(({ id }) => id === seen.turnId) : turns?.at(-1))?.runId;
+  let last: SessionCapsule | undefined;
+  try {
+    if (thread && runId) last = continuationSource(priorRunDir(thread, runId, store)).held?.capsule;
+  } catch (error) {
+    // Only the file system's own refusal; anything else is a defect to hear of.
+    if ((error as NodeJS.ErrnoException).syscall === undefined) throw error;
+    return "unreadable";
+  }
   return last?.harness === saved.harness &&
     last.nativeSessionId === saved.nativeSessionId &&
     last.holderProfileId === saved.holderProfileId

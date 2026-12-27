@@ -8,7 +8,14 @@
  * stand-in, the real Orchestrator builds the packet, and the assertions read
  * the file lane B's process is pointed at: the next turn's actual input.
  */
-import fs, { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +31,7 @@ import {
 import { readThreadSummary, writeThreadSummary } from "@claudexor/workspace";
 import { threadContinuityContext } from "../../cli/src/thread-continuity-context.js";
 import { buildContinuation, summaryKey } from "./continuity.js";
-import { threadContinuityRequest } from "./continuity-facts.js";
+import { resolveContinuitySummary, threadContinuityRequest } from "./continuity-facts.js";
 import { Orchestrator } from "./orchestrator.js";
 
 const reapDirs: string[] = [];
@@ -57,7 +64,7 @@ const PARTIAL = "PARTIAL-ALPHA-FINDING: the retry loop ignores the deadline";
 const STEPS = Array.from({ length: 400 }, (_, i) => `step ${i}: read module ${i}, nothing new.`);
 const LONG_PARTIAL = `${STEPS.join("\n")}\nLATEST-STATE: the deadline check belongs in retry.ts`;
 const PREAMBLE = "Attempts and physical sessions are kept separate.";
-type Ending = "stream_broke" | "turn_cap" | "answered" | "planned";
+type Ending = "stream_broke" | "turn_cap" | "context_full" | "answered" | "planned";
 /** A long answered turn: three of them after turn 1 outgrow the 24 KiB packet budget. */
 const filler = (kind: "PROMPT" | "ANSWER", n: number) => `FILLER-${kind}-${n} ${"f".repeat(6144)}`;
 const FRESH_SUMMARY = "FRESH-SUMMARY: the earlier turns read the retry modules.";
@@ -89,13 +96,24 @@ function laneA(ending: Ending, speech: string): HarnessAdapter {
       events.push({ ...base, type: "error", error: "vendor stream closed mid-turn" });
     if (ending === "turn_cap")
       events.push(turnLimitError(spec.session_id, ts, "error_max_turns", 3));
+    if (ending === "context_full") {
+      const context = {
+        kind: "capacity_exhausted",
+        cause: "repeated_refill",
+        native_code: null,
+        trigger: "auto",
+        pre_tokens: null,
+      } as const;
+      events.push({ ...base, type: "context", context });
+      events.push({ ...base, type: "message", text: "LAST-WORDS-ALPHA", final: true });
+    }
     events.push({
       ...base,
       type: "completed",
       payload:
-        ending === "answered" || ending === "planned"
-          ? { exit_code: 0 }
-          : { exit_code: 1, harness_reported_error: true },
+        ending === "stream_broke" || ending === "turn_cap"
+          ? { exit_code: 1, harness_reported_error: true }
+          : { exit_code: 0 },
     });
     return events;
   });
@@ -172,7 +190,7 @@ async function nextLaneInput(
   const turns: { id: string; prompt: string; run_id: string | null; created_at: string }[] = [];
   const checkpoints: { harness_id: string; profile_id: string | null; turn_id: string }[] = [];
   const store = {
-    getTurn: (id: string) => turns.find((t) => t.id === id),
+    getThread: () => ({ run_ids: turns.flatMap((t) => (t.run_id ? [t.run_id] : [])) }),
     turnsFor: () => turns,
     laneCheckpointsForThread: () => checkpoints,
   };
@@ -190,7 +208,8 @@ async function nextLaneInput(
         turnId: id,
         profileId: null,
       }),
-      onSessionObserved: (h, _nid, _model, profileId) => {
+      onSessionObserved: () => {},
+      onSessionAnswered: (h, _nid, _model, profileId) => {
         checkpoints.push({ harness_id: h, profile_id: profileId ?? null, turn_id: id });
       },
     });
@@ -225,7 +244,8 @@ async function nextLaneInput(
 }
 
 describe("#405 a turn without a final answer reaches the next lane as unfinished, not lost", () => {
-  it.each<Ending>(["stream_broke", "turn_cap"])(
+  // A full context leaves an `answer.md` too, with what the model could still say.
+  it.each<Ending>(["stream_broke", "turn_cap", "context_full"])(
     "%s: lane B's packet carries turn 1's recorded output, labelled as no final answer",
     async (ending) => {
       const { packet } = await nextLaneInput(ending);
@@ -238,9 +258,10 @@ describe("#405 a turn without a final answer reaches the next lane as unfinished
     },
   );
 
-  it("control: a successful plan turn (no answer.md by design) is not called unfinished", async () => {
+  it("control: a successful plan turn (no answer.md by design) is carried as the answer", async () => {
     const { packet } = await nextLaneInput("planned");
     expect(packet).toContain("SEED-PROMPT: audit the retry loop");
+    expect(packet).toContain("**The assistant answered:**\n\nFINAL-ANSWER-ALPHA");
     expect(packet).toContain("## Active plan");
     expect(packet).not.toContain("ended without a final answer");
   });
@@ -262,7 +283,7 @@ describe("#405 a turn without a final answer reaches the next lane as unfinished
     expect(packet).not.toContain("**The assistant answered:**");
   });
 
-  it.each<Ending>(["stream_broke", "turn_cap"])(
+  it.each<Ending>(["stream_broke", "turn_cap", "context_full"])(
     "%s in a Plan turn: lane B's packet carries it as unfinished, with no plan to point at",
     async (ending) => {
       const { packet } = await nextLaneInput(ending, { mode: "plan" });
@@ -377,8 +398,11 @@ describe("#405 a summary of the collapsed turns keeps an unfinished turn's outpu
 
 describe("#405 a prior turn's output is read only for the turns a packet carries", () => {
   it("a turn the lane's native session holds is never read, and the packet is unchanged", async () => {
-    // t1 ended unfinished on lane A, t2 answered on lane B; the next turn is t3.
+    // t1 ended unfinished on lane A, t2 answered on lane B; the next turn is t3. Lane A holds t1
+    // all the same, as in a thread from 6.11.0, which marked a lane when its session started.
     const { threads, repo } = await nextLaneInput("stream_broke");
+    const held = { harness_id: "lane-a", profile_id: null, turn_id: "t1" };
+    threads.laneCheckpointsForThread().unshift(held);
     const ctx = threadContinuityContext({
       threads,
       threadId: "th-partial",
@@ -396,7 +420,7 @@ describe("#405 a prior turn's output is read only for the turns a packet carries
         const paths = new Set(spy.mock.calls.map(([path]) => String(path)));
         const reads = ctx.priorTurns.map(({ runId }) => {
           const { finalDir } = store.runPaths(runId!);
-          return ["answer.md", "run_facts.yaml", "retained-output.md"].filter((file) =>
+          return ["run_facts.yaml", "answer.md", "retained-output.md"].filter((file) =>
             paths.has(join(finalDir, file)),
           );
         });
@@ -414,12 +438,10 @@ describe("#405 a prior turn's output is read only for the turns a packet carries
     expect(a.rendered).toEqual([false, true]);
     expect(b.rendered).toEqual([false, false]);
     expect(all.rendered).toEqual([true, true]);
-    expect(a.reads).toEqual([[], ["answer.md"]]);
+    const answered = ["run_facts.yaml", "answer.md"];
+    expect(a.reads).toEqual([[], answered]);
     expect(b.reads).toEqual([[], []]);
-    expect(all.reads).toEqual([
-      ["answer.md", "run_facts.yaml", "retained-output.md"],
-      ["answer.md"],
-    ]);
+    expect(all.reads).toEqual([[...answered, "retained-output.md"], answered]);
     expect(all.result.priorTurns[0]).toMatchObject({
       noFinalAnswer: "ended",
       outputSource: expect.any(String),
@@ -430,6 +452,205 @@ describe("#405 a prior turn's output is read only for the turns a packet carries
       buildContinuation({ ...told, priorTurns: everything.priorTurns }),
     );
     expect(buildContinuation(told).packetMarkdown).toContain("answer from lane-b");
+  });
+});
+
+describe("what a run left counts as its answer", () => {
+  const PLAN = "the plan";
+  it.each<[left: string, outcome: object, file: string, text: string, told: object]>([
+    ["a run that succeeded", { lifecycle: "succeeded" }, "plan.md", PLAN, { outputText: PLAN }],
+    // It failed a check: the person has read the answer all the same.
+    ["a run that failed", { lifecycle: "failed" }, "answer.md", PLAN, { outputText: PLAN }],
+    [
+      "an engine that died after the answer",
+      { lifecycle: "interrupted", reason: "crash_interrupted" },
+      "answer.md",
+      PLAN,
+      { outputText: PLAN },
+    ],
+    ["a Stop", { lifecycle: "cancelled" }, "answer.md", PLAN, { noFinalAnswer: "ended" }],
+    [
+      "a full context",
+      { lifecycle: "interrupted", reason: "context_capacity_exhausted" },
+      "plan.md",
+      PLAN,
+      { noFinalAnswer: "ended" },
+    ],
+    [
+      "a plan over its budget",
+      { lifecycle: "failed", reason: "budget_exhausted" },
+      "diagnostic-plan.md",
+      PLAN,
+      { noFinalAnswer: "ended" },
+    ],
+  ])("%s, %j: final/%s", async (_left, outcome, file, text, told) => {
+    const repo = reapMk("claudexor-thread-left-");
+    const store = new ArtifactStore(repo);
+    const { finalDir } = store.runPaths("run-1");
+    store.writeText(join(finalDir, file), text);
+    store.writeYaml(join(finalDir, "run_facts.yaml"), { outcome });
+    const { priorTurns } = await threadContinuityRequest(
+      { priorTurns: [{ id: "t1", prompt: "seed", runId: "run-1" }], laneCheckpoints: [] },
+      { harness: "lane-b", profileId: null },
+      false,
+      store,
+      repo,
+    );
+    const { outputSource, ...turn } = priorTurns[0]!;
+    expect(turn).toEqual({ id: "t1", prompt: "seed", outputText: "", ...told });
+    expect(outputSource).toBe("outputText" in told ? join(finalDir, file) : undefined);
+  });
+
+  /** A run of this thread as its files leave it; `undefined` text is a file that cannot be read. */
+  function recordedThread() {
+    const repo = reapMk("claudexor-thread-recorded-");
+    const store = new ArtifactStore(repo);
+    const priorTurns: { id: string; prompt: string; runId: string }[] = [];
+    const file = (n: number, path: string) => join(store.runPaths(`run-${n}`).root, path);
+    const leave = (path: string, text: string | undefined, outcome: object = {}) => {
+      const n = priorTurns.length + 1;
+      priorTurns.push({ id: `t${n}`, prompt: `prompt ${n}`, runId: `run-${n}` });
+      if (text === undefined) mkdirSync(file(n, path), { recursive: true });
+      else store.writeText(file(n, path), text);
+      store.writeYaml(file(n, "final/run_facts.yaml"), {
+        outcome: { lifecycle: "succeeded", ...outcome },
+      });
+    };
+    const told = () =>
+      threadContinuityRequest(
+        { priorTurns, laneCheckpoints: [] },
+        { harness: "lane-b", profileId: null },
+        false,
+        store,
+        repo,
+      );
+    return { repo, store, file, leave, told };
+  }
+
+  it.each([
+    { said: "(no output)", told: "# Answer\n\n(no output)\n" },
+    { said: null, told: "" },
+  ])("an Ask that said $said is told by what it delivered, not by its words", async (row) => {
+    const repo = await initRepo();
+    const adapter = lane("lane-a", (spec) => {
+      const base = { session_id: spec.session_id, ts: new Date().toISOString() };
+      return [
+        { ...base, type: "started", payload: { native_session_id: "native-a" } },
+        ...(row.said ? [{ ...base, type: "message", text: row.said, final: true } as const] : []),
+        { ...base, type: "completed", payload: { exit_code: 0 } },
+      ];
+    });
+    const { runId, runDir, lifecycle } = await new Orchestrator({
+      registry: new Map([["lane-a", adapter]]),
+      reviewers: [],
+    }).run({
+      repoRoot: repo,
+      prompt: "Reply (no output) if the command prints none",
+      mode: "ask",
+      harnesses: ["lane-a"],
+    });
+    expect(lifecycle).toBe("succeeded");
+    // Both left the same file.
+    expect(readFileSync(join(runDir, "final", "answer.md"), "utf8")).toBe(
+      "# Answer\n\n(no output)\n",
+    );
+    const { priorTurns } = await threadContinuityRequest(
+      { priorTurns: [{ id: "t1", prompt: "seed", runId }], laneCheckpoints: [] },
+      { harness: "lane-b", profileId: null },
+      false,
+      new ArtifactStore(repo),
+      repo,
+    );
+    expect(priorTurns[0]!.outputText).toBe(row.told);
+  });
+
+  it("a summary made while an answer could not be read is used once and not kept", async () => {
+    const { repo, store, file, leave, told } = recordedThread();
+    leave("final/answer.md", undefined);
+    for (const n of [2, 3, 4, 5, 6, 7, 8]) leave("final/answer.md", filler("ANSWER", n));
+    const prompts: string[] = [];
+    const adapter = lane("lane-b", (spec) => {
+      prompts.push(spec.prompt);
+      const base = { session_id: spec.session_id, ts: new Date().toISOString() };
+      return [
+        { ...base, type: "message", text: FRESH_SUMMARY, final: true },
+        { ...base, type: "completed" },
+      ];
+    });
+    const summarize = async () => {
+      const req = await told();
+      const cachedSummary = await resolveContinuitySummary({
+        req,
+        threadId: "th-unread",
+        projectRoot: repo,
+        cwd: repo,
+        adapter,
+        credentialProfile: null,
+        authPreference: "auto",
+        laneEnv: {},
+        envInheritance: "clean",
+      });
+      const packet = buildContinuation({ ...req, cachedSummary }).packetMarkdown!;
+      return { packet, kept: readThreadSummary(repo, "th-unread", cachedSummary!.key) };
+    };
+    const answer = file(1, "final/answer.md");
+    const unread = await summarize();
+    expect(unread.packet).toContain(FRESH_SUMMARY);
+    expect(turn1Line(unread.packet)).toContain(`its file is ${answer}`);
+    expect(unread.kept).toBeNull();
+    rmSync(answer, { recursive: true });
+    store.writeText(answer, "ANSWER-ONE");
+    const read = await summarize();
+    expect(prompts.map((prompt) => prompt.includes("ANSWER-ONE"))).toEqual([false, true]);
+    expect(turn1Line(read.packet)).toBeUndefined();
+    expect(read.kept).toBe(FRESH_SUMMARY);
+  });
+
+  it("a stopped plan survives as unfinished text when only its recorded file remains", async () => {
+    const { store, file, leave, told } = recordedThread();
+    leave("final/plan.md", "partial plan");
+    store.writeYaml(file(1, "final/run_facts.yaml"), {
+      outcome: { lifecycle: "cancelled" },
+      deliverable: { present: true, path: "final/plan.md" },
+    });
+    const packet = buildContinuation(await told()).packetMarkdown!;
+    expect(packet).toContain("ended without a final answer");
+    expect(packet).toContain("partial plan");
+    expect(packet).not.toContain("## Active plan");
+  });
+
+  it("a missing report named in the receipt marks the packet incomplete", async () => {
+    const { store, file, leave, told } = recordedThread();
+    leave("final/report.md", "report");
+    store.writeYaml(file(1, "final/run_facts.yaml"), {
+      outcome: { lifecycle: "succeeded" },
+      deliverable: { present: true, path: "final/report.md" },
+    });
+    unlinkSync(file(1, "final/report.md"));
+    const req = await told();
+    expect(req.priorTurns[0]).toMatchObject({ noFinalAnswer: "unread", incomplete: true });
+    expect(buildContinuation(req).packetMarkdown).toContain(file(1, "final/report.md"));
+  });
+
+  it("the latest plan is linked by the rule its turn is told by, and an implemented one by its own copy", async () => {
+    const { store, file, leave, told } = recordedThread();
+    const linked = async () => (await told()).activePlan?.path;
+    leave("final/plan.md", "P1");
+    leave("final/plan.md", "P2");
+    leave("final/answer.md", "implemented");
+    store.writeText(file(3, "context/PLAN.md"), "P1");
+    const { priorTurns } = await told();
+    expect(priorTurns.map((t) => t.implementedPlan)).toEqual([
+      undefined,
+      undefined,
+      file(3, "context/PLAN.md"),
+    ]);
+    expect(await linked()).toBe(file(2, "final/plan.md"));
+    leave("final/plan.md", "P3, stopped", { lifecycle: "cancelled" });
+    expect(await linked()).toBe(file(2, "final/plan.md"));
+    // One that cannot be read now is still the latest: P2 never passes for it.
+    leave("final/plan.md", undefined);
+    expect(await linked()).toBe(file(5, "final/plan.md"));
   });
 });
 
@@ -529,7 +750,7 @@ describe("#405 an unfinished turn reaches the next account of the same harness",
     const turns: { id: string; prompt: string; run_id: string | null; created_at: string }[] = [];
     const checkpoints: { harness_id: string; profile_id: string | null; turn_id: string }[] = [];
     const store = {
-      getTurn: (id: string) => turns.find((t) => t.id === id),
+      getThread: () => ({ run_ids: turns.flatMap((t) => (t.run_id ? [t.run_id] : [])) }),
       turnsFor: () => turns,
       laneCheckpointsForThread: () => checkpoints,
     };
@@ -552,7 +773,8 @@ describe("#405 an unfinished turn reaches the next account of the same harness",
           turnId: id,
           profileId: profile,
         }),
-        onSessionObserved: (h, _nid, _model, profileId) => {
+        onSessionObserved: () => {},
+        onSessionAnswered: (h, _nid, _model, profileId) => {
           checkpoints.push({ harness_id: h, profile_id: profileId ?? null, turn_id: id });
         },
       });

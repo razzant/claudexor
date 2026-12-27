@@ -7,11 +7,13 @@
  * free function taking explicit, already-resolved inputs (no orchestrator
  * `this`), so they are directly unit-testable.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   PlanQuestionsArtifact,
+  RunFacts,
   RunOutcomeFacts,
+  RunTelemetry,
   derivePlanReadiness,
   type CredentialProfile,
 } from "@claudexor/schema";
@@ -20,6 +22,7 @@ import type { ArtifactStore } from "@claudexor/artifact-store";
 import { supportsModelFamilySelectors } from "@claudexor/core";
 import type { HarnessAdapter, ProcessingAdmission } from "@claudexor/core";
 import {
+  readSessionCapsule,
   readThreadSummary,
   recordedOutput,
   revParse,
@@ -39,6 +42,7 @@ import {
 } from "./continuity.js";
 import { summarizeThreadPrefix, type SummaryRunParams } from "./continuity-summary.js";
 import { hasMoveThreadCorrections, threadReversalCorrections } from "./continuation-evidence-io.js";
+import { standardPrimaryCandidates } from "./runFactsPresentation.js";
 import type { ThreadContinuityContext } from "./orchestrator.js";
 
 type PriorRuns = Pick<ThreadContinuityContext, "priorTurns" | "recordedRunDir">;
@@ -57,51 +61,123 @@ export function priorRunDirs(ctx: PriorRuns | undefined, store: ArtifactStore): 
   );
 }
 
+/** Where a run leaves its answer: `answer.md` first, else a Deep Scan's report or a plan. */
+const ANSWER_FILES = [...standardPrimaryCandidates("ask"), ...standardPrimaryCandidates("plan")]
+  .filter(({ kind }) => kind !== "structured_output")
+  .map(({ path }) => path);
+/** What a run without a text writes there. An answer may say the same: only the run's own
+ * `deliverable` fact tells them apart. */
+const NO_OUTPUT = /^(# .+\s+)?\(no output\)$/;
+
+/** A recorded file's text: null when there is none, undefined when it is there and could not
+ * be read. */
+function recordedText(path: string): string | null | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
+  }
+}
+
+/** How a run ended, by its terminal facts (`final/run_facts.yaml`). */
+function runEnd(root: string, store: ArtifactStore) {
+  const path = join(root, "final", "run_facts.yaml");
+  // Missing and unparsable facts claim nothing.
+  const facts = store.readYaml<{
+    outcome?: { lifecycle?: unknown; reason?: unknown };
+    deliverable?: { present?: unknown; path?: unknown };
+  }>(path);
+  const lifecycle = RunOutcomeFacts.shape.lifecycle.safeParse(facts?.outcome?.lifecycle).data;
+  return {
+    lifecycle,
+    unread: facts === null && recordedText(path) === undefined,
+    expected: facts?.deliverable?.present === true ? facts.deliverable.path : null,
+    // An answer that was written before the engine died is whole.
+    cutOff:
+      lifecycle === "cancelled" ||
+      (lifecycle === "interrupted" && facts?.outcome?.reason !== "crash_interrupted"),
+    /** The file holds an answer, not what stands there without one. */
+    isAnswer: (answer: string) =>
+      answer.trim() !== "" &&
+      !(facts?.deliverable?.present === false && NO_OUTPUT.test(answer.trim())),
+  };
+}
+
 /**
- * An earlier turn's recorded output for the packet (#405): its final answer
- * when the run wrote one. Otherwise the run's recorded output by the rule a
- * `continueFrom` successor reads it by (`recordedOutput`): its
- * `final/retained-output.md` exactly as stored, else the same projection of
- * its event log when its terminal never wrote the file. It is flagged so it is
- * never shown as an answer: `ended` when the run's terminal facts say it did
- * not succeed, `unknown` when they cannot be read (missing or unparsable),
- * which claims nothing about how it ended. A successful run without
- * `answer.md` (a plan or report turn) keeps its previous rendering. The file
- * the text came from is named wherever the packet cuts it; a turn that stopped
- * without any text names its event log, where any commands it ran are.
+ * An earlier turn's recorded output for the packet (#405): its answer, when the
+ * run wrote one (`ANSWER_FILES`) and no Stop or limit cut it off. Otherwise the
+ * run's recorded output by the rule a `continueFrom` successor reads it by
+ * (`recordedOutput`): its `final/retained-output.md` exactly as stored, else the
+ * same projection of its event log when its terminal never wrote the file. It is
+ * flagged so it is never shown as an answer: `ended` when the run's terminal
+ * facts say it did not succeed, `unknown` when they cannot be read (missing or
+ * unparsable), which claims nothing about how it ended. A successful run without
+ * an answer has none to show. The file the text came from is named wherever the
+ * packet cuts it; a turn that stopped without any text names its event log,
+ * where any commands it ran are. A file that is there and cannot be read is named
+ * as such (`unread`), never passed off as a turn that recorded nothing.
  */
 function priorTurnOutput(
   root: string | null,
   store: ArtifactStore,
-): Pick<ContinuityTurn, "outputText" | "noFinalAnswer" | "outputSource"> {
+): Omit<ContinuityTurn, "id" | "prompt"> {
   if (!root) return { outputText: "" };
-  const finalDir = join(root, "final");
-  const answerPath = join(finalDir, "answer.md");
-  const answer = readTextSafe(answerPath) ?? "";
-  if (answer.trim()) return { outputText: answer, outputSource: answerPath };
-  const raw = store.readYaml<{ outcome?: { lifecycle?: unknown } }>(
-    join(finalDir, "run_facts.yaml"),
-  );
-  const lifecycle = RunOutcomeFacts.shape.lifecycle.safeParse(raw?.outcome?.lifecycle).data;
-  if (lifecycle === "succeeded") return { outputText: answer };
+  const unread = (outputSource: string) =>
+    ({ outputText: "", outputSource, noFinalAnswer: "unread", incomplete: true }) as const;
+  const end = runEnd(root, store);
+  // Its facts could not be read, or its whole folder is out of reach (an expired run keeps one).
+  const incomplete = end.unread || !existsSync(root) ? { incomplete: true as const } : {};
+  for (const file of end.cutOff ? [] : ANSWER_FILES) {
+    const outputSource = join(root, file);
+    const outputText = recordedText(outputSource);
+    if (outputText === undefined || (file === end.expected && !outputText?.trim()))
+      return unread(outputSource);
+    if (outputText !== null && end.isAnswer(outputText))
+      return { outputText, outputSource, ...incomplete };
+  }
+  if (end.lifecycle === "succeeded") return { outputText: "" };
   const recorded = recordedOutput(root);
+  // A late Stop can leave the selected text in place. If neither retention
+  // source has it, preserve the named artifact as unfinished evidence.
+  if (!recorded && end.cutOff) {
+    const file = ANSWER_FILES.find((path) => path === end.expected);
+    if (file) {
+      const outputSource = join(root, file);
+      const outputText = recordedText(outputSource);
+      if (!outputText?.trim()) return unread(outputSource);
+      return { outputText, outputSource, noFinalAnswer: "ended", ...incomplete };
+    }
+  }
   const log = join(root, "events.jsonl");
+  if (!recorded && recordedText(log) === undefined) return unread(log);
   const outputSource = recorded?.source ?? (existsSync(log) ? log : undefined);
   return {
     outputText: recorded?.text ?? "",
     ...(outputSource ? { outputSource } : {}),
-    noFinalAnswer: lifecycle ? "ended" : "unknown",
+    noFinalAnswer: end.lifecycle ? "ended" : "unknown",
+    ...incomplete,
   };
 }
 
-/** The thread's most recent readable plan pointer (INV-137 packet section). */
+/** The run's copy of the plan it was sent to implement (INV-081): the thread may have a later one. */
+function implementedPlan(root: string | null): Pick<ContinuityTurn, "implementedPlan"> {
+  const path = root && join(root, "context", "PLAN.md");
+  return path && existsSync(path) ? { implementedPlan: path } : {};
+}
+
+/** The thread's most recent plan (INV-137 packet section), by the rule its turn is told by. One
+ * that cannot be read now is still the latest: an older one never stands in for it. */
 function activePlanPointer(ctx: PriorRuns, store: ArtifactStore): ContinuityPlanPointer | null {
   for (let i = ctx.priorTurns.length - 1; i >= 0; i -= 1) {
     const runId = ctx.priorTurns[i].runId;
     if (!runId) continue;
-    const finalDir = join(priorRunDir(ctx, runId, store), "final");
-    const planText = readTextSafe(join(finalDir, "plan.md"));
-    if (!planText || !planText.trim()) continue;
+    const root = priorRunDir(ctx, runId, store);
+    const finalDir = join(root, "final");
+    const planText = recordedText(join(finalDir, "plan.md"));
+    if (planText === null) continue;
+    const end = runEnd(root, store);
+    if (end.cutOff || (planText !== undefined && !end.isAnswer(planText))) continue;
     const questions = readTextSafe(join(finalDir, "questions.json"));
     let readiness = "unverified";
     if (questions) {
@@ -114,6 +190,35 @@ function activePlanPointer(ctx: PriorRuns, store: ArtifactStore): ContinuityPlan
     return { path: join(finalDir, "plan.md"), readiness, planRunId: runId };
   }
   return null;
+}
+
+/** Older releases marked a start as seen. Look only at the marked run's selected
+ * attempt, never its event history, auth-route fallback or file dates. */
+function answerOwner(ctx: PriorRuns, index: number, store: ArtifactStore) {
+  const runId = ctx.priorTurns[index]?.runId;
+  if (!runId) return null;
+  const root = priorRunDir(ctx, runId, store);
+  const read = (name: string) => store.readYaml(join(root, "final", name));
+  const telemetry = RunTelemetry.safeParse(read("telemetry.yaml")).data;
+  const facts = telemetry ? null : RunFacts.safeParse(read("run_facts.yaml")).data;
+  const id = telemetry?.final_attempt_id ?? facts?.deliverable.producer_attempt_id;
+  if (!id || (telemetry ?? facts)?.run_id !== runId) return null;
+  const winner = telemetry?.attempts.findLast((a) => a.attempt_id === id);
+  const producer = facts?.participants.attempts.find((a) => a.attempt_id === id);
+  const harness = winner?.harness_id ?? producer?.harness_id;
+  if (!harness || !(winner?.outcome.deliverable_present ?? producer?.deliverable_present))
+    return null;
+  const capsule = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)
+    ? readSessionCapsule(join(root, "attempts", id))
+    : null;
+  const differentTry =
+    winner?.profile_id && capsule?.holderProfileId && winner.profile_id !== capsule.holderProfileId;
+  const session = !differentTry && capsule?.harness === harness ? capsule : null;
+  return {
+    harness,
+    profileId: winner?.profile_id ?? session?.holderProfileId ?? null,
+    sessionId: session?.nativeSessionId,
+  };
 }
 
 /**
@@ -134,13 +239,45 @@ export async function threadContinuityRequest(
   repoRoot: string,
   otherFolder = false,
   startAnchor?: ContinuityAnchor | null,
+  resumedSessionId?: string,
 ): Promise<ContinuityRequest> {
   const checkpoint = ctx.laneCheckpoints.find(
     (c) => c.harness === lane.harness && (c.profileId ?? null) === lane.profileId,
   );
-  const laneCheckpointTurnId = checkpoint?.turnId ?? null;
+  const marked = checkpoint ? ctx.priorTurns.findIndex((t) => t.id === checkpoint.turnId) : -1;
+  const answered = nativeResumeAvailable && marked >= 0 ? answerOwner(ctx, marked, store) : null;
   const headTurnId = ctx.priorTurns.at(-1)?.id;
-  const headOwner = ctx.laneCheckpoints.find((c) => c.turnId === headTurnId);
+  // A later turn can move the same session. Without a recorded session id
+  // (e.g. Plan), trust an account conflict only at the head or while the
+  // other account still holds its own mark at that turn.
+  const otherAccount =
+    answered?.profileId &&
+    lane.profileId &&
+    answered.profileId !== lane.profileId &&
+    (checkpoint?.turnId === headTurnId ||
+      ctx.laneCheckpoints.some(
+        (c) =>
+          c.turnId === checkpoint?.turnId &&
+          c.harness === answered.harness &&
+          c.profileId === answered.profileId,
+      ));
+  const missed =
+    answered &&
+    (answered.harness !== lane.harness ||
+      (answered.sessionId && resumedSessionId
+        ? answered.sessionId !== resumedSessionId
+        : otherAccount));
+  // This turn itself was missed. Keep the native prefix before it.
+  const laneCheckpointTurnId = missed
+    ? (ctx.priorTurns[marked - 1]?.id ?? null)
+    : (checkpoint?.turnId ?? null);
+  const latest = ctx.laneCheckpoints.find((c) => c.turnId === headTurnId) ?? ctx.laneCheckpoints[0];
+  let headOwner: ContinuityLane | null = latest ?? null;
+  if (latest && ctx.laneCheckpoints.some((c) => c !== latest && c.turnId === latest.turnId)) {
+    const index = ctx.priorTurns.findIndex((t) => t.id === latest.turnId);
+    headOwner =
+      index === marked && nativeResumeAvailable ? answered : answerOwner(ctx, index, store);
+  } else if (missed && latest === checkpoint) headOwner = answered;
   const delta = deltaTurns({
     priorTurns: ctx.priorTurns,
     laneCheckpointTurnId,
@@ -149,7 +286,7 @@ export async function threadContinuityRequest(
   const told = new Set(delta.map((t) => t.id));
   const currentCheckpoint = nativeResumeAvailable && laneCheckpointTurnId === headTurnId;
   const correctionEvidence = ctx.priorTurns.flatMap((turn) => {
-    if (!turn.runId || (!told.has(turn.id) && turn.id !== laneCheckpointTurnId)) return [];
+    if (!turn.runId || (!told.has(turn.id) && turn.id !== checkpoint?.turnId)) return [];
     const root = priorRunDir(ctx, turn.runId, store);
     if (currentCheckpoint && !told.has(turn.id) && !hasMoveThreadCorrections(root)) return [];
     const corrections = threadReversalCorrections(root);
@@ -168,19 +305,17 @@ export async function threadContinuityRequest(
     lane,
     correctionEvidence,
     otherFolder: otherFolder || delta.some(moved),
-    priorTurns: ctx.priorTurns.map((t) => ({
-      id: t.id,
-      prompt: t.prompt,
-      ...(told.has(t.id)
-        ? priorTurnOutput(t.runId && priorRunDir(ctx, t.runId, store), store)
-        : { outputText: "" }),
-    })),
+    priorTurns: ctx.priorTurns.map(({ id, prompt, runId }) => {
+      if (!told.has(id)) return { id, prompt, outputText: "" };
+      const root = runId && priorRunDir(ctx, runId, store);
+      return { id, prompt, ...priorTurnOutput(root, store), ...implementedPlan(root) };
+    }),
     laneCheckpointTurnId,
     nativeResumeAvailable,
     priorHeadLane: headOwner
       ? { harness: headOwner.harness, profileId: headOwner.profileId ?? null }
       : null,
-    activePlan: activePlanPointer(ctx, store),
+    activePlan: delta.length ? activePlanPointer(ctx, store) : null,
     anchor: startAnchor === undefined ? await workspaceAnchor(repoRoot) : startAnchor,
   };
 }
@@ -295,7 +430,9 @@ export async function resolveContinuitySummary(
       authModes: inputs.authModes,
     });
     if (!text) return null;
-    writeThreadSummary(projectRoot, threadId, key, text);
+    // Kept, it would stand for these turns after what is missing can be read again.
+    if (!plan.collapsedPrefix.some((turn) => turn.incomplete))
+      writeThreadSummary(projectRoot, threadId, key, text);
     return { key, text };
   } catch {
     return null;

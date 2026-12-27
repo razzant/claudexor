@@ -78,6 +78,10 @@ interface Scenario {
   reviewers?: ReviewerSpec[];
   capabilities?: Partial<HarnessManifest["capabilities"]>;
   adapterControls?: Pick<HarnessAdapter, "capabilityProfile" | "effortParameter">;
+  /** Further harnesses the engine knows, besides the scripted one. */
+  others?: readonly HarnessAdapter[];
+  /** The project of an earlier run to work in, instead of a new one. */
+  root?: string;
   registryProfiles?: (profiles: CredentialProfile[]) => CredentialProfile[];
   /** The live inventory each account answers (default: `m1` for every account). */
   models?: (profileId: string | null) => Promise<HarnessModel[]>;
@@ -152,7 +156,7 @@ export function tempStoreRoot(): string {
 }
 
 export async function run(scenario: Scenario) {
-  const root = gitRepo();
+  const root = scenario.root ?? gitRepo();
   const harnessId = scenario.harnessId ?? "fake";
   const configDir = process.env.CLAUDEXOR_CONFIG_DIR!;
   const storeRoot = scenario.storeRoot ?? root;
@@ -300,7 +304,7 @@ export async function run(scenario: Scenario) {
   const events: RunEvent[] = [];
   const runInput = typeof scenario.input === "function" ? scenario.input(root) : scenario.input;
   const result = await new Orchestrator({
-    registry: new Map([[harnessId, adapter]]),
+    registry: new Map([adapter, ...(scenario.others ?? [])].map((each) => [each.id, each])),
     reviewers: scenario.reviewers ?? [],
     quotaSnapshots: () => scenario.snapshots ?? [],
     ...(scenario.deps?.accountCredits ? { accountCreditHarnesses: [adapter.id] } : {}),

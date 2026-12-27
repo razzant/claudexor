@@ -24,6 +24,7 @@
  */
 import { sha256 } from "@claudexor/util";
 import { OTHER_FOLDER_LINE } from "./continuation-evidence.js";
+import { splitOpenQuestions } from "./planQuestions.js";
 
 /** Per delta turn: verbatim budget (user prompt + primary output). */
 export const PER_TURN_BUDGET_BYTES = 8 * 1024;
@@ -45,13 +46,20 @@ export interface ContinuityTurn {
   id: string;
   /** The user's message for the turn, exactly as sent (INV-146). */
   prompt: string;
-  /** The turn's primary output text (final/answer.md), "" when none, and ""
-   * for a turn the lane's native session already holds: no packet renders it. */
+  /** The turn's primary output text (final/answer.md, a Deep Scan's final/report.md or a
+   * Plan's final/plan.md), "" when none, and "" for a turn the lane's native session
+   * already holds: no packet renders it. */
   outputText: string;
   /** #405: no final answer was recorded, and `outputText` is the turn's retained
    * output, never an answer. `ended`: its run did not succeed; `unknown`: its
-   * outcome could not be read, so nothing is claimed about how it ended. */
-  noFinalAnswer?: "ended" | "unknown";
+   * outcome could not be read, so nothing is claimed about how it ended; `unread`:
+   * the file named in `outputSource` is there and could not be read. */
+  noFinalAnswer?: "ended" | "unknown" | "unread";
+  /** Something the run recorded could not be read this time: a later read may tell more,
+   * so no summary made from this turn is kept. */
+  incomplete?: true;
+  /** The run's own copy of the plan this turn was sent to implement. */
+  implementedPlan?: string;
   /** The file `outputText` is read exactly from, or rendered from (its run's
    * event log). Where the packet cuts the output, it names this file. For a turn
    * without a final answer or any text: its event log, where its commands are. */
@@ -63,6 +71,10 @@ const NO_FINAL_ANSWER = {
   unknown: {
     lead: "No final answer is recorded for this turn, and its outcome could not be read.",
     note: "no final answer recorded; outcome could not be read",
+  },
+  unread: {
+    lead: "What this turn recorded could not be read.",
+    note: "recorded output could not be read",
   },
 } as const;
 
@@ -80,7 +92,7 @@ export interface ContinuityLane {
 }
 
 export interface ContinuityPlanPointer {
-  /** Absolute path to the approved plan.md the packet points at. */
+  /** Absolute path to the thread's latest plan.md, approved or not. */
   path: string;
   /** derivePlanReadiness state: ready | needs_answers | unverified. */
   readiness: string;
@@ -130,11 +142,17 @@ export interface ResolvedSummary {
   text: string;
 }
 
+/** Raise it when a turn's output is read by another rule: a summary made by the old one may lack
+ * what is told now. 2: a Deep Scan's report and a plan are answers, and a long answer's open
+ * questions are kept. */
+const SUMMARY_FORMAT = 2;
+
 /** What a summary is saved and applied by: every turn it was made from, in order.
  * Its last turn alone does not tell: a lane told only what it missed and one told
  * the whole thread can collapse up to the same turn. */
 export function summaryKey(turns: readonly Pick<ContinuityTurn, "id">[]): string {
-  return sha256(JSON.stringify(turns.map((turn) => turn.id))).replace(/^sha256:/, "");
+  const made = [SUMMARY_FORMAT, ...turns.map((turn) => turn.id)];
+  return sha256(JSON.stringify(made)).replace(/^sha256:/, "");
 }
 
 /**
@@ -204,19 +222,40 @@ export function tailBytes(text: string, maxBytes: number): string {
 }
 
 /**
- * A verbatim entry's output within `maxBytes` (#405). An answer keeps its
- * start. A turn without a final answer keeps its end, where its newest
- * recorded output is (its retained file opens with a fixed preamble). The cut
- * mark sits outside the allowance and names the file holding the whole output.
+ * An answer within `maxBytes`: its start and its open questions, the block `questions.json` is
+ * read from, each half of the allowance when both are long: the next message may answer them.
+ * What follows the questions gets what is left. `mark` stands, outside the allowance, wherever
+ * something was cut.
+ */
+export function boundAnswer(text: string, maxBytes: number, mark: string): string {
+  if (bytes(text) <= maxBytes) return text;
+  const { before, asked, after } = splitOpenQuestions(text);
+  const rest = bytes(before) + bytes(after);
+  const kept = Math.min(bytes(asked), Math.max(maxBytes / 2, maxBytes - rest));
+  return [
+    boundBytes(before, maxBytes - kept, mark),
+    boundBytes(asked, kept, mark),
+    boundBytes(after, Math.max(0, maxBytes - kept - bytes(before)), mark),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/**
+ * A verbatim entry's output within `maxBytes` (#405): an answer by `boundAnswer`. A
+ * turn without a final answer keeps its end, where its newest recorded output is (its
+ * retained file opens with a fixed preamble). The cut mark sits outside the allowance
+ * and names the file holding the whole output.
  */
 function boundOutput(turn: ContinuityTurn, maxBytes: number): string {
   const text = turn.outputText.trim();
+  if (bytes(text) <= maxBytes) return text;
   const whole = turn.outputSource
     ? `; the whole output is ${bytes(text)} bytes, complete in ${turn.outputSource}`
     : "";
-  if (!turn.noFinalAnswer) return boundBytes(text, maxBytes, `\n…[truncated${whole}]`);
-  if (bytes(text) <= maxBytes) return text;
-  return `[earlier output truncated${whole}]\n…${tailBytes(text, maxBytes)}`;
+  if (turn.noFinalAnswer)
+    return `[earlier output truncated${whole}]\n…${tailBytes(text, maxBytes)}`;
+  return boundAnswer(text, maxBytes, `\n…[truncated${whole}]`);
 }
 
 /** One line of at most COLLAPSE_PREFIX_CHARS UTF-16 units: the start of `text`,
@@ -255,6 +294,8 @@ export function deltaTurns<T extends { id: string }>(
 /** What stands where a turn has no output text. A turn that stopped may still have run
  * commands: its event log is named, and none of them is called done. */
 function withoutText(turn: ContinuityTurn): string {
+  if (turn.noFinalAnswer === "unread")
+    return `it is missing here; its file is ${turn.outputSource}`;
   return turn.noFinalAnswer && turn.outputSource
     ? `no text was recorded; any commands it ran are in ${turn.outputSource}, and one without a recorded result may not have finished`
     : "no recorded output";
@@ -269,18 +310,34 @@ function verbatimEntry(turn: ContinuityTurn, index: number): string {
   const said = missing
     ? `**${missing.lead} The assistant's recorded output (not a completion verdict):**`
     : "**The assistant answered:**";
-  return `### Turn ${index + 1}\n\n**User asked:**\n\n${prompt}\n\n${said}\n\n${output}\n`;
+  const plan = turn.implementedPlan
+    ? `_(The turn was sent to implement the plan in ${turn.implementedPlan}.)_\n\n`
+    : "";
+  return `### Turn ${index + 1}\n\n**User asked:**\n\n${prompt}\n\n${plan}${said}\n\n${output}\n`;
 }
 
 function collapsedEntry(turn: ContinuityTurn, index: number): string {
   const prompt = oneLine(turn.prompt) || "(empty)";
   const missing = noFinalAnswerText(turn);
   // An unfinished turn's line keeps the end of its output and names the file (#405).
-  const output = turn.outputText.trim()
-    ? oneLine(turn.outputText, missing !== null, missing ? turn.outputSource : undefined)
-    : `(${withoutText(turn)})`;
+  const output = !turn.outputText.trim()
+    ? `(${withoutText(turn)})`
+    : missing
+      ? oneLine(turn.outputText, true, turn.outputSource)
+      : answerLine(turn);
   const speaker = missing ? `assistant (${missing.note})` : "assistant";
-  return `- Turn ${index + 1} — user: ${prompt} · ${speaker}: ${output}`;
+  const plan = turn.implementedPlan ? ` (implements the plan in ${turn.implementedPlan})` : "";
+  return `- Turn ${index + 1} — user: ${prompt}${plan} · ${speaker}: ${output}`;
+}
+
+/** The start of an answer in one line. Open questions past it follow in a line of their own
+ * allowance, which names the file where it is cut. */
+function answerLine({ outputText, outputSource }: ContinuityTurn): string {
+  const start = oneLine(outputText);
+  const { asked } = start.endsWith("…") ? splitOpenQuestions(outputText.trim()) : { asked: "" };
+  if (!asked) return start;
+  const questions = asked.slice(asked.indexOf("\n") + 1);
+  return `${start} · open questions: ${oneLine(questions, false, outputSource)}`;
 }
 
 /**
@@ -377,7 +434,7 @@ function renderPacket(
   const parts: string[] = [
     "# Thread continuation packet",
     "",
-    "You are continuing an existing Claudexor conversation on a new lane. The earlier turns below did not run on this lane's native session — read them before answering the new prompt.",
+    "You are continuing an existing Claudexor conversation. Your own session may lack the earlier turns below, or hold only a part of them — read them before answering the new prompt.",
     "",
     ...(otherFolder ? [OTHER_FOLDER_LINE, ""] : []),
   ];
@@ -424,7 +481,7 @@ function renderPacket(
     parts.push(
       "## Active plan",
       "",
-      `The thread's approved plan is at: ${activePlan.path} (readiness: ${activePlan.readiness}). Re-read it as needed.`,
+      `The thread's latest plan is at: ${activePlan.path} (readiness: ${activePlan.readiness}). Re-read it as needed. It is not necessarily the one approved: a turn sent to implement a plan names its own.`,
       "",
     );
   }

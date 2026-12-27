@@ -89,8 +89,9 @@ moving to a folder the saved session cannot follow must never silently drop the
 conversation: the new session is hydrated with a bounded continuation packet
 (recent turns verbatim, a summarized older prefix, accepted decisions, the
 active plan, a workspace anchor), and the turn visibly discloses that
-hydration. Returning to a lane whose session can continue resumes it and injects
-only what it missed.
+hydration. Returning to a lane resumes its session with what it missed. A
+session that began a turn can still lack its answer. For instance, when
+another account finishes the turn, the first session needs that exchange.
 
 Rejected alternative: porting raw vendor traces between harnesses. Raw traces
 are vendor-specific, schema-unstable, full of tool noise and potentially

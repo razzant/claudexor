@@ -13,6 +13,7 @@ import {
 } from "@claudexor/daemon";
 import type { DelegationBudgetAuthority } from "@claudexor/orchestrator";
 import { describe, expect, it, vi, onTestFinished } from "vitest";
+import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 
 /**
  * Production-shaped positive capability check (INV-120) for the delegated
@@ -42,7 +43,7 @@ vi.mock("./run-orchestrator.js", () => ({
 
 const { createDaemonAgentRunner } = await import("./daemon-agent-runner.js");
 
-function runnerFixture(ingest = vi.fn(), publish = vi.fn()) {
+function runnerFixture(ingest = vi.fn(), publish = vi.fn(), store?: ProjectThreadPort) {
   const threads = {
     assertKnownIds: () => ({ threadId: undefined, turnId: undefined }),
     recordRunEvent: () => {},
@@ -51,14 +52,13 @@ function runnerFixture(ingest = vi.fn(), publish = vi.fn()) {
     createTurn: () => ({ id: "turn-1" }),
     bindTurnRun: () => {},
     recordSession: () => {},
-    recordLaneCheckpoint: () => {},
     setTurnContinuity: () => {},
   } as unknown as ProjectThreadPort;
   return createDaemonAgentRunner({
     delegationBudgetAuthority: {} as unknown as DelegationBudgetAuthority,
     quotaStore: () => ({ ingest }) as unknown as QuotaRegistry,
     accounts: createAccountEvidence(),
-    threads,
+    threads: store ?? threads,
     commands: { getByRunId: () => undefined, select: () => [] },
     interactions: { register: () => {} } as unknown as InteractionRegistry,
     liveInputs: { register: () => ({ release: () => {} }) } as never,
@@ -74,6 +74,55 @@ function fresh(prefix: string) {
 }
 
 describe("createDaemonAgentRunner", () => {
+  it.each([true, false])(
+    "a failed thread binding ends the announced run before any answer (reserved=%s)",
+    async (reserved) => {
+      const db = await sqlFixture(fresh("cx-thread-bind-"));
+      try {
+        const { threads } = db.graph;
+        const { id: threadId } = threads.createThread({ mode: "ask" });
+        const prompt = "first question";
+        const turnId = reserved ? threads.createTurn(threadId, prompt).id : undefined;
+        // Use the fixture runner's file terminal and the real SQL thread rows.
+        vi.spyOn(threads, "recordRunEvent").mockImplementation((_params, event) => event);
+        vi.spyOn(threads, "bindTurnRun").mockImplementationOnce(() => {
+          throw new Error("fixture: turn write failed");
+        });
+        const publish = vi.fn();
+        const run = runnerFixture(vi.fn(), publish, threads);
+        const send = () =>
+          run(
+            {
+              mode: "ask",
+              scope: { kind: "none" },
+              prompt,
+              threadId,
+              turnId,
+              harnesses: ["fake-success"],
+            },
+            { jobId: "job", signal: new AbortController().signal, onRunStart: () => {} },
+          );
+        await expect(send()).resolves.toMatchObject({ lifecycle: "failed" });
+        const types = publish.mock.calls.map(([event]) => event.type);
+        expect(types).toContain("run.created");
+        expect(types).toContain("run.failed");
+        expect(types).not.toContain("harness.started");
+        expect(threads.turnsFor(threadId)).toMatchObject([
+          { run_id: null, enqueue_error: { code: "thread_binding_failed", retryable: reserved } },
+        ]);
+        const result = (await send()) as { lifecycle: string; runId: string };
+        expect(result.lifecycle).toBe("succeeded");
+        expect(threads.getThread(threadId)?.run_ids).toEqual([result.runId]);
+        expect(threads.turnsFor(threadId).at(-1)).toMatchObject({
+          run_id: result.runId,
+          enqueue_error: null,
+        });
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
   it("forwards execution.delegated so a full run with no trust record is admitted", async () => {
     const dir = fresh("claudexor-runner-delegated-");
     writeFileSync(join(dir, "task.txt"), "do the thing\n");

@@ -3142,9 +3142,8 @@ Runs a bounded read-only swarm (`intent: audit`, default width 4, capped by
 `runtime.max_deep_scan_width`, default 8; see [Main Execution Paths](#6-main-execution-paths)).
 The CLI `claudexor ask --deep-scan` maps here. Each explorer writes a per-attempt
 event stream and a findings markdown artifact (`findings/<attempt>.md`). In a
-thread, one explorer per harness may resume the lane's session and gets the turns
-it missed, every other one gets the whole conversation, and none records its own
-session. Sweep final artifacts include `final/report.md`,
+thread, every explorer starts a session of its own, told the whole conversation,
+and records none. Sweep final artifacts include `final/report.md`,
 `final/explore-findings.yaml`, and `final/omissions.md`. Partial explorer failures are recorded as omissions when
 at least one explorer succeeds; if all explorers fail, the run emits
 `run.failed` with `final/failure.yaml`.
@@ -5364,6 +5363,9 @@ not retry automatically.
   receipts; run detail only —
   list rows omit it) and `retainedEnvelope` (root, disk use, cause).
   `continueFrom` appears in `GET /v2/agent-capabilities` `runControlKeys`.
+
+### Thread continuity
+
 - Threads are the chat/session-first conversation SSOT (run lineage + native
   harness sessions). A thread declares a `workspace.mode`: `in_place` (default)
   mutates the live project tree; `isolated` keeps a persistent git worktree per
@@ -5396,69 +5398,79 @@ not retry automatically.
   packet. Lanes started side by side (Council, Deep Scan, best-of) each get the turns
   they lack and emit an event of their own; the turn's one field keeps the disclosure
   of the lane given the most, and a packet that failed outweighs every other lane's.
+  Of the candidates of one harness, only the first resumes the thread's session, and
+  another's is recorded only when it wins. No explorer of a Deep Scan resumes it.
   Unread HEAD and dirty-file counts stay unknown in the
-  packet's workspace anchor, not unborn or zero. A run sent to the raw daemon socket with only a
-  `threadId` creates its turn when it starts and is hydrated and disclosed alike.
-  Each earlier turn carries its `final/answer.md`, read where its run was recorded:
+  packet's workspace anchor. A socket request with only a `threadId` creates a turn
+  at launch. Every thread run must bind to its turn before a harness starts.
+  If binding fails, the run fails and the runner records a refusal on the unbound
+  turn when the store is writable. The thread's `run_ids` list gives execution
+  order even when HTTP reserved a turn before a socket run started.
+  Each earlier turn in that order carries its answer (`final/answer.md`, a Deep
+  Scan's `final/report.md` or a Plan's `final/plan.md`), read where its run was recorded:
   a relinked project keeps it while that run's command is retained.
-  A turn that wrote no answer and whose run did not succeed carries its recorded output, read
-  by the rule a `continueFrom` successor uses: its `final/retained-output.md`
-  exactly as stored, else the same projection of its `events.jsonl` when its
-  terminal never wrote that file (an engine restart interrupted the run). A
-  heading says it ended without a final answer and that the text is not a
-  completion verdict; when its terminal facts (`final/run_facts.yaml`) cannot be
-  read, the heading says only that no final answer is recorded and the outcome
-  is unknown. When such a turn recorded no text either, the packet names its
-  `events.jsonl` for any commands it ran and calls none of them finished. A
-  successful turn without `answer.md` (a plan or a report) keeps
-  its earlier rendering, with the active plan pointer for a plan. A verbatim
-  turn carries at most 4 KiB of its output: an answer keeps its start, and an
-  unfinished turn keeps its end, where its newest output is. The kept part is
-  whole UTF-8 characters, and the cut's mark, outside that allowance, names the
-  file holding the whole output (`answer.md`, `retained-output.md` or `events.jsonl`).
-  An in-run account hop that MOVED the lane's session (claude, codex)
-  is disclosed on the same channel as `native_resume` with `lane_switched_from`
-  naming the previous profile — the conversation continued natively on another
-  account; the per-try run receipt (`run.continuity`) carries the carrier. An
-  Agent or Ask attempt that changes account before any work opens a new session
-  instead. That lane is told every earlier turn, in place of what the first lane was
-  told, and is disclosed like any other that had not seen them; past the budget
-  below it gets a saved summary or the one-line entries, with no model pass of its
-  own. A later evidence packet of that attempt resends the prompt this lane was given,
-  with this record in it, or tells the thread again if the record failed. The lane the
-  turn left has not seen the turn: its checkpoint
-  goes back to what its resumed session had seen, so a return there is told this turn
-  and its answer. A session this turn opened, or one resumed without a checkpoint, goes
-  stale. A packet that cannot be built or written never stops a turn: its event is
-  `fresh` with `degraded: true` and the `reason`, and the turn is stamped `fresh` with
-  `degraded: true`; both name the lane switched from when it is known. The CLI and the
-  app then say that earlier messages could not be passed to the model, never the raw
-  `reason`. A moved session of that attempt stays `degraded`, and so does a later packet
-  that fails as well. An untold lane has not seen the turn either: a session it opened is
-  not recorded, and the thread's own keeps its checkpoint,
-  so the next turn there is told everything since. A move to another account is recorded
-  with that checkpoint in one write, and a session moved without one goes stale.
-  Past a byte budget the packet's oldest turns collapse; the engine
-  replaces them with a cached LLM summary of exactly those turns, kept under the
-  thread's lane dir: a lane told only what it missed and one told the whole thread
-  can collapse up to the same turn and still need two. Each is computed once by a
-  bounded read-only ask-mode pass on the lane's own harness + credential route
-  (single turn, hard timeout, no job queue) and reused while the same turns
-  collapse. The pass receives at most 2 KiB of each collapsed turn's prompt and of
-  its answer (of an unfinished turn's output, its end) and keeps at most 8 KiB of
-  its summary; each cut keeps whole UTF-8 characters and adds a `…` outside those
-  limits (before a kept end). A timeout or unavailable harness falls back to
-  mechanical one-liners of at most 200 UTF-16 code units per field, cut the
-  same way; an unfinished turn's line keeps the end of its output and, when
-  cut, names the file holding it whole, so the delta is never lost. That line
-  also follows a summary that covers the turn, since generated or cached prose
-  may omit the output and never names its file; the disclosure's
-  `summarized` flag is set either way. One-line entries keep the newest within
-  8 KiB and count the older ones as omitted. The copy a prompt carries inline
-  holds the lines that follow a summary to the same bound, counting the omitted
-  ones as turns without a final answer, and cuts a cached summary at 8 KiB;
-  the packet file keeps every such line and the whole summary. A prior turn's output
-  is read only for the turns the packet carries. A `planRunId` body field implements an approved
+  A cancelled turn or a turn interrupted by a context or turn limit carries
+  recorded output as unfinished. So does a failed turn with no answer.
+  The engine publishes plans by renaming a complete file. An answer or plan
+  already written before a crash remains available. For unfinished output,
+  thread packets and `continueFrom` both use `final/retained-output.md` or
+  reconstruct it from `events.jsonl`. If neither holds text after a Stop or limit,
+  the packet can still use the text file named in the terminal receipt.
+  The packet labels the output as evidence
+  and leaves the outcome unknown if the terminal facts cannot be read. With
+  no text it points to the log for any commands the assistant ran. A successful
+  turn without an answer says that no output was recorded.
+  The packet links the latest plan and gives its readiness. A turn sent to implement
+  a plan also names its own frozen copy, which may differ. A verbatim turn
+  keeps up to 4 KiB of output. The start and the parser's chosen Open Questions
+  block each get half when both are long, wherever that block appears.
+  An unfinished turn keeps its newest text. Cuts preserve whole UTF-8
+  characters and name the complete file outside the allowance.
+  When a session moves to another account (Claude or Codex), the turn
+  discloses `native_resume` and names the previous profile in `lane_switched_from`.
+  The per-try `run.continuity` receipt names the carrier. An Agent or Ask
+  switch before any work starts a new session with the whole thread, using
+  a cached summary or short entries without another model pass. A later
+  evidence packet resends that prompt or supplies the missing history.
+  Only the session that delivered the selected result with full thread context
+  advances its checkpoint, after child settlement and a committed `succeeded`
+  lifecycle. An Agent result can consist entirely of file changes. Checks and
+  review are separate. Failure (including budget failure), interruption and
+  cancellation never advance the checkpoint. A saved answer still travels
+  with the next packet. If a resume opens a different session before work
+  starts, for example in Plan, the engine can retire the rejected binding and
+  its checkpoint. The next fresh session gets the prior conversation by packet.
+  Other participants, including Council drafters, receive the selected answer
+  on their next turn. A checkpoint follows its session across a move.
+  The engine records a resumed session at start. It keeps a new session once
+  it answers or works. A packet failure lets the turn proceed with `fresh`
+  and `degraded: true`. The event includes the reason. The CLI and the app
+  say earlier messages could not be passed to the model. A move preserves
+  the warning. The affected session gets no new checkpoint, and a new
+  session that missed the packet is not saved.
+  Older engines could mark the turn at session start. On resume the engine
+  checks the selected attempt of that marked run. If another harness or session
+  answered, the packet includes the marked turn itself and later turns. A matching
+  session id survives a change of account. Without a session id, different
+  named accounts count as a conflict only at the thread head or if both
+  still mark that turn. Missing evidence and gaps before the mark can
+  prevent recovery.
+  Past the 24 KiB verbatim budget, older turns collapse. The summary cache in
+  the thread's lane directory is keyed by format and ordered turn ids. Summaries
+  predating report and plan support are ignored. If a recorded answer is
+  unreadable, the packet names the file and a summary made then is not saved.
+  A single read-only Ask pass on the lane's own harness and credential route
+  has a hard timeout. It receives up to 2 KiB each of prompt and output
+  per condensed turn, keeping the end for unfinished output. Its summary
+  keeps up to 8 KiB. Each UTF-8 cut adds a `…` outside the allowance.
+  On timeout or when unavailable, the engine uses short entries of up to
+  200 UTF-16 code units per field, with a separate allowance for open questions.
+  Unfinished entries keep the end of the output and name the file on a cut.
+  They also follow a generated summary, which can omit them. Both forms set
+  `summarized`. The file keeps all entries and the full summary. An inline
+  packet limits the summary and short entries to 8 KiB each, counting older
+  entries omitted. Only turns in the packet need their output rendered.
+  A `planRunId` body field implements an approved
   plan from an earlier turn: Implement freezes that plan (sha256 recorded on the
   turn) and delivers it to the executor as a server-owned file reference, so the
   agent runs against the frozen plan rather than a bare prompt. `POST /v2/threads/:id/apply` delivers an isolated thread's accumulated
@@ -10138,8 +10150,9 @@ history file that launch would read, by path and times only; an empty file count
 as missing. The engine resumes only from the real file recorded when the session's
 last try settled, neither created after that record nor older than it
 (`native-session-store.ts`). A thread reads the record in the run its lane
-checkpoint names, wherever that run was recorded, from the session that carried the
-run's work. The receipt then says memory `unknown`, since a path and times do not
+checkpoint names (the last turn's run where there is none), wherever that run was
+recorded, from the session that carried the run's work. The receipt then says memory
+`unknown`, since a path and times do not
 identify a conversation: a file replaced with its times kept (or with later ones, on
 a file system without creation times), or lost between this check and the launch,
 goes unnoticed. Otherwise a new session starts from the recorded
@@ -10216,8 +10229,13 @@ unaccepted try travels as a reference for reconciliation, never as a resent
 live command. Claude never moves into a disposable envelope's store.
 Stop or restart never removes a copy while a writer may remain. The
 per-session record lets the original thread publish an accepted transfer again
-before selecting its next carrier. This recovery cannot establish which model
-answered. The lane keeps its own observation only for the same native session;
+before selecting its next carrier. Recovery checks the destination profile's
+login directory or setup token's thread store against the recorded destination.
+If the profile no longer owns that store, publication stays pending and the
+source backup remains intact, even if the thread already lists the session on
+that profile. Recovery cannot distinguish a profile recreated between turns
+with the same ID and store. It also cannot establish which model answered.
+The lane keeps its own observation only for the same native session;
 otherwise the model is unknown. Unresolved custody uses a packet: on macOS
 and Windows an empty process census after an interrupted launch cannot settle
 the move, so native recovery can remain unavailable indefinitely. Named private
@@ -10300,7 +10318,7 @@ rotation `structural_pre_progress_failure`) with no same-account retry; a refusa
 beside it of another class (a retired login refusal is none), a same-account resume
 and a successor's first try keep the stop. A spent pool then ends
 `credential_pool_exhausted`; the held account adds no reset to it. Thread
-session/checkpoint publication
+session publication
 follows an accepted handshake; mismatched sessions and sessions whose recorded
 history is not full (packet-born, a successor's partial or unknown one, or one that
 started without the thread's record) never replace the lane binding.

@@ -49,7 +49,6 @@ function runner() {
     createTurn: () => ({ id: "turn-1" }),
     bindTurnRun: () => {},
     recordSession: () => {},
-    recordLaneCheckpoint: () => {},
     setTurnContinuity: () => {},
   } as unknown as ProjectThreadPort;
   return createDaemonAgentRunner({

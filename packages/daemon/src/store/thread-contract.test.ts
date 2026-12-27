@@ -19,6 +19,7 @@ import {
   prepareThreadMutation,
 } from "./thread-rows.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
+import { makeLaneCheckpoint } from "../thread-lane-checkpoints.js";
 
 const clock = vi.hoisted(() => ({ at: "2030-01-01T00:00:00.000Z", id: 0 }));
 vi.mock("@claudexor/util", async (importOriginal) => ({
@@ -77,7 +78,7 @@ function both<T>(
       SqlThreadStore,
       Exclude<
         keyof InstanceType<typeof legacyOracle.daemonThreads.ThreadStore>,
-        "validateProjection"
+        "validateProjection" | "recordLaneCheckpoint"
       >
     >,
   ) => T,
@@ -100,6 +101,18 @@ function parity(id: string): void {
   expect(sql.resumeMapAuto(id)).toEqual(legacy.resumeMapAuto(id));
   expect(sql.accountBindings(id)).toEqual(legacy.accountBindings(id));
   expect(sql.revision(id)).toBe(heads.revision(id));
+}
+
+/** A lane's session answers a turn. In the frozen reference the caller marks the lane itself. */
+function answer(
+  threadId: string,
+  harnessId: string,
+  session: string,
+  profileId: string | null,
+  turnId: string,
+): void {
+  legacy.recordLaneCheckpoint(threadId, harnessId, profileId, turnId);
+  sql.recordSession(threadId, harnessId, session, null, profileId, turnId);
 }
 
 async function reopen(): Promise<void> {
@@ -223,9 +236,9 @@ describe("SQL conversation parity with frozen 820e849cd", () => {
     both((s) => s.recordSession(thread.id, "codex", "native-z", null, "z"));
     both((s) => s.recordSession(thread.id, "codex", "native-a", null, "a"));
     both((s) => s.recordSession(thread.id, "claude", "native-default"));
-    both((s) => s.recordLaneCheckpoint(thread.id, "codex", "z", turn.id));
-    both((s) => s.recordLaneCheckpoint(thread.id, "codex", "a", turn.id));
-    both((s) => s.recordLaneCheckpoint(thread.id, "claude", null, turn.id));
+    answer(thread.id, "codex", "native-z", "z", turn.id);
+    answer(thread.id, "codex", "native-a", "a", turn.id);
+    answer(thread.id, "claude", "native-default", null, turn.id);
     expect(sql.resumeMapAuto(thread.id).codex?.profileId).toBe("z");
     parity(thread.id);
     const session = sql.sessionsForThread(thread.id).find((s) => s.harness_id === "claude")!;
@@ -243,23 +256,23 @@ describe("SQL conversation parity with frozen 820e849cd", () => {
     parity(thread.id);
   });
 
-  it("proves two stable session entities may share a migrated profile", () => {
+  it("preserves both session entities but retires the runner-up when login names merge", () => {
     const thread = both((s) => s.createThread({}));
     both((s) => s.recordSession(thread.id, "claude", "old-default"));
     both((s) => s.recordSession(thread.id, "claude", "existing-named", null, "named"));
     const before = legacy.sessionsForThread(thread.id);
-    both((s) => s.migrateNullProfileContinuity("claude", "named"));
-    expect(legacy.sessionsForThread(thread.id)).toHaveLength(2);
-    expect(legacy.sessionsForThread(thread.id).map((s) => s.id)).toEqual(before.map((s) => s.id));
-    expect(legacy.sessionsForThread(thread.id).map((s) => s.profile_id)).toEqual([
-      "named",
-      "named",
-    ]);
-    parity(thread.id);
-    both((s) => s.recordSession(thread.id, "claude", "next-named", null, "named"));
-    parity(thread.id);
-    both((s) => s.rollbackProfileContinuity("claude", "named"));
-    parity(thread.id);
+    const expectRows = (profile: string | null, sid: string) => {
+      const rows = sql.sessionsForThread(thread.id);
+      expect(rows.map((s) => s.id)).toEqual(before.map((s) => s.id));
+      expect(rows.map((s) => s.profile_id)).toEqual([profile, profile]);
+      expect(rows.map((s) => s.native_session_id)).toEqual([sid, null]);
+    };
+    sql.migrateNullProfileContinuity("claude", "named");
+    expectRows("named", "old-default");
+    sql.recordSession(thread.id, "claude", "next-named", null, "named");
+    expectRows("named", "next-named");
+    sql.rollbackProfileContinuity("claude", "named");
+    expectRows(null, "next-named");
   });
 
   it("rolls back entities, binding, prompt ownership and head together", () => {
@@ -313,7 +326,7 @@ describe("SQL conversation parity with frozen 820e849cd", () => {
     );
     const turn = both((s) => s.createTurn(thread.id, "retained prompt"));
     both((s) => s.recordSession(thread.id, "codex", "native"));
-    both((s) => s.recordLaneCheckpoint(thread.id, "codex", null, turn.id));
+    answer(thread.id, "codex", "native", null, turn.id);
     await reopen();
     parity(thread.id);
     expect(sql.findThreadCreation({ key: "thread", client: "test", request: {} })).toEqual(
@@ -325,12 +338,17 @@ describe("SQL conversation parity with frozen 820e849cd", () => {
     const thread = both((s) => s.createThread({}));
     const one = both((s) => s.createTurn(thread.id, "one"));
     const two = both((s) => s.createTurn(thread.id, "two"));
-    both((s) => s.recordLaneCheckpoint(thread.id, "codex", null, one.id));
-    both((s) => s.recordLaneCheckpoint(thread.id, "codex", "default", two.id));
+    both((s) => s.recordSession(thread.id, "codex", "native-null"));
+    both((s) => s.recordSession(thread.id, "codex", "native-named", null, "default"));
+    answer(thread.id, "codex", "native-null", null, one.id);
+    answer(thread.id, "codex", "native-named", "default", two.id);
     parity(thread.id);
-    expect(sql.laneCheckpoint(thread.id, "codex", null)).toBe(two.id);
-    both((s) => s.recordLaneCheckpoint(thread.id, "codex", null, one.id));
+    expect(sql.laneCheckpoint(thread.id, "codex", null)).toBeNull();
+    expect(sql.laneCheckpoint(thread.id, "codex", "default")).toBe(two.id);
+    answer(thread.id, "codex", "native-null", null, one.id);
     parity(thread.id);
+    sql.rejectSession(thread.id, "codex", "default", "native-named");
+    expect(sql.laneCheckpoint(thread.id, "codex", null)).toBe(one.id);
   });
 
   it("preserves cross-thread ping order during profile migration", () => {
@@ -441,7 +459,7 @@ it("keeps a lane's observed model across reopen only for the same native session
 it("hands a turn its session's creation folder across reopen, never an earlier session's", async () => {
   const t = sql.createThread({ repoRoot: "/tmp/proj" });
   const resumes = () => [sql.resumeMap(t.id, "a").agy, sql.resumeMapAuto(t.id).agy];
-  sql.recordSession(t.id, "agy", "first", null, "a", undefined, null, "/tmp/proj");
+  sql.recordSession(t.id, "agy", "first", null, "a", null, "/tmp/proj");
   await reopen();
   const first = { sessionId: "first", profileId: "a", originCwd: "/tmp/proj" };
   expect(resumes()).toEqual([first, first]);
@@ -468,10 +486,10 @@ it("keeps on a turn, across reopen, that earlier messages were not passed to its
 it("atomically transfers a Claude native binding with its checkpoint and only stales the matching source", () => {
   const t = sql.createThread({ repoRoot: "/tmp/proj" });
   const turn = sql.createTurn(t.id, "verified moved session");
-  sql.recordSession(t.id, "claude", "moved", null, "a");
+  sql.recordSession(t.id, "claude", "moved", null, "a", turn.id);
   sql.recordSession(t.id, "claude", "untouched", null, "c");
   sql.recordSession(t.id, "codex", "moved", null, "a");
-  sql.recordSession(t.id, "claude", "moved", null, "b", "a", turn.id);
+  sql.recordSession(t.id, "claude", "moved", null, "b");
   expect(sql.resumeMap(t.id, "a")).toEqual({ codex: { sessionId: "moved", profileId: "a" } });
   expect(sql.resumeMap(t.id, "b").claude).toEqual({ sessionId: "moved", profileId: "b" });
   expect(sql.resumeMap(t.id, "c").claude?.sessionId).toBe("untouched");
@@ -487,48 +505,290 @@ it("records a moved session, in one write, where it stands and not where its new
     sql.laneCheckpoint(t.id, "claude", profileId),
     sql.resumeMap(t.id, profileId).claude?.sessionId,
   ];
-  // a's session has seen the first turn; nothing says what c's has. b and d stand at the second.
-  sql.recordSession(t.id, "claude", "from-a", null, "a", undefined, seen);
+  // a's session has seen the first turn, c's no turn yet. b and d stand at the second.
+  sql.recordSession(t.id, "claude", "from-a", null, "a", seen);
   sql.recordSession(t.id, "claude", "from-c", null, "c");
-  sql.recordSession(t.id, "claude", "b-own", null, "b", undefined, later);
-  sql.recordSession(t.id, "claude", "d-own", null, "d", undefined, later);
+  sql.recordSession(t.id, "claude", "b-own", null, "b", later);
+  sql.recordSession(t.id, "claude", "d-own", null, "d", later);
   const revision = sql.revision(t.id);
-  sql.recordSession(t.id, "claude", "from-a", null, "b", "a", seen);
+  sql.recordSession(t.id, "claude", "from-a", null, "b");
   expect(sql.revision(t.id)).toBe(revision + 1);
-  // d's next session is told the whole thread: c's would miss what only d's own has seen.
-  sql.recordSession(t.id, "claude", "from-c", null, "d", "c", null);
+  sql.recordSession(t.id, "claude", "from-c", null, "d");
   expect(sql.revision(t.id)).toBe(revision + 2);
   expect(["a", "b", "c", "d"].map(lane)).toEqual([
-    [seen, undefined],
+    [null, undefined],
     [seen, "from-a"],
     [null, undefined],
-    [later, undefined],
+    [null, "from-c"],
   ]);
 });
 
-// SQL only: in the frozen reference a turn never leaves a lane.
-it("puts a lane that a turn left before any work back to what it had seen", () => {
+// SQL only: in the frozen reference the caller sets a lane's mark, apart from its session.
+it("keeps a lane at the last turn its own session has seen, until that session answers one", async () => {
   const t = sql.createThread({ repoRoot: "/tmp/proj" });
-  const seen = sql.createTurn(t.id, "seen").id;
-  const leaving = sql.createTurn(t.id, "leaving").id;
-  const leave = (profileId: string, seenTurnId: string | null) =>
-    sql.leaveLane(t.id, { harnessId: "claude", profileId, turnId: leaving, seenTurnId });
-  const lane = (profileId: string) => [
-    sql.laneCheckpoint(t.id, "claude", profileId),
-    sql.resumeMap(t.id, profileId).claude?.sessionId,
+  const [first, second] = ["first", "second"].map((prompt) => sql.createTurn(t.id, prompt).id);
+  const record = (session: string, answered?: string) => {
+    const revision = sql.revision(t.id);
+    sql.recordSession(t.id, "claude", session, null, "a", answered);
+    expect(sql.revision(t.id)).toBe(revision + 1);
+    return lane();
+  };
+  const lane = () => [
+    sql.laneCheckpoint(t.id, "claude", "a"),
+    sql.resumeMap(t.id, "a").claude?.sessionId,
   ];
-  // This turn resumed a's session, opened b's and never started on c.
-  sql.recordSession(t.id, "claude", "resumed", null, "a", undefined, leaving);
-  sql.recordSession(t.id, "claude", "opened", null, "b", undefined, leaving);
-  sql.recordSession(t.id, "claude", "elsewhere", null, "c", undefined, seen);
-  const revision = sql.revision(t.id);
-  leave("c", null);
-  expect(sql.revision(t.id)).toBe(revision);
-  leave("a", seen);
-  leave("b", null);
-  expect(["a", "b", "c"].map(lane)).toEqual([
-    [seen, "resumed"],
-    [leaving, undefined],
-    [seen, "elsewhere"],
+  expect(record("one")).toEqual([null, "one"]);
+  expect(record("one", first)).toEqual([first, "one"]);
+  // The second turn resumes that session, then opens another one in its place.
+  expect(record("one")).toEqual([first, "one"]);
+  expect(record("two")).toEqual([null, "two"]);
+  await reopen();
+  expect(lane()).toEqual([null, "two"]);
+  expect(record("two", second)).toEqual([second, "two"]);
+});
+
+/** Where each account's lane stands: its mark, the date of that mark, its live session. */
+function lanes(threadId: string, accounts: string[]) {
+  const marks = sql.laneCheckpointsForThread(threadId);
+  return accounts.map((profileId) => {
+    const mark = marks.find((row) => row.harness_id === "claude" && row.profile_id === profileId);
+    return [mark?.turn_id, mark?.updated_at, sql.resumeMap(threadId, profileId).claude?.sessionId];
+  });
+}
+const minute = (n: number) => `2030-01-01T00:0${n}:00.000Z`;
+
+// SQL only: in the frozen reference no session moves.
+it.each([
+  { since: "nothing else happened", holder: "a" },
+  { since: "it moved to b", holder: "b", move: ["thread's", "b"] },
+  { since: "a losing candidate opened one on its lane", holder: "a", move: ["another", "a"] },
+] as const)("records an answer where its session is now, when $since", async ({ holder, move }) => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const [first, second] = ["first", "second"].map((prompt) => sql.createTurn(t.id, prompt).id);
+  sql.recordSession(t.id, "claude", "thread's", null, "a", first);
+  // The second turn resumes the session on a.
+  clock.at = minute(1);
+  sql.recordSession(t.id, "claude", "thread's", null, "a");
+  if (move) sql.recordSession(t.id, "claude", move[0], null, move[1]);
+  clock.at = minute(2);
+  sql.recordSession(t.id, "claude", "thread's", "answered-with", "a", second);
+  const stands = [second, minute(2), "thread's"];
+  const empty = [undefined, undefined, undefined];
+  expect(lanes(t.id, ["a", "b"])).toEqual(holder === "a" ? [stands, empty] : [empty, stands]);
+  // The next message without a pinned account goes on there.
+  expect(sql.accountBindings(t.id)).toEqual({ claude: holder });
+  expect(sql.resumeMapAuto(t.id).claude).toEqual({ sessionId: "thread's", profileId: holder });
+  await reopen();
+  expect(sql.sessionsForThread(t.id).filter(({ state }) => state === "live")).toMatchObject([
+    { profile_id: holder, last_observed_model: "answered-with" },
   ]);
+});
+
+// SQL only: the frozen reference dates a mark when it is written.
+it("dates a lane's mark by the answer, not by a later start or move", () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const [first, second] = ["first", "second"].map((prompt) => sql.createTurn(t.id, prompt).id);
+  sql.recordSession(t.id, "claude", "one", null, "a", first);
+  clock.at = minute(1);
+  sql.recordSession(t.id, "claude", "two", null, "b", second);
+  const b = [second, minute(1), "two"];
+  // a tries again, on its lane and then on c, and answers neither time.
+  clock.at = minute(2);
+  sql.recordSession(t.id, "claude", "one", null, "a");
+  expect(lanes(t.id, ["a", "b", "c"])).toEqual([
+    [first, minute(0), "one"],
+    b,
+    [undefined, undefined, undefined],
+  ]);
+  clock.at = minute(3);
+  sql.recordSession(t.id, "claude", "one", null, "c");
+  expect(lanes(t.id, ["a", "b", "c"])).toEqual([
+    [undefined, undefined, undefined],
+    b,
+    [first, minute(0), "one"],
+  ]);
+});
+
+// An older engine could leave one session live on two lanes.
+it.each([
+  { marks: "at the same turn", a: "first", b: "first", kept: "first" },
+  { marks: "at different turns", a: "first", b: "second", kept: null },
+  { marks: "at a turn and at none", a: "first", b: null, kept: null },
+])("leaves one live lane of a session that stood on two, $marks", ({ a, b, kept }) => {
+  for (const start of ["a", "b", "c"]) {
+    const t = sql.createThread({ repoRoot: "/tmp/proj" });
+    const turns = ["first", "second"].map((prompt) => sql.createTurn(t.id, prompt));
+    const turnId = (name: string | null) => turns.find(({ prompt }) => prompt === name)?.id;
+    sql.recordSession(t.id, "claude", "shared", null, "a", turnId(a));
+    const second = { ...sql.sessionsForThread(t.id)[0]!, id: `second-${start}`, profile_id: "b" };
+    const seen = turnId(b);
+    const prepared = prepareThreadMutation(sql.blobs, {
+      sessions: [second],
+      checkpoints: seen ? [makeLaneCheckpoint(t.id, "claude", "b", seen)] : [],
+    });
+    store.transaction(() => applyThreadMutation(store, sql.generation.pid, prepared, clock.at));
+    expect(["a", "b"].map((lane) => sql.resumeMap(t.id, lane).claude?.sessionId)).toEqual([
+      "shared",
+      "shared",
+    ]);
+    for (const lane of ["a", "b"]) {
+      expect(sql.laneCheckpoint(t.id, "claude", lane)).toBe(turnId(kept) ?? null);
+    }
+    sql.recordSession(t.id, "claude", "shared", null, start);
+    expect(lanes(t.id, ["a", "b", "c"]).map(([mark, , session]) => [mark, session])).toEqual(
+      ["a", "b", "c"].map((lane) =>
+        lane === start ? [turnId(kept), "shared"] : [undefined, undefined],
+      ),
+    );
+  }
+});
+
+// SQL only: in the frozen reference an answer says nothing of its session.
+it("leaves a session out of use whose account was removed before it answered", () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const [first, second] = ["first", "second"].map((prompt) => sql.createTurn(t.id, prompt).id);
+  sql.recordSession(t.id, "claude", "own", null, "a", first);
+  // The second turn resumes it.
+  sql.recordSession(t.id, "claude", "own", null, "a");
+  sql.invalidateCredentialProfile("claude", "a");
+  const removed = sql.sessionsForThread(t.id);
+  sql.recordSession(t.id, "claude", "own", null, "a", second);
+  expect(sql.sessionsForThread(t.id)).toEqual(removed);
+  expect(lanes(t.id, ["a"])).toEqual([[first, minute(0), undefined]]);
+  // An account with that id is there again.
+  sql.recordSession(t.id, "claude", "new", null, "a");
+  sql.recordSession(t.id, "claude", "new", null, "a", second);
+  expect(lanes(t.id, ["a"])).toEqual([[second, minute(0), "new"]]);
+});
+
+// SQL only: the frozen reference resumes one of the two sessions where the other one stood.
+it.each([
+  { rows: [null, "named"], last: null },
+  { rows: [null, "named"], last: "named" },
+  { rows: ["named", null], last: null },
+  { rows: ["named", null], last: "named" },
+])("goes on with the last to answer once $rows are one account: $last", ({ rows, last }) => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const [first, second, third] = ["first", "second", "third"].map(
+    (prompt) => sql.createTurn(t.id, prompt).id,
+  );
+  const session = (login: string | null) => `session of ${login}`;
+  const answers = (login: string | null, turnId: string | undefined) =>
+    sql.recordSession(t.id, "claude", session(login), null, login, turnId);
+  for (const login of rows) sql.recordSession(t.id, "claude", session(login), null, login);
+  clock.at = minute(1);
+  answers(last === null ? "named" : null, first);
+  clock.at = minute(2);
+  answers(last, second);
+  clock.at = minute(3);
+  sql.migrateNullProfileContinuity("claude", "named");
+  const own = { claude: { sessionId: session(last), profileId: "named" } };
+  const resumed = () => [sql.resumeMap(t.id, "named"), sql.resumeMapAuto(t.id)];
+  expect(resumed()).toEqual([own, own]);
+  expect(lanes(t.id, ["named"])).toEqual([[second, minute(2), session(last)]]);
+  // Its next answer is its own, in its own row.
+  clock.at = minute(4);
+  sql.recordSession(t.id, "claude", session(last), null, "named", third);
+  expect(resumed()).toEqual([own, own]);
+  expect(lanes(t.id, ["named"])).toEqual([[third, minute(4), session(last)]]);
+  expect(sql.sessionsForThread(t.id).map((row) => row.native_session_id)).toEqual(
+    rows.map((login) => (login === last ? session(last) : null)),
+  );
+  clock.at = minute(5);
+  sql.rollbackProfileContinuity("claude", "named");
+  expect(sql.resumeMap(t.id, null).claude?.sessionId).toBe(session(last));
+  expect(sql.laneCheckpoint(t.id, "claude", null)).toBe(third);
+  sql.migrateNullProfileContinuity("claude", "named");
+  expect(resumed()).toEqual([own, own]);
+  expect(lanes(t.id, ["named"])).toEqual([[third, minute(4), session(last)]]);
+});
+
+it.each([null, "named"])(
+  "carries only the last starter's own mark through both directions (%s)",
+  (last) => {
+    for (const answered of [false, true]) {
+      const t = sql.createThread({});
+      const first = sql.createTurn(t.id, "first").id;
+      const second = sql.createTurn(t.id, "second").id;
+      clock.at = minute(0);
+      sql.recordSession(t.id, "claude", "winner", null, last, answered ? first : undefined);
+      clock.at = minute(1);
+      sql.recordSession(t.id, "claude", "other", null, last === null ? "named" : null, second);
+      clock.at = minute(2);
+      sql.recordSession(t.id, "claude", "winner", null, last);
+      clock.at = minute(3);
+      for (const to of ["named", null, "named"]) {
+        if (to) sql.migrateNullProfileContinuity("claude", to);
+        else sql.rollbackProfileContinuity("claude", "named");
+        expect(sql.resumeMap(t.id, to).claude?.sessionId).toBe("winner");
+        expect(sql.laneCheckpoint(t.id, "claude", to)).toBe(answered ? first : null);
+        expect(sql.sessionsForThread(t.id).filter((r) => r.state === "live")).toMatchObject([
+          { native_session_id: "winner", updated_at: minute(2) },
+        ]);
+      }
+    }
+  },
+);
+
+it.each(["start", "move", "rollback", "migrate"])(
+  "hydrates an ambiguous imported lane before and after %s",
+  (operation) => {
+    const t = sql.createThread({});
+    const first = sql.createTurn(t.id, "first").id;
+    sql.recordSession(t.id, "claude", "first-sid", null, "named", first);
+    const extra = {
+      ...sql.sessionsForThread(t.id)[0]!,
+      id: "legacy-second",
+      native_session_id: "latest",
+      updated_at: minute(1),
+    };
+    const prepared = prepareThreadMutation(sql.blobs, { sessions: [extra] });
+    store.transaction(() => applyThreadMutation(store, sql.generation.pid, prepared, clock.at));
+    expect(sql.resumeMap(t.id, "named").claude?.sessionId).toBe("latest");
+    expect(sql.laneCheckpointsForThread(t.id)).toEqual([]);
+    const to = operation === "rollback" ? null : operation === "move" ? "new" : "named";
+    if (operation === "rollback") sql.rollbackProfileContinuity("claude", "named");
+    else if (operation === "migrate") sql.migrateNullProfileContinuity("claude", "named");
+    else sql.recordSession(t.id, "claude", "latest", null, to);
+    expect(sql.resumeMap(t.id, to).claude?.sessionId).toBe("latest");
+    expect(sql.laneCheckpointsForThread(t.id)).toEqual([]);
+    expect(sql.sessionsForThread(t.id).filter((r) => r.state === "live")).toHaveLength(1);
+  },
+);
+
+it("retires only a rejected session still held by that exact lane", async () => {
+  const t = sql.createThread({});
+  const first = sql.createTurn(t.id, "first").id;
+  sql.recordSession(t.id, "claude", "old", null, "a", first);
+  sql.recordSession(t.id, "claude", "old", null, "b");
+  sql.recordSession(t.id, "claude", "replacement", null, "a");
+  sql.recordSession(t.id, "claude", "replacement", null, "a", first);
+  sql.recordSession(t.id, "codex", "old", null, "b", first);
+  const revision = sql.revision(t.id);
+  sql.rejectSession(t.id, "claude", "a", "old");
+  expect(sql.revision(t.id)).toBe(revision);
+  sql.rejectSession(t.id, "claude", "b", "old");
+  sql.rejectSession(t.id, "claude", "b", "old");
+  await reopen();
+  expect(sql.revision(t.id)).toBe(revision + 1);
+  expect(lanes(t.id, ["a", "b"])).toEqual([
+    [first, minute(0), "replacement"],
+    [undefined, undefined, undefined],
+  ]);
+  expect(sql.resumeMap(t.id, "b").codex?.sessionId).toBe("old");
+  expect(sql.laneCheckpoint(t.id, "codex", "b")).toBe(first);
+});
+
+// SQL only: in the frozen reference the login that gets its id comes out as the latest account.
+it("goes on with the account that answered last after another login got its id", () => {
+  const t = sql.createThread({ repoRoot: "/tmp/proj" });
+  const [first, second] = ["first", "second"].map((prompt) => sql.createTurn(t.id, prompt).id);
+  sql.recordSession(t.id, "claude", "unnamed's", null, null, first);
+  clock.at = minute(1);
+  sql.recordSession(t.id, "claude", "b's", null, "b", second);
+  clock.at = minute(2);
+  sql.migrateNullProfileContinuity("claude", "named");
+  expect(sql.accountBindings(t.id)).toEqual({ claude: "b" });
+  expect(sql.resumeMapAuto(t.id).claude?.sessionId).toBe("b's");
+  expect(lanes(t.id, ["named"])).toEqual([[first, minute(0), "unnamed's"]]);
 });

@@ -166,6 +166,8 @@ describe("[INV-137] V9c cached summary replaces the one-line collapse in the pac
         resumeSessions,
         onSessionObserved: (h, nid, _model, profileId) => {
           sessions[h] = { sessionId: nid, profileId: profileId ?? null };
+        },
+        onSessionAnswered: (h, _nid, _model, profileId) => {
           const idx = checkpoints.findIndex(
             (c) => c.harness === h && (c.profileId ?? null) === (profileId ?? null),
           );
@@ -694,7 +696,8 @@ describe("[INV-137] a Plan or Agent turn's summary judges its family member on t
             priorTurns: [...priorTurns],
             laneCheckpoints: checkpoints.map((c) => ({ ...c })),
           },
-          onSessionObserved: (h, _nid, _model, profileId) => {
+          onSessionObserved: () => {},
+          onSessionAnswered: (h, _nid, _model, profileId) => {
             checkpoints.push({ harness: h, profileId: profileId ?? null, turnId });
           },
           onContinuityResolved: (tid, disclosure) => {

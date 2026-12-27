@@ -14,6 +14,7 @@ import {
   type ContinuityRequest,
   type ContinuityTurn,
 } from "./continuity.js";
+import { extractPlanQuestions } from "./planQuestions.js";
 
 const LANE_A = { harness: "claude", profileId: null };
 const LANE_B = { harness: "codex", profileId: null };
@@ -437,6 +438,97 @@ describe("#405 a turn without a final answer, past the output allowance", () => 
     expect(packetOf([turn("t1", "big", huge)])).toContain(
       `\n\n${"y".repeat(4096)}\n…[truncated]\n`,
     );
+  });
+
+  it("a long plan keeps its open questions beside its start: the next message may answer them", () => {
+    const [half, file] = [PER_TURN_BUDGET_BYTES / 4, "/runs/run-2/final/plan.md"];
+    const asked = "## Open Questions\n\n- [single] Which store? :: SQLite :: Files";
+    const shown = (plan: string) => {
+      const [, output] = packetOf([{ ...turn("t1", "q", plan), outputSource: file }]).split(
+        "**The assistant answered:**\n\n",
+      );
+      const whole = `the whole output is ${Buffer.byteLength(plan, "utf8")} bytes`;
+      return output!.trimEnd().split(`\n…[truncated; ${whole}, complete in ${file}]`);
+    };
+    const [start, rest, ...none] = shown(`PLAN-START ${"z".repeat(9000)}\n\n${asked}`);
+    expect({ rest, none }).toEqual({ rest: `\n\n${asked}`, none: [] });
+    expect(start).toMatch(/^PLAN-START z+$/);
+    expect(Buffer.byteLength(start! + asked, "utf8")).toBe(half * 2);
+    // Questions that outgrow half of the allowance are cut there, and the cut names the file too.
+    const [begins, questions, end] = shown(`PLAN-START ${"z".repeat(9000)}\n\n${asked.repeat(99)}`);
+    expect(begins).toMatch(/^PLAN-START z+$/);
+    expect(questions).toBe(`\n\n${asked.repeat(99).slice(0, half)}`);
+    expect(end).toBe("");
+    // An answer that opens with such a heading keeps as much of its text as any other.
+    const early = `## Open questions, all settled\n\n${"z".repeat(9000)}`;
+    expect(shown(early)).toEqual([early.slice(0, half * 2), ""]);
+  });
+
+  it("keeps the questions questions.json is read from, wherever they stand, and marks what is cut", () => {
+    const file = "/runs/run-2/final/plan.md";
+    const asked = "## Open Questions\n\n- [single] Which store? :: SQLite :: Files";
+    const tail = `## Appendix\n\nTAIL-START ${"t".repeat(9000)} TAIL-END`;
+    // A later heading that only mentions them: the last such heading is not the plan's block.
+    const later = "## Why no open questions remain on naming\n\nDECOY settled.";
+    const plan = `PLAN-START\n\n${asked}\n\n${tail}\n\n${later}`;
+    expect(extractPlanQuestions(plan).questions.map((q) => q.prompt)).toEqual(["Which store?"]);
+    const mark = `…[truncated; the whole output is ${Buffer.byteLength(plan, "utf8")} bytes, complete in ${file}]`;
+    const planned = { ...turn("t1", "q", plan), outputSource: file };
+    const verbatim = packetOf([planned]);
+    expect(verbatim).toContain(`PLAN-START\n\n${asked}\n\n## Appendix\n\nTAIL-START t`);
+    expect(verbatim).toContain(`t\n${mark}\n`);
+    expect(verbatim).not.toContain("DECOY");
+    // No room for what follows the questions: that it is missing is still said.
+    const full = `PLAN-START ${"z".repeat(9000)}\n\n${asked}\n\nAFTER\n\n${later}`;
+    const cut = packetOf([{ ...planned, outputText: full }]);
+    expect(cut).toMatch(/:: Files\n\nAFTER\n\n…\[truncated; [^\]]+\]\n/);
+    expect(cut).not.toContain("DECOY");
+    // In one line too, with the file where the questions themselves are cut.
+    const collapsed = (text: string) =>
+      line1(packetOf(collapsing({ ...planned, outputText: text })));
+    expect(collapsed(plan)).toMatch(
+      /^- Turn 1 — user: q · assistant: PLAN-START .+… · open questions: - \[single\] Which store\? :: SQLite :: Files$/,
+    );
+    expect(collapsed(`${"z".repeat(300)}\n\n${asked} ${"o".repeat(300)}`)).toMatch(
+      / · open questions: - \[single\] Which store\? .+o… \(whole output: \/runs\/run-2\/final\/plan\.md\)$/,
+    );
+  });
+
+  it("the latest plan is not called approved, and a turn that implemented one names its own", () => {
+    const own = "/runs/run-3/context/PLAN.md";
+    const activePlan = { path: "/runs/run-2/final/plan.md", readiness: "ready", planRunId: "r2" };
+    const sent = { ...turn("t1", "Implement the plan"), implementedPlan: own };
+    const packet = buildContinuation(req({ priorTurns: [sent], activePlan })).packetMarkdown!;
+    expect(packet).toContain(
+      `The thread's latest plan is at: ${activePlan.path} (readiness: ready)`,
+    );
+    expect(packet).not.toContain("approved plan");
+    expect(packet).toContain(
+      `Implement the plan\n\n_(The turn was sent to implement the plan in ${own}.)_`,
+    );
+    expect(line1(packetOf(collapsing(sent)))).toContain(
+      `user: Implement the plan (implements the plan in ${own}) · assistant: output of t1`,
+    );
+  });
+
+  it("a recorded output that could not be read is named, never told as nothing recorded", () => {
+    const file = "/runs/run-2/final/answer.md";
+    const lost: ContinuityTurn = { ...unfinished(""), noFinalAnswer: "unread", outputSource: file };
+    const missing = `it is missing here; its file is ${file}`;
+    expect(packetOf([lost])).toContain(`What this turn recorded could not be read.`);
+    expect(packetOf([lost])).toContain(`_(${missing})_`);
+    const thread = collapsing(lost);
+    const { collapsedPrefix } = planContinuation(req({ priorTurns: thread }));
+    const cachedSummary = { key: summaryKey(collapsedPrefix), text: "PROSE" };
+    // Beside a summary as well, which was made without it.
+    for (const summary of [null, cachedSummary])
+      expect(
+        line1(
+          buildContinuation(req({ priorTurns: thread, cachedSummary: summary })).packetMarkdown!,
+        ),
+      ).toBe(
+        `- Turn 1 — user: audit the retry loop · assistant (recorded output could not be read): (${missing})`,
+      );
   });
 
   it("a collapsed entry keeps the end of its output, not the retained file's preamble, and names the file", () => {

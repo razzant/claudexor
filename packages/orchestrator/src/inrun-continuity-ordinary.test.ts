@@ -767,14 +767,14 @@ it("ordinary parity: the next thread turn resumes the SID that contains the retr
       onRunStart: ({ runId }) => threads.bindTurnRun(turnId, runId),
       onSessionObserved: (harness, sid, model, profile) => {
         bindings.push(sid);
-        threads.recordSession(thread.id, harness, sid, model, profile ?? null);
-        threads.recordLaneCheckpoint(thread.id, harness, profile ?? null, turnId);
+        threads.recordSession(thread.id, harness, sid, model, profile);
       },
+      onSessionAnswered: (harness, sid, model, profile) =>
+        threads.recordSession(thread.id, harness, sid, model, profile, turnId),
     });
     const first = threads.createTurn(thread.id, PRIOR);
     threads.bindTurnRun(first.id, "prior-run");
-    threads.recordSession(thread.id, "claude", SID, "m1", "a");
-    threads.recordLaneCheckpoint(thread.id, "claude", "a", first.id);
+    threads.recordSession(thread.id, "claude", SID, "m1", "a", first.id);
     const second = threads.createTurn(thread.id, "answer after retry");
     const o = await run({
       ...f,

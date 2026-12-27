@@ -309,7 +309,7 @@ function retire(record: MoveRecord): string | null {
 export const reconcileClaudeMove = (
   sid: string,
   census?: import("@claudexor/core").ScopeCensusReader | null,
-  publish?: (handover: MovedThreadHandover) => boolean,
+  publish?: (handover: MovedThreadHandover & { matchesStore(dir: string): boolean }) => boolean,
 ) =>
   recoverMove(
     sid,
@@ -327,6 +327,7 @@ export const reconcileClaudeMove = (
         if (record.thread) {
           const source = SessionCapsule.parse(record.binding?.source);
           const target = SessionCapsule.parse(record.binding?.target);
+          const matchesStore = (dir: string) => sameStore(record.stores.target, storeIdentity(dir));
           const original =
             record.kind === "same_store" || identical(record.original, fingerprint(p.backup));
           if (
@@ -334,7 +335,7 @@ export const reconcileClaudeMove = (
             source.nativeSessionId !== sid ||
             target.nativeSessionId !== sid ||
             !record.runId ||
-            !publish?.({ ...record.thread, runId: record.runId, source, target })
+            !publish?.({ ...record.thread, runId: record.runId, source, target, matchesStore })
           )
             return `Accepted Claude move awaiting matching thread publication; kept ${p.backup} and ${record.target}`;
         }

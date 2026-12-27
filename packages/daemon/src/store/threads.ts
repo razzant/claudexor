@@ -11,16 +11,15 @@ import { newId, nowIso } from "@claudexor/util";
 import {
   accountBindingsFrom,
   invalidateCredentialProfileMutation,
+  latestLive,
   findLaneCheckpoint,
-  type LaneLeft,
-  leaveLaneMutation,
-  makeLaneCheckpoint,
   makeSessionRecord,
-  migrateNullProfileContinuityMutation,
+  migrateProfileContinuityMutation,
   resumeMapAutoFrom,
   resumeMapFrom,
   type ResumeMap,
-  rollbackProfileContinuityMutation,
+  unambiguousCheckpoints,
+  sessionMarks,
   stampContinuity,
   staleSession,
 } from "../thread-lane-checkpoints.js";
@@ -107,6 +106,7 @@ export class SqlThreadStore {
       ...(prepared.mutation.turns ?? []).map((item) => item.thread_id),
       ...(prepared.mutation.sessions ?? []).map((item) => item.thread_id),
       ...(prepared.mutation.checkpoints ?? []).map((item) => item.thread_id),
+      ...(prepared.mutation.unseen ?? []).map((item) => item.thread_id),
     ]);
     for (const id of touched) this.pingHeadInTx(tx, id);
     syncThreadResourceUsesInTx(tx, prepared.mutation, this);
@@ -412,77 +412,83 @@ export class SqlThreadStore {
     recordTurnRefusalInTx(tx, this.blobs, this.generation, turnId, problem, cause, at);
   }
 
-  /** Record/refresh a harness's native session; see `makeSessionRecord` (INV-135). */
+  /**
+   * Record/refresh a harness's native session; see `makeSessionRecord` (INV-135).
+   * A session lives on one lane: any other that held it has lost it to this one. `answeredTurnId`
+   * is the turn this session gave its final answer; without one it has only started. It may have
+   * moved on between the two, and then stays where it is, so an answer never undoes a move. Nor
+   * does it bring back a session that has gone out of use since, because its account was removed.
+   * For the turn its lane stands at now see `sessionMarks` (INV-137).
+   */
   recordSession(
     threadId: string,
     harnessId: string,
     nativeSessionId: string,
     observedModel?: string | null,
     profileId: string | null = null,
-    movedFrom?: string | null,
-    checkpointTurnId?: string | null,
+    answeredTurnId?: string | null,
     originCwd?: string,
   ): void {
-    const sessions = this.sessionsForThread(threadId);
-    const existing = sessions.find(
-      (s) =>
-        s.thread_id === threadId &&
-        s.harness_id === harnessId &&
-        (s.profile_id ?? null) === (profileId ?? null),
+    const ofHarness = this.sessionsForThread(threadId).filter((s) => s.harness_id === harnessId);
+    const holders = ofHarness.filter(
+      (s) => s.state === "live" && s.native_session_id === nativeSessionId,
     );
+    const startedOn = (s: Session) => (s.profile_id ?? null) === profileId;
+    const movedTo = answeredTurnId && !holders.some(startedOn) ? holders[0] : undefined;
+    const onLane = ofHarness.filter(startedOn);
+    const existing = movedTo ?? latestLive(onLane) ?? onLane[0];
+    if (answeredTurnId && !holders.length && existing && existing.state !== "live") return;
     const session = makeSessionRecord(
       existing,
       threadId,
       harnessId,
       nativeSessionId,
       observedModel,
-      profileId,
+      movedTo ? (movedTo.profile_id ?? null) : profileId,
       originCwd,
     );
     const thread = this.getThread(threadId);
     const nextThread = thread
       ? ThreadSchema.parse({ ...thread, updated_at: session.updated_at })
       : undefined;
-    const moved =
-      movedFrom !== undefined && movedFrom !== profileId
-        ? sessions
-            .filter(
-              (s) =>
-                s.harness_id === harnessId &&
-                s.profile_id === movedFrom &&
-                s.state === "live" &&
-                s.native_session_id === nativeSessionId,
-            )
-            .map(staleSession)
-        : [];
-    // Moved with no checkpoint of its own: the lane's is another session's, so this one goes stale.
-    const unplaced = movedFrom !== undefined && movedFrom !== profileId && !checkpointTurnId;
+    // Retire duplicate rows on the affected lanes, including a legacy
+    // runner-up that would otherwise become resumable when the holder moves.
+    const affected = new Set([session, ...holders].map((s) => s.profile_id ?? null));
+    const retired = ofHarness.filter(
+      (s) => s !== existing && s.state === "live" && affected.has(s.profile_id ?? null),
+    );
     this.commit({
-      sessions: [unplaced ? staleSession(session) : session, ...moved],
+      sessions: [session, ...retired.map(staleSession)],
       ...(nextThread ? { threads: [nextThread] } : {}),
-      ...(checkpointTurnId
-        ? { checkpoints: [makeLaneCheckpoint(threadId, harnessId, profileId, checkpointTurnId)] }
-        : {}),
+      ...sessionMarks(
+        session,
+        holders,
+        this.laneCheckpointsForThread(threadId, ofHarness),
+        answeredTurnId,
+      ),
     });
   }
 
-  /** Advance a lane's checkpoint to `turnId` (INV-137): the lane
-   * (thread, harness, profile) has now SEEN that turn. Same (harness, profile)
-   * key as `resumeMap`, so the next turn's packet math is exact. */
-  recordLaneCheckpoint(
+  /** A late rejection cannot evict a replacement or follow a moved session. */
+  rejectSession(
     threadId: string,
     harnessId: string,
     profileId: string | null,
-    turnId: string,
+    sessionId: string,
   ): void {
-    this.commit({ checkpoints: [makeLaneCheckpoint(threadId, harnessId, profileId, turnId)] });
-  }
-
-  /** This lane has not seen a turn that ran on it (INV-137); see `leaveLaneMutation`. */
-  leaveLane(threadId: string, left: LaneLeft): void {
-    const sessions = this.sessionsForThread(threadId);
-    const checkpoints = this.laneCheckpointsForThread(threadId);
-    this.applyContinuityMutation(leaveLaneMutation(sessions, checkpoints, left));
+    const lane = this.sessionsForThread(threadId).filter(
+      (s) =>
+        s.harness_id === harnessId && (s.profile_id ?? null) === profileId && s.state === "live",
+    );
+    if (latestLive(lane)?.native_session_id !== sessionId) return;
+    // The legacy composite id aliases null and the literal profile "default".
+    const unseen = this.storedCheckpoints(threadId)
+      .filter((c) => c.harness_id === harnessId && (c.profile_id ?? null) === profileId)
+      .map(({ id, thread_id, harness_id }) => ({ id, thread_id, harness_id }));
+    this.commit({
+      sessions: lane.filter((s) => s.native_session_id === sessionId).map(staleSession),
+      unseen,
+    });
   }
 
   /** The last turn a lane has seen, or null when the lane never ran. */
@@ -496,7 +502,14 @@ export class SqlThreadStore {
   }
 
   /** All lane checkpoints of a thread (used to identify the prior head's lane). */
-  laneCheckpointsForThread(threadId: string): LaneCheckpoint[] {
+  laneCheckpointsForThread(
+    threadId: string,
+    sessions = this.sessionsForThread(threadId),
+  ): LaneCheckpoint[] {
+    return unambiguousCheckpoints(sessions, this.storedCheckpoints(threadId));
+  }
+
+  private storedCheckpoints(threadId: string): LaneCheckpoint[] {
     if (!isServedPid(this.store, this.generation.pid)) return [];
     return this.store
       .prepare(
@@ -529,9 +542,10 @@ export class SqlThreadStore {
   /** D-U1 order 2 / INV-137 unified-accounts readers and mutations — the
    * derivation contracts live in thread-lane-checkpoints.ts. */
   accountBindings(threadId: string): Record<string, string> {
+    const sessions = this.sessionsForThread(threadId);
     return accountBindingsFrom(
-      this.sessionsForThread(threadId),
-      this.laneCheckpointsForThread(threadId),
+      sessions,
+      this.laneCheckpointsForThread(threadId, sessions),
       threadId,
     );
   }
@@ -540,43 +554,26 @@ export class SqlThreadStore {
     return resumeMapAutoFrom(this.sessionsForThread(threadId), threadId);
   }
 
-  migrateNullProfileContinuity(
-    harnessId: string,
-    rowId: string,
-  ): { sessions: number; checkpoints: number } {
-    return this.applyContinuityMutation(
-      migrateNullProfileContinuityMutation(
-        this.allSessions(),
-        this.allCheckpoints(),
-        harnessId,
-        rowId,
-      ),
-    );
+  migrateNullProfileContinuity(harnessId: string, rowId: string) {
+    return this.migrateContinuity(harnessId, null, rowId);
   }
 
-  rollbackProfileContinuity(
-    harnessId: string,
-    rowId: string,
-  ): { sessions: number; checkpoints: number } {
-    return this.applyContinuityMutation(
-      rollbackProfileContinuityMutation(
-        this.allSessions(),
-        this.allCheckpoints(),
-        harnessId,
-        rowId,
-      ),
-    );
+  rollbackProfileContinuity(harnessId: string, rowId: string) {
+    return this.migrateContinuity(harnessId, rowId, null);
   }
 
-  private applyContinuityMutation(mutation: {
-    sessions: Session[];
-    checkpoints: LaneCheckpoint[];
-  }): {
-    sessions: number;
-    checkpoints: number;
-  } {
-    if (mutation.sessions.length > 0 || mutation.checkpoints.length > 0) this.commit(mutation);
-    return { sessions: mutation.sessions.length, checkpoints: mutation.checkpoints.length };
+  private migrateContinuity(harnessId: string, from: string | null, to: string | null) {
+    const mutation = migrateProfileContinuityMutation(
+      this.allSessions(),
+      this.allCheckpoints(),
+      harnessId,
+      from,
+      to,
+    );
+    const sessions = mutation.sessions.length;
+    const checkpoints = mutation.checkpoints.length + mutation.unseen.length;
+    if (sessions || checkpoints) this.commit(mutation);
+    return { sessions, checkpoints };
   }
 
   invalidateCredentialProfile(

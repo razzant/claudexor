@@ -32,6 +32,11 @@ import {
   type RunEvent,
 } from "@claudexor/schema";
 import { continuationForRun } from "../../cli/src/continue-from-run.js";
+import { threadSessionHooks } from "../../cli/src/daemon-agent-runner.js";
+import {
+  captureSessionBindings,
+  createAccountEvidence,
+} from "../../daemon/src/account-evidence.js";
 import type { RunInput } from "./orchestrator.js";
 import {
   effortResolutionEvent,
@@ -59,6 +64,7 @@ import {
   RESET,
   run,
   seedSession,
+  tempStoreRoot,
   UNPINNED,
 } from "./inrun-continuity.test-support.js";
 
@@ -1292,7 +1298,7 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
     input: {
       threadId: "thread-claude",
       threadTurnBinding: { turnId: "turn-claude" },
-      onSessionObserved: (...args) => observed.push(args),
+      onSessionObserved: (...args) => void observed.push(args),
     },
     script: function* (ctx) {
       const { emit, spec, context } = ctx;
@@ -1320,7 +1326,7 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
     },
   });
   expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
-  expect(observed.map((row) => row.slice(3))).toEqual([["a"], ["b", "a"]]);
+  expect(observed.map((row) => row.slice(3))).toEqual([["a"], ["b"]]);
   expect(receiptsOf(o)[0]?.payload).toMatchObject({
     move_outcome: "accepted",
     account_switch_consent: "passed",
@@ -1357,9 +1363,9 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
   }
 });
 
-it("publishes B's binding when the turn's thread record failed, and keeps the session's checkpoint", async () => {
+it("publishes B's binding when the turn's thread record failed, and does not count the turn as seen", async () => {
   const observed: unknown[][] = [];
-  const left: unknown[][] = [];
+  const answered = vi.fn();
   const o = await run({
     mode: "agent",
     harnessId: "claude",
@@ -1380,8 +1386,8 @@ it("publishes B's binding when the turn's thread record failed, and keeps the se
         // A folder in the record's place: it cannot be written.
         mkdirSync(join(runDir, "context", "THREAD.md"), { recursive: true });
       },
-      onSessionObserved: (...args) => observed.push(args),
-      onLaneLeft: (...args) => left.push(args),
+      onSessionObserved: (...args) => void observed.push(args),
+      onSessionAnswered: answered,
     },
     script: function* (ctx) {
       yield* ctx.profile === "a" ? prior(ctx) : finishedTurn(ctx);
@@ -1395,9 +1401,9 @@ it("publishes B's binding when the turn's thread record failed, and keeps the se
   expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "accepted" });
   expect(o.receipts[0]).toMatchObject({ memory: "partial", sourceRetirement: "retired" });
   // The thread needs B's binding to find the session, which has still seen no more than "seen":
-  // the binding itself says so, and nothing about B is left to take back.
-  expect(observed.map((row) => row.slice(3))).toEqual([["b", "a", undefined, "seen"]]);
-  expect(left).toEqual([["claude", "a", "seen"]]);
+  // B gave the final answer, but never had the record of "missed".
+  expect(observed.map((row) => row.slice(3))).toEqual([["a"], ["b"]]);
+  expect(answered).not.toHaveBeenCalled();
 });
 
 it("continues by packet when a target exists; fails neither the run nor the target's data", async () => {
@@ -2476,8 +2482,8 @@ it.each([
           input: {
             threadId: "thread-claude",
             threadTurnBinding: { turnId: "turn-claude" },
-            onSessionObserved: (...args) => {
-              if (args[4] !== undefined) throw new Error("fixture: thread store is down");
+            onSessionObserved: (_harness, _session, _model, holder) => {
+              if (holder === "b") throw new Error("fixture: thread store is down");
             },
           },
         }
@@ -2501,6 +2507,114 @@ it.each([
   expect(readdirSync(source)).toEqual([expect.stringContaining(".claudexor-moved-")]);
   expect(readFileSync(join(source, readdirSync(source)[0]!), "utf8")).toContain(DECISION);
   expect(readFileSync(transcript("b"), "utf8")).toContain("b finished the work");
+});
+
+it("a skipped holder write keeps A's backup and sends B's answer on the next turn", async () => {
+  const { credentials } = createAccountEvidence();
+  const threadId = "thread-claude";
+  const resumeSessions = { claude: { sessionId: SID, profileId: "a" } };
+  const previous = { id: "previous", prompt: "First question", runId: null };
+  const mark = { harness: "claude", profileId: "a", turnId: previous.id };
+  const threadContinuity = {
+    turnId: "moved",
+    profileId: null,
+    priorTurns: [previous],
+    laneCheckpoints: [mark],
+  };
+  const recordSession = vi.fn();
+  let current: ReturnType<typeof captureSessionBindings>;
+  const first = await run({
+    root: tempStoreRoot(),
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: storeRoot(),
+    continuity: continuity(),
+    registryProfiles(rows) {
+      current = captureSessionBindings(credentials, rows, () => rows);
+      return rows;
+    },
+    input: () => ({
+      prompt: "Moved question",
+      workspaceKind: "directory",
+      threadId,
+      threadContinuity,
+      resumeSessions,
+      ...threadSessionHooks(
+        { recordSession, rejectSession: vi.fn() },
+        threadId,
+        threadContinuity,
+        current,
+      ),
+    }),
+    script: function* (ctx) {
+      if (ctx.profile === "a") return yield* prior(ctx);
+      // Same row metadata, different registration by the time B finishes.
+      credentials.clearSubject("claude", "b");
+      yield* finishedTurn(ctx);
+    },
+  });
+  expect(spawnsOf(first)).toEqual([
+    ["a", SID],
+    ["b", SID],
+  ]);
+  expect(first.result.lifecycle, first.result.summary).toBe("succeeded");
+  expect(receiptsOf(first)[0]?.payload).toMatchObject({
+    move_outcome: "accepted",
+    move_stop_reason: "custody_unresolved",
+    receipt: { sourceRetirement: "not_confirmed", memory: "unknown" },
+  });
+  expect(recordSession.mock.calls).toEqual([[threadId, "claude", SID, null, "a", null, undefined]]);
+  expect(threadContinuity.laneCheckpoints).toEqual([mark]);
+  expect(readMove(SID)).toMatchObject({
+    state: "accepted",
+    thread: { threadId, turnId: "moved" },
+  });
+  const source = dirname(transcript("a"));
+  const [backup] = readdirSync(source);
+  expect(backup).toContain(".claudexor-moved-");
+  const saved = readFileSync(join(source, backup!), "utf8");
+  expect(saved).toContain(DECISION);
+  expect(readFileSync(transcript("b"), "utf8")).toContain("b finished the work");
+
+  // B is absent on the next input. A's native history is still in custody.
+  const next = await run({
+    mode: "ask",
+    root: first.root,
+    harnessId: "claude",
+    profiles: ["a"],
+    storeRoot: storeRoot(),
+    continuity: fileStoreContinuity({ resumeBlocked: (id) => reconcileClaudeMove(id) }),
+    input: {
+      prompt: "Next question",
+      workspaceKind: "directory",
+      threadId,
+      resumeSessions,
+      threadContinuity: {
+        ...threadContinuity,
+        turnId: "next",
+        priorTurns: [
+          previous,
+          { id: "moved", prompt: "Moved question", runId: first.result.runId },
+        ],
+      },
+    },
+    script: function* ({ emit }) {
+      yield init(emit, "fresh");
+      yield emit({ type: "message", final: true, text: "continued" });
+      yield completed(emit);
+    },
+  });
+  expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+  expect(spawnsOf(next)).toEqual([["a", null]]);
+  expectMoveStatus(next, "native_session_move_unresolved");
+  expect(next.spawns[0]?.prompt).toContain("THREAD.md");
+  const packet = readFileSync(join(next.result.runDir, "context", "THREAD.md"), "utf8");
+  const answer = readFileSync(join(first.result.runDir, "final", "answer.md"), "utf8").trim();
+  expect(answer).toContain("finished");
+  expect(packet).toContain("Moved question");
+  expect(packet).toContain(answer);
+  expect(readFileSync(join(source, backup!), "utf8")).toBe(saved);
 });
 
 it("starts no repair round over a finished B whose custody is open", async () => {

@@ -535,17 +535,16 @@ carries the stats, the turn record stamps a `continuity` field (`native_resume` 
 prints one line (e.g. `continued with thread context · 3 turns`). A packet that cannot
 be built or written does not stop the turn: the field also says `degraded`, whatever
 other lanes were given, and the CLI and the app show `earlier messages could not be
-passed to the model`. Returning to a
-lane whose session can still continue resumes it and injects ONLY the missed
-delta — never the whole conversation again.
+passed to the model`. If another account finishes a turn, returning to the
+first session brings it the missed question and answer. A stopped turn comes
+back with its recorded output marked unfinished. Deep Scan reports and plans
+travel with the conversation too.
 
-The condensed prefix's summary is produced lazily at packet-build time: when a
-collapse is forced and no cached summary was made from exactly those turns, the
-engine runs ONE bounded read-only pass (ask-mode, the lane's own harness +
-credential route, a single turn, a hard timeout — no job queue) and caches the
-result under the thread's lane dir. Later packets reuse it while the same turns
-collapse; a timeout or an unavailable harness falls back to the mechanical
-one-liners, so the packet always carries the delta.
+When older turns need condensing, the engine can ask the lane's own harness
+for a summary in one time-limited read-only pass. It reuses summaries for
+the same turns. If the pass times out or is unavailable, the packet uses
+short entries instead. See [thread continuity](docs/ARCHITECTURE.md#thread-continuity)
+for the size limits and the recovery of older conversations.
 
 Inside the REPL, `/harness <id>` and `/profile <id|default>` set the thread's
 sticky lane preference (its primary harness / credential profile) through the

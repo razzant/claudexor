@@ -1,5 +1,9 @@
 /** Stream identity and positive completion evidence of one physical try. */
-import { abortSignalFromSpec, CONTINUITY_IDENTITY_MISMATCH_CODE } from "@claudexor/core";
+import {
+  abortSignalFromSpec,
+  CONTINUITY_IDENTITY_MISMATCH_CODE,
+  type HarnessAdapter,
+} from "@claudexor/core";
 import type { ContinuityIdentityCheck, HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import type { AppendPacing } from "@claudexor/util";
 import type { LocatedCapsule } from "@claudexor/workspace";
@@ -14,6 +18,21 @@ import {
   type SessionLaunch,
 } from "./native-session-root.js";
 import { startedCapsule } from "./session-capsule.js";
+
+/** Some adapters (notably Codex before turn/start) reject a foreign session without
+ * emitting started. Only a typed mismatch or a continuity adapter's explicit ID proves it. */
+export function otherSession(
+  ev: HarnessEvent,
+  expected: string | null | undefined,
+  { continuity }: Pick<HarnessAdapter, "continuity">,
+  worked: boolean,
+): string | null {
+  if (expected && ev.type === "error" && ev.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE)
+    return ev.error || "recovered native session differs from the requested session";
+  const nid = ev.type === "started" && ev.payload?.["native_session_id"];
+  if (typeof nid !== "string" || !nid || !expected || nid === expected || !continuity) return null;
+  return `resumed native session ${nid} is not the requested ${expected}; the try was stopped${worked ? " (effects may have occurred)" : " before any effect"}`;
+}
 
 export class NativeTry {
   readonly models = new TryModels();
@@ -138,23 +157,18 @@ export class NativeTry {
     if (this.expected && ev.type === "usage" && this.inputTokens === null)
       this.inputTokens =
         ev.usage?.input_token_usage?.total_tokens ?? ev.usage?.input_tokens ?? null;
-    if (
-      this.expected &&
-      ev.type === "error" &&
-      ev.payload?.["code"] === CONTINUITY_IDENTITY_MISMATCH_CODE
-    ) {
-      // An adapter may learn the real id only from a late frame, after agent work. Work in frames
-      // it withheld can show here only as this event's own `delivery_unknown` refusal.
-      this.identity =
-        this.sawEffects ||
-        markers.sawAgentProgress ||
-        ev.request_refusal?.kind === "delivery_unknown"
-          ? "mismatch_after_possible_effects"
-          : "mismatch_before_effects";
-      return {
-        rejected: true,
-        mismatch: ev.error ?? "recovered native session differs from the requested session",
-      };
+    // An adapter can withhold work frames and report only delivery_unknown.
+    const worked =
+      this.sawEffects ||
+      markers.sawAgentProgress ||
+      ev.request_refusal?.kind === "delivery_unknown";
+    const mismatch = otherSession(ev, this.expected, deps.adapter, worked);
+    if (mismatch) {
+      this.identity = worked ? "mismatch_after_possible_effects" : "mismatch_before_effects";
+      // A rejected transfer can restore its source. Only an ordinary resume rejects its binding.
+      if (!worked && !move) deps.thread?.rejectResume?.(spec);
+      if (ev.type === "started") void deps.adapter.cancel?.(spec.session_id)?.catch(() => {});
+      return { rejected: true, mismatch };
     }
     const rejected =
       this.expected !== null && (deps.adapter.continuity?.rejectsCarriedState?.(ev) ?? false);
@@ -173,26 +187,9 @@ export class NativeTry {
           ev.payload?.["harness_reported_error"] !== true;
     }
     if (ev.type !== "started") return { rejected };
-    const nid = ev.payload?.["native_session_id"];
-    if (
-      typeof nid === "string" &&
-      nid &&
-      this.expected &&
-      nid !== this.expected &&
-      deps.adapter.continuity
-    ) {
-      this.identity = markers.sawAgentProgress
-        ? "mismatch_after_possible_effects"
-        : "mismatch_before_effects";
-      void deps.adapter.cancel?.(spec.session_id)?.catch(() => {});
-      return {
-        rejected: true,
-        mismatch: `resumed native session ${nid} is not the requested ${this.expected}; the try was stopped${markers.sawAgentProgress ? " (effects may have occurred)" : " before any effect"}`,
-      };
-    }
     if (
       this.expected &&
-      nid === this.expected &&
+      ev.payload?.["native_session_id"] === this.expected &&
       (!move ||
         (!this.sawEffects &&
           !markers.sawAgentProgress &&
