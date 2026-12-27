@@ -19,7 +19,8 @@ import { reapSources, type RunScopeEntry } from "./run-scope-index-rows.js";
 const LOOK_DEADLINE_MS = 30_000;
 
 export interface StartSettlementDeps {
-  ownerLive: (owner: KnownProcessIdentity | null) => Promise<boolean>;
+  /** Null when that cannot be read: no proof of life either. */
+  ownerLive: (owner: KnownProcessIdentity | null) => Promise<boolean | null>;
   reap: (opts: ScopeReapOptions) => Promise<ScopeReapOutcome>;
   table: ProcessTableReader | null;
   /** Retire or keep the row by its outcome; returns the disclosure. */

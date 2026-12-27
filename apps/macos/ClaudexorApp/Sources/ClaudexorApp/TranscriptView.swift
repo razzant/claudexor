@@ -74,8 +74,9 @@ struct TranscriptView: View, Equatable {
                         .opacity(0.7)
                 case .notice(_, let notice):
                     // Engine-authored (not the model's words, not a tool):
-                    // the warning tint marks nothing copied or a selected path
-                    // not found; every path is in the text, selectable.
+                    // the warning tint marks nothing copied, a selected path not
+                    // found (every path is in the text, selectable) or an earlier
+                    // run that may still have a process in the folder.
                     VStack(alignment: .leading, spacing: 2) {
                         Label(notice.title,
                               systemImage: notice.warning ? "exclamationmark.triangle.fill" : "info.circle")

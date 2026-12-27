@@ -24,6 +24,7 @@ export type { ArtifactHandover } from "./artifact-ownership.js";
 export * from "./envelope-custody.js";
 export * from "./released-envelope.js";
 export * from "./retained-envelopes.js";
+export { accessOfRun, copiesOfRun, placedLikeCopy } from "./run-copies.js";
 export * from "./run-files.js";
 export { readEnvelopeRecoveryRecord } from "./envelope-recovery.js";
 export * from "./lanes.js";

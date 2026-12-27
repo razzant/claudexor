@@ -8,6 +8,7 @@ import {
   RunOutcomeFacts as RunOutcomeFactsSchema,
   attachmentReadWarning,
   continuityLabel,
+  isPreviousRunUnconfirmed,
   laneSwitchedFromPayload,
   outcomeExitCode,
   processExitCode,
@@ -91,6 +92,7 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
         // only — with maxEvents=1 this can be the sole page line while a
         // separate snapshot went terminal.
         return `[${String(p["released_attempt_id"] ?? "?")}] claudexor: cleanup of this slot's temporary environment started`;
+      if (isPreviousRunUnconfirmed(p)) return `WARNING: ${String(p["text"])}`;
       if (
         sub === "status" &&
         detail?.["auth_status_stale"] === true &&

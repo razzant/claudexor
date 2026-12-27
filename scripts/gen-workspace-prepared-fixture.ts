@@ -5,12 +5,14 @@
  * for it (`timelineEvents`, which words it through the schema's
  * `workspacePreparationSummary`). Swift folds the same event into the turn
  * card's transcript and restores it there from the snapshot row; both must
- * equal this projection.
+ * equal this projection. `previousRun` pairs the engine's warning about an
+ * earlier run (#888) with its row the same way.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { format } from "prettier";
+import { previousRunUnconfirmed } from "../packages/schema/src/previous-run-unconfirmed.js";
 import { WorkspacePreparedPayload } from "../packages/schema/src/workspace-preparation.js";
 import { timelineEvents } from "../packages/control-api/src/run-timeline.js";
 
@@ -60,7 +62,18 @@ const cases = [
   return { name, event, row };
 });
 
-const fixture = { generatedBy: ["WorkspacePreparedPayload", "timelineEvents"], cases };
+const earlier = {
+  type: "harness.event",
+  ts: "2026-11-01T00:00:00.000Z",
+  payload: previousRunUnconfirmed(["run-earlier"]),
+};
+const previousRun = { event: earlier, row: timelineEvents({}, [earlier])[0] };
+
+const fixture = {
+  generatedBy: ["WorkspacePreparedPayload", "previousRunUnconfirmed", "timelineEvents"],
+  cases,
+  previousRun,
+};
 const body = await format(JSON.stringify(fixture), { parser: "json", printWidth: 100 });
 if (process.argv.includes("--check")) {
   if (!existsSync(fixturePath) || readFileSync(fixturePath, "utf8") !== body) {

@@ -78,11 +78,12 @@ extension AppModel {
 
     /// Remote card-visible events must not wait behind a throttled detail read.
     func applyRemoteHistoryCardEvent(_ event: BusEnvelope, runID: String, at location: ExecutionLocationID) {
-        // Remote preparation receipts and Claude turn replies share the card reducer.
+        // Remote engine notices and Claude turn replies share the card reducer.
         let type = event.event["type"]?.stringValue ?? event.kind
-        if location != .local, type == "workspace.prepared" || ClaudeTurnReplies.journalReply(in: event) != nil {
+        let notice = type == "workspace.prepared" || TranscriptNotice.previousRun(event.event["payload"]) != nil
+        if location != .local, notice || ClaudeTurnReplies.journalReply(in: event) != nil {
             let owner = replyRunID(runID, at: location)
-            guard type == "workspace.prepared" || ClaudeTurnReplies.matchesAddress(event, runID: owner) else { return }
+            guard notice || ClaudeTurnReplies.matchesAddress(event, runID: owner) else { return }
             remoteTranscripts[RunDetailLoadKey(locationID: location, runId: runID), default: TranscriptReducer()]
                 .apply(event, replyRunID: owner)
             return

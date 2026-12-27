@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   birthEpochSeconds,
   createProcessTableReader,
@@ -7,6 +7,20 @@ import {
   parseProcessTableRow,
   type ProcessTableRow,
 } from "./process-table.js";
+
+/** How `ps` ends while set, instead of the real one: its exit code and what it says. */
+const ps = vi.hoisted(() => ({
+  ends: undefined as [code: number | string, stderr: string] | undefined,
+}));
+vi.mock("node:child_process", async (original) => {
+  const real = await original<typeof import("node:child_process")>();
+  const execFile = (...args: unknown[]) => {
+    if (!ps.ends) return (real.execFile as (...all: unknown[]) => unknown)(...args);
+    const [code, stderr] = ps.ends;
+    (args.at(-1) as (...told: unknown[]) => void)(Object.assign(new Error(), { code }), "", stderr);
+  };
+  return { ...real, execFile };
+});
 
 describe("process table rows", () => {
   it("parses pid/ppid/pgid/lstart rows, including a space-padded day, and rejects anything else", () => {
@@ -45,6 +59,35 @@ describe("process table rows", () => {
     expect(descendantProcessRows(100, rows).map((r) => r.pid)).toEqual([100, 200, 210]);
     expect(descendantProcessRows(555, rows)).toEqual([]);
   });
+});
+
+it.each([
+  ["gone when `ps` finds no such process", 1, "", null, false],
+  [
+    "unreadable when `ps` says what went wrong",
+    1,
+    "ps: malloc: Cannot allocate memory\n",
+    "unreadable",
+    false,
+  ],
+  ["unreadable when `ps` ends otherwise", 2, "", "unreadable", false],
+  ["unreadable on a host without `ps`, and says that", "ENOENT", "", "unreadable", true],
+  [
+    "unreadable where `ps` tells no births, and says that",
+    1,
+    "ps: unrecognized option: p\nBusyBox v1.36.1 multi-call binary.\n\nUsage: ps [-o COL1]\n",
+    "unreadable",
+    true,
+  ],
+])("takes a process for %s", async (_what, code, stderr, told, missing) => {
+  ps.ends = [code, stderr];
+  try {
+    const reader = createProcessTableReader();
+    expect(await reader.row(300)).toBe(told);
+    expect(reader.missing!()).toBe(missing);
+  } finally {
+    ps.ends = undefined;
+  }
 });
 
 describe.runIf(process.platform !== "win32")("createProcessTableReader (real ps)", () => {

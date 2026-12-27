@@ -41,6 +41,12 @@ export interface RunScopeCustodian {
    * durable entry. Idempotent per run.
    */
   settle(runId: string, marker: string): Promise<ScopeReapOutcome>;
+  /**
+   * Durably record a folder the run works in that a later start may be given, before an
+   * agent works there. Never fails the run. Absent, or nothing returned: nobody looks for
+   * this run after a crash, and there is nothing to wait for.
+   */
+  recordFolder?(marker: string, folder: string): Promise<void> | undefined;
 }
 
 /**

@@ -46,7 +46,8 @@ import { WorkspaceManager } from "./manager.js";
 /** Run-dir pointer to the run's retained envelope (address only). */
 export const RETAINED_ENVELOPE_POINTER = "final/retained-envelope.json";
 
-function pointerPath(runDir: string, attemptId?: string): string {
+/** Where the run keeps it, or an attempt the one of its source kept for inspection. */
+export function pointerPath(runDir: string, attemptId?: string): string {
   return attemptId
     ? join(runDir, "attempts", attemptId, "retained-envelope.json")
     : join(runDir, RETAINED_ENVELOPE_POINTER);
@@ -73,6 +74,11 @@ function pointerBaseStrict(runDir: string, attemptId?: string): string | null {
     if (absentPath(error)) return null;
     throw error;
   }
+  return parsePointer(path, text);
+}
+
+/** The address in a pointer's text; one that is not an absolute path is thrown. */
+export function parsePointer(path: string, text: string): string {
   let pointer: { envelope_base?: unknown } | null;
   try {
     pointer = JSON.parse(text) as { envelope_base?: unknown } | null;

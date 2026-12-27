@@ -535,6 +535,12 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
   /** Project Git initialization that had to happen before an isolated thread
    * worktree could be materialized. Announced immediately after run.created. */
   projectGitInitialization?: EnsureGitRepositoryResult | null;
+  /** Runs of an earlier daemon in the folder this run gets, whose leftover processes could
+   * not be looked for in time (#888). Announced as a warning right after run.created. */
+  unconfirmedPreviousRuns?: readonly string[];
+  /** Told the effective access of the contract before the run is announced (it goes by the
+   * trust file as it is then). A throw refuses the start. */
+  onAccessResolved?: (effective: AccessProfile) => void;
   prompt: string;
   /** Caller-supplied system-level instructions layered onto every task-producing
    *  lane (primary, candidate, planner, explorer, orchestrate-planner) — never
@@ -1904,7 +1910,9 @@ export class Orchestrator {
   }
 
   private buildContract(input: RunInput, taskId: string, mode: ModeKind): ActiveTaskContract {
-    return buildTaskContract(input, taskId, mode, this.deps);
+    const contract = buildTaskContract(input, taskId, mode, this.deps);
+    input.onAccessResolved?.(contract.access.effective_profile);
+    return contract;
   }
 
   /**
@@ -3029,7 +3037,10 @@ export class Orchestrator {
     let budgetDenial: BudgetDenial | null = null;
     let softWarned = false;
     const requestedSingleCandidate = adapters.length === 1;
-    const kept = custody.forRun(input, requestedSingleCandidate && mutatingRun, runId, paths, log);
+    const keepable = requestedSingleCandidate && mutatingRun;
+    const kept = custody.forRun(input, keepable, runId, paths, log, (folder) =>
+      this.deps.runScopes?.recordFolder?.(input.runScopeMarker!, folder),
+    );
     const reserveSlot = (
       routed: RoutedAdapter,
       attemptId: string,
