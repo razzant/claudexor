@@ -32,7 +32,7 @@ export {
   writeEarlierAssistantOutput,
 } from "./earlier-assistant-output.js";
 export { writeFinalMessages } from "./final-messages.js";
-export { lastSeqInFile, terminalTypeOf } from "./event-file.js";
+export { eventRowsWith, lastSeqInFile, terminalInTail, terminalTypeOf } from "./event-file.js";
 export {
   appendRunEvent,
   appendRunEventLanded,
@@ -63,7 +63,7 @@ type RefreshFinalMessages = () => FinalMessagesOutcome | undefined;
  */
 export class EventLog {
   /** Absolute, as the live-writer registry and the ordered appender key it. */
-  private readonly path: string;
+  readonly path: string;
   private nextSeq: number;
   private deferTerminalEvents = false;
   private deferredTerminal: { type: RunEventType; payload: Record<string, unknown> } | null = null;

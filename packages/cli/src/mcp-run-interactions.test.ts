@@ -70,7 +70,7 @@ describe("interaction answers", () => {
   it("reports delivery with the daemon's typed receipt", async () => {
     respond(200, { accepted: true, status: "delivered" });
     expect(await answerInteraction(addr, "run-1", answer)).toEqual({
-      summary: "answer delivered for interaction q1",
+      summary: "answer accepted by Claudexor for interaction q1",
       runId: "run-1",
       interactionId: "q1",
       accepted: true,

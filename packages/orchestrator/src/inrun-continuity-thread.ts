@@ -21,6 +21,7 @@ import { resolveContinuitySummary, threadContinuityRequest } from "./continuity-
 import { packetContinuationPrompt } from "./continuity-notice.js";
 import { observeNativeSessionEvent } from "./credential-profiles.js";
 import type { RoutedAdapter, RunInput, ThreadContinuityContext } from "./orchestrator.js";
+import { replayed } from "./inrun-continuity-answers.js";
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
 import type { InRunContinuityDeps, StartedSession } from "./inrun-continuity-types.js";
 import { boundElsewhere } from "./native-session-root.js";
@@ -148,7 +149,7 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
       repoRoot,
       boundElsewhere(lane.adapter, input.resumeSessions?.[harnessId], repoRoot),
       anchor,
-      lane.resumes ? input.resumeSessions?.[harnessId]?.sessionId : undefined,
+      lane.resumes ? input.resumeSessions?.[harnessId]?.sessionId : null,
     );
     anchor = req.anchor;
     req.cachedSummary = await lane.summary(req);
@@ -181,7 +182,7 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
  * The turn goes on with another account before any work on this one (INV-137). The next one starts
  * a new session, so it is told the whole thread in place of what the first lane was told, which may
  * be a part of it or nothing. `framing` then holds that account's record, which may have failed as
- * well.
+ * well. A question asked before that work goes along, inside a thread or not.
  */
 export async function takeTurnOver(
   deps: InRunContinuityDeps,
@@ -193,9 +194,9 @@ export async function takeTurnOver(
     framing?.record && !seed
       ? await tellThread?.(next.credential_profile?.profile_id ?? null, framing.record)
       : null;
-  if (!framing || !record) return next;
+  if (!framing || !record) return replayed(deps, next);
   framing.record = record;
-  return { ...next, prompt: framing.promptWith(record) };
+  return replayed(deps, { ...next, prompt: framing.promptWith(record) });
 }
 
 /** What a turn disclosed of the thread's earlier turns with a prompt. */

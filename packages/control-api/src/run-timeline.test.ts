@@ -2,6 +2,53 @@ import { describe, expect, it } from "vitest";
 import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts, previousRunUnconfirmed } from "@claudexor/schema";
 import { timelineEvents } from "./run-timeline.js";
 
+describe("interaction receipts", () => {
+  it.each(["blocking", "async"])("separates acceptance and discard (%s)", (delivery) => {
+    const payload = {
+      attempt_id: "a01",
+      harness_id: "codex",
+      interaction_id: "q1",
+      answers: [{ free_text: "the original words" }],
+      delivery,
+    };
+    const rows = timelineEvents({}, [
+      { type: "interaction.answered", payload },
+      { type: "interaction.answer_discarded", payload: { ...payload, reason: "timed_out" } },
+      {
+        type: "interaction.answer_discarded",
+        payload: {
+          ...payload,
+          reason: "journal_failed",
+          title: "Answer discarded because the journal write failed",
+        },
+      },
+    ]);
+    expect(rows).toMatchObject([
+      { title: "Answer accepted by Claudexor", severity: "info", outcome: null },
+      { title: "Answer discarded (timed_out)", severity: "warning" },
+      { title: "Answer discarded because the journal write failed", severity: "warning" },
+    ]);
+    for (const row of rows) expect(row.detail).toBe("Interaction q1");
+    expect(JSON.stringify(rows)).not.toContain("the original words");
+  });
+
+  it("reports who closed a question without claiming it expired", () => {
+    const rows = timelineEvents(
+      {},
+      ["declined", "run_cancelled", undefined].map((reason) => ({
+        type: "interaction.withdrawn",
+        payload: { reason },
+      })),
+    );
+    expect(rows.map((row) => row.title)).toEqual([
+      "Question declined",
+      "Question closed because the run was cancelled",
+      "Question withdrawn by the agent — no answer needed",
+    ]);
+    expect(rows.every((row) => row.severity === "info")).toBe(true);
+  });
+});
+
 it("fix9 omits Claude's two writer records but keeps an ordinary status", () => {
   const events = ["claude_native_resume_open", "claude_native_writer_reaped", "other_status"].map(
     (code) => ({

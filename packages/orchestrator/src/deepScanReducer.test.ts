@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getDefaultHighWaterMark } from "node:stream";
@@ -240,6 +240,28 @@ function runWith(mode: WorkReportEnvelopeMode, finalText: string) {
   const fixture = reducerFixture({ paid: { kind: "unlimited" } });
   return runReducer(fixture, reducerAdapter(finalText), { deps: makeDeps(mode) });
 }
+
+it("the reducer is told what a scout asked the user and the answer (INV-137)", async () => {
+  const fixture = reducerFixture();
+  const { log, paths } = fixture;
+  mkdirSync(join(paths.root, "context"), { recursive: true });
+  writeFileSync(join(paths.root, "context", "user-questions"), "");
+  const ids = { interaction_id: "ask-1", attempt_id: "e01", harness_id: "fake" };
+  log.emit("interaction.requested", {
+    ...ids,
+    questions: [{ id: "q1", question: "Which region?" }],
+    clarification: { session_id: "ses_scout", tool_use_id: null },
+  });
+  const answers = [{ question_id: "q1", selected_labels: ["EU"], free_text: "only paid plans" }];
+  log.emit("interaction.answered", { ...ids, answer_count: 1, answers });
+  const adapter = reducerAdapter("Merged synthesis.");
+  const run = vi.spyOn(adapter, "run");
+  const result = await runReducer(fixture, adapter);
+  expect(result.status).toBe("success");
+  expect(run.mock.calls.map(([spec]) => spec.prompt)).toEqual([
+    expect.stringContaining("\n\n1. Which region? → EU; only paid plans ["),
+  ]);
+});
 
 describe("runDeepScanReducer WorkReport contract parity (D-16)", () => {
   it("a completed envelope on a constrained route succeeds with the UNWRAPPED output (never the envelope)", async () => {

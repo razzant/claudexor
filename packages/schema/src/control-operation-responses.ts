@@ -25,7 +25,7 @@ export const ControlInteractionAnswerResponse = z
     status: z
       .enum(["delivered", "not_found", "already_resolved", "rejected"])
       .describe(
-        "Delivery outcome: delivered into the live session, interaction not found, already resolved, or rejected.",
+        "Delivered means Claudexor accepted the answer; native delivery is reported separately. Other outcomes: not found, already resolved, rejected.",
       ),
     message: z.string().optional().describe("Human-readable detail."),
   })

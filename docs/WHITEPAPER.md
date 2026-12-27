@@ -92,6 +92,8 @@ active plan, a workspace anchor), and the turn visibly discloses that
 hydration. Returning to a lane resumes its session with what it missed. A
 session that began a turn can still lack its answer. For instance, when
 another account finishes the turn, the first session needs that exchange.
+The conversation includes the user's replies to clarifying questions.
+Permission decisions apply only to the action that prompted them.
 
 Rejected alternative: porting raw vendor traces between harnesses. Raw traces
 are vendor-specific, schema-unstable, full of tool noise and potentially

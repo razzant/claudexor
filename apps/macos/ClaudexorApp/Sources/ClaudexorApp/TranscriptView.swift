@@ -81,9 +81,9 @@ struct TranscriptView: View, Equatable {
                         Label(notice.title,
                               systemImage: notice.warning ? "exclamationmark.triangle.fill" : "info.circle")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(notice.warning ? Theme.status(.caution) : .secondary)
+                            .foregroundStyle(notice.warning ? Theme.status(.caution) : .primary)
                         Text(TranscriptPresentation.chatNotice(notice.text))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }

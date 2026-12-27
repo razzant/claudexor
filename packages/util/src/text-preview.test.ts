@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { displayPreview } from "./text-preview.js";
+import { byteEndsPreview, bytePreview, displayPreview } from "./text-preview.js";
 
 describe("displayPreview: a bounded label with a visible cut (#651)", () => {
   it("keeps text that fits exactly", () => {
@@ -22,5 +22,32 @@ describe("displayPreview: a bounded label with a visible cut (#651)", () => {
     expect(displayPreview(`${"x".repeat(497)}🚀${"y".repeat(10)}`, 500)).toBe(
       `${"x".repeat(497)}🚀…`,
     );
+  });
+});
+
+describe("bytePreview: the start of a text within a byte budget (#577)", () => {
+  it("keeps text that fits exactly, and does not count the mark of a cut", () => {
+    expect(bytePreview("жж", 4)).toBe("жж");
+    expect(bytePreview("жжж", 4)).toBe("жж…");
+  });
+
+  it("never splits a character at the cut", () => {
+    expect(bytePreview("aжж", 4)).toBe("aж…");
+    expect(bytePreview("aa🚀b", 5)).toBe("aa…");
+    expect(bytePreview("aa🚀b", 6)).toBe("aa🚀…");
+  });
+});
+
+describe("byteEndsPreview: both ends of a text within a byte budget", () => {
+  it("keeps text that fits exactly, and cuts a longer one in the middle", () => {
+    expect(byteEndsPreview("abcdef", 6)).toBe("abcdef");
+    expect(byteEndsPreview("abcdefg", 6)).toBe("abc…efg");
+    expect(byteEndsPreview("abcdefg", 5)).toBe("abc…fg");
+  });
+
+  it("never splits a character at either side of the cut", () => {
+    expect(byteEndsPreview("жжжж", 6)).toBe("ж…ж");
+    expect(byteEndsPreview("aa🚀bbbb🚀aa", 8)).toBe("aa…aa");
+    expect(byteEndsPreview("aa🚀bbbb🚀aa", 12)).toBe("aa🚀…🚀aa");
   });
 });

@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import type { HarnessAdapter } from "@claudexor/core";
+import { interactionChannelFromSpec, type HarnessAdapter } from "@claudexor/core";
 import { createFakeHarness, type FakeKind } from "@claudexor/harness-fake";
 import { continuityLabel, type HarnessEvent, type QuotaSnapshot } from "@claudexor/schema";
 import {
@@ -832,6 +832,44 @@ it("a session moved after a plan remembers that plan even without a capsule", ()
     expect(second.result.lifecycle).toBe("cancelled");
     const back = await send(THREE, { harnessId: "fake" });
     expect(back.calls).toEqual([["b", "sid-a1", [TWO]]]);
+  }));
+
+it("the first message is stopped once the user has answered a question: its session is told the answer", () =>
+  inThread(["a"], async ({ send }) => {
+    const stop = new AbortController();
+    let ask = async (): Promise<void> => {};
+    const first = await send(ONE, {
+      capabilities: { interactive: true },
+      onSpawn: ({ spec: { session_id, ...spec } }) => {
+        const asked = { id: "q1", question: "Which port?", header: null };
+        ask = async () =>
+          void (await interactionChannelFromSpec({ session_id, ...spec })!.request({
+            interaction_id: "ask-1",
+            source_tool: "AskUserQuestion",
+            delivery: "blocking",
+            questions: [{ ...asked, options: [], multi_select: false }],
+            clarification: { session_id, tool_use_id: "call-1" },
+          }));
+      },
+      tries: { a: [() => ask()] },
+      input: {
+        signal: stop.signal,
+        onInteraction: async ({ request: { interaction_id } }) => {
+          stop.abort();
+          const answer = { question_id: "q1", selected_labels: [], free_text: "8080" };
+          return { interaction_id, answers: [answer] };
+        },
+      },
+    });
+    expect(first.result.lifecycle, first.result.summary).toBe("cancelled");
+    const second = await send(TWO);
+    expect(second.calls).toEqual([["a", "sid-a1", [ONE]]]);
+    expect(second.records[0]).toContain(
+      "1. Which port? → 8080 [the assistant never got this answer]",
+    );
+    const third = await send(THREE);
+    expect(third.calls).toEqual([["a", "sid-a1", []]]);
+    expect(third.records).toEqual([""]);
   }));
 
 it("an account is removed while it is at work: the thread does not go on in its session", () =>

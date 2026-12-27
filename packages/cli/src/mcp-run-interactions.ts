@@ -63,7 +63,7 @@ export async function answerInteraction(
   if (res.ok) {
     const receipt = ControlInteractionAnswerResponse.parse(body);
     return {
-      summary: `answer ${receipt.status} for interaction ${interactionId}`,
+      summary: `answer ${receipt.status === "delivered" ? "accepted by Claudexor" : receipt.status} for interaction ${interactionId}`,
       runId,
       interactionId,
       ...receipt,

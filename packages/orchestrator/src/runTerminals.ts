@@ -89,7 +89,7 @@ export async function guardAnnouncedRun(
   let committedCancel: CommittedCancellation | null = null;
   let terminalPreparationError: string | null = null;
   let published: ReturnType<typeof publishTerminalOutputs> | undefined;
-  const finalMessagesFact = () => (published ? { final_messages: published.finalMessages } : {});
+  const publishedFacts = () => published?.facts ?? {};
   let barrierAttempted = false;
   let barrierFailed = false;
   // Ordinary runs freeze cancellation at strategy return. Delegate parents still own the drain.
@@ -305,7 +305,7 @@ export async function guardAnnouncedRun(
                   // Preparation may fail without a Stop. Keep the termination
                   // fact and observe its held paths after the scope's release.
                   ...preparationStopsOf(preparation),
-                  ...finalMessagesFact(),
+                  ...publishedFacts(),
                   lifecycle: prepared.facts.outcome.lifecycle,
                   facts: prepared.facts.outcome,
                   reason: prepared.facts.outcome.reason,
@@ -361,7 +361,7 @@ export async function guardAnnouncedRun(
                 return {
                   type: "run.failed",
                   payload: {
-                    ...finalMessagesFact(),
+                    ...publishedFacts(),
                     lifecycle: prepared.facts.outcome.lifecycle,
                     facts: prepared.facts.outcome,
                     reason: prepared.facts.outcome.reason,
@@ -385,7 +385,7 @@ export async function guardAnnouncedRun(
                 return {
                   type: "run.failed",
                   payload: {
-                    ...finalMessagesFact(),
+                    ...publishedFacts(),
                     lifecycle: failureOutcome.lifecycle,
                     facts: failureOutcome,
                     reason: failureOutcome.reason,

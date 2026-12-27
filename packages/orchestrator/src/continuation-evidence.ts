@@ -5,8 +5,8 @@
  * adapter cannot move, the mind asked for a re-brief), the successor is a
  * FRESH vendor session re-grounded by an EVIDENCE INDEX: the original work
  * order, admitted steering (live messages) with their delivery status, the
- * retained assistant output, a tool-call index (name, completed / unconfirmed
- * command / unresolved),
+ * questions the agent asked the user with the answers, the retained assistant
+ * output, a tool-call index (name, completed / unconfirmed command / unresolved),
  * the diff stat and absolute paths to the predecessor's event log and attempt
  * artifacts readable from the new environment. Bounded inline with honest
  * truncation (`summarized` is true also when a single section was cut). No
@@ -17,8 +17,10 @@
  * continuation keep that packet; the evidence index serves in-run packet hops
  * and `continueFrom`.
  */
+import { basename, dirname } from "node:path";
 import { commandOutcomeLabel, type ResumableCause } from "@claudexor/schema";
 import { wholeCharPrefix } from "@claudexor/util";
+import { exchangeList, type RunExchanges } from "./run-exchanges.js";
 
 /** Admitted steering message of the predecessor (POST /v2/runs/:id/messages). */
 export interface EvidenceSteering {
@@ -76,6 +78,8 @@ export interface EvidenceIndexInput {
   workOrderPath?: string | null;
   workOrderInPrompt?: boolean;
   steering: EvidenceSteering[];
+  /** What the agents asked the user, by run, oldest first. */
+  questions?: readonly RunExchanges[];
   /** The retained assistant output (`final/retained-output.md` or the attempt's answer), "" when none. */
   retainedOutput: string;
   toolCalls: EvidenceToolCall[];
@@ -152,6 +156,28 @@ const CAUSE_LINE: Record<ResumableCause, string> = {
 export const OTHER_FOLDER_LINE =
   "Recorded work may have been done in another folder: work in the current one, and check which of the recorded changes are present in it.";
 
+/** The questions of each run, within the section budget: the newest runs keep theirs, and the
+ * logs of the others are among the paths the index ends with. */
+function questionsSection(runs: readonly RunExchanges[]): { text: string; cut: boolean } {
+  const shown: string[] = [];
+  let left = EVIDENCE_SECTION_BUDGET_BYTES;
+  let cut = false;
+  for (const run of runs.toReversed()) {
+    const list = exchangeList(run);
+    const name = runs.length > 1 ? `### ${basename(dirname(run.log))}\n\n` : "";
+    left -= bytes(name + list.text);
+    if (left < 0 && shown.length > 0) break;
+    shown.unshift(name + list.text);
+    cut ||= list.cut;
+  }
+  const older = runs.length - shown.length;
+  if (older > 0)
+    shown.unshift(
+      `[${older} older run(s) asked questions as well; their event logs are listed below.]`,
+    );
+  return { text: shown.join("\n\n"), cut: cut || older > 0 };
+}
+
 /** Pure: render the bounded evidence index for a packet carrier. */
 export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
   let summarized = false;
@@ -184,6 +210,13 @@ export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
       : []),
     "",
   ];
+  // Several long steering messages can exhaust the whole prose budget.
+  // Reserve the bounded clarification section before those messages.
+  if (input.questions?.length) {
+    const questions = questionsSection(input.questions);
+    summarized ||= questions.cut;
+    parts.push("## Questions it asked the user", "", questions.text, "");
+  }
   if (input.steering.length > 0) {
     parts.push("## Messages sent while it ran", "");
     for (const [index, message] of input.steering.entries()) {

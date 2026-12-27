@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -147,7 +147,7 @@ describe("interactionChannelFor finite-or-disabled policy", () => {
     expect(events.filter((event) => event.type === "interaction.withdrawn")).toHaveLength(1);
   });
 
-  it("keeps ordinary answers, run cancellation and terminal release out of withdrawal", async () => {
+  it("keeps cancellation and terminal release of an unmarked request out of withdrawal", async () => {
     const events: CapturedEvent[] = [];
     const run = new AbortController();
     let release: (() => void) | undefined;
@@ -930,4 +930,175 @@ describe("interactionChannelFor on a run's queued log", () => {
       }
     },
   );
+});
+
+describe("the answer to an ordinary question (INV-137)", () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  }, 0);
+  const runDir = () => {
+    const root = mkdtempSync(join(tmpdir(), "cx-question-"));
+    roots.push(root);
+    return root;
+  };
+  const clarification = { session_id: "ses-1", tool_use_id: "call-1" };
+  const answers = [{ question_id: "q1", selected_labels: ["A"], free_text: "and B" }];
+  const said = { interaction_id: "int-1", answers };
+  const run = ["run-1", "task-1", "a01", "claude", true] as const;
+
+  it.each(["blocking", "async"] as const)(
+    "records only an explicit empty reply as a decline (%s)",
+    async (delivery) => {
+      const events: CapturedEvent[] = [];
+      const log = { ...eventLog(events), path: join(runDir(), "events.jsonl") };
+      const asked = { ...request(), delivery, clarification };
+      const outcomes: InteractionHandlerResult[] = [
+        null,
+        { kind: "released", reason: "run_terminal" },
+        { interaction_id: "int-1", answers: [] },
+      ];
+      const input = { interactionTimeoutMs: null, onInteraction: async () => outcomes.shift()! };
+      const channel = interactionChannelFor(input, log as never, ...run)!;
+      for (let i = 0; i < 3; i++) await expect(channel.request(asked)).resolves.toBeNull();
+      expect(events.map((event) => event.type)).toEqual([
+        "interaction.requested",
+        "interaction.requested",
+        "interaction.requested",
+        "interaction.withdrawn",
+      ]);
+      expect(events.at(-1)?.payload).toEqual({
+        interaction_id: "int-1",
+        attempt_id: "a01",
+        harness_id: "claude",
+        delivery,
+        reason: "declined",
+      });
+    },
+  );
+
+  it.each(["blocking", "async"] as const)(
+    "closes a question on Stop without waiting and preserves a racing answer (%s)",
+    async (delivery) => {
+      const events: CapturedEvent[] = [];
+      const log = { ...eventLog(events), path: join(runDir(), "events.jsonl") };
+      const stopped = new AbortController();
+      const native = new AbortController();
+      let answer!: (value: InteractionHandlerResult) => void;
+      const input = {
+        interactionTimeoutMs: null,
+        signal: stopped.signal,
+        onInteraction: () =>
+          new Promise<InteractionHandlerResult>((resolve) => {
+            answer = resolve;
+          }),
+      };
+      const channel = interactionChannelFor(input, log as never, ...run)!;
+      const pending = channel.request({ ...request(), delivery, clarification }, native.signal);
+      await new Promise(setImmediate);
+      if (delivery === "async") native.abort();
+      stopped.abort();
+      await expect(pending).resolves.toBeNull();
+      expect(channel.pendingCount!()).toBe(0);
+      expect(events).toMatchObject([
+        { type: "interaction.requested" },
+        { type: "interaction.withdrawn", payload: { delivery, reason: "run_cancelled" } },
+      ]);
+      answer(said);
+      await new Promise(setImmediate);
+      expect(events.slice(2)).toMatchObject([
+        {
+          type: "interaction.answer_discarded",
+          payload: { reason: "run_cancelled", answers, delivery },
+        },
+      ]);
+    },
+  );
+
+  it("is in the run's log word for word before the agent gets it", async () => {
+    const root = runDir();
+    const log = new EventLog(join(root, "events.jsonl"), "run-1", "task-1");
+    const input = { interactionTimeoutMs: null, onInteraction: async () => said };
+    const channel = interactionChannelFor(input, log, ...run)!;
+    await expect(channel.request({ ...request(), clarification } as never)).resolves.toBe(said);
+    const lines = readFileSync(log.path, "utf8").trim().split("\n");
+    expect(lines.map((line) => JSON.parse(line) as RunEvent)).toMatchObject([
+      { type: "interaction.requested", payload: { clarification } },
+      { type: "interaction.answered", payload: { answer_count: 1, answers } },
+    ]);
+    expect(existsSync(join(root, "context", "user-questions"))).toBe(true);
+    log.dispose();
+  });
+
+  it("is not asked for when a later turn could not find it", async () => {
+    const root = runDir();
+    // A file where the run's `context` folder belongs.
+    writeFileSync(join(root, "context"), "");
+    const log = new EventLog(join(root, "events.jsonl"), "run-1", "task-1");
+    let surface: AbortSignal | undefined;
+    const onInteraction = ({ signal }: { signal?: AbortSignal }) => {
+      surface = signal;
+      return new Promise<never>(() => undefined);
+    };
+    const channel = interactionChannelFor(
+      { interactionTimeoutMs: null, onInteraction },
+      log,
+      ...run,
+    )!;
+    await expect(channel.request({ ...request(), clarification } as never)).rejects.toThrow();
+    // Nobody was shown the question, and the surface that had registered it let it go.
+    expect(existsSync(log.path)).toBe(false);
+    expect(surface?.aborted).toBe(true);
+    log.dispose();
+  });
+
+  it.each(["run_cancelled", "request_withdrawn"])(
+    "does not go to an agent that ended while it landed, and the log says so (%s)",
+    async (reason) => {
+      const events: CapturedEvent[] = [];
+      const [stopped, withdrawn] = [new AbortController(), new AbortController()];
+      const inline = eventLog(events);
+      const log = {
+        ...inline,
+        path: join(runDir(), "events.jsonl"),
+        emitLanded: async (type: string, payload: Record<string, unknown>) => {
+          inline.emit(type, payload);
+          if (type !== "interaction.answered") return;
+          (reason === "run_cancelled" ? stopped : withdrawn).abort();
+        },
+      };
+      const input = { interactionTimeoutMs: null, onInteraction: async () => said };
+      const channel = interactionChannelFor(
+        { ...input, signal: stopped.signal },
+        log as never,
+        ...run,
+      )!;
+      const asked = { ...request(), clarification };
+      await expect(channel.request(asked as never, withdrawn.signal)).resolves.toBeNull();
+      await new Promise(setImmediate);
+      expect(events.slice(1)).toMatchObject([
+        { type: "interaction.answered", payload: { answers } },
+        { type: "interaction.answer_discarded", payload: { reason, answer_count: 1, answers } },
+      ]);
+    },
+  );
+
+  it("is only counted when the request is no such question", async () => {
+    const [events, root]: [CapturedEvent[], string] = [[], runDir()];
+    const log = { ...eventLog(events), path: join(root, "events.jsonl") };
+    const input = { interactionTimeoutMs: null, onInteraction: async () => said };
+    await interactionChannelFor(input, log as never, ...run)!.request(request() as never);
+    expect(events[0]!.payload).not.toHaveProperty("clarification");
+    expect(events[1]).toEqual({
+      type: "interaction.answered",
+      payload: {
+        interaction_id: "int-1",
+        attempt_id: "a01",
+        harness_id: "claude",
+        answer_count: 1,
+        delivery: "blocking",
+      },
+    });
+    expect(existsSync(join(root, "context"))).toBe(false);
+  });
 });

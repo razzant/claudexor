@@ -58,6 +58,9 @@ export interface InRunContinuityDeps {
   firstPrompt: string;
   /** That prompt with its thread record kept apart (INV-137). */
   framing?: ThreadFraming;
+  /** Attempts of this run that ended before this one starts, or "all" so far: it is told what they
+   * asked the user (INV-137). Unset for one that works beside others. */
+  earlier?: "all" | readonly string[];
   /** A fallback or D-16d checkpoint attempt continues the plan an earlier attempt of
    * the same continued run made; any other attempt never re-plans the predecessor. */
   later?: LaterAttempt;
@@ -138,6 +141,8 @@ export interface InRunContinuityDeps {
     evidenceSources?: readonly PredecessorEvidenceSource[];
     /** How the seeded predecessor's folder differs; it holds until a process starts here. */
     previousFolder?: PreviousFolder;
+    /** What the predecessor's session does not hold (`outsideSession`); told again until then. */
+    outside?: string;
   } | null;
   /** Thread facts for the moved-session disclosure (INV-137); null outside a thread. */
   thread: {

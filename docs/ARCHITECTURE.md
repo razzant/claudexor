@@ -5321,10 +5321,10 @@ not retry automatically.
   carrier is a separate question from the evidence the successor must still
   receive: a native resume adds, labelled as not part of the resumed session's
   history, the recorded output and tool calls of every other attempt of that
-  run (each attributed to its attempt) and the steering delivered only to
-  them; steering never delivered stays the notice's run-level uncertain
-  input, each message once. Only a packet of this run that briefed the
-  session excludes the attempts before it, which happens to a successor's
+  run (each attributed to its attempt), the steering delivered only to them and
+  [replies the session may lack](#questions-to-the-user). The notice lists
+  undelivered steering once as uncertain input. Only a packet of this run
+  that briefed the session excludes earlier attempts, which happens to a successor's
   attempts alone (a successor runs one candidate, attempt after attempt).
   Event timing never decides lineage, so another candidate of a concurrent
   run is that separate evidence, never the session's history. A packet keeps
@@ -5399,8 +5399,10 @@ not retry automatically.
   with a bounded continuation packet in a file of that attempt alone (`context/THREAD.md`
   for a run's first one, `context/THREAD-<attempt>.md` for any other; its text
   inline in the prompt on a lane that opens no files) and discloses it via a typed `session.continuity` event + a `continuity` field on
-  the turn record (INV-137); a plain in-lane turn resumes natively with no
-  packet. Lanes started side by side (Council, Deep Scan, best-of) each get the turns
+  the turn record (INV-137). Replies the session may lack from its checkpoint turn
+  come first and name their log: any turns told after them are newer. With no
+  intervening turns the disclosure stays `native_resume` with `packetTurns: 0`.
+  Lanes started side by side (Council, Deep Scan, best-of) each get the turns
   they lack and emit an event of their own; the turn's one field keeps the disclosure
   of the lane given the most, and a packet that failed outweighs every other lane's.
   Of the candidates of one harness, only the first resumes the thread's session, and
@@ -5431,6 +5433,7 @@ not retry automatically.
   block each get half when both are long, wherever that block appears.
   An unfinished turn keeps its newest text. Cuts preserve whole UTF-8
   characters and name the complete file outside the allowance.
+  The [questions to the user](#questions-to-the-user) and their answers precede the output.
   When a session moves to another account (Claude or Codex), the turn
   discloses `native_resume` and names the previous profile in `lane_switched_from`.
   The per-try `run.continuity` receipt names the carrier. An Agent or Ask
@@ -5460,21 +5463,23 @@ not retry automatically.
   named accounts count as a conflict only at the thread head or if both
   still mark that turn. Missing evidence and gaps before the mark can
   prevent recovery.
-  Past the 24 KiB verbatim budget, older turns collapse. The summary cache in
-  the thread's lane directory is keyed by format and ordered turn ids. Summaries
-  predating report and plan support are ignored. If a recorded answer is
-  unreadable, the packet names the file and a summary made then is not saved.
-  A single read-only Ask pass on the lane's own harness and credential route
-  has a hard timeout. It receives up to 2 KiB each of prompt and output
-  per condensed turn, keeping the end for unfinished output. Its summary
-  keeps up to 8 KiB. Each UTF-8 cut adds a `…` outside the allowance.
+  Past the 24 KiB verbatim budget, older turns collapse. A summary covers those
+  that would collapse without any clarification. Recording a clarification adds
+  no summary call or cache miss. The cache uses the format and
+  ordered turn ids. A single read-only Ask pass on the lane's own harness and
+  credential route has a hard timeout. It gets up to 2 KiB each of prompt and
+  output per turn, keeping the end for unfinished output. Its summary keeps
+  up to 8 KiB. Each UTF-8 cut adds a `…` outside the allowance. The cache ignores
+  summaries predating report and plan support and skips writes on incomplete reads.
   On timeout or when unavailable, the engine uses short entries of up to
   200 UTF-16 code units per field, with a separate allowance for open questions.
-  Unfinished entries keep the end of the output and name the file on a cut.
-  They also follow a generated summary, which can omit them. Both forms set
-  `summarized`. The file keeps all entries and the full summary. An inline
-  packet limits the summary and short entries to 8 KiB each, counting older
-  entries omitted. Only turns in the packet need their output rendered.
+  Clarifications get up to 600 bytes per entry. Unfinished entries keep the end
+  of the output and name the file on a cut. A summary is followed by the entries of
+  its turns with clarifications or no final answer, then of the turns that
+  clarifications displaced. Both forms set `summarized`. The file keeps all
+  entries of the chosen form. An inline packet limits the summary and the short
+  entries to 8 KiB each. It counts older entries omitted and names the log with
+  their newest questions. Only turns in the packet need their output rendered.
   A `planRunId` body field implements an approved
   plan from an earlier turn: Implement freezes that plan (sha256 recorded on the
   turn) and delivers it to the executor as a server-owned file reference, so the
@@ -6345,8 +6350,9 @@ Every `RunEvent` carries a monotonic per-run `seq` stamped by the engine's
 EventLog at emit time (control-api audit appends continue the same sequence).
 In the daemon composition root, the lifecycle-significant events — `run.created`
 (journaled with the prompt's sha256 digest and byte length in place of the
-prompt text), `interaction.requested`, `interaction.answered`,
-`interaction.timeout`, `interaction.withdrawn`, `output.ready` and the terminal
+prompt text), `interaction.requested`, `interaction.answered` (journaled with the
+number of answers, never the answers), `interaction.timeout`,
+`interaction.withdrawn`, `output.ready` and the terminal
 `run.completed|run.failed|run.blocked` — also commit to the SQL event ledger of
 its global/project partition generation before live bus publication. Per-token
 `harness.event` deltas and every other progress event reach only the per-run
@@ -6650,7 +6656,8 @@ Three callers await a landing, its sink included, before they go on:
   `onRunStart`; a refusal rejects out of startup, and the run terminalizes once.
 - An interaction request registers its question with the answer surface, emits
   `interaction.requested` and awaits its landing before it waits for an answer; a
-  refusal withdraws the question and fails the request.
+  refusal withdraws the question and fails the request. The answer to an ordinary
+  question lands before the agent gets it, and a refusal fails the request too.
 - A live message awaits `message.accepted` before any native dispatch (a refusal
   answers `rejected`/`admission_persist_failed` and sends nothing) and its closing
   `message.delivered|refused` row before it returns the receipt (a refusal answers
@@ -6815,15 +6822,19 @@ retention of a source whose capture was refused (`preserveCaptureSource`) or tha
 holds an unsaved file (`unsavedOutputHold`), which measures its disk use; the unlink of a
 content-named blob, which stays in its owner check's section; and the first finalize of
 an upload after a restart, which reads the whole part to hash it. Also, on
-any harness, `threadReversalCorrections` reads each briefed turn's whole event
-log even when `answer.md` supplies the text. Claude's writer proof separately
+any harness, the engine reads the last 64 KiB for a terminal's `asked_user`
+and `unaccepted_move` flags. When the respective flag is false and no marker
+contradicts it, the engine skips the full scan. Otherwise `threadReversalCorrections`
+reads the log synchronously for a reversal. Question lookup uses `eventRowsWith`,
+searching 256 KiB at a time and parsing only the relevant lines. Claude's writer proof separately
 reads the run's journals, continuation sources and prior thread turns. Repeated
 checks over growing histories can read a quadratic total number of bytes.
 
 **Trade-offs.** On a saturated disk a lane slows to the disk's pace instead of the
 whole daemon stopping. A process crash can lose progress lines that had not landed
-yet; the lines a caller awaits (`run.created`, `interaction.requested`, the
-live-message rows) and the terminal land first. A torn partial line stays a
+yet; the lines a caller awaits (`run.created`, `interaction.requested`, the answer to an
+ordinary question, the live-message rows) and the terminal land first.
+A torn partial line stays a
 malformed line, as before.
 
 ### Daemon lifecycle (signals, orphans, crash GC)
@@ -8410,16 +8421,18 @@ landing withdraws the question and fails the request. A failed
 read of those rows is unknown, never an empty list: a live run's own detail
 fails with the typed problem, a list row or child card degrades alone, and a
 finished run reports none, having no live question left. Answers
-arrive via `POST /v2/runs/:id/interactions/:id/answer` and are delivered into the
-live session only after the resolution is committed (`interaction.answered`).
+arrive via `POST /v2/runs/:id/interactions/:id/answer`. The daemon commits the
+resolution before handing the answer to the run. The run records
+[ordinary replies](#questions-to-the-user) separately.
 Before committing anything, the daemon checks the answers against the pending
 question (one schema owner, `interactionAnswerSetViolation`): a row for a
 question the interaction does not have, two rows for one question, or a row
 with neither a non-blank selected label nor non-blank free text is `rejected`,
 and the question stays pending and answerable. Answering only some of the
 questions remains valid, and an empty answer set remains the caller's explicit
-decline: it is committed and handed over like an answer, records no
-`interaction.answered`, and the harness receives its benign decline. Selected
+decline. The daemon commits the resolution. For a clarification the engine
+closes the question with `interaction.withdrawn` and reason `declined`.
+The harness gets no answer. Selected
 labels are passed on as given, neither matched against the options nor counted;
 the harness gives them meaning (the Codex relay approves only one exact approval
 label and declines anything else, and Claude receives the labels joined as its
@@ -8447,7 +8460,7 @@ still ends the wait; those releases must not be relabeled as timeouts.
 Adapters can also revoke one obsolete native request without cancelling the
 run: a runtime-only per-request abort signal releases the durable interaction as
 `interrupted`, clears the wait and never authorizes a late answer. The engine
-announces that withdrawal once as `interaction.withdrawn` (never a timeout), so
+announces that withdrawal once as `interaction.withdrawn` without a reason, so
 `claudexor follow` and the macOS card close the obsolete prompt instead of
 letting it block the next question; an answer accepted in the same tick is
 disclosed as `interaction.answer_discarded` (`request_withdrawn`).
@@ -8458,8 +8471,8 @@ neither suspends the inactivity watchdog nor refuses live messages, still counts
 as `waitingOnUser` attention, and makes `asyncQuestionsOnly` true only while every
 pending question is async, so a blocking one is never hidden. Codex raises one per
 root native item; its text stays a visible message that answer assembly never takes
-as answer material, even in a turn with no other text. A committed answer is
-steered into the asking turn as the native reply envelope (client message id
+as answer material, even in a turn with no other text. If the asking turn is
+still active, the adapter tries to send the answer to it (client message id
 `interaction-answer:<id>`, one `interaction_answer_steer` receipt per send). That
 turn's end withdraws it, a sub-agent's question is not answerable, and silence,
 expiry and the run's end send nothing. When the answer surface itself fails, the
@@ -8844,6 +8857,60 @@ the run carries a typed `protected_path_approvals` entry for the matching glob
 built-in critical/security path gates such as `.github/workflows`. They are
 accepted only from the run request surface — plans and repo config never carry
 approvals.
+
+### Questions to the user
+
+A clarification belongs to the conversation (INV-137). The adapter marks
+Claude's `AskUserQuestion` and Codex's `request_user_input_async` with
+`clarification`, identifying the process and native call. Permission requests,
+command and file approvals, MCP approvals and elicitations, and offers to retry
+stay local to the action. Only their answer counts enter interaction events.
+
+The daemon can return `delivered` before the run writes its journal. The run
+records the user's exact choices and text in `interaction.answered` in
+`events.jsonl` before passing them to the adapter. The SQL event copy keeps
+only the count of answers. The CLI and Mac history show that Claudexor
+accepted the answer. Native receipt is a separate fact.
+
+A failed write or durable copy withholds the reply. A best-effort
+`interaction.answer_discarded` carries the reply and the reason
+(`journal_failed`, `run_cancelled`, `request_withdrawn` or `timed_out`).
+It appears as a warning and leaves later questions open. A handover combines
+both lines into one exchange. An explicit empty answer set or Stop while the
+question is open records `interaction.withdrawn` with reason `declined` or
+`run_cancelled` respectively. A reply racing Stop can still have a discard
+record. If the log ends at the question, for example after a crash, the
+reply remains unknown.
+
+`run-exchanges.ts` reads this log for thread packets, evidence indexes, native
+resumes and subsequent attempts. A fresh session receives the question, header,
+ordered options and reply, with the asking attempt identified. Replies follow
+journal order. They carry context, never permission.
+A resumed session skips replies proven by the asking call's successful
+result or a delivered or echoed Codex steer. A question from another
+attempt can appear in both the replacement's prompt and its next resume
+because the prompt supplies no native receipt for that question. When the user gave
+both labels and free text, the native reply carried only the text, so the
+handover keeps both. Claude keys replies by question text. Identical questions
+share one field with a line per reply, labeled by ID and header. The handover
+keeps them because a receipt for that field cannot confirm each reply.
+A refused send or Stop is identified. A reply after
+expiry or withdrawal is marked late and settles nothing.
+
+Retries and pre-work account changes keep the exchanges in the prompt.
+A fallback, repair, checkpoint continuation, synthesis, Council merge or
+Deep Scan reducer gets the exchanges of the attempts it follows. Parallel
+candidates, drafters and scouts receive no answers from one another.
+Reviewers receive no clarification history. Questions do not change progress,
+account selection or permission decisions.
+
+One run's list has 2 KiB plus notices. Cuts shorten questions before answers
+and name the log. An empty `context/user-questions` file signals a question.
+A complete terminal read records `asked_user` and `unaccepted_move`. Missing
+flags (an older version, a crash or an incomplete read) leave the facts unknown.
+Older logs have only answer counts; the two exact tool names identify these
+questions. The first resume after an upgrade may repeat one such question
+because the earlier log did not identify the asking process.
 
 ### Live messages into a running run
 
@@ -10063,7 +10130,8 @@ one settled event read to publish, and the existing event fold to read status.
 Retained output is also a source of the in-run EVIDENCE INDEX: when an
 attempt continues on a fresh session (`packet` carrier), the successor's
 prompt carries the retained assistant output beside the original work order,
-the admitted steering messages, the tool-call index and the diff stat. In-run,
+the admitted steering messages, the [questions to the user](#questions-to-the-user)
+with the answers, the tool-call index and the diff stat. In-run,
 that output is this projection over the current attempt's own events, read when
 the packet rung is reached (malformed records disclosed): every physical
 session exact, identity-rejected sessions left out, earlier good tries kept,
@@ -10269,7 +10337,8 @@ leaves no completed WorkReport, `continuation_count == 0`, and the run is
 read-only or enveloped (in-place excluded), the engine launches ONE fresh native
 session (`nativeResumeAvailable: false`) re-grounded by a mechanical-first
 checkpoint packet synthesized via the continuity module (sibling of
-`resolveContinuity`). The continuation is disclosed as a typed `run.continuation`
+`resolveContinuity`), followed by what the exhausted attempt asked the user (in Ask, every
+attempt so far). The continuation is disclosed as a typed `run.continuation`
 event with the count; on completion it supersedes the exhausted attempt as the
 run winner. Context exhaustion keeps this thread-packet path; the in-run
 continuation ladder below handles account and transport stops and discloses
@@ -10509,7 +10578,9 @@ null target never closes a named start, the companion `file_change` of a call
 its result already closed adds nothing, and any other untyped edit frame
 (Claude's edit call, older Codex logs) reads "completion not confirmed" until
 a result closes it. Steering appears once per run, delivered when any attempt
-the packet carries recorded it. A work order cut by its section budget names
+the packet carries recorded it. So do the questions to the user: the newest runs that asked
+keep theirs within the section budget, and the older ones are counted.
+A work order cut by its section budget names
 its true size and the complete `context/work-order.md` when the run has one; a
 route that cannot read files (`git_patch_envelope`) receives that complete
 work order inline in its packet prompt instead. Full evidence paths and tool counts

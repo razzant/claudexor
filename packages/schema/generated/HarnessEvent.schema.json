@@ -1019,6 +1019,29 @@
               ],
               "description": "How the asking agent waits for the answer: blocking (its native tool call waits until the question is answered, declined, expired or released) or async (the agent keeps working and an answer reaches it later as its next user message). Silence, expiry and the run's end never answer either kind.",
               "default": "blocking"
+            },
+            "clarification": {
+              "type": "object",
+              "properties": {
+                "session_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Engine session id of the harness process that asked."
+                },
+                "tool_use_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Native id of the asking tool call, whose result proves the answer arrived."
+                }
+              },
+              "required": [
+                "session_id",
+                "tool_use_id"
+              ],
+              "additionalProperties": false,
+              "description": "Set only for an ordinary question to the user; absent for a request for permission or approval, an MCP elicitation and an offer to retry."
             }
           },
           "required": [

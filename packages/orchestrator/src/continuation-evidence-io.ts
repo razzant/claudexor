@@ -8,15 +8,21 @@
  * steering messages once per run with their delivery status
  * (`message.delivered` by an applicable attempt = confirmed; an `accepted` row
  * with no closing or `delivery_unknown` = uncertain; definite refusal = not sent),
- * and the absolute artifact paths. Unreadable evidence yields an empty index section,
- * never a failed continuation.
+ * the questions its agents asked the user, and the absolute artifact paths.
+ * Unreadable evidence yields an empty index section (the one of the questions says
+ * so), never a failed continuation.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { retainedOutput } from "@claudexor/event-log";
+import {
+  eventRowsWith,
+  liveRunEventSeq,
+  retainedOutput,
+  terminalInTail,
+} from "@claudexor/event-log";
 import { moveReversalEvidencePath } from "@claudexor/core";
 import { commandOutcomeRefinement, type ResumableCause, type RunEvent } from "@claudexor/schema";
-import { wholeCharPrefix } from "@claudexor/util";
+import { ensureDir, orderedAppender, wholeCharPrefix } from "@claudexor/util";
 import {
   type EvidenceIndexInput,
   type EvidenceIndexSources,
@@ -26,11 +32,18 @@ import {
   type UncoveredWork,
 } from "./continuation-evidence.js";
 import { workingFolderNote, type PreviousFolder } from "./continuity-notice.js";
+import {
+  askedNote,
+  EXCHANGE_ROWS,
+  exchangesOf,
+  type ExchangeScope,
+  type RunExchanges,
+} from "./run-exchanges.js";
 
 type Row = Record<string, unknown>;
 
-function readRows(path: string): Row[] {
-  if (!existsSync(path)) return [];
+/** The rows of a log: none when there is no file, null when it is there and cannot be read. */
+function rowsIn(path: string): Row[] | null {
   try {
     return readFileSync(path, "utf8")
       .split("\n")
@@ -43,10 +56,13 @@ function readRows(path: string): Row[] {
           return [];
         }
       });
-  } catch {
-    return [];
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code === "ENOENT" || code === "ENOTDIR" ? [] : null;
   }
 }
+
+const readRows = (path: string): Row[] => rowsIn(path) ?? [];
 
 function asRow(value: unknown): Row | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Row) : null;
@@ -240,8 +256,23 @@ export function hasMoveThreadCorrections(runDir: string): boolean {
   return existsSync(moveCorrectionHint(runDir)) || existsSync(moveReversalEvidencePath(runDir));
 }
 
+/** Whether a later turn has anything to look for in this run's log. The terminal states it from its
+ * own read of the whole log, so a long log that has nothing is not read on each change of lane. */
+export function handoverFacts(runDir: string, events: readonly Row[]) {
+  return {
+    asked_user: exchangesOf(events).length > 0,
+    unaccepted_move: unacceptedMoveSessions(runDir, events).size > 0,
+  };
+}
+
+/** The terminal of an older version, a crash or an incomplete log does not state the fact. */
+const terminalDenies = (log: string, fact: keyof ReturnType<typeof handoverFacts>): boolean =>
+  terminalInTail(log)?.[fact] === false;
+
 export function threadReversalCorrections(runDir: string): EvidenceSteering[] {
-  const rows = readRows(join(runDir, "events.jsonl"));
+  const log = join(runDir, "events.jsonl");
+  if (!hasMoveThreadCorrections(runDir) && terminalDenies(log, "unaccepted_move")) return [];
+  const rows = readRows(log);
   const discarded = unacceptedMoveSessions(runDir, rows);
   return discarded.size
     ? steeringOf(rows, discarded).filter(({ delivery }) => delivery === "uncertain")
@@ -296,6 +327,64 @@ function steeringOf(
     .map(({ text, delivery }) => ({ text, delivery }));
 }
 
+/** A presence hint only, like the one above: the run's log owns the questions and answers. */
+const userQuestionHint = (runDir: string) => join(runDir, "context", "user-questions");
+/** The hints that this process failed to write. */
+const unwritten = new Set<string>();
+
+/** Queue the announcement in the same tick as registration. An async question's
+ * caller never waits, so a separate async hint write could outlive the run. */
+export function noteUserQuestion(runDir: string): void {
+  const path = userQuestionHint(runDir);
+  if (existsSync(path)) return;
+  try {
+    ensureDir(dirname(path));
+    writeFileSync(path, "", { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    unwritten.add(path);
+    throw error;
+  }
+}
+
+function hasUserQuestion(runDir: string): boolean {
+  const path = userQuestionHint(runDir);
+  return existsSync(path) || unwritten.has(path);
+}
+
+type AskedBy = Omit<ExchangeScope, "lost">;
+
+/** `rows` is null when the log could not be read. A log that was read and has no question is no
+ * failure; one that is gone is, once the run had raised a question. */
+function runExchanges(runDir: string, rows: Row[] | null, scope: AskedBy): RunExchanges {
+  const log = join(runDir, "events.jsonl");
+  const lost = scope.session ? unacceptedMoveSessions(runDir, rows ?? []) : undefined;
+  const unread = !rows || (!rows.length && hasUserQuestion(runDir) && !existsSync(log));
+  return {
+    log,
+    items: exchangesOf(rows ?? [], { ...scope, lost }),
+    ...(unread ? { unread: true } : {}),
+  };
+}
+
+/** What a run's agents asked the user, from its own log: only the rows about it are parsed, and
+ * the file is read in the background. A missing hint alone does not spare the search: writing it
+ * can fail, and older versions had none. */
+export async function readRunExchanges(runDir: string, scope: AskedBy = {}): Promise<RunExchanges> {
+  const log = join(runDir, "events.jsonl");
+  if (!hasUserQuestion(runDir) && terminalDenies(log, "asked_user")) return { log, items: [] };
+  // The rows of a live run are still being written.
+  await orderedAppender.drained(log);
+  return runExchanges(runDir, await eventRowsWith(log, EXCHANGE_ROWS).catch(() => null), scope);
+}
+
+/** The note for a process that goes on in `scope.session`, or in a new one: the exchanges it is
+ * not known to have (`exchangesOf`). */
+export async function unheardAnswers(runDir: string, scope: AskedBy = {}): Promise<string> {
+  // A live run's questions are all announced in this process, each after its hint.
+  const live = liveRunEventSeq(join(runDir, "events.jsonl")) !== null;
+  return live && !hasUserQuestion(runDir) ? "" : askedNote(await readRunExchanges(runDir, scope));
+}
+
 /**
  * What a native resume of `held` adds as labelled evidence: the recorded work
  * of the `uncovered` attempts on its line (their output and tool calls) and
@@ -347,22 +436,33 @@ function attemptsOf(source: Pick<EvidenceIndexSources, "attemptId" | "attemptIds
   return source.attemptIds?.length ? [...source.attemptIds] : [source.attemptId];
 }
 
-/** Steering is a run fact: each run directory's messages appear once, delivered by
- * any attempt the sources carry from it (explicitly supplied steering stays as is). */
-function steeringOnce(sources: readonly EvidenceIndexSources[]): EvidenceSteering[] {
-  const order: (EvidenceSteering[] | string)[] = [];
+/** Steering and questions are run facts: each run directory's appear once, for the attempts the
+ * sources carry from it (explicitly supplied steering stays as is). */
+function saidOnce(
+  sources: readonly EvidenceIndexSources[],
+): Pick<EvidenceIndexInput, "steering" | "questions"> {
   const runs = new Map<string, Set<string>>();
-  for (const source of sources) {
-    if (source.steering.length > 0) order.push(source.steering);
-    else if (!runs.has(source.runDir)) order.push(source.runDir);
+  for (const source of sources)
     runs.set(source.runDir, new Set([...(runs.get(source.runDir) ?? []), ...attemptsOf(source)]));
+  const steering: EvidenceSteering[] = [];
+  const questions: RunExchanges[] = [];
+  for (const source of sources) {
+    const { runDir } = source;
+    const attempts = runs.get(runDir);
+    steering.push(...source.steering);
+    if (!attempts) continue;
+    runs.delete(runDir);
+    const read = rowsIn(join(runDir, "events.jsonl"));
+    const rows = read ?? [];
+    if (source.steering.length === 0)
+      steering.push(...steeringOf(rows, unacceptedMoveSessions(runDir, rows), attempts));
+    const asked = runExchanges(runDir, read, { attempts });
+    if (asked.items.length || asked.unread) questions.push(asked);
   }
-  return order.flatMap((entry) =>
-    typeof entry === "string" ? steeringFromRunLog(entry, runs.get(entry)) : entry,
-  );
+  return { steering, questions };
 }
 
-type SourceInput = Omit<EvidenceIndexInput, "steering">;
+type SourceInput = Omit<EvidenceIndexInput, "steering" | "questions">;
 
 function sourceInput(
   sources: EvidenceIndexSources,
@@ -433,7 +533,7 @@ export function collectEvidenceIndexInput(
     ...sourceInput(sources, extras),
     ...(extras.completed ? { completed: true } : {}),
     otherFolder: [...(sources.predecessors ?? []), sources].some((source) => source.otherFolder),
-    steering: steeringOnce([...(sources.predecessors ?? []), sources]),
+    ...saidOnce([...(sources.predecessors ?? []), sources]),
   };
   const preceding = (sources.predecessors ?? []).map((source) =>
     sourceInput(source, {

@@ -1556,7 +1556,16 @@ and `claudexor follow` answer via `POST /v2/runs/:id/interactions/:id/answer`,
 and a finite `interaction_timeout_ms` lets an unanswered question decline
 benignly; `null` disables only that automatic expiry. Answers, cancellation,
 outer run deadlines, terminal cleanup, and daemon restart still release the
-wait. Pending and resolved interaction projections are
+wait. The run's `interaction.requested` marks an ordinary question with
+`clarification`. For these questions, `interaction.answered` and
+`interaction.answer_discarded` carry the user's `answers`. The answer endpoint's
+`delivered` confirms acceptance by the daemon, possibly before the journal
+write. Check [native receipts](ARCHITECTURE.md#questions-to-the-user) for
+delivery to the agent. Close the addressed question on `interaction.withdrawn`.
+Its reason is `declined` for an empty set, `run_cancelled` for Stop and
+absent for an agent withdrawal. A discard reports a lost reply and its
+reason independently of the prompt's lifetime.
+Pending and resolved interaction projections are
 committed in the run's partition generation; daemon restart terminalizes
 unresolved questions instead of presenting a stale prompt as live. Storage
 acknowledgement and power-loss barriers follow the
@@ -2536,9 +2545,10 @@ keeps its typed status as the failure code: `not_found`, `already_resolved` or
 one question answered twice, or a row with neither a selected label nor
 non-blank free text) commits nothing, so the question stays pending for a
 corrected answer. Selected labels are passed to the harness as given.
-`delivered` means the daemon committed the answer and handed it to the run's
-live session; whether the harness then read it is not reported. Answers carry no replay key, and `already_resolved` never proves
-that this answer was the one delivered. `claudexor_run_message` sends an
+`delivered` means the daemon committed the resolution and handed the answer
+to the run's waiter. The [interaction events](ARCHITECTURE.md#questions-to-the-user)
+can still report a discard. Answers carry no replay key, and `already_resolved`
+does not identify the accepted answer. `claudexor_run_message` sends an
 independent message `{runId, text, idempotencyKey, expectedAttemptId?}` through
 the [live-input channel](ARCHITECTURE.md#live-messages-into-a-running-run); its
 required key is the message id. While a blocking question is pending it

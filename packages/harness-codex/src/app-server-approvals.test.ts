@@ -434,6 +434,7 @@ describe("Codex app-server approval relay", () => {
     const run = startApprovalRun(peer, undefined, "workspace_write");
     const request = await observedRequest(run);
     expect(request.source_tool).toBe("mcpServer/elicitation/request");
+    expect(request).not.toHaveProperty("clarification");
     expect(request.questions[0]!.question).toContain('"slug": "support"');
     expect(request.questions[0]!.question).toContain("not verified as a native tool-call approval");
     run.reply(answer(request, [choice]));
@@ -1095,6 +1096,7 @@ describe("Codex app-server approval relay", () => {
       );
       const request = await observedRequest(run);
       expect(request.source_tool).toBe(method);
+      expect(request).not.toHaveProperty("clarification");
       expect(request.questions).toHaveLength(1);
       expect(request.questions[0]!.options.map((option) => option.label)).toEqual([
         "Approve once",

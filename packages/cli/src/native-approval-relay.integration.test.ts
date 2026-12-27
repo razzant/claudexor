@@ -846,8 +846,9 @@ describe("Codex async questions through the existing interaction surfaces (#628)
     });
     expect(steers(f.peer.writes)).toEqual([]);
     const events = journal(run.runDir);
-    expect(
-      events.filter((event) => event.type.startsWith("interaction.")).map((event) => event.type),
-    ).toEqual(["interaction.requested"]);
+    expect(events.filter((event) => event.type.startsWith("interaction."))).toMatchObject([
+      { type: "interaction.requested" },
+      { type: "interaction.withdrawn", payload: { reason: "run_cancelled", delivery: "async" } },
+    ]);
   }, 20_000);
 });

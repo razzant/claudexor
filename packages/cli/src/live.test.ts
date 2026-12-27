@@ -362,7 +362,7 @@ describe("claudexor follow", () => {
     ).toBe("[a01/codex] asked a question and keeps working (answer any time)");
     expect(
       formatRunEventLine({ type: "interaction.answered", payload: { ...who, delivery: "async" } }),
-    ).toBe("[a01/codex] answer handed to the running agent (sent as its next message)");
+    ).toBe("[a01/codex] answer accepted by Claudexor (interaction int-a)");
     expect(
       formatRunEventLine({ type: "interaction.timeout", payload: { ...who, delivery: "async" } }),
     ).toBe("[a01/codex] question expired unanswered — nothing was sent; the agent kept working");
@@ -373,14 +373,14 @@ describe("claudexor follow", () => {
         payload: { harness_id: "claude", attempt_id: "a01" },
       }),
     ).toBe("[a01/claude] no answer in time — continuing with assumptions");
-    // Blocking and historical rows keep their wording.
+    // Blocking and historical answers have the same acceptance boundary.
     for (const delivery of ["blocking", undefined]) {
       const payload = { ...who, ...(delivery ? { delivery } : {}) };
       expect(formatRunEventLine({ type: "interaction.requested", payload })).toBe(
         "[a01/codex] QUESTION pending (interaction int-a)",
       );
       expect(formatRunEventLine({ type: "interaction.answered", payload })).toBe(
-        "[a01/codex] answer delivered",
+        "[a01/codex] answer accepted by Claudexor (interaction int-a)",
       );
       expect(formatRunEventLine({ type: "interaction.timeout", payload })).toBe(
         "[a01/codex] no answer in time — continuing with assumptions",
@@ -396,6 +396,43 @@ describe("claudexor follow", () => {
       }),
     ).toBe("[a01/codex] question withdrawn by the agent — no answer needed");
   });
+
+  it("distinguishes a declined question and Stop from an agent withdrawal", () => {
+    const closed = (reason: string) =>
+      formatRunEventLine({
+        type: "interaction.withdrawn",
+        payload: { harness_id: "claude", attempt_id: "a01", reason },
+      });
+    expect(closed("declined")).toBe("[a01/claude] question declined");
+    expect(closed("run_cancelled")).toBe(
+      "[a01/claude] question closed because the run was cancelled",
+    );
+  });
+
+  it.each(["journal_failed", "timed_out", "request_withdrawn", "run_cancelled"])(
+    "names the discarded reply and its reason without repeating the answer (%s)",
+    (reason) => {
+      const payload = {
+        harness_id: "codex",
+        attempt_id: "a01",
+        interaction_id: "int-a",
+        answers: [{ free_text: "a long answer" }],
+        reason,
+      };
+      expect(formatRunEventLine({ type: "interaction.answer_discarded", payload })).toBe(
+        `[a01/codex] WARNING: answer discarded (${reason}, interaction int-a)`,
+      );
+    },
+  );
+
+  it.each(["interaction_answer_unavailable", "interaction_answer_steer"])(
+    "keeps the adapter's separate receipt for %s visible",
+    (code) => {
+      const text = "The requesting process ended.";
+      const payload = { harness_id: "codex", type: "status", text, payload: { code } };
+      expect(formatRunEventLine({ type: "harness.event", payload })).toBe(`[codex] ${text}`);
+    },
+  );
 
   it("renders plan.brief.materialized with source run + short sha (QA-046)", () => {
     expect(

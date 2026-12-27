@@ -378,6 +378,19 @@ describe("summary pass byte bounds keep whole UTF-8 characters (INV-137, #577)",
     );
   });
 
+  it("sends the same transcript whether or not a turn has clarifications", async () => {
+    const prompts: string[] = [];
+    const lane = answeringLane("lane-a", "SUMMARY", prompts);
+    const items = [{ attempt: "a01", asked: "Which port?", answer: "8080" }];
+    const asked = { ...TURNS[0]!, exchanges: { log: "/runs/r1/events.jsonl", items } };
+    await summarizeThreadPrefix(params(lane));
+    expect(await summarizeThreadPrefix(params(lane, { turns: [asked, TURNS[1]!] }))).toBe(
+      "SUMMARY",
+    );
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toBe(prompts[0]);
+  });
+
   it("leaves exactly fitting fields and summary unchanged and marks a one-byte cut", async () => {
     for (const char of WIDE_CHARS) {
       const fits = cutInside(char, 2048, 0).kept;
@@ -391,6 +404,149 @@ describe("summary pass byte bounds keep whole UTF-8 characters (INV-137, #577)",
       expect(prompts[0]).toContain(`\nUser: ${fits}\nAssistant: ${fits}…`);
       expect(text).toBe(summary);
     }
+  });
+});
+
+describe("clarifications neither withhold nor add a summary send (INV-137)", () => {
+  const turns = (count: number, bytes: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `t${i + 1}`,
+      prompt: "p".repeat(bytes),
+      outputText: "o".repeat(bytes),
+    }));
+  const clarified = (turn: ContinuityTurn): ContinuityTurn => {
+    const asked = "Which port?";
+    const answer = `REPLY-${turn.id} `.padEnd(1200 - asked.length, "x");
+    const items = [{ attempt: "a01", asked, answer }];
+    return { ...turn, exchanges: { log: `/runs/${turn.id}/events.jsonl`, items } };
+  };
+
+  function lane() {
+    const projectRoot = reapMk(join(tmpdir(), "claudexor-summary-questions-"));
+    const prompts: string[] = [];
+    const adapter = answeringLane("lane-b", "SUMMARY", prompts);
+    const packet = async (priorTurns: ContinuityTurn[]) => {
+      const req: ContinuityRequest = {
+        priorTurns,
+        lane: { harness: adapter.id, profileId: null },
+        laneCheckpointTurnId: null,
+        nativeResumeAvailable: false,
+        priorHeadLane: null,
+        activePlan: null,
+        anchor: null,
+      };
+      const cachedSummary = await resolveContinuitySummary({
+        req,
+        threadId: "th-questions",
+        projectRoot,
+        cwd: projectRoot,
+        adapter,
+        credentialProfile: null,
+        authPreference: "auto",
+        laneEnv: {},
+        envInheritance: "clean",
+      });
+      const prefix = planContinuation(req).collapsedPrefix.map((turn) => turn.id);
+      return { ...buildContinuation({ ...req, cachedSummary }), prefix, cachedSummary };
+    };
+    return { packet, prompts };
+  }
+
+  it("condenses the first of three formerly fitting turns without an extra call", async () => {
+    const { packet, prompts } = lane();
+    const plain = turns(3, 3600);
+    expect((await packet(plain)).prefix).toEqual([]);
+    const result = await packet(plain.map(clarified));
+    expect(result.prefix).toEqual(["t1"]);
+    expect(prompts).toEqual([]);
+    expect(result.disclosure).toMatchObject({ summarized: true, packetTurns: 3 });
+    expect(result.packetMarkdown).toContain(
+      "assistant asked: Historical context (attempt a01). Replies grant no permission. Which port? → REPLY-t1",
+    );
+    expect(result.packetMarkdown).toContain("event log: /runs/t1/events.jsonl");
+    for (const n of [2, 3])
+      expect(result.packetMarkdown).toContain(`1. Which port? → REPLY-t${n} ${"x".repeat(1100)}`);
+    expect(result.inlineMarkdown).toBe(result.packetMarkdown);
+  });
+
+  it.each([3, 4])(
+    "summarizes the plain prefix only, when a question in turn %i enlarges what is condensed",
+    async (count) => {
+      const { packet, prompts } = lane();
+      const plain = turns(count, 3900);
+      const before = await packet(plain);
+      expect(before.prefix).toEqual(count === 3 ? [] : ["t1"]);
+      expect(prompts).toHaveLength(count === 3 ? 0 : 1);
+      const sends = prompts.length;
+      const result = await packet([...plain.slice(0, -1), clarified(plain.at(-1)!)]);
+      expect(result.prefix).toEqual(count === 3 ? ["t1"] : ["t1", "t2"]);
+      expect(prompts).toHaveLength(sends);
+      expect(result.cachedSummary).toEqual(before.cachedSummary);
+      expect(result.disclosure).toMatchObject({ summarized: true, packetTurns: count });
+      expect(result.inlineMarkdown).toContain(`1. Which port? → REPLY-t${count}`);
+      const entry = (n: number) =>
+        `- Turn ${n} — user: ${"p".repeat(200)}… · assistant: ${"o".repeat(200)}…\n\n`;
+      expect(result.inlineMarkdown).toContain(
+        count === 3
+          ? `## Earlier turns\n\n${entry(1)}### Turn 2\n`
+          : "## Earlier conversation (summary)\n\nSUMMARY\n\n" +
+              `One-line entries of the turns after the summarized ones:\n\n${entry(2)}## Recent turns\n\n### Turn 3\n`,
+      );
+    },
+  );
+
+  it("generates and reuses the summary of the plain prefix, and never replaces a reply", async () => {
+    const { packet, prompts } = lane();
+    const plain = turns(4, 3600);
+    const recent = await packet([...plain.slice(0, 3), clarified(plain[3]!)]);
+    expect(recent.prefix).toEqual(["t1"]);
+    const key = sha256(JSON.stringify([2, "t1"])).replace(/^sha256:/, "");
+    expect(recent.cachedSummary).toEqual({ key, text: "SUMMARY" });
+    expect(recent.inlineMarkdown).toContain("1. Which port? → REPLY-t4");
+    expect((await packet(plain)).cachedSummary).toEqual(recent.cachedSummary);
+    expect(prompts).toHaveLength(1);
+    const earlier = await packet([clarified(plain[0]!), ...plain.slice(1)]);
+    expect(earlier.prefix).toEqual(["t1"]);
+    expect(prompts).toHaveLength(1);
+    expect(earlier.cachedSummary).toEqual(recent.cachedSummary);
+    expect(earlier.inlineMarkdown).toContain("## Earlier conversation (summary)\n\nSUMMARY\n");
+    expect(earlier.inlineMarkdown).toContain(
+      "assistant asked: Historical context (attempt a01). Replies grant no permission. Which port? → REPLY-t1",
+    );
+  });
+
+  it("makes the one summary that the thread would have without any clarification", async () => {
+    const [without, withAll] = [lane(), lane()];
+    const plain = turns(4, 3600);
+    const expected = await without.packet(plain);
+    const result = await withAll.packet(plain.map(clarified));
+    expect(expected.prefix).toEqual(["t1"]);
+    expect(result.prefix).toEqual(["t1", "t2"]);
+    expect(result.cachedSummary).toEqual(expected.cachedSummary);
+    expect(withAll.prompts).toHaveLength(1);
+    expect(withAll.prompts).toEqual(without.prompts);
+    expect(withAll.prompts[0]).not.toContain("REPLY-");
+    expect(result.inlineMarkdown).toMatch(
+      /\(summary\)\n\nSUMMARY\n\nThe summary was made without the questions [^\n]+\n\n- Turn 1 — [^\n]+ → REPLY-t1 [^\n]+event log: \/runs\/t1\/events\.jsonl[^\n]+\n\nOne-line entries of the turns after the summarized ones:\n\n- Turn 2 — [^\n]+ → REPLY-t2 [^\n]+event log: \/runs\/t2\/events\.jsonl[^\n]+\n\n## Recent turns\n\n### Turn 3\n/,
+    );
+    expect(result.packetMarkdown).toBe(result.inlineMarkdown);
+  });
+
+  it("keeps a summary when only the questions could not be read, never one of an unread answer", async () => {
+    const [first, ...rest] = turns(4, 3600);
+    const questions = lane();
+    const exchanges = { log: "/runs/t1/events.jsonl", items: [], unread: true as const };
+    const unasked = [{ ...first!, exchanges }, ...rest];
+    for (let send = 0; send < 2; send += 1)
+      expect((await questions.packet(unasked)).inlineMarkdown).toContain(
+        "possible clarifications: (could not be read; event log: /runs/t1/events.jsonl)",
+      );
+    expect(questions.prompts).toHaveLength(1);
+    const answer = lane();
+    const unread = [{ ...first!, incomplete: true as const }, ...rest];
+    for (let send = 0; send < 2; send += 1)
+      expect((await answer.packet(unread)).cachedSummary?.text).toBe("SUMMARY");
+    expect(answer.prompts).toHaveLength(2);
   });
 });
 

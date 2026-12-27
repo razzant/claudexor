@@ -41,7 +41,12 @@ import {
   type ResolvedSummary,
 } from "./continuity.js";
 import { summarizeThreadPrefix, type SummaryRunParams } from "./continuity-summary.js";
-import { hasMoveThreadCorrections, threadReversalCorrections } from "./continuation-evidence-io.js";
+import {
+  hasMoveThreadCorrections,
+  readRunExchanges,
+  threadReversalCorrections,
+  unheardAnswers,
+} from "./continuation-evidence-io.js";
 import { standardPrimaryCandidates } from "./runFactsPresentation.js";
 import type { ThreadContinuityContext } from "./orchestrator.js";
 
@@ -166,6 +171,18 @@ function implementedPlan(root: string | null): Pick<ContinuityTurn, "implemented
   return path && existsSync(path) ? { implementedPlan: path } : {};
 }
 
+/** What a told turn's agents asked the user (INV-137), without what the lane's own `session` is
+ * known to have already. An unread log is told as such each time. It does not make the turn
+ * `incomplete`: no summary is made from exchanges, so a kept one hides nothing of them. */
+async function askedInTurn(
+  root: string | null,
+  session: string | null,
+  harness: string,
+): Promise<Pick<ContinuityTurn, "exchanges">> {
+  const exchanges = root ? await readRunExchanges(root, { session, harness }) : null;
+  return exchanges && (exchanges.items.length || exchanges.unread) ? { exchanges } : {};
+}
+
 /** The thread's most recent plan (INV-137 packet section), by the rule its turn is told by. One
  * that cannot be read now is still the latest: an older one never stands in for it. */
 function activePlanPointer(ctx: PriorRuns, store: ArtifactStore): ContinuityPlanPointer | null {
@@ -230,6 +247,7 @@ function answerOwner(ctx: PriorRuns, index: number, store: ArtifactStore) {
  * `otherFolder`: this harness's saved session does not belong to `repoRoot`; a
  * told turn another project's store holds says the same of its work.
  * `startAnchor`: the anchor a later try keeps from the attempt's start; unset, it is read here.
+ * `session`: the native session the lane resumes. It may lack an answer to its own question.
  */
 export async function threadContinuityRequest(
   ctx: PriorRuns & Pick<ThreadContinuityContext, "laneCheckpoints">,
@@ -239,7 +257,7 @@ export async function threadContinuityRequest(
   repoRoot: string,
   otherFolder = false,
   startAnchor?: ContinuityAnchor | null,
-  resumedSessionId?: string,
+  session: string | null = null,
 ): Promise<ContinuityRequest> {
   const checkpoint = ctx.laneCheckpoints.find(
     (c) => c.harness === lane.harness && (c.profileId ?? null) === lane.profileId,
@@ -264,9 +282,7 @@ export async function threadContinuityRequest(
   const missed =
     answered &&
     (answered.harness !== lane.harness ||
-      (answered.sessionId && resumedSessionId
-        ? answered.sessionId !== resumedSessionId
-        : otherAccount));
+      (answered.sessionId && session ? answered.sessionId !== session : otherAccount));
   // This turn itself was missed. Keep the native prefix before it.
   const laneCheckpointTurnId = missed
     ? (ctx.priorTurns[marked - 1]?.id ?? null)
@@ -286,7 +302,7 @@ export async function threadContinuityRequest(
   const told = new Set(delta.map((t) => t.id));
   const currentCheckpoint = nativeResumeAvailable && laneCheckpointTurnId === headTurnId;
   const correctionEvidence = ctx.priorTurns.flatMap((turn) => {
-    if (!turn.runId || (!told.has(turn.id) && turn.id !== checkpoint?.turnId)) return [];
+    if (!turn.runId || (!told.has(turn.id) && turn.id !== laneCheckpointTurnId)) return [];
     const root = priorRunDir(ctx, turn.runId, store);
     if (currentCheckpoint && !told.has(turn.id) && !hasMoveThreadCorrections(root)) return [];
     const corrections = threadReversalCorrections(root);
@@ -301,15 +317,34 @@ export async function threadContinuityRequest(
   });
   const moved = ({ runId }: { runId: string | null }) =>
     runId !== null && priorRunDir(ctx, runId, store) !== store.runPaths(runId).root;
+  const priorTurns: ContinuityTurn[] = [];
+  let unheard: ContinuityRequest["unheardAnswers"];
+  // One log at a time: a new lane is told every turn.
+  for (const { id, prompt, runId } of ctx.priorTurns) {
+    if (!told.has(id)) {
+      priorTurns.push({ id, prompt, outputText: "" });
+      if (runId && session && id === laneCheckpointTurnId) {
+        const root = priorRunDir(ctx, runId, store);
+        const text = await unheardAnswers(root, { session, harness: lane.harness });
+        if (text) unheard = { source: join(root, "events.jsonl"), text };
+      }
+      continue;
+    }
+    const root = runId && priorRunDir(ctx, runId, store);
+    priorTurns.push({
+      id,
+      prompt,
+      ...priorTurnOutput(root, store),
+      ...implementedPlan(root),
+      ...(await askedInTurn(root, session, lane.harness)),
+    });
+  }
   return {
     lane,
     correctionEvidence,
+    ...(unheard ? { unheardAnswers: unheard } : {}),
     otherFolder: otherFolder || delta.some(moved),
-    priorTurns: ctx.priorTurns.map(({ id, prompt, runId }) => {
-      if (!told.has(id)) return { id, prompt, outputText: "" };
-      const root = runId && priorRunDir(ctx, runId, store);
-      return { id, prompt, ...priorTurnOutput(root, store), ...implementedPlan(root) };
-    }),
+    priorTurns,
     laneCheckpointTurnId,
     nativeResumeAvailable,
     priorHeadLane: headOwner
@@ -384,9 +419,9 @@ export interface ContinuitySummaryInputs {
 }
 
 /**
- * Resolve the cached-or-fresh LLM summary for a packet's collapsed prefix
- * (INV-137, V9c). Returns the summary to inject, or null when the packet does
- * not collapse, no adapter is available, or summarization fails/times out — in
+ * Resolve the cached-or-fresh LLM summary for a packet's `summaryPrefix`
+ * (INV-137, V9c). Returns the summary to inject, or null when that prefix is
+ * empty, no adapter is available, or summarization fails/times out — in
  * every null case the caller keeps the mechanical one-liner collapse. Owns its
  * OWN try/catch: a summary failure must never drop the whole packet.
  */
@@ -396,11 +431,10 @@ export async function resolveContinuitySummary(
   if (!inputs.threadId) return null;
   try {
     const plan = planContinuation(inputs.req);
-    // Only a budget-forced collapse needs a summary; nothing to collapse → skip.
-    if (plan.collapsedPrefix.length === 0) return null;
+    if (!plan.summaryPrefix.length) return null;
     const { threadId, projectRoot } = inputs;
     // Cache hit: a summary made from exactly these turns.
-    const key = summaryKey(plan.collapsedPrefix);
+    const key = summaryKey(plan.summaryPrefix);
     const cached = readThreadSummary(projectRoot, threadId, key);
     if (cached) return { key, text: cached };
     if (!inputs.adapter) return null;
@@ -408,7 +442,7 @@ export async function resolveContinuitySummary(
       adapter: inputs.adapter,
       ...(inputs.model ? { model: inputs.model } : {}),
       ...(inputs.effort ? { effort: inputs.effort } : {}),
-      turns: plan.collapsedPrefix,
+      turns: plan.summaryPrefix,
       cwd: inputs.cwd,
       inputFileDir: inputs.inputFileDir ?? null,
       env: inputs.laneEnv,
@@ -431,7 +465,7 @@ export async function resolveContinuitySummary(
     });
     if (!text) return null;
     // Kept, it would stand for these turns after what is missing can be read again.
-    if (!plan.collapsedPrefix.some((turn) => turn.incomplete))
+    if (!plan.summaryPrefix.some((turn) => turn.incomplete))
       writeThreadSummary(projectRoot, threadId, key, text);
     return { key, text };
   } catch {

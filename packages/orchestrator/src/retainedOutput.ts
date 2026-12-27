@@ -10,6 +10,7 @@ import {
 import { commandOutcomeRefinement, RunTelemetry } from "@claudexor/schema";
 import type { FinalMessagesOutcome, FinalMessagesUnavailableReason } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
+import { handoverFacts } from "./continuation-evidence-io.js";
 import { terminalPresentation } from "./runFactsPresentation.js";
 import type { AnnouncedRunContext } from "./runTerminalContext.js";
 
@@ -24,17 +25,29 @@ function readOutputSource(context: AnnouncedRunContext): LogRead | null {
 }
 
 /** Derive terminal outputs from one read of the run's settled log. Each
- * reports its own failure; neither undoes the other or the terminal. */
+ * reports its own failure; neither undoes the other or the terminal. `facts`
+ * is what the terminal states of them and, when nothing of the log is missing,
+ * of what a later turn may look for in it. */
 export function publishTerminalOutputs(
   context: AnnouncedRunContext,
   succeeded: boolean,
   failed: boolean,
-): { retainedOutput: string | null; finalMessages: FinalMessagesOutcome } {
+): {
+  retainedOutput: string | null;
+  finalMessages: FinalMessagesOutcome;
+  facts: Record<string, unknown>;
+} {
   const source = readOutputSource(context);
   if (succeeded && source) publishEarlierSpeech(context, source);
+  const finalMessages = publishFinalMessages(context, source);
+  const whole = source && !source.malformed && !source.eventLoss;
   return {
-    finalMessages: publishFinalMessages(context, source),
+    finalMessages,
     retainedOutput: publishRetainedOutput(context, succeeded, failed, source ?? undefined),
+    facts: {
+      final_messages: finalMessages,
+      ...(whole ? handoverFacts(context.paths.root, source.events) : {}),
+    },
   };
 }
 

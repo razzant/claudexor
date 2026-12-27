@@ -82,6 +82,14 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
       if (unread) return `[${who}] ${unread}`;
       if (
         sub === "status" &&
+        (detail?.["code"] === "interaction_answer_steer" ||
+          detail?.["code"] === "interaction_answer_unavailable")
+      ) {
+        const receipt = p["text"] ?? p["title"];
+        if (typeof receipt === "string") return `[${who}] ${truncate(receipt, 300)}`;
+      }
+      if (
+        sub === "status" &&
         p["source"] === "claudexor" &&
         p["phase"] === "workspace.release_started"
       )
@@ -127,10 +135,9 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
     case "interaction.requested":
       return `[${who}] QUESTION pending (interaction ${String(p["interaction_id"] ?? "?")})${asyncDelivery(p) ? " — the agent keeps working" : ""}`;
     case "interaction.answered":
-      // Handed to the running session; not proof that the model read it.
-      return asyncDelivery(p)
-        ? `[${who}] answer handed to the running agent (sent as its next message)`
-        : `[${who}] answer delivered`;
+      return `[${who}] answer accepted by Claudexor (interaction ${String(p["interaction_id"] ?? "?")})`;
+    case "interaction.answer_discarded":
+      return `[${who}] WARNING: answer discarded (${String(p["reason"] ?? "reason unknown")}, interaction ${String(p["interaction_id"] ?? "?")})`;
     case "interaction.timeout":
       return p["reason"] === "cancelled"
         ? `[${who}] question wait cancelled`
@@ -138,6 +145,9 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
           ? `[${who}] question expired unanswered — nothing was sent; the agent kept working`
           : `[${who}] no answer in time — continuing with assumptions`;
     case "interaction.withdrawn":
+      if (p["reason"] === "declined") return `[${who}] question declined`;
+      if (p["reason"] === "run_cancelled")
+        return `[${who}] question closed because the run was cancelled`;
       return `[${who}] question withdrawn by the agent — no answer needed`;
     case "harness.completed":
       return `[${who}] completed: ${String(p["status"] ?? "?")}${p["error"] ? ` — ${truncate(String(p["error"]), 160)}` : ""}${stopWarning}`;
@@ -469,6 +479,7 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
       if (line) print(line);
     }
     const type = String(ev["type"] ?? "");
+    // A discard reports a lost reply. It can arrive after the next prompt opens.
     if (
       type === "interaction.answered" ||
       type === "interaction.timeout" ||

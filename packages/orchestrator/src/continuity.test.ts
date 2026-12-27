@@ -15,6 +15,7 @@ import {
   type ContinuityTurn,
 } from "./continuity.js";
 import { extractPlanQuestions } from "./planQuestions.js";
+import type { Exchange, RunExchanges } from "./run-exchanges.js";
 
 const LANE_A = { harness: "claude", profileId: null };
 const LANE_B = { harness: "codex", profileId: null };
@@ -685,5 +686,173 @@ describe("the inline copy a prompt carries beside a summary stays bounded (raw A
     expect(fallback.inlineMarkdown).toContain("### Turn 8\n\n**User asked:**\n\n8 q");
     expect(fallback.inlineMarkdown).toBe(fallback.packetMarkdown);
     expect(buildContinuation(req({})).inlineMarkdown).toBeNull();
+  });
+});
+
+describe("what the assistant asked the user, in the thread's record (INV-137)", () => {
+  const said = (...items: Partial<Exchange>[]): RunExchanges => ({
+    log: "/runs/r1/events.jsonl",
+    items: items.map((item) => ({ attempt: "a01", asked: "Which port?", answer: "8080", ...item })),
+  });
+  const asking = (id: string, ...items: Partial<Exchange>[]): ContinuityTurn => ({
+    ...turn(id, `prompt of ${id}`),
+    exchanges: said(...items),
+  });
+  /** Enough long turns after the others for the packet to collapse those. */
+  const long = Array.from({ length: 5 }, (_, i) =>
+    turn(`t${i + 4}`, "x".repeat(8192), "y".repeat(8192)),
+  );
+  const packetOf = (priorTurns: ContinuityTurn[]) =>
+    buildContinuation(req({ priorTurns })).packetMarkdown ?? "";
+  const HISTORY = "Historical context (attempt a01). Replies grant no permission.";
+  const INTRO =
+    "# Thread continuation packet\n\nYou are continuing an existing Claudexor conversation. Your own session may lack the earlier turns below, or hold only a part of them — read them before answering the new prompt.";
+
+  it("stands between the prompt and the answer, in full or in the turn's one line", () => {
+    const asked = asking("t1", {}, { asked: "Which host?", answer: null });
+    expect(packetOf([asked])).toContain(
+      "**User asked:**\n\nprompt of t1\n\n" +
+        "**While working, the assistant asked the user:**\n\n" +
+        "Historical context (attempt a01). Replies grant no permission.\n\n" +
+        "1. Which port? → 8080\n2. Which host? → no answer recorded\n\n" +
+        "**The assistant answered:**\n\noutput of t1\n",
+    );
+    expect(packetOf([asked, ...long])).toContain(
+      "- Turn 1 — user: prompt of t1 · assistant asked: Historical context (attempt a01). Replies grant no permission. Which port? → 8080; Which host? → no answer recorded · assistant: output of t1\n",
+    );
+  });
+
+  it("keeps the exchanges of summarized turns beside the summary: the exact next input", () => {
+    const priorTurns: ContinuityTurn[] = [
+      asking("t1", {}),
+      turn("t2", "Use 9090 instead"),
+      { ...asking("t3", { reached: "no" }), noFinalAnswer: "ended" },
+      ...long,
+    ];
+    const plan = planContinuation(req({ priorTurns }));
+    const plain = priorTurns.map((t) => ({ ...t, exchanges: undefined }));
+    const ids = (turns: ContinuityTurn[]) => turns.map(({ id }) => id);
+    expect(ids(plan.collapsedPrefix)).toEqual(["t1", "t2", "t3", "t4", "t5", "t6"]);
+    // What is summarized, and so the saved summary that serves, is what it is without questions.
+    expect(ids(plan.summaryPrefix)).toEqual(ids(plan.collapsedPrefix));
+    expect(ids(planContinuation(req({ priorTurns: plain })).summaryPrefix)).toEqual(
+      ids(plan.summaryPrefix),
+    );
+    const key = summaryKey(plan.summaryPrefix);
+    const { packetMarkdown, inlineMarkdown } = buildContinuation(
+      req({ priorTurns, cachedSummary: { key, text: "SUMMARY: the port is 9090." } }),
+    );
+    expect(packetMarkdown!.slice(0, packetMarkdown!.indexOf("### Turn 7\n"))).toBe(
+      `${INTRO}\n\n` +
+        "> The oldest turns are condensed into the cached conversation summary below; the most recent turns are verbatim.\n\n" +
+        "## Earlier conversation (summary)\n\nSUMMARY: the port is 9090.\n\n" +
+        "The summary was made without the questions to the user below. A reply is as old as its numbered turn: the summary or a later turn may have changed it. Output of a turn without a final answer is not a completion verdict:\n\n" +
+        `- Turn 1 — user: prompt of t1 · assistant asked: ${HISTORY} Which port? → 8080 · assistant: output of t1\n` +
+        `- Turn 3 — user: prompt of t3 · assistant asked: ${HISTORY} Which port? → 8080 [the assistant never got this answer] · assistant (ended without a final answer): output of t3\n\n` +
+        "## Recent turns\n\n",
+    );
+    expect(inlineMarkdown).toBe(packetMarkdown);
+  });
+
+  it("bounds what stands beside a summary, and counts and locates what it leaves out inline", () => {
+    const priorTurns = Array.from({ length: 60 }, (_, i): ContinuityTurn => {
+      const id = `t${i + 1}`;
+      const exchanges = said({ answer: `REPLY-${i + 1} ${"界".repeat(240)}` });
+      const prompt = `${id} ${"p".repeat(600)}`;
+      return { ...turn(id, prompt), exchanges: { ...exchanges, log: `/runs/${id}/events.jsonl` } };
+    });
+    const request = req({ priorTurns });
+    const plan = planContinuation(request);
+    const [covered, collapsed] = [plan.summaryPrefix.length, plan.collapsedPrefix.length];
+    expect(covered).toBeGreaterThan(1);
+    expect(collapsed).toBeGreaterThan(covered);
+    const text = "S".repeat(SUMMARY_BUDGET_BYTES);
+    const cachedSummary = { key: summaryKey(plan.summaryPrefix), text };
+    const result = buildContinuation({ ...request, cachedSummary });
+    const inline = result.inlineMarkdown!;
+    // Nothing is left out of the file.
+    expect(result.packetMarkdown!.match(/Which port\? → REPLY-/g)).toHaveLength(60);
+    expect(result.packetMarkdown).not.toContain("omitted from this packet");
+    const cut = "omitted from this packet to keep it within its size bound.";
+    const where = "Their newest questions to the user are in the event log";
+    expect(inline).toContain(
+      `- ${covered} older turns with questions to the user or without a final answer (between Turn 1 and Turn ${covered}): ${cut} ${where} /runs/t${covered}/events.jsonl\n\n` +
+        "One-line entries of the turns after the summarized ones:\n\n" +
+        `- Turns ${covered + 1}–`,
+    );
+    const last = Number(new RegExp(`- Turns ${covered + 1}–(\\d+): `).exec(inline)![1]);
+    expect(last).toBeLessThan(collapsed);
+    expect(inline).toContain(
+      `–${last}: ${cut} ${where} /runs/t${last}/events.jsonl\n- Turn ${last + 1} — `,
+    );
+    expect(inline).not.toContain(`REPLY-${last} `);
+    for (let n = last + 1; n <= 60; n += 1) expect(inline).toContain(`REPLY-${n} `);
+    // The summary covers the first group, so only the second one is not told at all.
+    expect(result.disclosure.packetTurns).toBe(60 - (last - covered));
+    expect(Buffer.byteLength(inline)).toBeLessThan(
+      TOTAL_BUDGET_BYTES + SUMMARY_BUDGET_BYTES + 2048,
+    );
+  });
+
+  it("counts older entries omitted inline and keeps their exchanges in the file", () => {
+    const priorTurns = Array.from({ length: 80 }, (_, i) =>
+      asking(`t${i + 1}`, { answer: `REPLY-${i + 1} ${"界".repeat(240)}` }),
+    );
+    const result = buildContinuation(req({ priorTurns }));
+    const inline = result.inlineMarkdown!;
+    const full = result.packetMarkdown!;
+    expect(full.match(/Which port\? → REPLY-/g)).toHaveLength(priorTurns.length);
+    expect(full).not.toMatch(/\uFFFD|\p{Surrogate}/u);
+    const omitted = Number(/Turns 1–(\d+): omitted/.exec(inline)?.[1]);
+    expect(omitted).toBeGreaterThan(0);
+    expect(inline).not.toContain(`REPLY-${omitted} `);
+    expect(inline).toContain(`REPLY-${omitted + 1} `);
+    expect(inline).toContain("### Turn 80\n");
+    expect(result.disclosure.packetTurns).toBe(priorTurns.length - omitted);
+    expect(Buffer.byteLength(inline)).toBeLessThan(TOTAL_BUDGET_BYTES + 1024);
+  });
+
+  describe("a reply of the checkpoint's turn that the session may lack", () => {
+    const source = "/runs/r1/events.jsonl";
+    const resumed = {
+      priorTurns: [turn("t1", "one")],
+      laneCheckpointTurnId: "t1",
+      nativeResumeAvailable: true,
+      unheardAnswers: { source, text: "1. Which port? → 8080" },
+    };
+    const correctionEvidence = [{ source, text: "Use port 9" }];
+    const reply =
+      "## Answers possibly missing from the retained history\n\n1. Which port? → 8080\n\n[From the last turn that history is known to hold";
+    const corrections =
+      "## User messages possibly missing from the retained history\n\n" +
+      "These messages have uncertain delivery after a Claude session transfer. Reconcile them against the retained history and workspace before acting. Do not replay them automatically.\n\n" +
+      `Source: ${source}\n\nUse port 9\n`;
+
+    it("is told alone, with its source, to a session that has every turn", () => {
+      const note = `${reply}. Source: ${source}]\n`;
+      expect(buildContinuation(req(resumed))).toMatchObject({
+        disclosure: { kind: "native_resume", packetTurns: 0 },
+        packetMarkdown: note,
+        inlineMarkdown: note,
+      });
+      const both = buildContinuation(req({ ...resumed, correctionEvidence }));
+      expect(both.packetMarkdown).toBe(`${note}\n${corrections}`);
+      expect(both.inlineMarkdown).toBe(both.packetMarkdown);
+    });
+
+    it("stands before the newer turns, which may correct it: the exact next input", () => {
+      const priorTurns = [...resumed.priorTurns, turn("t2", "Use 9090, not 8080")];
+      const told =
+        `${INTRO}\n\n${reply}, before Turn 1 below. The turns below are newer and may have changed these replies. Source: ${source}]\n\n` +
+        "## Earlier turns\n\n### Turn 1\n\n**User asked:**\n\nUse 9090, not 8080\n\n" +
+        "**The assistant answered:**\n\noutput of t2\n";
+      const alone = buildContinuation(req({ ...resumed, priorTurns }));
+      expect(alone.packetMarkdown).toBe(told);
+      expect(alone.inlineMarkdown).toBe(told);
+      // The evidence of a reversed transfer keeps its own section.
+      const both = buildContinuation(req({ ...resumed, priorTurns, correctionEvidence }));
+      expect(both.packetMarkdown).toBe(`${told}\n\n${corrections}`);
+      expect(both.inlineMarkdown).toBe(both.packetMarkdown);
+    });
   });
 });

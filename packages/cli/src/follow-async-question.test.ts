@@ -150,12 +150,12 @@ function followSession() {
     stream.close();
     return following;
   }
-  return { registry, channel, events, finish };
+  return { registry, channel, events, log, finish };
 }
 
 it("keeps an async question as attention while work continues, asks a blocking one first, and never stalls the terminal", async () => {
   const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
-  const { registry, channel, events, finish } = followSession();
+  const { registry, channel, events, log, finish } = followSession();
   // The adapter never awaits an async request in its event pump.
   const audience = asyncRequest("audience-question", "Who should receive the launch update?");
   const asked = channel.request(audience);
@@ -225,6 +225,18 @@ it("keeps an async question as attention while work continues, asks a blocking o
   // A second async question stays unanswered; the terminal still ends follow.
   const later = channel.request(asyncRequest("later-question", "Any other audience?"));
   await vi.waitFor(() => expect(tty.prompts).toHaveLength(4));
+  // A discard is a receipt about an earlier reply, never a prompt resolution.
+  log.emit("interaction.answer_discarded", {
+    interaction_id: audience.interaction_id,
+    attempt_id: "a01",
+    harness_id: "codex",
+    delivery: "async",
+    reason: "request_withdrawn",
+  });
+  await vi.waitFor(() =>
+    expect(write).toHaveBeenCalledWith(expect.stringContaining("answer discarded")),
+  );
+  expect(tty.prompts[3]!.aborted).toBe(false);
   registry.dropForRun("run");
   await expect(later).resolves.toBeNull();
   await expect(finish()).resolves.toBe(0);
@@ -243,7 +255,8 @@ it("keeps an async question as attention while work continues, asks a blocking o
   expect(text).toContain(
     "QUESTION pending (interaction async-audience-question) — the agent keeps working",
   );
-  expect(text).toContain("answer handed to the running agent (sent as its next message)");
+  expect(text).toContain("answer accepted by Claudexor (interaction async-audience-question)");
+  expect(text).not.toContain("sent as its next message");
   expect(text).toContain("the agent keeps working; this question does not pause it");
   expect(
     events
