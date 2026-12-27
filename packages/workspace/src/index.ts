@@ -27,6 +27,7 @@ export * from "./retained-envelopes.js";
 export * from "./run-files.js";
 export { readEnvelopeRecoveryRecord } from "./envelope-recovery.js";
 export * from "./lanes.js";
+export { harnessHomeEnv } from "./harness-home.js";
 export * from "./thread-tree.js";
 export * from "./directory-workspace.js";
 export * from "./files-io.js";

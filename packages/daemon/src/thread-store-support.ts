@@ -18,6 +18,8 @@ export interface ThreadMutation {
   turns?: ThreadTurn[];
   /** Per-lane checkpoints (INV-137): journaled alongside turns/sessions. */
   checkpoints?: LaneCheckpoint[];
+  /** Lanes whose session has seen no turn yet (INV-137): a checkpoint left there is not its own. */
+  unseen?: Pick<LaneCheckpoint, "id" | "thread_id" | "harness_id">[];
   /** `startClaim`: the start claim this turn write must consume (razzant/ouroboros#5147). */
   idempotency?: { keyDigest: string; requestDigest: string; turnId: string; startClaim?: string };
   threadCreation?: { keyDigest: string; requestDigest: string; threadId: string };
@@ -28,6 +30,8 @@ export function coercePrimaryToPool(primary: string | null, pool: string[]): str
   if (primary && pool.length > 0 && !pool.includes(primary)) return null;
   return primary;
 }
+
+const UnseenLaneSchema = LaneCheckpointSchema.pick({ id: true, thread_id: true, harness_id: true });
 
 export function parseMutation(value: unknown): ThreadMutation {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -66,6 +70,9 @@ export function parseMutation(value: unknown): ThreadMutation {
       : {}),
     ...(mutation.checkpoints
       ? { checkpoints: mutation.checkpoints.map((item) => LaneCheckpointSchema.parse(item)) }
+      : {}),
+    ...(mutation.unseen
+      ? { unseen: mutation.unseen.map((lane) => UnseenLaneSchema.parse(lane)) }
       : {}),
     ...(idempotency ? { idempotency: { ...idempotency } } : {}),
     ...(threadCreation ? { threadCreation: { ...threadCreation } } : {}),

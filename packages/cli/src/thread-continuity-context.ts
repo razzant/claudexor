@@ -1,22 +1,49 @@
 import type { RunInput, ThreadContinuityContext } from "@claudexor/orchestrator";
 import { reconcileClaudeMove } from "@claudexor/harness-claude";
-import type { ContinuityDisclosure } from "@claudexor/schema";
+import type { ContinuityDisclosure, CredentialProfile } from "@claudexor/schema";
+import { projectRuntimeDir } from "@claudexor/util";
+import { harnessHomeEnv, laneHomeDir } from "@claudexor/workspace";
 
 /** The thread-store reads this projection needs; narrower than the whole store. */
 export interface ThreadContinuitySource {
-  getTurn(id: string): { created_at?: string } | undefined;
+  getThread(threadId: string): { run_ids: readonly string[] } | undefined;
+  /** In insertion order, which can differ from run order. */
   turnsFor(threadId: string): ReadonlyArray<{
     id: string;
     prompt: string;
     run_id: string | null;
-    created_at: string;
   }>;
   laneCheckpointsForThread(threadId: string): ReadonlyArray<{
     harness_id: string;
     profile_id: string | null;
     turn_id: string;
-    updated_at?: string;
   }>;
+}
+
+/** HTTP reserves a turn at enqueue. A socket caller may create it only at
+ * launch. Both the journal writer and SQL append run_ids at bindTurnRun.
+ * Imported turns predating that list keep their stored order. With gaps in
+ * either direction no checkpoint proves which prefix a session received. */
+function boundTurns(threads: ThreadContinuitySource, threadId: string) {
+  const runs = threads.getThread(threadId)?.run_ids ?? [];
+  const order = new Map(runs.map((run, index) => [run, index]));
+  const seen = new Set<string>();
+  const turns: { id: string; prompt: string; runId: string }[] = [];
+  let complete = order.size === runs.length;
+  for (const { id, prompt, run_id: runId } of threads.turnsFor(threadId)) {
+    if (runId == null) continue;
+    if (!order.has(runId) || seen.has(runId)) complete = false;
+    turns.push({ id, prompt, runId });
+    seen.add(runId);
+  }
+  for (const runId of order.keys()) {
+    if (seen.has(runId)) continue;
+    // Preserve the recorded answer even if the original prompt row was lost.
+    complete = false;
+    turns.push({ id: `missing-turn:${runId}`, prompt: "[Original prompt unavailable]", runId });
+  }
+  turns.sort((a, b) => (order.get(a.runId) ?? -1) - (order.get(b.runId) ?? -1));
+  return { turns, complete };
 }
 
 type ResumeMap = NonNullable<RunInput["resumeSessions"]>;
@@ -67,10 +94,12 @@ export function turnContinuityRecord({
 }
 
 /** Reconcile all exact Claude IDs on this thread, including a lane displaced
- * by a packet. Publication may replace an older checkpoint, never a newer one. */
+ * by a packet. Publication may replace an older checkpoint, never a newer one; a lane without
+ * one has seen no turn, whatever session it holds. The moved session keeps the last turn it had
+ * seen, so its next turn is told the one it moved in. */
 export async function reconcileClaudeThread(
   threads: Parameters<typeof threadRunResumeInputs>[0] &
-    Pick<ThreadContinuitySource, "turnsFor" | "laneCheckpointsForThread"> & {
+    ThreadContinuitySource & {
       sessionsForThread(
         threadId: string,
       ): ReadonlyArray<{ harness_id: string; native_session_id: string | null }>;
@@ -80,11 +109,11 @@ export async function reconcileClaudeThread(
         sessionId: string,
         model: string | null,
         holder: string | null,
-        movedFrom: string | null,
-        turnId: string,
       ): void;
     },
   threadId: string | undefined,
+  current?: (harness: string, profile: string | null) => boolean,
+  registry?: { profiles: readonly CredentialProfile[]; repoRoot: string },
 ): Promise<void> {
   if (!threadId) return;
   const sessions = new Set(
@@ -97,22 +126,34 @@ export async function reconcileClaudeThread(
   for (const sid of sessions)
     await reconcileClaudeMove(sid, undefined, (move) => {
       if (move.threadId !== threadId) return false;
-      const turns = threads.turnsFor(threadId);
-      const index = turns.findIndex((row) => row.id === move.turnId && row.run_id === move.runId);
+      const { turns, complete } = boundTurns(threads, threadId);
+      if (!complete) return false;
+      const index = turns.findIndex((row) => row.id === move.turnId && row.runId === move.runId);
       if (index < 0) return false;
-      const turn = turns[index]!;
-      const from = move.source.holderProfileId;
       const to = move.target.holderProfileId;
-      const b = threads.resumeMap(threadId, to).claude;
+      if (current && !current("claude", to)) return false;
+      // The current turn can start after this id was reassigned. Even an already
+      // recorded session would acknowledge publication and release the backup.
+      if (registry) {
+        const { profiles, repoRoot } = registry;
+        const row = profiles.find((p) => p.harness_id === "claude" && p.profile_id === to);
+        if (!row || row.credential_kind === "api_key") return false;
+        let store = row.isolation_locator;
+        if (row.credential_kind === "oauth_token") {
+          const home = laneHomeDir(projectRuntimeDir(repoRoot), threadId, "claude", to);
+          store = harnessHomeEnv(home).CLAUDE_CONFIG_DIR;
+        }
+        if (!store || !move.matchesStore(store)) return false;
+      }
+      if (threads.resumeMap(threadId, to).claude?.sessionId === sid) return true;
       const checkpoint = threads
         .laneCheckpointsForThread(threadId)
         .find((row) => row.harness_id === "claude" && row.profile_id === to);
-      if (b?.sessionId === sid && checkpoint?.turn_id === turn.id) return true;
-      if (b || checkpoint) {
-        const last = turns.findIndex((row) => row.id === checkpoint?.turn_id);
+      if (checkpoint) {
+        const last = turns.findIndex((row) => row.id === checkpoint.turn_id);
         if (last < 0 || last >= index) return false;
       }
-      threads.recordSession(threadId, "claude", sid, null, to, from, turn.id);
+      threads.recordSession(threadId, "claude", sid, null, to);
       return true;
     });
 }
@@ -139,24 +180,24 @@ export function threadContinuityContext(input: {
 }): ThreadContinuityContext | undefined {
   const { threads, threadId, turnId, profileId, recordedRunDir } = input;
   if (!threadId) return undefined;
-  const currentCreatedAt = (turnId && threads.getTurn(turnId)?.created_at) || "";
+  const { turns, complete } = boundTurns(threads, threadId);
+  const current = turns.findIndex((t) => t.id === turnId);
+  const priorTurns =
+    current < 0 ? turns : complete ? turns.slice(0, current) : turns.filter((t) => t.id !== turnId);
+  const order = new Map(priorTurns.map(({ id }, i) => [id, i]));
   return {
     turnId: turnId ?? null,
     profileId,
     recordedRunDir,
-    priorTurns: threads
-      .turnsFor(threadId)
-      .filter(
-        (t) =>
-          t.id !== turnId &&
-          t.run_id != null &&
-          (!currentCreatedAt || t.created_at < currentCreatedAt),
+    priorTurns,
+    // Latest marked turn first, by execution order. A migrated login can also have a
+    // mirror without a profile id. Neither the order of writes nor their dates prove who answered.
+    laneCheckpoints: (complete ? [...threads.laneCheckpointsForThread(threadId)] : [])
+      .sort(
+        (a, b) =>
+          (order.get(b.turn_id) ?? -1) - (order.get(a.turn_id) ?? -1) ||
+          Number(!a.profile_id) - Number(!b.profile_id),
       )
-      .map((t) => ({ id: t.id, prompt: t.prompt, runId: t.run_id })),
-    // Latest first: a turn that left one account before any work can leave two lanes standing
-    // at it, and the one recorded last answered it.
-    laneCheckpoints: [...threads.laneCheckpointsForThread(threadId)]
-      .sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""))
       .map((c) => ({
         harness: c.harness_id,
         profileId: c.profile_id ?? null,

@@ -134,6 +134,8 @@ describe("[INV-137:a-b-a-continuity] A→B→A thread continuity carries the mis
         resumeSessions: resumeMap(null),
         onSessionObserved: (h, nid, _model, profileId) => {
           sessions[h] = { sessionId: nid, profileId: profileId ?? null };
+        },
+        onSessionAnswered: (h, _nid, _model, profileId) => {
           const idx = checkpoints.findIndex(
             (c) => c.harness === h && (c.profileId ?? null) === (profileId ?? null),
           );

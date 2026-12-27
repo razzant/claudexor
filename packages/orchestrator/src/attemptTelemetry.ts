@@ -122,13 +122,10 @@ export interface AttemptTelemetry
   delegationBelt: DelegationBeltState;
   /** Browser-MCP runtime evidence; requested=false unless armed. */
   browser: BrowserEvidenceState;
-  /** D-16: a terminal `capacity_exhausted` context signal was observed this
-   * attempt (never a transient; consumed by the finalizer, not the retry loop). */
+  /** Terminal capacity exhaustion goes to the finalizer, never the retry loop. */
   contextExhausted: boolean;
-  /** D-16d: the typed cause of the terminal capacity exhaustion (last-wins),
-   * or null when none observed. The continuation controller keys eligibility on
-   * `repeated_refill` (claude's rapid-refill breaker), never on `prompt_too_long`
-   * (an irreducible packet). */
+  /** Latest cause or null. Only `repeated_refill` permits continuation;
+   * `prompt_too_long` describes an irreducible packet. */
   contextExhaustedCause: NonNullable<HarnessEvent["context"]>["cause"] | null;
   /** #299: the vendor ended a native turn at the max-turns cap (typed `turn_limit`). */
   turnLimitReached: boolean;
@@ -137,6 +134,10 @@ export interface AttemptTelemetry
    * it while the markdown answer stays the deliverable. */
   sideToolWorkReport: unknown;
   outcome: AttemptOutcomeState | null;
+  /** observeThreadSession records a new session once it answers or works. */
+  keepSession?: (event: HarnessEvent) => void;
+  /** Only the selected, published result advances its session's checkpoint (INV-137). */
+  moveLaneOn?: () => void;
   /** Legacy fields sum known reports with harness-specific input/cache semantics.
    * Normalized input fields require complete coverage. Money stays in the ledger. */
   usage: {
@@ -253,6 +254,7 @@ export function observeAttemptTelemetry(t: AttemptTelemetry, ev: HarnessEvent, s
   if (stopped && ev.type === "error" && ev.request_refusal?.kind === "delivery_unknown")
     t.requestRefusal = ev.request_refusal;
   if (stopped) return;
+  t.keepSession?.(ev);
   if (ev.type === "error" && ev.request_refusal) t.requestRefusal = ev.request_refusal;
   observeProcessing(t, ev);
   observePromptCacheTtl(t, ev);

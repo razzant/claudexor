@@ -657,10 +657,11 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    */
   resumeSessions?: Record<string, ResumableSession>;
   onSessionObserved?: SessionObserver;
-  /** A lane has not seen this thread turn (INV-137): the turn left it before any work, for another
-   * account, or ran there without the thread's record. `seenTurnId` is the last turn that the
-   * session it resumed there had seen; null when it opened a new one. */
-  onLaneLeft?: (harnessId: string, profileId: string | null, seenTurnId: string | null) => void;
+  /** This session gave the thread turn its final answer (INV-137): its lane has now seen the turn.
+   * Called at most once, after the selected answer and successful terminal are published. */
+  onSessionAnswered?: SessionObserver;
+  /** A resume opened a different session before work. Retire only this exact binding. */
+  onSessionRejected?: (harnessId: string, profileId: string | null, sessionId: string) => void;
   /**
    * Continuity facts for this thread turn (INV-137), supplied by the daemon
    * which owns the thread store. The engine computes the per-lane continuation
@@ -668,7 +669,8 @@ export interface RunInput extends Pick<AnnouncedRunContext, "stopSender">, RunSc
    * file, and points the prompt at it. Absent for non-thread one-shots.
    */
   threadContinuity?: ThreadContinuityContext;
-  threadTurnBinding?: { turnId: string | null }; // set once by the daemon's legacy onRunStart path
+  /** A daemon thread must bind this run before dispatch. A socket run creates its turn here. */
+  threadTurnBinding?: { turnId: string | null; bind?: (runId: string) => void };
   /** Records the resolved continuity disclosure onto the current turn (the
    * daemon writes it to the thread store). Called once per resolved lane. */
   onContinuityResolved?: (turnId: string, disclosure: ContinuityDisclosureResult) => void;
@@ -884,6 +886,11 @@ export interface RoutedAdapter {
 }
 const LABELS = "ABCDEFGHIJ".split("");
 const NO_PROJECT_ROOT = noProjectRepoRoot();
+
+/** INV-137: a selected Agent can deliver changes without a text answer. */
+function agentAnswerCommit({ errored, telemetry }: CandidateRun) {
+  return !errored && telemetry.outcome?.deliverablePresent ? telemetry.moveLaneOn : undefined;
+}
 
 export class Orchestrator {
   private readonly gateway: HarnessGateway;
@@ -1121,7 +1128,7 @@ export class Orchestrator {
     log?: EventLog,
     defaultRoute: "local_session" | "api_key" | null = null,
     quotaAdmission?: AdmittedLane,
-    resumable = true, // not in an isolated attempt: its own copy never holds the thread's session
+    resumable = true, // the thread's session: not in an isolated copy, nor by a Deep Scan explorer
   ): Promise<LaneSession> {
     const lane = { input, harnessId, model, log, defaultRoute };
     const { profile, forcedApiKeyRoute } = await laneAccount(
@@ -1140,9 +1147,10 @@ export class Orchestrator {
     );
     const send = { auth_preference, credential_profile: profile };
     const account = { ...send, storePreference: laneStorePreference(quotaAdmission, send) };
+    if (!resumable) return { ...account, resume_session_id: null };
     const adapter = this.deps.registry.get(harnessId);
     const saved = await resumeReadySessionForProfile(
-      resumable ? input.resumeSessions?.[harnessId] : undefined,
+      input.resumeSessions?.[harnessId],
       profile,
       adapter,
       log,
@@ -2119,6 +2127,8 @@ export class Orchestrator {
      * REQUIRED, so no caller can drop them by omission again. */
     poolEvidence: PoolAttemptEvidence,
     retained?: AC.RetainedAttempt,
+    /** Another candidate of this harness goes on in the thread's session: see `ThreadLane`. */
+    beside = false,
   ): Promise<CandidateRun> {
     const adapter = routed.adapter;
     const knobs = routeSpecKnobs(routed, contract, modelHint, effortHint);
@@ -2144,7 +2154,7 @@ export class Orchestrator {
           log,
           routed.authRouteEstimate,
           { ...routed.quotaAdmission, refusedLogins: routed.refusedLogins },
-          inPlaceEnvelope,
+          inPlaceEnvelope && !beside,
         )
       : undefined;
     // A delegated thread's in-place lane home is keyed by the RESOLVED account.
@@ -2332,6 +2342,8 @@ export class Orchestrator {
         envelope,
         harnessHome,
         store,
+        telemetry,
+        beside,
         workOrder: prompt,
         firstPrompt: spec.prompt,
         framing: { record: laneContinuity, promptWith },
@@ -2782,6 +2794,8 @@ export class Orchestrator {
       envelope: WorkspaceEnvelope | null;
       harnessHome: ScopedHarnessHome | null;
       store: ArtifactStore;
+      telemetry: ReturnType<typeof createAttemptTelemetry>;
+      beside?: boolean;
       poolEvidence?: PoolAttemptEvidence;
       publish: boolean;
     },
@@ -2835,6 +2849,8 @@ export class Orchestrator {
       newSessionId: () => newId("ses"),
       ...continuityThreadServices(runInput, adapter, lane.publish, liveConfig, {
         attemptId,
+        telemetry: lane.telemetry,
+        beside: lane.beside,
         store: lane.store,
         contextDir: paths.contextDir,
         repoRoot: lane.envelope?.repo_root ?? cwd,
@@ -3199,6 +3215,9 @@ export class Orchestrator {
           undefined,
           tried,
           retained,
+          // One candidate of a harness goes on in the thread's session, as in Ask: in one session
+          // the answers of several would mix. The others are told the thread (INV-137).
+          slots.slice(0, slotIdx).some((other) => other.routed.adapter.id === adapter.id),
         );
         ledger.settle(
           leaseId,
@@ -3973,9 +3992,9 @@ export class Orchestrator {
     if (winnerRun) {
       publishWinnerOutputs(paths, winnerRun, log);
       const winnerAnswer = winnerRun.answerText ?? "";
-      if (winnerAnswer.length > 0) {
+      if (winnerAnswer.length > 0)
         await store.writeTextAsync(join(paths.finalDir, "answer.md"), winnerAnswer + "\n");
-      }
+      runContext.commitThreadAnswer = agentAnswerCommit(winnerRun);
       if (contract.output_schema) {
         finalizeStructuredOutput({
           store,
@@ -5385,6 +5404,7 @@ export class Orchestrator {
         await store.writeTextAsync(join(paths.finalDir, "answer.md"), lastRun.answerText);
         log.emit("output.ready", { kind: "answer", path: "final/answer.md" });
       }
+      runContext.commitThreadAnswer = agentAnswerCommit(lastRun);
       await store.writeTextAsync(
         join(paths.finalDir, "summary.md"),
         `${withPoolAttempts(`# Run ${runId} (${mode})\n\n- Lifecycle: ${facts.lifecycle}${facts.reason ? ` (${facts.reason})` : ""}\n- Attempts: ${attempt}\n- Winner: ${lastRun.attemptId}\n- Review verified (cross-family): ${actualReviewVerified}\n- Apply recommendation: ${decision?.apply_recommendation ?? "inspect"}${stuckNoProgressReason ? `\n- No-progress reason: ${stuckNoProgressReason}` : ""}${convCause ? `\n- Failure: ${convCause}` : ""}${secretDiff.resultSummaryDisclosure(lastRun, paths.root)}${mediaWarning}`, convPool)}\n`,
@@ -5639,7 +5659,7 @@ export class Orchestrator {
     // contract validation runs BEFORE the run is announced (see runRace).
     const contract = this.buildContract(input, taskId, "plan");
     const quotaSnapshots = this.quotaSnapshotPreflight();
-    const { store, paths, log, ledger } = await beginAnnouncedRun(
+    const { store, paths, log, ledger, runContext } = await beginAnnouncedRun(
       {
         input,
         contract,
@@ -5774,6 +5794,7 @@ export class Orchestrator {
     // Council owns parallel drafts, synthesis and roHome disposal (INV-031).
     if (input.council) {
       return runCouncilPlan(this.planRunDeps(), {
+        runContext,
         input,
         contract,
         taskId,
@@ -5869,6 +5890,7 @@ export class Orchestrator {
         }
         const text = outcome.text ?? "(no output)";
         plans.push({ id: outcome.harnessId, text });
+        runContext.commitThreadAnswer = outcome.telemetry?.moveLaneOn;
         // The planner's own saved copy keeps its exact text (INV-146).
         await store.writeTextAsync(
           join(paths.root, "plans", `${outcome.harnessId}.md`),
@@ -6106,6 +6128,7 @@ export class Orchestrator {
           log,
           routed.authRouteEstimate,
           routed.quotaAdmission,
+          false,
         );
         const spec = HarnessRunSpec.parse({
           session_id: newId("ses"),
@@ -6266,10 +6289,8 @@ export class Orchestrator {
     // remediation instead of a harness auth/setup template. First denial wins —
     // it is the decisive pre-spawn refusal.
     let budgetDenial: BudgetDenial | null = null;
-    // in a swarm the same harness appears in several slots; resuming the
-    // ONE native session id from all of them races the vendor's session store
-    // (and is semantically wrong — N explorers continuing one conversation).
-    // Grant resume to the first slot of each harness only; the rest run fresh.
+    // An Ask can start one harness again, to go on after a full context or on another model. Only
+    // the first of these attempts resumes the thread's session; the later ones run fresh.
     const resumeGranted = new Set<string>();
 
     const recordNoSend = async (row: ReadonlyAttempt) => {
@@ -6405,6 +6426,7 @@ export class Orchestrator {
             diagnosticGeneration: routed.diagnosticGeneration,
             refusedLogins: routed.refusedLogins,
           },
+          !opts.deepScan,
         );
         const grantResume =
           sessionFields.resume_session_id !== null && !resumeGranted.has(adapter.id);
@@ -6412,8 +6434,7 @@ export class Orchestrator {
         // Continuity (INV-137): a thread ASK turn is a chat turn — hydrate a lane
         // switch/gap with a packet and disclose it. Native resume is available only
         // when this slot was granted the lane's recorded session. A Deep Scan
-        // explorer publishes no session, yet it is told what it lacks: the turns the
-        // granted session missed, or without that session the whole conversation.
+        // explorer has no lane: it starts a session of its own, told the whole conversation.
         const laneContinuity = await this.resolveContinuity(
           input,
           adapter.id,
@@ -6555,6 +6576,7 @@ export class Orchestrator {
           envelope: null,
           harnessHome: null,
           store,
+          telemetry,
           workOrder: input.prompt,
           firstPrompt: spec.prompt,
           framing,
@@ -7219,6 +7241,8 @@ export class Orchestrator {
       terminalFacts = makeOutcomeFacts("failed", { reason: reportBudgetTerminal });
     } else if (!opts.deepScan) {
       const winnerTelemetry = succeeded[0]?.telemetry;
+      if (winnerTelemetry?.outcome?.deliverablePresent)
+        runContext.commitThreadAnswer = winnerTelemetry.moveLaneOn;
       const winnerWorkState = winnerTelemetry?.outcome?.workState;
       if (winnerTelemetry?.contextExhausted && winnerWorkState?.state !== "completed") {
         terminalFacts = makeOutcomeFacts("interrupted", { reason: "context_capacity_exhausted" });

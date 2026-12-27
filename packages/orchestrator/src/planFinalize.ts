@@ -1,3 +1,4 @@
+import { renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   PlanQuestionsArtifact,
@@ -19,6 +20,18 @@ import { emitPlanTerminal, resolvePlanTerminalFacts } from "./planTerminal.js";
 import { councilDegradationNote } from "./council.js";
 
 type PlanAttemptSummary = ReturnType<typeof plannerAttemptSummary>;
+
+/** Put the whole plan in its place in one step. A write that fails, or an engine that dies in it,
+ * leaves no plan there: a part of one would be handed on, answered and implemented as the plan. */
+function publishPlan(store: ArtifactStore, path: string, text: string): void {
+  const partial = `${path}.${newId("part")}`;
+  try {
+    store.writeText(partial, text);
+    renameSync(partial, path);
+  } finally {
+    rmSync(partial, { force: true });
+  }
+}
 
 /** Write final plan artifacts (plan.md, questions.json, work_product, summary,
  * telemetry) and the terminal event, then return the result. ONE owner for both
@@ -71,7 +84,7 @@ export function finalizePlanRun(
   // A budget failure keeps the text but publishes neither of those inputs.
   const planPath = budgetFailure ? "final/diagnostic-plan.md" : "final/plan.md";
   const planDoc = winner?.text ?? "(no output)";
-  store.writeText(join(paths.root, planPath), planDoc + "\n");
+  publishPlan(store, join(paths.root, planPath), planDoc + "\n");
   // Engine-parsed open questions (final/questions.json): the ONE artifact plan
   // readiness derives from. For council this runs on the MERGE output only.
   const questions = budgetFailure ? null : extractPlanQuestions(planDoc);

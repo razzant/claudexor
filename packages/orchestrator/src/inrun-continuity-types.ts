@@ -30,6 +30,14 @@ type ContinuityEmit = (
   publish?: boolean,
 ) => void;
 
+/** What the thread is told of a session beside its `started` event. */
+export interface StartedSession {
+  /** The only folder it can resume in (`ResumableSession`). */
+  originCwd?: string | undefined;
+  /** It has gone on with the work on another account. */
+  moved?: boolean;
+}
+
 export interface InRunContinuityDeps {
   adapter: HarnessAdapter;
   runId: string;
@@ -97,11 +105,7 @@ export interface InRunContinuityDeps {
     eligible?: readonly string[];
   };
   /** The same native-thread publication path as the lane's ordinary started event. */
-  publishThreadSession?: (
-    event: HarnessEvent,
-    movedFrom?: string | null,
-    originCwd?: string,
-  ) => boolean;
+  publishThreadSession?: (event: HarnessEvent, session: StartedSession) => boolean;
   /** The same for a session that has started without this turn's record: the thread does not go
    * on from it as if it had been told (INV-137); see `observeUntoldSession`. */
   publishUntoldSession?: InRunContinuityDeps["publishThreadSession"];
@@ -114,8 +118,6 @@ export interface InRunContinuityDeps {
     said: TurnContinuity,
     path?: string,
   ) => Promise<TurnContinuity | null>;
-  /** The lane this try ran on was left before any work: it has not seen the thread's turn. */
-  leaveThreadLane?: (left: HarnessRunSpec) => void;
   /** Do not reuse a failed move recovery's exact native binding in this run. */
   withholdNativeSession?: (nativeSessionId: string) => void;
   /** The model-governed route: an attested model is pinned only if it lists the id;
@@ -141,6 +143,8 @@ export interface InRunContinuityDeps {
   thread: {
     threadId: string;
     turnId: string | null;
+    rejectResume?: (spec: HarnessRunSpec) => void;
+    canRecoverMove?: (sid: string, full: boolean) => boolean;
     onContinuityResolved?: (turnId: string, disclosure: ContinuityDisclosureResult) => void;
   } | null;
 }

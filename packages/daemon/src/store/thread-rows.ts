@@ -93,6 +93,13 @@ export function applyThreadMutation(
   for (const session of mutation.sessions ?? []) writeLane(sql, "session", pid, session);
   for (const checkpoint of mutation.checkpoints ?? [])
     writeLane(sql, "lane_checkpoint", pid, checkpoint);
+  for (const lane of mutation.unseen ?? [])
+    sql
+      .prepare(
+        `DELETE FROM lane_checkpoint
+      WHERE thread_id=? AND harness_id=? AND pid=? AND json_extract(CAST(body AS TEXT),'$.id')=?`,
+      )
+      .run(lane.thread_id, lane.harness_id, pid, lane.id);
   const bindings = [
     mutation.threadCreation && {
       ...mutation.threadCreation,

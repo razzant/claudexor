@@ -45,8 +45,37 @@ export function extractPlanQuestions(plan: string): {
   parse: "found" | "none_found";
   questions: PlanQuestion[];
 } {
+  const { sawHeading, questions } = bestQuestionBlock(plan);
+  // A heading with only "(none)" bullets is a FOUND block with zero questions
+  // (ready); no heading at all is none_found (unverified — disclosed, never
+  // silently ready).
+  return { parse: sawHeading ? "found" : "none_found", questions };
+}
+
+/** A text cut around the block its open questions are read from, by the same choice: what stands
+ * before it, the block with its heading, what follows. Without questions all of it is `before`. */
+export function splitOpenQuestions(text: string): {
+  before: string;
+  asked: string;
+  after: string;
+} {
+  const { questions, start, end } = bestQuestionBlock(text);
+  if (questions.length === 0) return { before: text, asked: "", after: "" };
+  const lines = text.split("\n");
+  const part = (from: number, to?: number) => lines.slice(from, to).join("\n").trim();
+  return { before: part(0, start), asked: part(start, end), after: part(end) };
+}
+
+interface QuestionBlock {
+  questions: PlanQuestion[];
+  /** Its lines, from the heading up to the next one. */
+  start: number;
+  end: number;
+}
+
+function bestQuestionBlock(plan: string): QuestionBlock & { sawHeading: boolean } {
   const lines = plan.split("\n");
-  const blocks: PlanQuestion[][] = [];
+  const blocks: QuestionBlock[] = [];
   let sawHeading = false;
   for (let i = 0; i < lines.length; i++) {
     const t = (lines[i] ?? "").trim();
@@ -68,22 +97,21 @@ export function extractPlanQuestions(plan: string): {
     ) {
       continue;
     }
-    blocks.push(parseQuestionBullets(blockLines));
+    const questions = parseQuestionBullets(blockLines);
+    blocks.push({ questions, start: i, end: i + 1 + blockLines.length });
   }
-  let best: PlanQuestion[] = [];
+  let best: QuestionBlock = { questions: [], start: 0, end: 0 };
   let bestScore: [number, number] = [-1, -1];
-  for (const qs of blocks) {
-    const tagged = qs.filter((q) => q.kind === "single" || q.kind === "multi").length;
-    const score: [number, number] = [tagged, qs.length];
+  for (const block of blocks) {
+    const { questions } = block;
+    const tagged = questions.filter((q) => q.kind === "single" || q.kind === "multi").length;
+    const score: [number, number] = [tagged, questions.length];
     if (score[0] > bestScore[0] || (score[0] === bestScore[0] && score[1] > bestScore[1])) {
       bestScore = score;
-      best = qs;
+      best = block;
     }
   }
-  // A heading with only "(none)" bullets is a FOUND block with zero questions
-  // (ready); no heading at all is none_found (unverified — disclosed, never
-  // silently ready).
-  return { parse: sawHeading ? "found" : "none_found", questions: best };
+  return { ...best, sawHeading };
 }
 
 /** The recognized `[single]`/`[multi]`/`[text]` kind tag on a bullet body, or

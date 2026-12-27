@@ -2,7 +2,7 @@
  * Thread disclosure is separate from publishing a session/checkpoint. */
 import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
-import type { HarnessAdapter } from "@claudexor/core";
+import { countsAsAgentProgress, type HarnessAdapter } from "@claudexor/core";
 import type {
   GlobalConfig,
   HarnessEvent,
@@ -10,6 +10,7 @@ import type {
   RunContinuityReceipt,
 } from "@claudexor/schema";
 import { writeText } from "@claudexor/util";
+import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import {
   buildContinuation,
   type ContinuityDisclosureResult,
@@ -21,7 +22,7 @@ import { packetContinuationPrompt } from "./continuity-notice.js";
 import { observeNativeSessionEvent } from "./credential-profiles.js";
 import type { RoutedAdapter, RunInput, ThreadContinuityContext } from "./orchestrator.js";
 import type { ContinuedTry } from "./inrun-continuity-carrier.js";
-import type { InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
+import type { InRunContinuityDeps, StartedSession } from "./inrun-continuity-types.js";
 import { boundElsewhere } from "./native-session-root.js";
 import { deliverThreadPacket, type TurnContinuity } from "./prompt-framing.js";
 import { writeSessionCapsule } from "./session-capsule.js";
@@ -147,6 +148,7 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
       repoRoot,
       boundElsewhere(lane.adapter, input.resumeSessions?.[harnessId], repoRoot),
       anchor,
+      lane.resumes ? input.resumeSessions?.[harnessId]?.sessionId : undefined,
     );
     anchor = req.anchor;
     req.cachedSummary = await lane.summary(req);
@@ -176,17 +178,15 @@ export async function tellLane(lane: LaneTelling): Promise<TurnContinuity | null
 }
 
 /**
- * The turn goes on with another account before any work on this one (INV-137). The lane left
- * behind has not seen the turn. The next one starts a new session, so it is told the whole
- * thread in place of what the first lane was told, which may be a part of it or nothing.
- * `framing` then holds that account's record, which may have failed as well.
+ * The turn goes on with another account before any work on this one (INV-137). The next one starts
+ * a new session, so it is told the whole thread in place of what the first lane was told, which may
+ * be a part of it or nothing. `framing` then holds that account's record, which may have failed as
+ * well.
  */
 export async function takeTurnOver(
   deps: InRunContinuityDeps,
-  left: Pick<TryFacts, "runSpec">,
   next: HarnessRunSpec,
 ): Promise<HarnessRunSpec> {
-  deps.leaveThreadLane?.(left.runSpec);
   const { framing, seed, tellThread } = deps;
   // A seeded prompt is built from its predecessor's evidence, and a run in a thread has none.
   const record =
@@ -229,64 +229,109 @@ export async function rebriefedPrompt(
   return { prompt, told: record?.told ?? null };
 }
 
-/** The last turn that the session a lane resumed had seen; null when none is known. `resumed` is
- * the account that session was recorded on; undefined when the lane opened a new one. */
-function lastSeen(
-  input: RunInput,
-  harness: string,
-  resumed: string | null | undefined,
-): string | null {
-  const own = input.threadContinuity?.laneCheckpoints.find(
-    (c) => c.harness === harness && (c.profileId ?? null) === resumed,
-  );
-  return own?.turnId ?? null;
+/** An attempt's lane of the thread, as its native sessions are recorded there. */
+export interface ThreadLane {
+  input: RunInput;
+  harness: string;
+  telemetry: Pick<AttemptTelemetry, "keepSession" | "moveLaneOn">;
+  /** Another attempt at this turn goes on in the lane's own session at the same time. This one's is
+   * recorded only when it gives the final answer: after a Stop the thread goes on in its own. */
+  beside?: boolean;
 }
 
-/** The lane has not seen this turn (INV-137): it goes back to the last one it has, if any. */
-function leaveLane(
-  input: RunInput,
-  harness: string,
-  profileId: string | null,
-  seenTurnId: string | null,
-): void {
-  try {
-    input.onLaneLeft?.(harness, profileId, seenTurnId);
-  } catch {
-    /* like recording a session, this must never fail the run */
+/** Record a started session on the thread. When another account has taken over the thread's own
+ * session, the run's facts follow it there: a later attempt resumes it on that account and is told
+ * what this session has not seen, whatever that account's earlier one had. */
+function recordStart(lane: ThreadLane, event: HarnessEvent, originCwd?: string): boolean {
+  const { input, harness, beside } = lane;
+  if (beside) return true;
+  if (!observeNativeSessionEvent(input, harness, event, originCwd)) return false;
+  const { resumeSessions: sessions, threadContinuity: thread } = input;
+  const own = sessions?.[harness];
+  const holder = event.credential_profile_id ?? null;
+  if (!own || own.sessionId !== event.payload?.["native_session_id"] || own.profileId === holder)
+    return true;
+  sessions[harness] = { ...own, profileId: holder };
+  if (!thread) return true;
+  type Mark = (typeof thread.laneCheckpoints)[number];
+  const marks = (account: string | null) => (mark: Mark) =>
+    mark.harness === harness && (mark.profileId ?? null) === account;
+  // The mark moves with its session and keeps its place in the order of the answers.
+  thread.laneCheckpoints = thread.laneCheckpoints
+    .filter((mark) => !marks(holder)(mark))
+    .map((mark) => (marks(own.profileId)(mark) ? { ...mark, profileId: holder } : mark));
+  return true;
+}
+
+/** Whether the session has begun to answer or work: a refused request leaves none of this. */
+const answersOrWorks = (event: HarnessEvent): boolean =>
+  countsAsAgentProgress(event) &&
+  event.payload?.["api_error_message"] !== true &&
+  event.payload?.["auth_switched"] !== true;
+
+/**
+ * A native session has started on a thread lane: record it (INV-137). The thread's own is recorded
+ * at once, and so is one that `moved`, for it has worked. A new one is recorded when it begins to
+ * answer or work, or else with its final answer. Refused before that, it holds nothing the next one
+ * would not be told, and its CLI may not have kept it: resumed from the thread, it would fail the
+ * next message.
+ *
+ * Being recorded says nothing yet about this turn: the store leaves the lane at the last turn the
+ * session had seen. Only the winner's published answer advances it, after child drain and
+ * terminal commit. A stopped or failed turn is told again. False if recording failed.
+ */
+export function observeThreadSession(
+  lane: ThreadLane,
+  event: HarnessEvent,
+  { originCwd, moved }: StartedSession,
+): boolean {
+  const { input, harness, telemetry, beside } = lane;
+  const sid = event.type === "started" && event.payload?.["native_session_id"];
+  if (!sid) return false;
+  let recorded = false;
+  const record = () => (recorded = recordStart(lane, event, originCwd));
+  if (moved || sid === input.resumeSessions?.[harness]?.sessionId) {
+    if (!record()) return false;
+  } else {
+    telemetry.keepSession = (later) => {
+      if (!answersOrWorks(later)) return;
+      delete telemetry.keepSession;
+      record();
+    };
   }
+  telemetry.moveLaneOn = () => {
+    if ((beside || !recorded) && !observeNativeSessionEvent(input, harness, event, originCwd))
+      return;
+    const { onSessionAnswered: onSessionObserved } = input;
+    observeNativeSessionEvent({ onSessionObserved }, harness, event, originCwd);
+  };
+  return true;
 }
 
 /**
- * A native session has started without this turn's record (INV-137), so its lane has not seen
- * the turn. The thread's own session keeps its place, and the next turn is told everything
- * since; a session that the turn opened is not gone on from. Only a move of the thread's own to
- * another account is recorded, or the thread would look for it where it no longer is. One write
- * names the session and its place, so the lane it moves to never stands at this turn. False
- * when that could not be recorded.
+ * A native session has started without this turn's record (INV-137), so its lane does not move on:
+ * the next turn is told everything since. The thread goes on from its own session, wherever that
+ * is now; one that the turn opened is not recorded. False when the thread's own could not be.
  */
 export function observeUntoldSession(
-  input: RunInput,
-  harness: string,
+  lane: ThreadLane,
   event: HarnessEvent,
-  movedFrom?: string | null,
-  originCwd?: string,
+  { originCwd }: StartedSession,
 ): boolean {
   if (event.type !== "started") return false;
-  const own = input.resumeSessions?.[harness];
-  const resumed = own?.sessionId === event.payload?.["native_session_id"] ? own : undefined;
-  const seen = lastSeen(input, harness, resumed?.profileId);
-  const moved = resumed !== undefined && movedFrom !== undefined;
-  if (moved && observeNativeSessionEvent(input, harness, event, movedFrom, originCwd, seen))
-    return true;
-  // Takes back what an earlier attempt of this turn recorded on the same lane.
-  leaveLane(input, harness, event.credential_profile_id ?? null, seen);
-  return !moved;
+  const own = lane.input.resumeSessions?.[lane.harness]?.sessionId;
+  return own !== event.payload?.["native_session_id"] || recordStart(lane, event, originCwd);
 }
+
+type ThreadPublication = Pick<
+  InRunContinuityDeps,
+  "framing" | "thread" | "publishThreadSession" | "publishUntoldSession"
+>;
 
 /** How a session of this attempt reaches the thread: as one that holds the whole conversation,
  * as one without this turn's record, or not at all: one born from a packet of the work so far.
  * A record that failed only for such a packet takes nothing back from the lane's own session. */
-function threadPublisher(deps: InRunContinuityDeps, full: boolean) {
+function threadPublisher(deps: ThreadPublication, full: boolean) {
   if (full) return deps.publishThreadSession;
   return deps.framing?.record?.told?.degraded ? deps.publishUntoldSession : undefined;
 }
@@ -295,14 +340,10 @@ function threadPublisher(deps: InRunContinuityDeps, full: boolean) {
 export function recordThreadSession(
   deps: InRunContinuityDeps,
   event: HarnessEvent,
-  { originCwd }: { originCwd?: string },
-  continued: ContinuedTry | null,
+  session: StartedSession,
   memory: RunContinuityReceipt["memory"],
 ): void {
-  const full = memory === "full";
-  const movedFrom =
-    !full && continued?.carrier === "native_moved" ? continued.fromProfileId : undefined;
-  threadPublisher(deps, full)?.(event, movedFrom, originCwd);
+  threadPublisher(deps, memory === "full")?.(event, session);
 }
 
 export function discloseContinuedTry(
@@ -342,12 +383,29 @@ export function discloseContinuedTry(
     });
 }
 
+/** Forget this exact resume for later attempts and let the store retire the same binding.
+ * A different profile, a fresh session or a concurrent replacement is not evidence against it. */
+export function rejectThreadSession(input: RunInput, harness: string, spec: HarnessRunSpec): void {
+  const sid = spec.resume_session_id;
+  const profile = spec.credential_profile?.profile_id ?? null;
+  const sessions = input.resumeSessions;
+  const own = sessions?.[harness];
+  if (!sid || !sessions || own?.sessionId !== sid || own.profileId !== profile) return;
+  delete sessions[harness];
+  try {
+    input.onSessionRejected?.(harness, profile, sid);
+  } catch {
+    // The observer cannot replace the vendor's failure or cause another dispatch.
+  }
+}
+
 export function continuityThreadServices(
   input: RunInput | undefined,
   adapter: HarnessAdapter,
   publish: boolean,
   config: () => Pick<GlobalConfig, "harnesses" | "credential_profiles"> | undefined,
-  attempt: Pick<LaneTelling, "attemptId" | "store" | "contextDir" | "repoRoot" | "route" | "emit">,
+  attempt: Pick<ThreadLane, "telemetry" | "beside"> &
+    Pick<LaneTelling, "attemptId" | "store" | "contextDir" | "repoRoot" | "route" | "emit">,
 ): Pick<
   InRunContinuityDeps,
   | "publishThreadSession"
@@ -356,10 +414,11 @@ export function continuityThreadServices(
   | "thread"
   | "withholdNativeSession"
   | "tellThread"
-  | "leaveThreadLane"
 > {
   const harness = adapter.id;
   const bindings = input?.resumeSessions;
+  const records = publish && input?.onSessionObserved;
+  const lane = input && records ? { ...attempt, input, harness } : undefined;
   return {
     tellThread: input
       ? (profileId, said, path) =>
@@ -389,27 +448,11 @@ export function continuityThreadServices(
               }),
           })
       : undefined,
-    leaveThreadLane:
-      publish && input?.onLaneLeft
-        ? ({ credential_profile, resume_session_id }) => {
-            const profileId = credential_profile?.profile_id ?? null;
-            const seen = lastSeen(input, harness, resume_session_id ? profileId : undefined);
-            leaveLane(input, harness, profileId, seen);
-          }
-        : undefined,
     withholdNativeSession: (sid) => {
       if (bindings?.[harness]?.sessionId === sid) delete bindings[harness];
     },
-    publishThreadSession:
-      publish && input?.onSessionObserved
-        ? (event, movedFrom, originCwd) =>
-            observeNativeSessionEvent(input, harness, event, movedFrom, originCwd)
-        : undefined,
-    publishUntoldSession:
-      publish && input?.onSessionObserved && input.onLaneLeft
-        ? (event, movedFrom, originCwd) =>
-            observeUntoldSession(input, harness, event, movedFrom, originCwd)
-        : undefined,
+    publishThreadSession: lane && ((event, started) => observeThreadSession(lane, event, started)),
+    publishUntoldSession: lane && ((event, started) => observeUntoldSession(lane, event, started)),
     claudeMovePolicy: () => {
       const global = config();
       return {
@@ -421,6 +464,9 @@ export function continuityThreadServices(
     thread: input?.threadId
       ? {
           threadId: input.threadId,
+          rejectResume: (spec) => rejectThreadSession(input, harness, spec),
+          canRecoverMove: (sid, full) =>
+            !attempt.beside && (full || bindings?.[harness]?.sessionId === sid),
           get turnId() {
             return boundTurnId(input);
           },
@@ -431,10 +477,11 @@ export function continuityThreadServices(
   };
 }
 
-/** Only a complete publishing lane can advance the thread checkpoint. */
-export function moveThreadCheckpoint(deps: InRunContinuityDeps, full: boolean) {
+/** Recovery needs the turn even when its packet failed. It records only the new holder,
+ * never the answer. A side-by-side candidate or a packet-born session has no such claim. */
+export function moveThreadCheckpoint(deps: ThreadPublication, full: boolean, sid: string) {
   const thread = deps.thread;
-  return full && deps.publishThreadSession && thread?.turnId
+  return thread?.turnId && threadPublisher(deps, full) && thread.canRecoverMove?.(sid, full)
     ? { threadId: thread.threadId, turnId: thread.turnId }
     : undefined;
 }
@@ -462,11 +509,8 @@ export async function settleThreadMove(
         !publish ||
         (native.started !== null &&
           publish(
-            {
-              ...native.started,
-              credential_profile_id: move.target.holderProfileId ?? undefined,
-            },
-            move.source.holderProfileId,
+            { ...native.started, credential_profile_id: move.target.holderProfileId ?? undefined },
+            { moved: true },
           ))
       );
     },

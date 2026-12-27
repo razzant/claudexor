@@ -77,12 +77,7 @@ export async function guardAnnouncedRun(
   /** Awaited after strategy work but before a deferred terminal is flushed.
    * Delegate parents use it to fence admission and drain child settlements. */
   beforeTerminal?: (context: AnnouncedRunContext) => void | Promise<void>,
-  /**
-   * Invoked once with the announced runId when the strategy settles (return OR
-   * throw). The single per-run terminalization hook: per-run engine state keyed
-   * by runId (e.g. the routing-rationale map) is released HERE so a run that
-   * dies before its telemetry writer runs cannot leak it (QA-034 map leak).
-   */
+  /** Release per-run state even when a strategy throws before writing telemetry (QA-034). */
   onSettled?: (runId: string) => void | Promise<void>,
   /** The run's preparation carrier: what stopped preparation left unconfirmed,
    * and what stays held, is disclosed on the terminal (any strategy, no attempt). */
@@ -97,10 +92,7 @@ export async function guardAnnouncedRun(
   const finalMessagesFact = () => (published ? { final_messages: published.finalMessages } : {});
   let barrierAttempted = false;
   let barrierFailed = false;
-  // The cancellation decision is frozen the moment the strategy's terminal is
-  // held (the strategy returned): a host cancel or wall-clock abort that
-  // arrives DURING the settlement barrier must not turn a completed run into
-  // a cancelled one. Null until the strategy has returned.
+  // Ordinary runs freeze cancellation at strategy return. Delegate parents still own the drain.
   let abortedAtStrategyEnd: boolean | null = null;
   const cancellationDecided = (): boolean =>
     abortedAtStrategyEnd !== null ? abortedAtStrategyEnd : signal?.aborted === true;
@@ -584,6 +576,14 @@ export async function guardAnnouncedRun(
           : {}),
       };
     }
+    // Selection precedes Delegate drain, cancellation and publication. Only the committed verdict counts.
+    if (
+      barrierAttempted &&
+      !barrierFailed &&
+      a?.log.terminalCommitted() &&
+      result.lifecycle === "succeeded"
+    )
+      a.commitThreadAnswer?.();
     return result;
   } finally {
     // Release per-run engine state on EVERY terminal path (normal return, failure

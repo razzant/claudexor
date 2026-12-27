@@ -534,7 +534,7 @@ describe("thread turns and the folder a saved conversation is bound to", () => {
     const checkpoints = new Map<string, Checkpoint>();
     const runDirs = new Map<string, string>();
     const threads = {
-      getTurn: (id: string) => turns.find((turn) => turn.id === id),
+      getThread: () => ({ run_ids: turns.flatMap((t) => (t.run_id ? [t.run_id] : [])) }),
       turnsFor: () => turns,
       laneCheckpointsForThread: () => [...checkpoints.values()],
       resumeMap: (id: string, profile: string | null) =>
@@ -542,6 +542,19 @@ describe("thread turns and the folder a saved conversation is bound to", () => {
       resumeMapAuto: (id: string) => resumeMapAutoFrom([...sessions.values()], id),
       accountBindings: () => ({}),
     };
+    /** As the store records a session: it stands at the turn it answered, else where it stood. */
+    const record =
+      (answered: string | null): NonNullable<RunInput["onSessionObserved"]> =>
+      (harness, session, model, profile = null, originCwd) => {
+        const row = sessions.get(harness);
+        sessions.set(
+          harness,
+          makeSessionRecord(row, "th", harness, session, model, profile, originCwd),
+        );
+        if (answered)
+          checkpoints.set(harness, { harness_id: harness, profile_id: profile, turn_id: answered });
+        else if (row?.native_session_id !== session) checkpoints.delete(harness);
+      };
     return async (label: string, input: Partial<RunInput>) => {
       const created_at = `2026-12-01T00:00:0${turns.length}Z`;
       const turn = { id: label, prompt: `${label}-PROMPT`, run_id: null as string | null };
@@ -558,14 +571,8 @@ describe("thread turns and the folder a saved conversation is bound to", () => {
           recordedRunDir: (runId) => runDirs.get(runId),
         }),
         ...threadRunResumeInputs(threads, "th", null),
-        onSessionObserved: (harness, session, model, profile = null, _from, originCwd) => {
-          const row = sessions.get(harness);
-          sessions.set(
-            harness,
-            makeSessionRecord(row, "th", harness, session, model, profile, originCwd),
-          );
-          checkpoints.set(harness, { harness_id: harness, profile_id: profile, turn_id: label });
-        },
+        onSessionObserved: record(null),
+        onSessionAnswered: record(label),
         onContinuityResolved: (_turnId, { kind, packetTurns }) => {
           stamp = [kind, packetTurns];
         },
@@ -736,11 +743,12 @@ describe("thread turns and the folder a saved conversation is bound to", () => {
       const primary = { harness: "fake", resume: null, turns: asked.slice(0, 3), warned: true };
       const other = { harness: "plain", resume: "conv-second1", turns: ["third"], warned: false };
       expect(participants(f, "council", asked)).toEqual([primary, primary, other]);
-      // Each lane goes on from the Council: from the merge, and from its own draft.
+      // Each lane goes on in its own session. The merge gave the answer, so the draft's lane stays
+      // at the second turn and is told everything since.
       expect(await turn("after", there)).toEqual(native);
       expect(resumes(f).at(-1)).toEqual(["after", "conv-council3"]);
       await turn("last", { ...there, ...plain });
-      expect(participants(f, "last", asked)).toEqual([{ ...other, turns: ["after"] }]);
+      expect(participants(f, "last", asked)).toEqual([{ ...other, turns: asked.slice(2) }]);
     },
   );
 
@@ -749,7 +757,7 @@ describe("thread turns and the folder a saved conversation is bound to", () => {
     { lane: "up to date", missed: [] },
     { lane: "behind", missed: ["second"] },
   ])(
-    "Deep Scan in the thread's folder, its lane $lane: one explorer goes on, the others start new",
+    "Deep Scan in the thread's folder, its lane $lane: every explorer starts new with the record",
     async ({ missed }) => {
       const { f } = boundVendor({}, { others: ["plain"] });
       const turn = thread(f);
@@ -759,16 +767,13 @@ describe("thread turns and the folder a saved conversation is bound to", () => {
       const all = asked.slice(0, -1);
       const { refusals, told, stamp } = await turn("scan", { ...scan, n: 3 });
       expect({ refusals, stamp }).toEqual({ refusals: [], stamp: ["packet", all.length] });
-      // Which of them has the conversation depends on which one is ready first.
-      const whole = ["packet", all.length];
-      const rest = missed.length > 0 ? ["packet", missed.length] : ["native_resume", 0];
-      expect(told.map(([, ...given]) => given).sort()).toEqual([rest, whole, whole]);
-      const resumed = { harness: "fake", resume: "conv-first1", turns: missed, warned: false };
-      const started = { ...resumed, resume: null, turns: all };
-      expect(participants(f, "scan", asked)).toEqual([resumed, started, started]);
+      expect(told.map(([, ...given]) => given)).toEqual(Array(3).fill(["packet", all.length]));
+      const explorer = { harness: "fake", resume: null, turns: all, warned: false };
+      expect(participants(f, "scan", asked)).toEqual(Array(3).fill(explorer));
       // The scan published nothing: the lane is where it was, and the scan is new to it too.
       await turn("after", ask);
-      expect(participants(f, "after", asked)).toEqual([{ ...resumed, turns: [...missed, "scan"] }]);
+      const goesOn = { ...explorer, resume: "conv-first1", turns: [...missed, "scan"] };
+      expect(participants(f, "after", asked)).toEqual([goesOn]);
     },
   );
 
@@ -780,7 +785,7 @@ describe("thread turns and the folder a saved conversation is bound to", () => {
       const copy = (await ensureThreadWorktree(f.root, "th")).path;
       await turn("first", ask);
       expect(await turn("scan", { ...scan, n, executionRoot: copy })).toMatchObject({
-        refusals: Array(n).fill("native_session_root_changed"),
+        refusals: [],
         told: ["a01", "a02", "a03"].slice(0, n).map((id) => [id, "packet", 1]),
         stamp: ["packet", 1],
       });

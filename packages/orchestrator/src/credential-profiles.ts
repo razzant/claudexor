@@ -405,18 +405,15 @@ export interface ResumableSession {
 }
 
 /** Records a native session for later resume. profileId = the row holding it now: rotation or an
- * accepted move makes it differ from the requested one; movedFrom = holder before that move;
- * originCwd as in `ResumableSession`. The session has seen the run's turn unless seenTurnId says
- * which one it has seen last (INV-137), null when that is not known. */
+ * accepted move makes it differ from the requested one; originCwd as in `ResumableSession`.
+ * Return false if the write was skipped. A void observer acknowledges by returning normally. */
 export type SessionObserver = (
   harnessId: string,
   nativeSessionId: string,
   observedModel?: string | null,
   profileId?: string | null,
-  movedFrom?: string | null,
   originCwd?: string,
-  seenTurnId?: string | null,
-) => void;
+) => boolean | void;
 
 /**
  * INV-135 at the engine boundary: a cached vendor session resumes ONLY under
@@ -488,28 +485,20 @@ export function observeNativeSessionEvent(
   input: { onSessionObserved?: SessionObserver } | undefined,
   harnessId: string,
   ev: HarnessEvent,
-  movedFrom?: string | null,
   originCwd?: string,
-  seenTurnId?: string | null,
 ): boolean {
   if (!input?.onSessionObserved || ev.type !== "started") return false;
   const nid = ev.payload?.["native_session_id"];
   if (typeof nid === "string" && nid.length > 0) {
     try {
-      input.onSessionObserved(
+      const recorded = input.onSessionObserved(
         harnessId,
         nid,
         ev.observed_model ?? null,
         ev.credential_profile_id ?? null,
-        ...(seenTurnId !== undefined
-          ? [movedFrom, originCwd, seenTurnId]
-          : originCwd !== undefined
-            ? [movedFrom, originCwd]
-            : movedFrom === undefined
-              ? []
-              : [movedFrom]),
+        ...(originCwd === undefined ? [] : [originCwd]),
       );
-      return true;
+      return recorded !== false;
     } catch {
       /* observer errors must never fail the run */
     }

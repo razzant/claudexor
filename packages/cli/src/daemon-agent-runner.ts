@@ -1,5 +1,6 @@
 import { runCredentialProfileId } from "./run-credential-profile.js";
 import { mkdirSync } from "node:fs";
+import { captureSessionBindings } from "@claudexor/daemon";
 import type {
   AccountEvidence,
   InteractionRegistry,
@@ -11,7 +12,11 @@ import type {
   RunEventBus,
   RunnerFn,
 } from "@claudexor/daemon";
-import { assertCouncilWidth, type DelegationBudgetAuthority } from "@claudexor/orchestrator";
+import {
+  assertCouncilWidth,
+  type DelegationBudgetAuthority,
+  type RunInput,
+} from "@claudexor/orchestrator";
 import { normalizeRunStartRequest } from "@claudexor/control-api";
 import { loadConfig } from "@claudexor/config";
 import { noProjectRepoRoot } from "@claudexor/util";
@@ -48,6 +53,39 @@ import {
 import { exactRetryProcessingIntent } from "./retry-processing.js";
 import { oneShotRunInput } from "./one-shot-run-input.js";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
+
+/** Check the effective holder at the few session writes, never on streamed events. */
+export function threadSessionHooks(
+  threads: Pick<ProjectThreadPort, "recordSession" | "rejectSession">,
+  threadId: string,
+  turn: { turnId: string | null },
+  current: ReturnType<typeof captureSessionBindings>,
+): Required<Pick<RunInput, "onSessionObserved" | "onSessionAnswered" | "onSessionRejected">> {
+  const record =
+    (answered: boolean): NonNullable<RunInput["onSessionObserved"]> =>
+    (harness, session, model, profile = null, cwd): boolean => {
+      // A skipped holder write must leave the move's source backup in custody.
+      if (!current(harness, profile)) return false;
+      threads.recordSession(
+        threadId,
+        harness,
+        session,
+        model,
+        profile,
+        answered ? turn.turnId : null,
+        cwd,
+      );
+      return true;
+    };
+  return {
+    onSessionObserved: record(false),
+    onSessionAnswered: record(true),
+    onSessionRejected(harnessId: string, profileId: string | null, sessionId: string) {
+      if (current(harnessId, profileId))
+        threads.rejectSession(threadId, harnessId, profileId, sessionId);
+    },
+  };
+}
 
 /** Agent commands alone own projects, tool execution, and conversation continuity.
  * Model commands are dispatched before entering this run-normalization boundary. */
@@ -118,6 +156,13 @@ export function createDaemonAgentRunner(deps: {
       loginReadiness: deps.loginReadiness,
     });
     const { threadId, turnId } = threads.assertKnownIds(p.threadId, p.turnId);
+    const sessionCurrent = threadId
+      ? captureSessionBindings(
+          deps.accounts.credentials,
+          runConfig.global.credential_profiles,
+          () => loadConfig(NO_PROJECT_ROOT).global.credential_profiles,
+        )
+      : undefined;
     assertThreadExecutionBinding(threadId ? threads.getThread(threadId) : undefined, p);
     // Plan readiness gate (QA-045 / D17): refuse an Implement whose frozen
     // plan still has open questions before workspace preparation or spending.
@@ -180,29 +225,39 @@ export function createDaemonAgentRunner(deps: {
       });
     });
     const executionRoot = p.execution.workspaceRoot ?? threadExecutionRoot;
-    const threadTurnBinding = { turnId: turnId ?? null };
-    const onRunStart = (info: { runId: string; taskId: string; runDir: string }): void => {
-      ctx.onRunStart?.(info);
-      timeLimit.started(info);
-      if (!threadId) return;
-      try {
-        if (turnId) {
-          threads.bindTurnRun(turnId, info.runId);
-        } else {
-          const turn = threads.createTurn(threadId, String(p.prompt ?? ""), {
+    const threadTurnBinding = {
+      turnId: turnId ?? null,
+      bind(runId: string) {
+        if (!threadId) return;
+        const id =
+          turnId ??
+          threads.createTurn(threadId, p.prompt, {
             parentRunId: typeof p.parentRunId === "string" ? p.parentRunId : null,
+          }).id;
+        try {
+          threads.bindTurnRun(id, runId);
+          this.turnId = id;
+        } catch (error) {
+          // The job already has a run id, so pre-run refusal handling won't reach this turn.
+          // Only a reserved turn has an accepted request that Turn Retry can replay.
+          threads.setTurnEnqueueError(id, {
+            code: "thread_binding_failed",
+            message: "The run could not be linked to this turn. No assistant started.",
+            retryable: !!turnId,
+            required_actions: [turnId ? "Retry this turn." : "Send the message again."],
+            context: {},
           });
-          threads.bindTurnRun(turn.id, info.runId);
-          threadTurnBinding.turnId = turn.id;
+          throw error;
         }
-      } catch {
-        /* turn binding must never fail the run */
-      }
+      },
     };
     // INV-135 precedence: explicit per-turn profile > thread sticky >
     // unpinned; an explicit NULL forces unpinned (release wave round-11).
     if (!p.harnesses?.length || p.harnesses.includes("claude"))
-      await reconcileClaudeThread(threads, threadId);
+      await reconcileClaudeThread(threads, threadId, sessionCurrent, {
+        profiles: runConfig.global.credential_profiles,
+        repoRoot,
+      });
     const requestedProfileId = runCredentialProfileId(
       p,
       (id) => threads.getThread(id)?.credential_profile_id,
@@ -249,28 +304,9 @@ export function createDaemonAgentRunner(deps: {
         retryOf: p.retryOf ?? null,
         projectGitInitialization,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),
-        onSessionObserved: threadId
-          ? (harnessId, nativeSessionId, observedModel, profileId, movedFrom, originCwd, seen) => {
-              // The EVENT's profile is the cache truth (INV-135): the
-              // effective account can differ from the requested one.
-              threads.recordSession(
-                threadId,
-                harnessId,
-                nativeSessionId,
-                observedModel,
-                profileId ?? null,
-                movedFrom,
-                seen === undefined ? threadTurnBinding.turnId : seen,
-                originCwd,
-              );
-            }
-          : undefined,
-        onLaneLeft: threadId
-          ? (harnessId, profileId, seenTurnId) => {
-              const { turnId: leaving } = threadTurnBinding;
-              threads.leaveLane(threadId, { harnessId, profileId, turnId: leaving, seenTurnId });
-            }
-          : undefined,
+        ...(threadId && sessionCurrent
+          ? threadSessionHooks(threads, threadId, threadTurnBinding, sessionCurrent)
+          : {}),
         // Continuity facts (INV-137): cheap thread-store data; the engine
         // reads prior outputs + git anchor itself and does the packet math.
         threadContinuity: continuityContext,
@@ -296,7 +332,10 @@ export function createDaemonAgentRunner(deps: {
         inPlace,
         signal: timeLimit.signal,
         stopSender: ctx.stopSender,
-        onRunStart,
+        onRunStart: (info) => {
+          ctx.onRunStart?.(info);
+          timeLimit.started(info);
+        },
         onRunScopeOpened: ctx.deadlineScope
           ? ({ marker }) => ctx.deadlineScope!.attach(marker)
           : undefined,

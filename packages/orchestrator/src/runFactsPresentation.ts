@@ -69,7 +69,9 @@ function optionalMaterializedArtifact(
   }
 }
 
-function standardPrimaryCandidates(mode: AnnouncedRunContext["mode"]): RunPresentationPrimary[] {
+export function standardPrimaryCandidates(
+  mode: AnnouncedRunContext["mode"],
+): RunPresentationPrimary[] {
   if (mode === "ask") {
     return [
       { kind: "structured_output", path: "final/output.json" },

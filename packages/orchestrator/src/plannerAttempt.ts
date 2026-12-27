@@ -53,8 +53,13 @@ import {
 import { settleGrantedAttemptLease } from "./attemptUsageCost.js";
 import { reasoningModeTerminal } from "./continuity-terminal.js";
 import { observeUsageSpend } from "./laneStreamEvents.js";
-import { observeNativeSessionEvent, type ProfilePolicy } from "./credential-profiles.js";
-import { observeUntoldSession } from "./inrun-continuity-thread.js";
+import type { ProfilePolicy } from "./credential-profiles.js";
+import {
+  observeThreadSession,
+  observeUntoldSession,
+  rejectThreadSession,
+} from "./inrun-continuity-thread.js";
+import { otherSession } from "./inrun-native-try.js";
 import { sessionOriginCwd } from "./native-session-root.js";
 import { recordPlanSession } from "./native-session-store.js";
 import type { BudgetDenial } from "./budgetFailure.js";
@@ -245,8 +250,7 @@ export async function runPlannerAttempt(
     ledger.markPhysicalDispatchStarted(lease.lease!.lease_id);
   };
   const admission = processingAdmissionForLease(ledger, lease.lease!, adapter.id, attemptId);
-  // Preparation belongs to the granted lease. No harness lifecycle event is
-  // emitted until every route/session/spec field and telemetry seed exists.
+  // Prepare spec and telemetry under the lease before announcing the harness.
   const preparation = await (async () => {
     const prepared = await deps.prepare(args, admission, markStarted);
     return {
@@ -297,6 +301,7 @@ export async function runPlannerAttempt(
   bindProcessingAdmission(spec, ledger, lease.lease!, adapter.id, attemptId, undefined, admission);
   spec.extra["markPhysicalDispatchStarted"] = markStarted;
   const onAbort = () => {
+    plannerAbort.abort();
     void adapter.cancel?.(spec.session_id)?.catch(() => {});
   };
   if (input.signal) {
@@ -340,7 +345,8 @@ export async function runPlannerAttempt(
             )
           : undefined;
       const originCwd = sessionOriginCwd(adapter, spec.cwd);
-      const observeSession = untold ? observeUntoldSession : observeNativeSessionEvent;
+      const observeSession = untold ? observeUntoldSession : observeThreadSession;
+      const lane = { input, harness: adapter.id, telemetry };
       const watchedPlan = withInactivityWatchdog(
         runModelGovernedRoute(routed, spec, {
           onHandoff: modelHandoff(telemetry),
@@ -350,10 +356,7 @@ export async function runPlannerAttempt(
         {
           timeoutMs: deps.inactivityTimeoutMs(input.repoRoot),
           countsAsProgress: countsAsAgentProgress,
-          onTimeout: () => {
-            plannerAbort.abort();
-            void adapter.cancel?.(spec.session_id)?.catch(() => {});
-          },
+          onTimeout: onAbort,
           ...laneSuspension(pacing, planInteraction),
           stopSignal: input.signal,
         },
@@ -364,8 +367,13 @@ export async function runPlannerAttempt(
         const stoppedBefore = input.signal?.aborted === true;
         const shown = !stoppedBefore && ev.payload?.["buffered"] !== true;
         if (shown) safeInvoke(input.onHarnessEvent, ev);
-        if (args.laneRun && !stoppedBefore) {
-          observeSession(input, adapter.id, ev, undefined, originCwd);
+        const worked =
+          telemetry.outputMarkers.sawAgentProgress ||
+          answer.hasFinal() ||
+          ev.request_refusal?.kind === "delivery_unknown";
+        const mismatch = otherSession(ev, spec.resume_session_id, adapter, worked);
+        if (args.laneRun && !stoppedBefore && !mismatch) {
+          observeSession(lane, ev, { originCwd });
           if (ev.type === "started") session = ev;
         }
         observeAuthSwitch(log, adapter.id, attemptId, ev);
@@ -379,15 +387,20 @@ export async function runPlannerAttempt(
         // The bounded Stop drain retains physical facts, never answer material.
         observeAttemptTelemetry(telemetry, ev, input.signal?.aborted);
         if (input.signal?.aborted) continue;
+        if (mismatch) {
+          harnessError = redactSecrets(mismatch);
+          session = null;
+          if (args.laneRun && !worked) rejectThreadSession(input, adapter.id, spec);
+          if (ev.type === "started") onAbort();
+          break;
+        }
         if (ev.rate_limit)
           lastLimit = {
             resetsAt: ev.rate_limit.resets_at ?? null,
             constraintId: ev.rate_limit.constraint_id ?? null,
             reopening: ev.rate_limit.reopening ?? null,
           };
-        // Agent work after the limit means the vendor's retry recovered, and the
-        // vendor's own typed non-quota failure ends the try for its own cause:
-        // either way that limit no longer explains how the try ends.
+        // Recovery or a different typed refusal supersedes the last quota limit.
         else if (marksAgentProgress(ev) || endsPendingLimit(ev)) lastLimit = null;
         if (ev.plan_progress) {
           log.emit("plan.progress", {
@@ -418,8 +431,7 @@ export async function runPlannerAttempt(
         if (streamDenial) {
           processingDenial = streamDenial;
           harnessError = streamDenial.reason;
-          plannerAbort.abort();
-          void adapter.cancel?.(spec.session_id)?.catch(() => {});
+          onAbort();
           break;
         }
         answer.observe(ev);
@@ -449,8 +461,7 @@ export async function runPlannerAttempt(
   }
   await recordPlanSession(join(paths.attemptsDir, attemptId), adapter, spec, session);
 
-  // Use the settled stream's typed refusal for dispatch policy as well as the
-  // eventual report. An error event is evidence even when a reader then throws.
+  // Retain typed refusal evidence for dispatch even when the stream throws.
   if (telemetry.requestRefusal) {
     declared = requestRefusalFailure(telemetry.requestRefusal);
     harnessError ??= telemetry.requestRefusal.kind;
@@ -502,12 +513,7 @@ export async function runPlannerAttempt(
     (input.signal?.aborted ? "planner cancelled" : null);
   if (attemptError && telemetry.lastCreditSessionId && !telemetry.tryQuotaRefusal)
     telemetry.creditContinuationStopped = true;
-  // A typed vendor limit on a strict pin — or on AGY under `limit_action:
-  // fail | ask` — ends the Plan try typed, like Agent and Ask, so code, reset
-  // and basis reach failure.yaml while planner dispatch and fallback policy
-  // stay unchanged. Only a limit still unrecovered when the stream itself
-  // failed counts; context exhaustion, contract failures, other typed refusals
-  // and cancellation keep their own cause.
+  // A stricter cause (context, contract, other typed refusal, Stop) takes priority.
   const pinnedId = input.credentialProfileId;
   const agyActionableLimit =
     adapter.id === "agy" && Boolean(lastLimit?.resetsAt || lastLimit?.reopening === "unknown");
@@ -572,7 +578,6 @@ export async function runPlannerAttempt(
       ...(declared?.category || declared?.code ? { declaredFailure: declared } : {}),
     };
   }
-  const text = planText || "(no output)";
   log.emit("harness.completed", {
     harness_id: adapter.id,
     attempt_id: attemptId,
@@ -587,7 +592,7 @@ export async function runPlannerAttempt(
     error: null,
     harnessFailedBeforeReport,
     reportProblem: planUnwrapped.reportProblem,
-    text,
+    text: planText,
     telemetry,
     budgetDenied: false,
   };

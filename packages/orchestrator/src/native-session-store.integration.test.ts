@@ -359,7 +359,7 @@ describe("thread turns on a CLI that forgets without a word", () => {
     >();
     const runs = new Map<string, ChainRun>();
     const threads = {
-      getTurn: (id: string) => turns.find((turn) => turn.id === id),
+      getThread: () => ({ run_ids: turns.flatMap((t) => (t.run_id ? [t.run_id] : [])) }),
       turnsFor: () => turns,
       laneCheckpointsForThread: () => [...checkpoints.values()],
       resumeMap: (id: string, profile: string | null) =>
@@ -367,6 +367,16 @@ describe("thread turns on a CLI that forgets without a word", () => {
       resumeMapAuto: (id: string) => resumeMapAutoFrom([...sessions.values()], id),
       accountBindings: () => ({}),
     };
+    /** As the store records a session: it stands at the turn it answered, else where it stood. */
+    const record =
+      (answered: string | null): NonNullable<RunInput["onSessionObserved"]> =>
+      (harness, session, model, profile = null) => {
+        const known = sessions.get(profile);
+        sessions.set(profile, makeSessionRecord(known, threadId, harness, session, model, profile));
+        if (answered)
+          checkpoints.set(profile, { harness_id: harness, profile_id: profile, turn_id: answered });
+        else if (known?.native_session_id !== session) checkpoints.delete(profile);
+      };
     const take = async (
       label: string,
       input: Partial<RunInput>,
@@ -395,14 +405,8 @@ describe("thread turns on a CLI that forgets without a word", () => {
             [...runs.values()].find(({ result }) => result.runId === runId)?.result.runDir,
         }),
         ...threadRunResumeInputs(threads, threadId, profileId),
-        onSessionObserved: (harness, session, model, profile = null) => {
-          const known = sessions.get(profile);
-          sessions.set(
-            profile,
-            makeSessionRecord(known, threadId, harness, session, model, profile),
-          );
-          checkpoints.set(profile, { harness_id: harness, profile_id: profile, turn_id: label });
-        },
+        onSessionObserved: record(null),
+        onSessionAnswered: record(label),
         ...input,
       });
       turn.run_id = run.result.runId;
@@ -599,11 +603,14 @@ describe("thread turns on a CLI that forgets without a word", () => {
     expect(readFileSync(old, "utf8")).toBe("old\n");
   });
 
-  it("an exact retry goes on in the chat of the turn it repeats", async () => {
+  it("an exact retry goes on in the chat of the turn it repeats, and is told how that one ended", async () => {
     const { f, had } = forgetfulVendor({ first: ["crash"] });
     const turn = thread(f);
     expect((await turn("first", TURNS.agent)).ended).not.toBe("succeeded");
-    expect(await turn("again", TURNS.agent, null, { repeats: "first" })).toEqual(resumed);
+    expect(await turn("again", TURNS.agent, null, { repeats: "first" })).toEqual(
+      briefed([], "first"),
+    );
+    expect(resumes(f).at(-1)).toEqual(["again", "chat-first1"]);
     expect(had).toEqual([
       ["first", []],
       ["again", ["first"]],
@@ -637,7 +644,7 @@ describe("thread turns on a CLI that forgets without a word", () => {
     { why: "the account ran into its limit", two: ["limit", "done"], pool: ["a", "b"] },
   ] satisfies { why: string; two: Ending[]; pool: string[] }[];
   it.each((["agent", "ask"] as const).flatMap((mode) => moved.map((row) => ({ mode, ...row }))))(
-    "a turn that began in the lane's chat and ended in another ($mode, $why): the other is told the thread, the first is not taken up again",
+    "a turn that began in the lane's chat and ended in another ($mode, $why): the other is told the thread, the first goes on where it stood",
     async ({ mode, two, pool }) => {
       const { f, had } = forgetfulVendor({ two }, { profiles: pool, maxRetries: 1 });
       const turn = thread(f);
@@ -654,7 +661,6 @@ describe("thread turns on a CLI that forgets without a word", () => {
       for (const told of ["two-PROMPT", "- shell — ls (completed)"])
         expect(f.spawns.at(-1)!.prompt).toContain(told);
       expect(lastTold(turn.runs.get("two")!)).toMatchObject({ kind: "packet", packet_turns: 1 });
-      // The lane's checkpoint is at the second turn, whose own record names the other chat.
       expect(resumes(f)).toEqual([
         ["one", null],
         ["two", "chat-one1"],
@@ -664,8 +670,66 @@ describe("thread turns on a CLI that forgets without a word", () => {
       // The other one is in the lane of the account the turn ended on.
       const lane = join("lanes", "th", `fake-${pool.at(-1)}`, "home");
       expect(chatOf(turn.runs.get("two")!)).toContain(lane);
-      expect(await turn("three", TURNS[mode], "a")).toEqual(briefed([UNKNOWN], "one", "two"));
-      expect(had.at(-1)).toEqual(["three", []]);
+      // The first one's lane is still at the first turn, whose record names it.
+      const three = await turn("three", TURNS[mode], "a");
+      expect(three).toEqual(briefed([], "two"));
+      expect(three.handoff).toContain("two is done");
+      expect(three.handoff).not.toContain("one-PROMPT");
+      expect(resumes(f).at(-1)).toEqual(["three", "chat-one1"]);
+      expect(had.at(-1)).toEqual(["three", ["one", "two"]]);
+    },
+  );
+
+  /** The person stops the turn while its process is at work. */
+  const stopped = (): Partial<RunInput> => {
+    const stop = new AbortController();
+    const onHarnessEvent: RunInput["onHarnessEvent"] = ({ type }) => {
+      if (type === "tool_result") stop.abort();
+    };
+    return { signal: stop.signal, onHarnessEvent };
+  };
+  const cutShort = [
+    {
+      second: "was refused at its first request on a, and b answered",
+      two: ["only opened", "done"],
+    },
+    { second: "ran into a's limit at work, and b took over", two: ["limit", "done"] },
+    { second: "was stopped at work on a", two: ["done"], stop: true },
+  ] satisfies { second: string; two: Ending[]; stop?: true }[];
+  /** Two rules meet on a lane: what its session has seen of the thread, and whether the CLI still
+   * has that session. The first says what a return is told, and the second when it is told all. */
+  it.each(cutShort.flatMap((row) => [true, false].map((kept) => ({ ...row, kept }))))(
+    "the second turn $second; a's chat still there: $kept",
+    async ({ two, stop, kept }) => {
+      const { f, had } = forgetfulVendor({ two }, { profiles: ["a", "b"], maxRetries: 1 });
+      const turn = thread(f);
+      expect(await turn("one", TURNS.agent)).toEqual(opened);
+      await turn("two", { ...TURNS.agent, ...(stop ? stopped() : {}) });
+      expect(f.spawns.filter(({ label }) => label === "two").map(({ profile }) => profile)).toEqual(
+        stop ? ["a"] : ["a", "b"],
+      );
+      if (!kept) rmSync(chatOf(turn.runs.get("one")!));
+      const back = await turn("three", TURNS.agent, "a");
+      expect(back).toEqual(kept ? briefed([], "two") : briefed([CHANGED], "one", "two"));
+      expect(back.handoff!.includes("one-PROMPT")).toBe(!kept);
+      if (!stop) expect(back.handoff).toContain("two is done");
+      expect(resumes(f).at(-1)).toEqual(["three", kept ? "chat-one1" : null]);
+      expect(had.at(-1)).toEqual(["three", kept ? ["one", "two"] : []]);
+      expect(await turn("four", TURNS.agent, "a")).toEqual(resumed);
+    },
+  );
+
+  it.each([true, false])(
+    "the thread's first turn was stopped, its chat still there: %s; the next turn is told it",
+    async (kept) => {
+      const { f, had } = forgetfulVendor();
+      const turn = thread(f);
+      await turn("one", { ...TURNS.agent, ...stopped() });
+      if (!kept) rmSync(chatOf(turn.runs.get("one")!));
+      expect(await turn("two", TURNS.agent)).toEqual(briefed(kept ? [] : [CHANGED], "one"));
+      expect(resumes(f).at(-1)).toEqual(["two", kept ? "chat-one1" : null]);
+      expect(had.at(-1)).toEqual(["two", kept ? ["one"] : []]);
+      expect(await turn("three", TURNS.agent)).toEqual(resumed);
     },
   );
 
@@ -786,6 +850,21 @@ describe("thread turns on a CLI that forgets without a word", () => {
     expect(await turn("three", TURNS.agent)).toEqual(briefed([UNKNOWN], "one", "two"));
     expect(had.at(-1)).toEqual(["three", []]);
   });
+
+  it.each(["on the lane", "stopped before any answer"])(
+    "a last turn (%s) whose attempts cannot be listed: a new chat is briefed, the turn does not fail",
+    async (last) => {
+      const { f, had } = forgetfulVendor();
+      const turn = thread(f);
+      await turn("one", { ...TURNS.agent, ...(last === "on the lane" ? {} : stopped()) });
+      const attempts = join(turn.runs.get("one")!.result.runDir, "attempts");
+      rmSync(attempts, { recursive: true });
+      // Something is there, and the file system refuses to list it.
+      writeFileSync(attempts, "");
+      expect(await turn("two", TURNS.agent)).toEqual(briefed([UNKNOWN], "one"));
+      expect(had.at(-1)).toEqual(["two", []]);
+    },
+  );
 
   it("a Deep Scan scout opens a briefed chat of its own and leaves the thread's alone", async () => {
     const { f, had } = forgetfulVendor();

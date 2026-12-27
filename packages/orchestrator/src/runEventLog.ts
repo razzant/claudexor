@@ -150,6 +150,9 @@ export async function beginAnnouncedRun(
   runContext.stopSender = input.stopSender;
   announce(runContext);
   safeInvoke(input.onRunStart, { runId, taskId, runDir: paths.root });
+  // Binding is a durable prerequisite, outside the best-effort observer. A failure here
+  // still gets an announced terminal, before a harness can produce an unreachable answer.
+  input.threadTurnBinding?.bind?.(runId);
   await announcePreparedProjectGitInitialization(input, log);
   return { store, paths, log, ledger, runContext };
 }

@@ -100,6 +100,7 @@ function delayedChild(root: BudgetLedger, parentId: string, childId: string, est
 
 describe("Delegate terminal drain ordering", () => {
   it("settles delayed child cash before the deferred parent terminal and emits no cash afterward", async () => {
+    const answers: boolean[] = [];
     const { store, paths, log } = fixture("run-parent");
     const root = new BudgetLedger({ kind: "finite", maxUsd: 1 }, undefined, {
       onCashSettled: (cash, valuation) =>
@@ -112,6 +113,7 @@ describe("Delegate terminal drain ordering", () => {
       async (announce) => {
         log.emit("run.created", { mode: "agent", prompt: "x" });
         announce({
+          commitThreadAnswer: () => answers.push(log.terminalCommitted()),
           log,
           store,
           paths,
@@ -155,12 +157,14 @@ describe("Delegate terminal drain ordering", () => {
         };
       },
       async () => {
+        expect(answers).toEqual([]);
         authority.beginParentClose("run-parent");
         await authority.waitForChildren("run-parent", 1_000);
       },
       () => authority.releaseRun("run-parent"),
     );
 
+    expect(answers).toEqual([true]);
     const events = journal(paths.eventsPath);
     expect(events.map((event) => event.type)).toEqual([
       "run.created",
@@ -320,6 +324,7 @@ describe("Delegate terminal drain ordering", () => {
   });
 
   it("replaces deferred success with one typed failure when child drain times out", async () => {
+    const answers: boolean[] = [];
     const { store, paths, log } = fixture("run-timeout");
     const root = new BudgetLedger({ kind: "finite", maxUsd: 1 });
     const lateLease = root.reserve({
@@ -343,6 +348,7 @@ describe("Delegate terminal drain ordering", () => {
       async (announce) => {
         log.emit("run.created", { mode: "agent", prompt: "x" });
         announce({
+          commitThreadAnswer: () => answers.push(log.terminalCommitted()),
           log,
           store,
           paths,
@@ -412,6 +418,7 @@ describe("Delegate terminal drain ordering", () => {
       () => authority.releaseRun("run-timeout"),
     );
 
+    expect(answers).toEqual([]);
     expect(result.lifecycle).toBe("failed");
     expect(result.winner).toBe("a01");
     expect(result.candidates).toEqual([
@@ -467,6 +474,7 @@ describe("Delegate terminal drain ordering", () => {
   ])(
     "lets cancellation win when the Delegate drain $drain while preserving produced-work facts",
     async ({ rejects, preparedFailure }) => {
+      const answers: boolean[] = [];
       const { store, paths, log } = fixture("run-cancel-during-drain");
       const controller = new AbortController();
       const root = new BudgetLedger({ kind: "finite", maxUsd: 1 });
@@ -491,6 +499,7 @@ describe("Delegate terminal drain ordering", () => {
         async (announce) => {
           log.emit("run.created", { mode: "agent", prompt: "x" });
           announce({
+            commitThreadAnswer: () => answers.push(log.terminalCommitted()),
             log,
             store,
             paths,
@@ -581,6 +590,7 @@ describe("Delegate terminal drain ordering", () => {
         },
       );
 
+      expect(answers).toEqual([]);
       expect(result).toMatchObject({
         lifecycle: "cancelled",
         winner: "a01",

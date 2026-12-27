@@ -13,6 +13,6 @@ export interface ThreadContinuityContext {
   /** Where a prior run's files are. Asked only for a run this project's store does not
    * hold: relinking a project leaves its earlier runs in the store that recorded them. */
   recordedRunDir?: (runId: string) => string | undefined;
-  /** All lane checkpoints of the thread (to locate the prior head's lane). */
+  /** All lane checkpoints of the thread, the latest answer first (to locate the prior head's lane). */
   laneCheckpoints: Array<{ harness: string; profileId: string | null; turnId: string }>;
 }

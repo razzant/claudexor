@@ -13,6 +13,7 @@ import {
   ThreadTurn as ThreadTurnSchema,
 } from "@claudexor/schema";
 import { newId, nowIso } from "@claudexor/util";
+import type { ThreadMutation } from "./thread-store-support.js";
 
 /**
  * Pure lane-checkpoint helpers (INV-137). Extracted from `threads.ts` so the
@@ -53,42 +54,51 @@ export function findLaneCheckpoint(
   profileId: string | null,
 ): string | null {
   const id = laneId(threadId, harnessId, profileId);
-  return checkpoints.find((c) => c.id === id)?.turn_id ?? null;
+  return (
+    checkpoints.find((c) => c.id === id && (c.profile_id ?? null) === profileId)?.turn_id ?? null
+  );
 }
 
-/** A lane that has not seen one of its thread's turns: the turn left it before any work, for
- * another account, or ran there without the thread's record. */
-export interface LaneLeft {
-  harnessId: string;
-  profileId: string | null;
-  /** That turn. */
-  turnId: string | null;
-  /** The last turn that the session it resumed had seen; null when it opened a new one. */
-  seenTurnId: string | null;
+function agreedMark(holders: readonly Session[], checkpoints: readonly LaneCheckpoint[]) {
+  const [seen, ...others] = holders.map((s) =>
+    checkpoints.find(
+      (c) =>
+        c.thread_id === s.thread_id &&
+        c.harness_id === s.harness_id &&
+        (c.profile_id ?? null) === (s.profile_id ?? null),
+    ),
+  );
+  return others.every((mark) => mark?.turn_id === seen?.turn_id) ? seen : undefined;
 }
 
 /**
- * The lane has not seen that turn (INV-137), whatever the start of a session recorded there:
- * its checkpoint goes back to the turn it had seen, so a return to it is told everything since.
- * A session opened by that turn never held the thread for certain. It goes stale, and the lane's
- * next session is told the whole thread. A lane standing at any other turn did not start this one.
+ * The marks once `session` is recorded on its lane (INV-137). A mark belongs to a session: the last
+ * turn it has seen, and when that was answered. So the lane now stands at `answeredTurnId`. When the
+ * session has only started, it brings the mark it had on the lanes that held it. It has none if it is
+ * new to the thread or if those lanes differ, and is then told the whole thread. A mark that another
+ * session left on this lane goes, and so do those of the lanes that lost this one.
  */
-export function leaveLaneMutation(
-  sessions: readonly Session[],
+export function sessionMarks(
+  session: Session,
+  holders: readonly Session[],
   checkpoints: readonly LaneCheckpoint[],
-  { harnessId, profileId, turnId, seenTurnId }: LaneLeft,
-): { sessions: Session[]; checkpoints: LaneCheckpoint[] } {
-  const ofLane = (row: Session | LaneCheckpoint): boolean =>
-    row.harness_id === harnessId && (row.profile_id ?? null) === profileId;
-  const checkpoint = checkpoints.find(ofLane);
-  if (!checkpoint || checkpoint.turn_id !== turnId) return { sessions: [], checkpoints: [] };
-  if (!seenTurnId) {
-    const opened = sessions.filter((row) => ofLane(row) && row.state === "live");
-    return { sessions: opened.map(staleSession), checkpoints: [] };
-  }
-  const { thread_id: threadId } = checkpoint;
-  const seen = makeLaneCheckpoint(threadId, harnessId, profileId, seenTurnId);
-  return { sessions: [], checkpoints: [seen] };
+  answeredTurnId: string | null | undefined,
+): Required<Pick<ThreadMutation, "checkpoints" | "unseen">> {
+  const laneOf = ({ thread_id, harness_id, profile_id }: Session) => ({
+    id: laneId(thread_id, harness_id, profile_id ?? null),
+    thread_id,
+    harness_id,
+  });
+  const lane = laneOf(session);
+  const profileId = session.profile_id ?? null;
+  const agreed = agreedMark(holders, checkpoints);
+  const mark = answeredTurnId
+    ? makeLaneCheckpoint(lane.thread_id, lane.harness_id, profileId, answeredTurnId)
+    : agreed && { ...agreed, id: lane.id, profile_id: profileId };
+  return {
+    checkpoints: mark ? [mark] : [],
+    unseen: [session, ...holders].map(laneOf).filter(({ id }) => id !== mark?.id),
+  };
 }
 
 /** Stamp a turn's continuity disclosure (validated), returning the next turn. */
@@ -114,6 +124,16 @@ function resumable(sessionId: string, session: Session): ResumeMap[string] {
   };
 }
 
+/** The session that goes on, among those of one lane or one harness: the live one updated last. A
+ * lane has two live ones when the unnamed login got the id of an account with a session there. */
+export function latestLive(sessions: readonly Session[]): Session | undefined {
+  let latest: Session | undefined;
+  for (const s of sessions)
+    if (s.state === "live" && s.native_session_id && !(latest && latest.updated_at >= s.updated_at))
+      latest = s;
+  return latest;
+}
+
 /**
  * Native resume map for a thread (INV-135).
  * Resume never crosses credential profiles — a session recorded under one
@@ -126,18 +146,10 @@ export function resumeMapFrom(
   threadId: string,
   profileId: string | null,
 ): ResumeMap {
-  const map: ResumeMap = {};
-  for (const s of sessions) {
-    if (
-      s.thread_id === threadId &&
-      s.state === "live" &&
-      s.native_session_id &&
-      (s.profile_id ?? null) === profileId
-    ) {
-      map[s.harness_id] = resumable(s.native_session_id, s);
-    }
-  }
-  return map;
+  return resumeMapAutoFrom(
+    sessions.filter((s) => (s.profile_id ?? null) === profileId),
+    threadId,
+  );
 }
 
 /**
@@ -181,82 +193,111 @@ export function accountBindingsFrom(
  */
 export function resumeMapAutoFrom(sessions: readonly Session[], threadId: string): ResumeMap {
   const map: ResumeMap = {};
-  const freshest: Record<string, string> = {};
-  for (const s of sessions) {
-    if (s.thread_id !== threadId || s.state !== "live" || !s.native_session_id) continue;
-    const seen = freshest[s.harness_id];
-    if (seen !== undefined && seen >= s.updated_at) continue;
-    freshest[s.harness_id] = s.updated_at;
-    map[s.harness_id] = resumable(s.native_session_id, s);
+  const ofThread = sessions.filter((s) => s.thread_id === threadId);
+  for (const harness of new Set(ofThread.map((s) => s.harness_id))) {
+    const session = latestLive(ofThread.filter((s) => s.harness_id === harness));
+    if (session?.native_session_id) map[harness] = resumable(session.native_session_id, session);
   }
   return map;
 }
 
-/**
- * Unified-accounts migration mutation (INV-137, one unit with the lane-home
- * rename): live sessions recorded under the null engine-default subject are
- * rewritten IN PLACE onto the auto-registered row id, and every
- * `<thread>::<harness>::default` lane checkpoint gains a row under the new
- * lane id (the legacy row stays inert — exact-id lookups never see it).
- * Idempotent: a second run finds no null sessions and no missing checkpoints.
- * A row-lane checkpoint that already exists is never moved backwards (a crash
- * between phases followed by new turns may have advanced it) — but a BEHIND
- * row checkpoint advances forward to the ::default lane's turn: a rollback
- * leaves the old row-lane checkpoint in place while new turns advance the
- * default lane, and resuming the stale checkpoint on re-migration would
- * re-inject context the lane already saw. Recency is judged by updated_at,
- * the only ordering evidence at this layer.
- */
-export function migrateNullProfileContinuityMutation(
+/** A legacy merge may have put several SIDs on one lane, or one SID on
+ * lanes that disagree. Hydrate before the first write in either case. */
+export function unambiguousCheckpoints(
   sessions: readonly Session[],
   checkpoints: readonly LaneCheckpoint[],
-  harnessId: string,
-  rowId: string,
-): { sessions: Session[]; checkpoints: LaneCheckpoint[] } {
-  const now = nowIso();
-  const migratedSessions = sessions
-    .filter((s) => s.harness_id === harnessId && (s.profile_id ?? null) === null)
-    .map((s) => SessionSchema.parse({ ...s, profile_id: rowId, updated_at: now }));
-  const migratedCheckpoints: LaneCheckpoint[] = [];
-  for (const checkpoint of checkpoints) {
-    if (checkpoint.harness_id !== harnessId || (checkpoint.profile_id ?? null) !== null) continue;
-    const migrated = makeLaneCheckpoint(checkpoint.thread_id, harnessId, rowId, checkpoint.turn_id);
-    const existing = checkpoints.find((c) => c.id === migrated.id);
-    if (existing) {
-      const behind =
-        existing.turn_id !== checkpoint.turn_id && existing.updated_at < checkpoint.updated_at;
-      if (behind) migratedCheckpoints.push(migrated);
-      continue;
-    }
-    migratedCheckpoints.push(migrated);
-  }
-  return { sessions: migratedSessions, checkpoints: migratedCheckpoints };
-}
-
-/**
- * The supported downgrade path's reverse of the migration mutation: sessions
- * recorded under the migrated row id return to the null engine-default
- * subject a legacy engine resumes, and each row-lane checkpoint re-seeds the
- * `::default` lane id at its turn.
- */
-export function rollbackProfileContinuityMutation(
-  sessions: readonly Session[],
-  checkpoints: readonly LaneCheckpoint[],
-  harnessId: string,
-  rowId: string,
-): { sessions: Session[]; checkpoints: LaneCheckpoint[] } {
-  const now = nowIso();
-  const rolledSessions = sessions
-    .filter((s) => s.harness_id === harnessId && s.profile_id === rowId)
-    .map((s) => SessionSchema.parse({ ...s, profile_id: null, updated_at: now }));
-  const rolledCheckpoints: LaneCheckpoint[] = [];
-  for (const checkpoint of checkpoints) {
-    if (checkpoint.harness_id !== harnessId || checkpoint.profile_id !== rowId) continue;
-    rolledCheckpoints.push(
-      makeLaneCheckpoint(checkpoint.thread_id, harnessId, null, checkpoint.turn_id),
+) {
+  const key = (s: Session | LaneCheckpoint) =>
+    JSON.stringify([s.thread_id, s.harness_id, s.profile_id ?? null]);
+  const owner = new Map<string, string | null>();
+  const holders = new Map<string, Session[]>();
+  for (const s of sessions) {
+    if (s.state !== "live" || !s.native_session_id) continue;
+    const id = key(s);
+    const sid = JSON.stringify([s.thread_id, s.harness_id, s.native_session_id]);
+    const rows = holders.get(sid) ?? [];
+    rows.push(s);
+    holders.set(sid, rows);
+    owner.set(
+      id,
+      owner.has(id) && owner.get(id) !== s.native_session_id ? null : s.native_session_id,
     );
   }
-  return { sessions: rolledSessions, checkpoints: rolledCheckpoints };
+  for (const rows of holders.values()) {
+    if (rows.length < 2) continue;
+    if (!agreedMark(rows, checkpoints) || rows.some((s) => owner.get(key(s)) === null))
+      for (const s of rows) owner.set(key(s), null);
+  }
+  return checkpoints.filter((c) => owner.get(key(c)) !== null);
+}
+
+/** Move the default login to its row (or back on downgrade), in one write.
+ * Preserve entity ids and dates in both directions. Select the session first,
+ * then carry only what it saw on its ORIGINAL lane. The other lane may have
+ * a more recent answer, even when this one just started and saw nothing.
+ * A mark without any session still records the account of a legacy answer. */
+export function migrateProfileContinuityMutation(
+  sessions: readonly Session[],
+  checkpoints: readonly LaneCheckpoint[],
+  harnessId: string,
+  from: string | null,
+  to: string | null,
+): Required<Pick<ThreadMutation, "sessions" | "checkpoints" | "unseen">> {
+  type Lanes = { rows: Session[]; source?: LaneCheckpoint; target?: LaneCheckpoint };
+  const byThread = new Map<string, Lanes>();
+  const group = (id: string): Lanes => {
+    const lanes = byThread.get(id) ?? { rows: [] };
+    byThread.set(id, lanes);
+    return lanes;
+  };
+  for (const s of sessions) {
+    const profile = s.profile_id ?? null;
+    if (s.harness_id === harnessId && (profile === from || profile === to))
+      group(s.thread_id).rows.push(s);
+  }
+  for (const c of checkpoints) {
+    if (c.harness_id !== harnessId) continue;
+    if ((c.profile_id ?? null) === from) group(c.thread_id).source = c;
+    if ((c.profile_id ?? null) === to) group(c.thread_id).target = c;
+  }
+  const moved: Session[] = [];
+  const marks: LaneCheckpoint[] = [];
+  const unseen: NonNullable<ThreadMutation["unseen"]> = [];
+  for (const [threadId, { rows, source, target }] of byThread) {
+    const winner = latestLive(rows);
+    for (const row of rows) {
+      const retire = row.state === "live" && row !== winner;
+      if ((row.profile_id ?? null) === from || retire)
+        moved.push(SessionSchema.parse({ ...(retire ? staleSession(row) : row), profile_id: to }));
+    }
+    let mark = !target || (source && source.updated_at > target.updated_at) ? source : target;
+    if (winner) {
+      const candidates = [source, target].filter((c): c is LaneCheckpoint => !!c);
+      const safe = unambiguousCheckpoints(rows, candidates);
+      const otherHolders = rows.filter(
+        (r) =>
+          r !== winner && r.state === "live" && r.native_session_id === winner.native_session_id,
+      );
+      mark = agreedMark([winner, ...otherHolders], safe);
+      // Keep the legacy mirror only when it actually names the same answer.
+      if (source && source.turn_id !== mark?.turn_id)
+        unseen.push({ id: source.id, thread_id: threadId, harness_id: harnessId });
+    }
+    if (!mark && target) unseen.push({ id: target.id, thread_id: threadId, harness_id: harnessId });
+    if (
+      mark &&
+      mark !== target &&
+      (to === null || mark.turn_id !== target?.turn_id || mark.updated_at !== target.updated_at)
+    )
+      marks.push(
+        LaneCheckpointSchema.parse({
+          ...mark,
+          id: laneId(threadId, harnessId, to),
+          profile_id: to,
+        }),
+      );
+  }
+  return { sessions: moved, checkpoints: marks, unseen };
 }
 
 /**

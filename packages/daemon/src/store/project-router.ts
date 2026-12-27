@@ -281,8 +281,7 @@ export class SqlProjectRouter {
     nativeId: string,
     observed?: string | null,
     profileId: string | null = null,
-    movedFrom?: string | null,
-    checkpointTurnId?: string | null,
+    answeredTurnId?: string | null,
     originCwd?: string,
   ): void {
     this.requireThread(id).recordSession(
@@ -291,21 +290,12 @@ export class SqlProjectRouter {
       nativeId,
       observed,
       profileId,
-      movedFrom,
-      checkpointTurnId,
+      answeredTurnId,
       originCwd,
     );
   }
-  recordLaneCheckpoint(
-    id: string,
-    harnessId: string,
-    profileId: string | null,
-    turnId: string,
-  ): void {
-    this.requireThread(id).recordLaneCheckpoint(id, harnessId, profileId, turnId);
-  }
-  leaveLane(id: string, left: Parameters<SqlThreadStore["leaveLane"]>[1]): void {
-    this.requireThread(id).leaveLane(id, left);
+  rejectSession(id: string, harnessId: string, profileId: string | null, sessionId: string) {
+    this.forThread(id)?.rejectSession(id, harnessId, profileId, sessionId);
   }
   laneCheckpoint(id: string, harnessId: string, profileId: string | null) {
     return this.forThread(id)?.laneCheckpoint(id, harnessId, profileId) ?? null;

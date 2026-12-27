@@ -11,6 +11,7 @@ import { redactSecrets } from "@claudexor/util";
 import { ArtifactStore, type RunPaths } from "@claudexor/artifact-store";
 import { EventLog } from "@claudexor/event-log";
 import { BudgetLedger } from "@claudexor/budget";
+import type { AnnouncedRunContext } from "./runTerminalContext.js";
 import type { TelemetryAttempt } from "./runTelemetryWriter.js";
 import { readOnlyNoSuccessTerminal } from "./attemptFinalize.js";
 import { writeFailure } from "./runTerminals.js";
@@ -61,6 +62,7 @@ export interface PlanRunDeps {
 export async function runCouncilPlan(
   deps: PlanRunDeps,
   args: {
+    runContext: AnnouncedRunContext;
     input: RunInput;
     contract: ActiveTaskContract;
     taskId: string;
@@ -299,6 +301,7 @@ export async function runCouncilPlan(
     );
   }
 
+  args.runContext.commitThreadAnswer = mergeOutcome.telemetry?.moveLaneOn;
   return finalizePlanRun(deps, {
     input,
     contract,

@@ -163,9 +163,9 @@ export class InRunContinuity {
     const move = this.continued?.pendingMove;
     const before = this.nativeTry.progressedUnderMatch;
     const { mismatch, rejected } = this.nativeTry.observe(ev, runSpec, this.deps, markers, move);
-    if (!before && this.nativeTry.progressedUnderMatch)
-      move?.custody.observeProgress?.(
-        moveThreadCheckpoint(this.deps, this.sessionMemory === "full"),
+    if (move && !before && this.nativeTry.progressedUnderMatch)
+      move.custody.observeProgress?.(
+        moveThreadCheckpoint(this.deps, this.sessionMemory === "full", move.target.nativeSessionId),
       );
     if (rejected) this.nativeRejected = true;
     if (mismatch) {
@@ -185,8 +185,10 @@ export class InRunContinuity {
     this.capsule = this.nativeTry.openRecord(this.deps, this.capsule, nid, holder, runSpec);
     this.holderRoute = ev.credential_route;
     writeSessionCapsule(this.deps.attemptDir, this.capsule);
+    const { originCwd } = this.capsule;
+    const moved = this.continued?.carrier === "native_moved"; // its history is on this account now
     if (!this.nativeTry.identity.startsWith("mismatch"))
-      recordThreadSession(this.deps, ev, this.capsule, this.continued, this.sessionMemory);
+      recordThreadSession(this.deps, ev, { originCwd, moved }, this.sessionMemory);
     return null;
   }
 
@@ -224,11 +226,12 @@ export class InRunContinuity {
     const continued = this.continued;
     const move = continued?.pendingMove;
     if (!continued || !move || move.outcome) return move?.outcome;
+    const full = this.sessionMemory === "full";
     await settleThreadMove(this.deps, continued, move, this.nativeTry, {
       accepted: this.nativeTry.acceptsMove(facts),
       limit: this.nativeTry.terminalQuota ? vendorReset(this.limit) : null,
-      thread: moveThreadCheckpoint(this.deps, this.sessionMemory === "full"),
-      full: this.sessionMemory === "full",
+      thread: moveThreadCheckpoint(this.deps, full, move.target.nativeSessionId),
+      full,
       laneSwitch: this.threadSwitch,
     });
     this.moveUnaccepted = move.outcome !== "accepted";
@@ -443,7 +446,7 @@ export class InRunContinuity {
     if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (rotated) {
       const next = this.inLaneHome(facts.runSpec, rotated);
-      return { kind: "continue", spec: await takeTurnOver(this.deps, facts, next), delayMs: 0 };
+      return { kind: "continue", spec: await takeTurnOver(this.deps, next), delayMs: 0 };
     }
     // AGY fail/ask stops on a vendor window, including unknown reopening.
     if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
@@ -566,8 +569,7 @@ export class InRunContinuity {
     );
     if (composed.stopBeforeMove) {
       this.moveStopped = true;
-      // No transfer was acquired. The existing writer rules for the holder
-      // still apply to same-account Continue; a transfer must prove exits anew.
+      // A later transfer still needs fresh proof that the holder's writers exited.
       this.holderOnly = composed.stopBeforeMove === "writer_unconfirmed";
       this.nativeRejected ||= !this.holderOnly;
       this.holderLimit = sourceLimit;

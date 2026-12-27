@@ -3,7 +3,11 @@ import { AccountObservationLedger } from "./account-observation-ledger.js";
 import { CredentialGeneration } from "./credential-generation.js";
 import { CredentialUnusableLedger } from "./credential-unusable-ledger.js";
 import { ModelCapabilityLedger } from "./model-capability-ledger.js";
-import { AccountServiceStore, type ServiceProducer } from "./store/account-service.js";
+import {
+  accountBindingDigest,
+  AccountServiceStore,
+  type ServiceProducer,
+} from "./store/account-service.js";
 import type { EngineStore } from "./store/store.js";
 
 /** The store's last-served facts as routing and Accounts read them. A write is
@@ -67,3 +71,34 @@ export function createAccountEvidence(
   };
 }
 export type AccountEvidence = ReturnType<typeof createAccountEvidence>;
+
+/** A thread may hear a session's first observation only after a winner is
+ * chosen. Capture every possible named holder before dispatch (rotation can
+ * change it). The registry also catches edits outside the daemon, and the
+ * generation catches removal and re-registration with identical metadata. */
+export function captureSessionBindings(
+  credentials: CredentialGeneration,
+  initial: readonly CredentialProfile[],
+  registered: () => readonly CredentialProfile[],
+) {
+  const bindings = initial.map((row) => ({
+    harness: row.harness_id,
+    profile: row.profile_id,
+    digest: accountBindingDigest(row),
+    generation: credentials.bindingGeneration(row.harness_id, row.profile_id),
+  }));
+  return (harness: string, profile: string | null): boolean => {
+    if (profile === null) return true;
+    const binding = bindings.find((b) => b.harness === harness && b.profile === profile);
+    if (!binding || binding.generation !== credentials.bindingGeneration(harness, profile))
+      return false;
+    try {
+      const current = registered().find(
+        (r) => r.harness_id === harness && r.profile_id === profile,
+      );
+      return !!current && binding.digest === accountBindingDigest(current);
+    } catch {
+      return false;
+    }
+  };
+}

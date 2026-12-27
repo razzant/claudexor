@@ -10,6 +10,7 @@ import {
   type ProcessingReceipt,
   type QuotaSnapshot,
 } from "@claudexor/schema";
+import { sha256 } from "@claudexor/util";
 import { readThreadSummary, writeThreadSummary } from "@claudexor/workspace";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
 import {
@@ -354,6 +355,29 @@ describe("summary pass byte bounds keep whole UTF-8 characters (INV-137, #577)",
     }
   });
 
+  it("gives the summariser a long plan's open questions and the plan a turn implemented", async () => {
+    const asked = "## Open Questions\n\n- [text] Which store?";
+    const outputText = `PLAN-START ${"z".repeat(5000)}\n\n${asked}`;
+    const prompts: string[] = [];
+    await summarizeThreadPrefix(
+      params(answeringLane("lane-a", "S", prompts), {
+        turns: [
+          { id: "t1", prompt: "plan it", outputText },
+          {
+            id: "t2",
+            prompt: "Implement",
+            outputText: "ok",
+            implementedPlan: "/r/context/PLAN.md",
+          },
+        ],
+      }),
+    );
+    expect(prompts[0]).toMatch(/\nAssistant: PLAN-START z+…\n\n## Open Questions\n\n- \[text\]/);
+    expect(prompts[0]).toContain(
+      "User: Implement\n(The turn implements the plan in /r/context/PLAN.md)\nAssistant: ok",
+    );
+  });
+
   it("leaves exactly fitting fields and summary unchanged and marks a one-byte cut", async () => {
     for (const char of WIDE_CHARS) {
       const fits = cutInside(char, 2048, 0).kept;
@@ -409,6 +433,9 @@ describe("a cached summary serves exactly the turns it was made from (INV-137, #
       )?.text;
     // An entry named by its last turn does not tell which turns it covers: never used.
     writeThreadSummary(projectRoot, threadId, "t2", "NAMED-BY-LAST-TURN");
+    // Nor one that 6.11.0 made of the same turns: it says nothing of a Deep Scan's report or a plan.
+    const before = sha256(JSON.stringify(["t2"])).replace(/^sha256:/, "");
+    writeThreadSummary(projectRoot, threadId, before, "MADE-BY-6.11.0");
     expect(await summaryOf(missed, "OF-MISSED")).toBe("OF-MISSED");
     expect(await summaryOf(whole, "OF-WHOLE")).toBe("OF-WHOLE");
     expect(prompts.map((prompt) => prompt.includes(decision))).toEqual([false, true]);
