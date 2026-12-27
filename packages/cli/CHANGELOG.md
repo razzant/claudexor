@@ -9,6 +9,16 @@
 
 ### Patch Changes
 
+- ec76218: Keep a thread's conversation when another account takes over a message before any work has started.
+
+  When an Agent or Ask message ended on a refused login, a spent usage window or an early failure and the next account took it over, that account opened a new session without the earlier messages. Nothing showed this, and the messages after it went on without them too. On a switch within the same attempt, the new session now gets the earlier conversation before it answers. The turn shows the switch when Claudexor can identify the previous turn’s account and it differs from the new one. This adds no model call. In long threads the inline history uses a saved summary or short entries and can omit the oldest entries.
+
+  After that switch within one attempt, the original account keeps its place. Returning to it brings back the missed exchange. In 6.11.0 other switches, such as after a limit during work or an Ask retry with `fallback_model`, can still leave the first account unaware of the exchange. If the account that took over later needs a packet to go on after an interruption, that packet carries the prompt it was given, with the thread in it.
+
+  If a message cannot be given the earlier ones, on the same account or on another, it is still answered, and the CLI and the app now say that earlier messages could not be passed to the model. The run log keeps the reason, and the next message is told them again: the thread does not go on as if that session had them. An API client gets this as `continuity.degraded` on the turn when it sends `X-Claudexor-Continuity-Degraded: 1`; without that header the turn looks as it did before, whatever other headers the client sends.
+
+  Runs outside a thread send the next account the same prompt as before.
+
 - dc54405: An ACP client that disconnects during a prompt now leaves the run to the daemon on every platform. Previously, a broken connection could send an unintended cancellation. Explicit `session/cancel`, `session/close` and prompt cancellation requests still ask the daemon to stop the run, now even before it has answered the turn or when that answer is lost. If the client leaves right after such a request, the bridge stays for up to 35 seconds to pass it on. If time runs out, it stops polling and reports an error. If a client leaves or cancels before its turn is sent, no further upload step and no turn follow; attachments already finalized can remain in the daemon. A turn that ended before it had a run reports `_meta.claudexor.runId` as `null`. A turn that ends while the run's event stream stays open no longer crashes the ACP server.
 - e9b86b2: Fix Antigravity running shell commands in the previous, possibly deleted, folder after Continue or a thread turn moved the work to another one (#839). The CLI binds a conversation to the folder it was created in, so Claudexor now records that folder and resumes the conversation only there; a link put in its place later is another folder, whichever harness continues the work. Anywhere else, or when the folder was never recorded, it starts a new conversation from the recorded work and says why; the account and model are chosen as for any other run.
 
