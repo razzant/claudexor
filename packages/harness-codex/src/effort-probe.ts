@@ -17,6 +17,7 @@ import { spawnRunOwned, unregisterChildProcess, type LiveChildProcess } from "@c
 import type { EffortResolution, ModelEffortCapability } from "@claudexor/schema";
 import { EffortHint, effortLevelsForModel, mergeEffortLadders } from "@claudexor/schema";
 import { effortLadders, resolveEffortEvidence } from "@claudexor/core";
+import { clearCodexCatalogWindows } from "./catalog-windows.js";
 import { readCodexProcessingModels } from "./processing.js";
 import type { ProcessingCapability, HarnessModel } from "@claudexor/schema";
 import { resolveCodexBin, probeEnv } from "./missing-cli.js";
@@ -365,6 +366,7 @@ let codexEffortCacheGeneration = 0;
 export function clearCodexEffortCache(): void {
   codexEffortCacheGeneration += 1;
   codexEffortCache.clear();
+  clearCodexCatalogWindows(); // The same homes and logins (catalog-launch.ts).
 }
 
 /** Live entry count. Exported so the bound above can be asserted, not assumed. */

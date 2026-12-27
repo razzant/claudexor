@@ -265,6 +265,17 @@ export function resolveHarnessCommandOnPath(
   return { command, skipped, advisory, refusal };
 }
 
+/** The PATH a child with this env is searched on. Without one win32 searches the
+ * daemon's own (libuv); "" searches nothing. */
+export function childSearchPath(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return (
+    envPath(env, platform) ?? (platform === "win32" ? envPath(process.env, platform) : "") ?? ""
+  );
+}
+
 /** Prepare the OS invocation run from `cwd` without changing the environment's authority. */
 export function prepareHarnessCommand(
   bin: string,
@@ -273,9 +284,7 @@ export function prepareHarnessCommand(
   platform: NodeJS.Platform = process.platform,
   cwd?: string,
 ): ReturnType<typeof interpretedCommand> & { resolution: HarnessCommandResolution } {
-  // An env without PATH searches the daemon's own on win32 (libuv); "" searches nothing.
-  const pathValue =
-    envPath(env, platform) ?? (platform === "win32" ? envPath(process.env, platform) : "") ?? "";
+  const pathValue = childSearchPath(env, platform);
   const resolution = resolveHarnessCommandOnPath(bin, pathValue, platform, env, cwd);
   const command = resolution.command;
   if (resolution.refusal) throw launchRefusalError(resolution.refusal);
@@ -351,15 +360,19 @@ export function harnessBinaryIdentity(
  * layer composes the normalized host PATH and then applies the caller's patch
  * verbatim, so such a child resolves the binary on the patch value alone. A
  * probe that keys its memo by identity must resolve exactly that way, or it
- * describes a different binary than the run executes.
+ * describes a different binary than the run executes. An explicitly relative
+ * `bin` names a file in the child's working directory: pass that as `cwd`.
  */
 export function harnessBinaryIdentityOnPath(
   bin: string,
   pathValue: string,
   platform: NodeJS.Platform = process.platform,
   source: NodeJS.ProcessEnv = process.env,
+  cwd?: string,
 ): HarnessBinaryIdentity | null {
-  return identityOfCommand(resolveHarnessCommandOnPath(bin, pathValue, platform, source).command);
+  return identityOfCommand(
+    resolveHarnessCommandOnPath(bin, pathValue, platform, source, cwd).command,
+  );
 }
 
 function identityOfCommand(command: HarnessCommand | null): HarnessBinaryIdentity | null {

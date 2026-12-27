@@ -2,7 +2,7 @@ import { ChildProcess } from "node:child_process";
 import { onChildProcessRegistered, type LiveChildProcess } from "./process-registry.js";
 import { publishedPid } from "./test-support/process-fixtures.js";
 import { ModelPreparationTiming } from "@claudexor/util";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -91,6 +91,76 @@ describe("spawnProcess", () => {
     expect(frames).toEqual(Array.from({ length: 24 }, (_, i) => i));
     expect(exitDrain).toBeUndefined();
   }, 15_000);
+
+  // The loop stands still for longer than the default quiet time right after the exit. Each
+  // program creates `mark` once it has done its part; `resumed` appears when the stop ends.
+  const writeMark = "writeFileSync(mark,'')";
+  const withHelper = (helper: string): string =>
+    [
+      `const helper=${JSON.stringify(`const {existsSync,writeFileSync}=require('node:fs');const [mark,resumed,parent]=process.argv.slice(1);setTimeout(()=>process.exit(1),30000).unref();${helper}`)}`,
+      "require('node:child_process').spawn(process.execPath,['-e',helper,mark,resumed,String(process.pid)],{stdio:['ignore',1,'ignore'],windowsHide:true})",
+      "process.stdout.write('start\\n',()=>process.exit(0))",
+    ].join(";");
+  it.each([
+    {
+      left: "output a helper wrote meanwhile",
+      script: withHelper(
+        `const t=setInterval(()=>{try{process.kill(Number(parent),0)}catch{clearInterval(t);process.stdout.write('end\\n',()=>${writeMark})}},10)`,
+      ),
+      expected: ["start", "end"],
+    },
+    {
+      // The text and the exit are seen in one turn, so the end of the pipe is still unread.
+      left: "only the end of the pipe",
+      script: `process.stdout.write('x'.repeat(9000)+'\\n',()=>{${writeMark};process.exit(0)})`,
+      stopAtLaunch: true,
+      expected: ["x".repeat(9_000)],
+    },
+    {
+      left: "output a helper writes 0.3 s later",
+      script: withHelper(
+        `${writeMark};const t=setInterval(()=>{if(!existsSync(resumed))return;clearInterval(t);setTimeout(()=>process.stdout.write('end\\n'),300)},10)`,
+      ),
+      expected: ["start", "end"],
+    },
+  ])(
+    "reads to the end when the event loop stands still at the exit and leaves $left (#882)",
+    async ({ script, stopAtLaunch, expected }) => {
+      const dir = tempDir();
+      const mark = join(dir, "mark");
+      const resumed = join(dir, "resumed");
+      const cell = new Int32Array(new SharedArrayBuffer(4));
+      const standStill = (afterMarkMs: number, atLeastMs: number): void => {
+        const from = Date.now();
+        while (!existsSync(mark) && Date.now() - from < 15_000) Atomics.wait(cell, 0, 0, 20);
+        Atomics.wait(cell, 0, 0, Math.max(afterMarkMs, atLeastMs - (Date.now() - from)));
+      };
+      const program = `const {writeFileSync}=require('node:fs');const [mark,resumed]=process.argv.slice(1);${script}`;
+      let markedAtLaunch = false;
+      const lines: string[] = [];
+      let exitDrain: string | undefined = "unset";
+      for await (const ev of spawnProcess(process.execPath, ["-e", program, mark, resumed], {
+        onLaunched: () => {
+          if (!stopAtLaunch) return;
+          standStill(300, 0);
+          markedAtLaunch = existsSync(mark);
+        },
+        onExit: () =>
+          queueMicrotask(() => {
+            standStill(0, 2_500);
+            writeFileSync(resumed, "");
+          }),
+      })) {
+        if (ev.type === "stdout") lines.push(ev.line);
+        if (ev.type === "exit") exitDrain = ev.drain;
+      }
+      expect(existsSync(mark)).toBe(true);
+      expect(markedAtLaunch).toBe(stopAtLaunch ?? false);
+      expect(lines).toEqual(expected);
+      expect(exitDrain).toBeUndefined();
+    },
+    40_000,
+  );
 
   it("bounds the drain absolutely when a leftover keeps writing to the inherited pipe", async () => {
     // The descendant writes every 25 ms for 10 s; the quiet window never

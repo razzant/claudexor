@@ -1291,7 +1291,26 @@ interrupts the exact stored turn id, terminates only background terminals whose
 item ids were observed in that run, verifies quiescence, then reaps app-server.
 The managed Codex app-server preamble uses an optional `config/read` for the
 effective window override, followed by a bounded, same-environment native catalog
-read for the selected model (`app-server-context-window.ts`). The thread RPC
+read for the selected model (`app-server-context-window.ts`). Their limits
+(`reading-deadline.ts`) count a stretch in which the daemon's event loop is blocked
+as one 100 ms tick and poll the pipes once before each tick ends, because Node runs
+expired timers before it reads what arrived meanwhile. A second bound on the clock,
+twice as long and checked at the same point, ends the wait when every turn of the loop
+is slow, and 35 seconds by the clock bound all of these reads together. The catalog's
+window sizes (`catalog-windows.ts`) stay in memory, bounded and cleared with the effort
+cache. Their key (`catalog-launch.ts`) is taken when the app-server is launched: the
+file identity of its program (a relative name is looked up in the run's working
+directory, as the launch does), the version it reports, the version of the login file
+(`stat` only), then the service addresses in the effective settings. The sizes serve
+only a later read that was given up on, never one already seen to fail, only a longer
+window, and only while every part of the key is known, unchanged on disk and not
+cleared since the launch. They carry no age limit: a size the service has reduced stays
+in use until a fresh catalog is read. A login file that does not answer costs at most
+two seconds per look. The
+reason for requesting no longer window travels beside the strict receipt as
+`native_context_window_default_reason`: the Zod readers of released versions drop the
+unknown field, while a consumer validating with the published strict JSON Schema needs
+the updated one. The thread RPC
 owns the raw override, with a write or reply as evidence. The root lifecycle
 owns the turn; numeric `modelContextWindow` requires both explicit IDs. The
 adapter carries that receipt into the
@@ -1339,7 +1358,10 @@ An inherited pipe has a bounded post-exit drain: complete frames already read
 are delivered, while forced closure is disclosed as `payload.output_drain:
 "truncated"` on the terminal event of Codex, the shared CLI loop and ACP (a
 gate marks its stored output `output_truncated`); output written after the
-closure is never read. The bounded reader then suppresses only that closure
+closure is never read. The drain counts quiet in checks of at most 500 ms, each run
+right after the event loop has polled its I/O: a stretch in which the loop was blocked
+adds one step, and output that arrived meanwhile counts as progress. The absolute bound
+stays on the clock. The bounded reader then suppresses only that closure
 (`ERR_STREAM_PREMATURE_CLOSE`): a frame that breaks its size or UTF-8 limits,
 any other stream error and a callback failure stay failures. Pipe closure
 proves no descendant death; whole-run scope settlement and its separate
@@ -7407,7 +7429,12 @@ that workspace keeps it and reconciles quiescence itself before refreshing or
 reusing it. An in-run cancel reaps its own process tree and discloses any
 unconfirmed death as `termination_unconfirmed` on the harness's completion
 event: `{survivors, unresolved}` (groups proven alive; `{pgid, reason}` it could
-not read); a stopped preparation uses the same shape plus its own `reason`.
+not read); a stopped preparation uses the same shape plus its own `reason`. That reap
+(`process-tree.ts`) reads identities and `ps` synchronously. When those reads use up
+its deadline, it lets Node poll for child exits before probing again. Starting at that
+first probe it allows half a second by the clock for rechecks, at most ten, with no
+new identity reads or signals. When it could capture no group at all, it waits for the root's group without
+signalling it or looking the pid up again, and names it `group_not_captured` if it stays.
 Independently of that cancel ladder, every run owns a process SCOPE
 (INV-144): `run()` mints a `CLAUDEXOR_RUN_SCOPE_<id>=1` marker and records it in
 `daemon/run-scopes.json` before the first launch; every harness spec env of the

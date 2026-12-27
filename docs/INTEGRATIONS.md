@@ -2707,14 +2707,30 @@ working directory. That catalog is a capability signal, not account entitlement.
 A fresh start with no configured model uses a unique default from a complete
 native `model/list` reply, without changing which model the CLI chooses. On
 resume, both the explicit model and a matching saved OpenAI provider are needed;
-the provider check does not fetch turns. Unsupported or ambiguous discovery
+the provider check does not fetch turns. An answer read late makes the start
+slower and does not by itself cost the longer window. The limits count time in
+which the engine could read: 10 seconds for each app-server answer and 20 for the
+model list, at most about twice that by the clock, and about 35 seconds by the clock
+for all of them together, plus the cleanup of a list command that had to be stopped.
+Once those 35 seconds are spent, no list command is started.
+What has arrived is read before a limit applies. When the model list takes over five
+seconds, a longer window last read for the same model, login, service address and Codex
+program is used; without one the wait goes on. That size has no age limit: if the
+service has reduced it since, it stays in use until a list is read in time. A login or
+program that changed after the app-server was launched, or that cannot be identified,
+is given no earlier sizes, and neither is a list seen to fail or to be malformed. An
+output error is seen only after the list command has been ended; if the limit applies
+before that, the list counts as late and earlier sizes can still be used. If Codex
+stays silent, the session opens with the native default. Stop ends the wait at once, except when the
+list command has exited and another process still holds its output: that bounded
+wait finishes first. Unsupported or ambiguous discovery
 (including a legacy config reply with a separately selected profile) leaves
 native defaults in place, as do custom providers and catalog overrides. A
 `model_providers.openai.model_catalog_url` override counts even when the provider
 is still named `openai`. If the optional catalog closes on Windows and only
-whole-tree proof is unavailable, the run keeps the native default and records
-that limitation. An observed survivor or an unconfirmed catalog that returned
-before the direct child closed prevents thread dispatch. Stop is not reported as
+whole-tree proof is unavailable, the run keeps the native default, or uses the
+earlier sizes when the list was late, and records that limitation. An observed
+survivor or an unconfirmed catalog that returned before the direct child closed prevents thread dispatch. Stop is not reported as
 clean if teardown is unconfirmed; a Windows proof limitation during cleanup
 does not replace an already-reported approval refusal or malformed frame.
 Claudexor does not set an auto-compaction threshold. Codex can derive one from
@@ -2729,7 +2745,20 @@ window observed in the current root turn separately. `inspect --json` and the
 `final/telemetry.yaml` run artifact expose `attempts[].native_context_window`
 (under `telemetry` in the JSON command): `requested_tokens: null` means no
 override write or matching RPC reply was confirmed. `observed_tokens: null`
-means the current root turn did not report a usable window. On a resumed
+means the current root turn did not report a usable window.
+When no longer window was requested, `native_context_window_default_reason` beside
+that object (`default_reason=` in the text output) says why:
+
+| Value | Meaning |
+| --- | --- |
+| `settings_late`, `session_late`, `default_model_late`, `model_list_late` | the effective settings, the saved session, the default model or the model list was not read in time |
+| `explicit_window` | the settings already set `model_context_window` |
+| `no_longer_window` | the model announces no longer window |
+| `not_established` | any other case: another login or provider, a custom catalog, a resume without a model, an unsupported or ambiguous answer |
+
+The field is absent when a longer window was requested, when the run ended before
+the choice, and in records of earlier versions. Readers of earlier versions skip it;
+an external validator that uses the strict JSON Schema needs the updated schema. On a resumed
 thread only this run's own turns count: an earlier turn never supplies the
 observation, and it stays unknown when the turn's start reply does not name the
 turn. A new root turn starts with no observation. Stop and failure retain the latest root receipt,

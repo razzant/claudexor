@@ -112,7 +112,7 @@ export async function* runCodexAppServer(
   let nativeSystemError = false;
   const requiredMcpStatuses = codexRequiredMcpStatuses(input.spec);
   const browserStartup = new CodexBrowserStartup(input.spec);
-  const contextWindow = new CodexContextWindow();
+  const contextWindow = new CodexContextWindow(input);
   const enqueue = (notification: JsonObject): void => {
     notifications.push(notification);
     notificationWaiter.wake?.();
@@ -319,10 +319,7 @@ export async function* runCodexAppServer(
       ...(outputDrainTruncated ? { output_drain: "truncated" } : {}),
     };
   };
-  const withWindow = (event: HarnessEvent) => ({
-    ...event,
-    native_context_window: contextWindow.receipt(),
-  });
+  const withWindow = (event: HarnessEvent) => ({ ...event, ...contextWindow.receipt() });
   const completed = (payload: JsonObject, interrupted = false) =>
     program.event(withWindow(codexCompletedEvent(sessionId, payload, interrupted)));
   const readLifecycle = () => readCodexLifecycle(request, nativeThreadId, ownedCommandItemIds);
@@ -347,6 +344,7 @@ export async function* runCodexAppServer(
       abort.signal,
       owned.live,
       cleanup.recordCatalog,
+      contextWindow,
     );
     const identityMismatch = codexResumeIdentityMismatch(input.spec, threadId);
     if (identityMismatch) {

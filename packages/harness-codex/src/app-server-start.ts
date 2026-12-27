@@ -5,7 +5,7 @@ import { admitCodexAudioModel, assertCodexAudioVersion } from "./app-server-audi
 import { codexOriginalImageDetailAvailable } from "./capability-profile.js";
 import { asObject, type JsonObject, type CodexAppServerRunInput } from "./app-server-protocol.js";
 import { codexAppServerThreadRequest, codexTurnParams } from "./app-server-session.js";
-import { codexDefaultContextWindow } from "./app-server-context-window.js";
+import { codexDefaultContextWindow, type CodexContextWindow } from "./app-server-context-window.js";
 import { notificationArrival } from "./app-server-mcp-startup.js";
 import { ownsNotification } from "./app-server-threads.js";
 import { codexAppServerVersion } from "./missing-capability.js";
@@ -99,7 +99,8 @@ export async function startCodexThread(
   observeVersion: (version: unknown) => void,
   signal: AbortSignal,
   live: () => boolean,
-  unconfirmed: Parameters<typeof codexDefaultContextWindow>[4],
+  unconfirmed: Parameters<typeof codexDefaultContextWindow>[5],
+  receipt: Pick<CodexContextWindow, "defaultReason" | "catalog">,
 ): Promise<{ threadResult: JsonObject; threadId: string; originalImageDetail: boolean }> {
   const request: typeof send = (method, params, taint) =>
     send(method, params, taint).catch((error: unknown) => {
@@ -114,12 +115,21 @@ export async function startCodexThread(
   observeVersion(version);
   assertCodexAudioVersion(input.spec, version);
   await notify("initialized", null);
+  await receipt.catalog?.initialized(version);
   const [method, params] = codexAppServerThreadRequest(input.spec, input.effort);
   const config = asObject(params["config"]);
   const exactEntry = await admitCodexReasoningMode(input, request);
-  const window = await codexDefaultContextWindow(input, request, signal, live, unconfirmed);
+  const choice = await codexDefaultContextWindow(
+    input,
+    receipt.catalog,
+    request,
+    signal,
+    live,
+    unconfirmed,
+  );
   if (!live()) throw new Error("Codex did not dispatch the thread");
-  if (window !== null && config) config["model_context_window"] = window;
+  if (typeof choice === "string") receipt.defaultReason = choice;
+  else if (config) config["model_context_window"] = choice;
   // An exact run's thread answer is proven before anything else reads it.
   const threadResult = await confirmCodexReasoningMode(input.spec, method, request(method, params));
   const threadId = asObject(threadResult["thread"])?.["id"];

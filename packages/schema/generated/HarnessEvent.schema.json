@@ -1143,6 +1143,19 @@
           ],
           "additionalProperties": false
         },
+        "native_context_window_default_reason": {
+          "type": "string",
+          "enum": [
+            "settings_late",
+            "session_late",
+            "default_model_late",
+            "model_list_late",
+            "explicit_window",
+            "no_longer_window",
+            "not_established"
+          ],
+          "description": "Why Claudexor requested no longer window: settings_late, session_late, default_model_late and model_list_late name the answer not read in time; explicit_window means the settings already name a size; no_longer_window means the model announces none; not_established covers every other case. Absent when one was requested, when the run ended before the choice, or when unreported."
+        },
         "native_wait": {
           "type": "object",
           "properties": {
