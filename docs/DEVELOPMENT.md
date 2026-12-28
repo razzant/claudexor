@@ -337,9 +337,10 @@ then converts. A Codex entry replaced during the wait stops the conversion and
 stays in place.
 `harness-program-command-win32.test.ts` runs a vendor PowerShell script beside a
 controlled wrong `tar`. Neither seeks or stops another process.
-Windows CI runs `win32-launch.test.ts` and `windows-scoped-env.test.ts` on
-both runners, and `harness-npm-conversion-win32.test.ts` separately on
-`windows-latest`. The platform and writer steps set
+The Windows CI job lists its suites by name. It runs `win32-launch.test.ts`
+and `windows-scoped-env.test.ts` on both runners, and
+`harness-npm-conversion-win32.test.ts` separately on `windows-latest`.
+The platform and writer steps set
 `CLAUDEXOR_VITEST_FORK_DIAGNOSTICS=1` (#863). If a fork exits unexpectedly,
 `[vitest-fork-exit]` on stderr gives its PID, code (also hex on Windows) or
 signal, relative file, active tests and last tests started and finished.
@@ -627,9 +628,9 @@ Tests and local smokes must never touch real user state:
   sidecar facts, and every process not proven gone with its role. The test
   reads the full synthetic link as the client would while awaiting input.
   The outer stdout pipe can split output differently, so its observations
-  cannot establish which writes the worker attempted.
-  After the worker exits, the console host reports its own and the worker's exit,
-  and what is left in its Windows Job or the error that hid it. An unusable
+  cannot establish which writes the login worker attempted. The console host
+  reports the acceptance worker's exit status and the remaining Windows Job
+  members (or the listing error), then stays alive for the check. An unusable
   record hides neither. No report quotes raw vendor or login output, OAuth URLs
   or one-shot input; of stderr it gives only the size and the kind of Node error.
   A process is its PID and birth: a free PID or another birth proves it gone, and
