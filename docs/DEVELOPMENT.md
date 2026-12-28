@@ -337,9 +337,18 @@ then converts. A Codex entry replaced during the wait stops the conversion and
 stays in place.
 `harness-program-command-win32.test.ts` runs a vendor PowerShell script beside a
 controlled wrong `tar`. Neither seeks or stops another process.
-The Windows step of CI lists its suites by name. It runs `win32-launch.test.ts`
-and `windows-scoped-env.test.ts` on both runners, and
-`harness-npm-conversion-win32.test.ts` separately on `windows-latest`.
+Windows CI runs `win32-launch.test.ts` and `windows-scoped-env.test.ts` on
+both runners, and `harness-npm-conversion-win32.test.ts` separately on
+`windows-latest`. The platform and writer steps set
+`CLAUDEXOR_VITEST_FORK_DIAGNOSTICS=1` (#863). If a fork exits unexpectedly,
+`[vitest-fork-exit]` on stderr gives its PID, code (also hex on Windows) or
+signal, relative file, active tests and last tests started and finished.
+A gap marks missing or partial evidence. Vitest keeps its failure and counts.
+The report flags totals as `possibly_incomplete`. Remove the observer once
+Vitest gives equivalent exit and per-file details. Until then, adapt it if
+the `workers/forks.js` entry or its `stopped` IPC reply changes.
+Run `pnpm vitest run scripts/lib/vitest-fork-diagnostics.test.mjs` to check
+that only premature exits (even code 0) print a record.
 The other native Windows cases here and the folder state and data floor
 queries (#820, #821) are skipped in the full Linux suite. To qualify a change
 to them, run on native Windows after `pnpm build`, with no credentials;
