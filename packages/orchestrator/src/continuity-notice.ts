@@ -55,10 +55,10 @@ export function continuationNotice(input: ContinuationNoticeInput): string {
   ];
   if (input.uncertainInput !== null && input.uncertainInput.trim()) {
     parts.push(
-      `The last instruction sent to the previous process may not have been delivered. It was:\n\n${input.uncertainInput.trim()}\n\nReconcile it against the work you observe; do not replay it blindly.`,
+      `The last instruction sent to the previous process may not have been delivered. It was:\n\n${input.uncertainInput}\n\nReconcile it against the work you observe; do not replay it blindly.`,
     );
   }
-  if (input.callerText !== null && input.callerText.trim()) parts.push(input.callerText.trim());
+  if (input.callerText?.trim()) parts.push(input.callerText);
   return parts.join("\n\n");
 }
 

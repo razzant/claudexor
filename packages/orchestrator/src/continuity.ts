@@ -224,10 +224,12 @@ export function boundAnswer(text: string, maxBytes: number, mark: string): strin
   const { before, asked, after } = splitOpenQuestions(text);
   const rest = bytes(before) + bytes(after);
   const kept = Math.min(bytes(asked), Math.max(maxBytes / 2, maxBytes - rest));
+  const remaining = Math.max(0, maxBytes - kept - bytes(before));
   return [
     boundBytes(before, maxBytes - kept, mark),
     boundBytes(asked, kept, mark),
-    boundBytes(after, Math.max(0, maxBytes - kept - bytes(before)), mark),
+    // The section separator already starts a new line when only the cut mark fits.
+    boundBytes(after, remaining, remaining === 0 ? mark.replace(/^\n/, "") : mark),
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -240,7 +242,7 @@ export function boundAnswer(text: string, maxBytes: number, mark: string): strin
  * and names the file holding the whole output.
  */
 function boundOutput(turn: ContinuityTurn, maxBytes: number): string {
-  const text = turn.outputText.trim();
+  const text = turn.outputText;
   if (bytes(text) <= maxBytes) return text;
   const whole = turn.outputSource
     ? `; the whole output is ${bytes(text)} bytes, complete in ${turn.outputSource}`
@@ -294,7 +296,7 @@ function withoutText(turn: ContinuityTurn): string {
 }
 
 function verbatimEntry(turn: ContinuityTurn, index: number): string {
-  const prompt = boundBytes(turn.prompt.trim(), PER_TURN_BUDGET_BYTES / 2);
+  const prompt = boundBytes(turn.prompt, PER_TURN_BUDGET_BYTES / 2);
   const output = turn.outputText.trim()
     ? boundOutput(turn, PER_TURN_BUDGET_BYTES / 2)
     : `_(${withoutText(turn)})_`;
@@ -511,11 +513,8 @@ function renderPacket(
       "",
     );
   }
-  const body = parts
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trimEnd();
-  return { markdown: `${intro}${unheard}\n\n${body}\n`, omitted };
+  // Each section supplies its final newline. Whitespace inside the fields belongs to the turn.
+  return { markdown: `${intro}${unheard}\n\n${parts.join("\n")}`, omitted };
 }
 
 /** Size the packet with all exchanges included, and the turns to summarize without them. */

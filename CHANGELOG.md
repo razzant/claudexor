@@ -4,6 +4,181 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.12.0** (candidate prepared 2026-12-28) — **Before upgrading**, including
+  with **Install** on macOS, stop the daemon and every other writer. Back up the
+  entire data root, caches and external stores. There is no automatic backup.
+  Once Claudexor 6.12.0 serves a data root, older engines, including 6.11.0,
+  refuse it. To roll back, stop all writers, set the newer data aside and restore
+  the backup to its original paths with the matching engine.
+
+  Make an independent copy without hard links, preserving ownership and
+  permissions. See [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.12.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
+  Keep the newer data intact. The backup excludes later work, and restored
+  credentials may need a new sign-in.
+  The store schema stays at 9. Upgrades from 6.7.0 or earlier cross the one-way
+  6.8.0 migration.
+
+  1. **Returning to a conversation (#891).** If a fallback model answers on
+     another account, the first session gets the missed exchange when you switch
+     back. This also covers a handoff during work, a change of harness, repairs,
+     Council drafts and best-of candidates. Only the session that delivered the
+     selected result with full context advances its checkpoint on success. A
+     fresh session gets the recorded conversation in execution order, including
+     plans, Deep Scan reports and output marked unfinished. Long threads can be
+     summarized or shortened. The CLI and Mac app warn if the handoff fails.
+     Older answers can still be missing if the record is incomplete or the gap
+     predates the checkpoint.
+
+     **OpenCode 1.19.6:** On the same account a new turn can start a new
+     session and receive a link to the thread record. If OpenCode cannot read
+     it, the turn can finish without an answer. Check the tool result and
+     include essential prior context in your next message.
+  2. **Your replies to questions (#893).** If a handoff includes both a reply
+     and a correction sent as a live message, their event numbers show which
+     came later in that run. On a native resume, a message already received
+     is not repeated. If a missed reply conflicts with it, restate the latest
+     choice. Claudexor saves ordinary questions and replies in
+     the run log and points there when it shortens them. Earlier logs kept only
+     answer counts. Permission decisions stay with their original action. The
+     CLI and Mac app show accepted and discarded replies. The answer endpoint's
+     `delivered` confirms that Claudexor accepted the reply. The agent can
+     still miss it, and a resumed session may see it again if receipt is uncertain.
+
+     If the daemon crashes while starting a Plan reply with `deadline.at`, the
+     answers can appear submitted without reaching the planner. If neither Retry
+     nor the original question is available, copy the saved answers into a new
+     Plan message with a new deadline.
+  3. **Missing local Codex chat (#895, #897).** On a managed subscription, if
+     Codex refuses to reopen a chat before the message goes out and Claudexor
+     confirms the chat is missing, Ask and Agent can start a new chat once on the
+     same account with the recorded conversation. Plan, single-try runs and Auto
+     without a named account clear the stale reference and leave the message
+     unsent. Windows does the same when the server exited and only process-tree
+     verification was unavailable. Send a new message in those cases. If delivery
+     is uncertain, inspect the run and its files first.
+
+     On an account switch the CLI and Mac app name the profile that last
+     answered, if known, even after a failed Plan clears the chat reference.
+     Returning to that profile no longer shows a switch from an older session.
+  4. **Cursor history (#409, #878).** With an account login, Agent, Ask and Plan
+     share one chat per thread. Cursor's changes to settings during an Agent
+     turn stay local to that run. With an API key, switching between Agent and
+     Ask or Plan in an ordinary thread still starts a new chat. Before resuming,
+     Claudexor checks the history file's location and timestamps. Missing,
+     changed or unrecorded files, including chats from older versions, lead to
+     a new chat with the recorded work. Even a match leaves memory `unknown`
+     because the check cannot confirm the contents. If Antigravity returns a
+     different chat ID after work began, the receipt now says
+     `mismatch_after_possible_effects`.
+  5. **Account order (#885).** In the Mac app, choose **Settings → Harnesses →
+     Account order → Soonest weekly reset first**, or run
+     `claudexor settings set harness.<id>.profile_order weekly_reset_first`
+     for `claude`, `codex` or `agy`. Automatic picks and switches at a limit
+     then prefer the eligible account whose active week resets soonest. A nearly
+     spent five-hour window can come first. Pins and ready thread accounts keep
+     priority. The option is off by default. Set the order back to `default`
+     before using the configuration with an older engine, which rejects the key.
+  6. **Audio, PDFs and video (#860).** Codex model calls preserve the order of
+     audio, text and images in user messages and tool results. Supported formats
+     include PCM16 WAV, MP3, M4A, WebM audio and Ogg. Use `.weba` for WebM audio
+     in the CLI or Mac app. For audio, Codex runs require app-server 0.145.0
+     or later and a model that declares audio. Auto keeps the run's own audio
+     requests, summaries and Deep Scan synthesis off API-key billing. Built-in
+     review is a separate request without the recording and follows the paid
+     fallback and budget settings.
+
+     Claude Code accepts inline PDFs from 2.1.353. Antigravity 1.6.1 and later
+     offers PNG, PDF and MP4 copies through file tools. Check the live turn
+     for warnings about files with no observed read. The warning can be absent
+     from `inspect` and the Mac app's standalone run detail. The official
+     OpenAI Chat Completions endpoint takes
+     WAV, MP3 and PDF. Uncertain media delivery stops automatic replay, including
+     a Plan's fallback to another harness. Attach earlier files again if needed.
+  7. **Claude Code model source (#886, #887).** For this opt-in source,
+     `options.cacheSystemMessages` counts the stable leading system and developer
+     messages so the provider can reuse them when later instructions change.
+     Send it only when `supportedOptions` lists it (Claude Code 2.1.355 or later).
+     Claudexor sets `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` for a split prompt
+     to avoid global cache scope. If managed policy overrides it with `0` or
+     an empty value, do not request the split. An explicit `cache_control` in
+     `CLAUDE_CODE_EXTRA_BODY` suppresses both the split and the history breakpoint.
+     The split was checked against a loopback provider. Subscription cache hits
+     and one-hour writes with it remain unmeasured.
+
+     If Claude Code retries a content refusal internally, Claudexor withholds
+     the subsequent output and reports a non-retryable failure with cause
+     `content_refusal` without penalizing the account. An API error after the
+     CLI counted tokens or began compaction can leave the outcome `unknown`.
+     A terminal content refusal on a delegated Claude Code run stops reviewer
+     retries and solo Plan fallback. For Agent, Ask, Plan and review, Claudexor
+     now sets `CLAUDE_CODE_NO_MODEL_FALLBACK=1` to keep the CLI from silently
+     changing models. Claudexor still handles its own configured fallbacks.
+  8. **Codex long context (#882, #890).** Before timing out, the engine reads
+     replies that arrived while it was busy. Startup checks for settings, the
+     saved session and the model list can take about 35 seconds plus cleanup.
+     If the list takes over five seconds, Claudexor can reuse a longer window
+     previously reported for the same model, login, service and Codex program.
+     The saved size has no age limit, so a reduction can go unnoticed until a
+     timely read. `claudexor inspect` explains why a longer window was skipped.
+     The shared process runner also gives pending output time to arrive after
+     a program exits.
+  9. **Browser files (#876).** Claudexor copies PDFs, screenshots and completed
+     downloads from the Browser before checks and workspace cleanup. Find them
+     in **Evidence → Artifacts** on the Mac or at `GET /v2/runs/:id/artifacts`.
+     Limits remain 16 MiB per file and 32 MiB per attempt. The run summary
+     names omissions and any retained original at risk. A crash before copying
+     can still leave no copy.
+  10. **Interrupted runs (#884).** Before the first settlement, paid charges
+      alone give an estimated spend. A subscription's list price or an amount
+      of unknown meaning leaves `spendUsd` null and `cashKnowledge` set to
+      `unknown`. Run details show each attempt's reported amounts separately in
+      `attemptExecution`. Work cut off after the last settlement can still be
+      absent from totals. Older logs with neither an amount source nor a login
+      keep their previous estimate.
+  11. **Daemon restart (#879, #880, #883).** The daemon checks old runs together
+      and can accept new work before it finishes deleting leftover workspaces.
+      If you move the data folder, the daemon keeps the interrupted run's
+      workspace and logs its location. It cannot continue that run or remove
+      the workspace later. The daemon keeps the workspace and its private home
+      while the recorded process number is live, even across clock or time zone
+      changes and without `ps`. A reused number can delay cleanup and continuation
+      until a later startup sees that process gone. Continuing in a fresh folder
+      in the meantime can leave the kept edits behind. A new workspace cannot reuse
+      the same run and attempt IDs while the old directory still exists.
+  12. **Reusing a folder after a crash (#888, #894, #897).** On macOS and Linux,
+      the daemon checks unresolved runs again before handing the same folder
+      to another agent. It remembers when a process group changed hands or its
+      leader could not be identified. If a later scan misses a run marker, it
+      rechecks the process. Concurrent starts share those observations.
+
+      If a process belongs to an earlier run and Claudexor cannot confirm it
+      stopped, the start is refused with `workspace_still_in_use`, naming the
+      process and run. Retry checks again. If ownership remains uncertain after
+      the check (up to five seconds), work starts with a warning in the new
+      run's events, `claudexor follow` and the Mac turn card once events load.
+      The terminal result alone can omit it. If the project's default access
+      changes between read-only and writing during preparation, a new start
+      may be required (`access_default_changed`). Windows has no folder check.
+  13. **Clients and embedders.** The control protocol major stays at 3. The
+      handshake advertises `X-Claudexor-Failure-Codes: 4` for Claude Code
+      `provider_refused` details (`source: claude_stdout`) and the native media
+      failures introduced with header value 3. Request
+      `X-Claudexor-Account-Order: 1` for `accountPools[].order` and
+      `X-Claudexor-Attachment-Input-Limits: 1` for aggregate attachment limits.
+      For these limits, use `claudexor capabilities --json`; MCP and `doctor`
+      can omit them.
+      On model calls a damaged image or one in an unsupported role now returns
+      `unsupported_input` with its location in place of `invalid_request`.
+      Update strict JSON Schema validators for run telemetry and `/v2/settings`.
+      Settings responses always include `profileOrders` and each harness's
+      `profileOrder`. In TypeScript, migrate `RunInput` consumers: the fifth
+      argument of `onSessionObserved` is now the session directory, not the
+      previous account. `onLaneLeft` was removed. Use `onSessionAnswered` to
+      record completion. Both session callbacks should return `void` or
+      `boolean`; returning `false` declines the write. The refined Zod schema
+      `ModelCallRequest` retains `.shape` but no longer exposes `.pick()` or
+      `.extend()`. Validate complete requests with the exported schema.
+
 - **v6.11.0** (candidate prepared 2026-12-25) — **Before upgrading:** Stop all
   writers and back up the full data root, caches and external stores, also before
   macOS **Install**. No backup is automatic. Once 6.11.0 has served a data root,

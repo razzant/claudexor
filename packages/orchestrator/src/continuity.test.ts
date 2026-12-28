@@ -394,13 +394,19 @@ describe("#405 a turn without a final answer, past the output allowance", () => 
     buildContinuation(req({ priorTurns })).packetMarkdown ?? "";
   const line1 = (packet: string) => packet.split("\n").find((l) => l.startsWith("- Turn 1 "));
 
+  it("names the event log when the retained output is entirely blank", () => {
+    const log = "/runs/run-1/events.jsonl";
+    const packet = packetOf([{ ...unfinished(" \t\r\n "), outputSource: log }]);
+    expect(packet).toContain(`_(no text was recorded; any commands it ran are in ${log},`);
+  });
+
   it("keeps the newest end of its output in a verbatim entry and names the file holding it whole", () => {
-    const whole = retainedFile(LONG).trim();
-    const packet = packetOf([unfinished(retainedFile(LONG))]);
+    const whole = retainedFile(LONG);
+    const packet = packetOf([unfinished(whole)]);
     const size = Buffer.byteLength(whole, "utf8");
     const mark = `[earlier output truncated; the whole output is ${size} bytes, complete in ${SOURCE}]\n…`;
     expect(packet).toContain(mark);
-    const kept = packet.slice(packet.indexOf(mark) + mark.length).trimEnd();
+    const kept = packet.slice(packet.indexOf(mark) + mark.length, -1);
     expect(whole.endsWith(kept)).toBe(true);
     expect(Buffer.byteLength(kept, "utf8")).toBeLessThanOrEqual(PER_TURN_BUDGET_BYTES / 2);
     expect(kept).toContain(LATEST);
@@ -473,16 +479,17 @@ describe("#405 a turn without a final answer, past the output allowance", () => 
     const later = "## Why no open questions remain on naming\n\nDECOY settled.";
     const plan = `PLAN-START\n\n${asked}\n\n${tail}\n\n${later}`;
     expect(extractPlanQuestions(plan).questions.map((q) => q.prompt)).toEqual(["Which store?"]);
-    const mark = `…[truncated; the whole output is ${Buffer.byteLength(plan, "utf8")} bytes, complete in ${file}]`;
+    const mark = (text: string) =>
+      `…[truncated; the whole output is ${Buffer.byteLength(text, "utf8")} bytes, complete in ${file}]`;
     const planned = { ...turn("t1", "q", plan), outputSource: file };
     const verbatim = packetOf([planned]);
     expect(verbatim).toContain(`PLAN-START\n\n${asked}\n\n## Appendix\n\nTAIL-START t`);
-    expect(verbatim).toContain(`t\n${mark}\n`);
+    expect(verbatim).toContain(`t\n${mark(plan)}\n`);
     expect(verbatim).not.toContain("DECOY");
     // No room for what follows the questions: that it is missing is still said.
     const full = `PLAN-START ${"z".repeat(9000)}\n\n${asked}\n\nAFTER\n\n${later}`;
     const cut = packetOf([{ ...planned, outputText: full }]);
-    expect(cut).toMatch(/:: Files\n\nAFTER\n\n…\[truncated; [^\]]+\]\n/);
+    expect(cut).toContain(`${asked}\n\nAFTER\n\n${mark(full)}\n`);
     expect(cut).not.toContain("DECOY");
     // In one line too, with the file where the questions themselves are cut.
     const collapsed = (text: string) =>

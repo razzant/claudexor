@@ -303,6 +303,32 @@ describe("continuation evidence keeps output by identity, never by words (#568)"
   const header = (attempt: string, session: string) =>
     `## Attempt ${attempt} · fake\n\nSession: \`${session}\`\n\n`;
 
+  it("skips blank files and carries a nonblank retained file exactly as written", () => {
+    const dir = completedRun([], " \t ");
+    const path = join(dir, "final", "retained-output.md");
+    writeFileSync(path, " \r\n\t");
+    expect(readContinuationEvidence(dir)).toMatchObject({ hasEvidence: false, output: "" });
+    const retained = "\n    indented note  \r\n\t";
+    writeFileSync(path, retained);
+    expect(readContinuationEvidence(dir)).toMatchObject({ hasEvidence: true, output: retained });
+  });
+
+  it("keeps the answer and the last recorded narration verbatim when combining them", () => {
+    const answer = "    answer  \r\n";
+    const note = "\tworking note  \n ";
+    const dir = completedRun(
+      [
+        start("a02", "s1", "sid-1"),
+        text("a02", "s1", note),
+        text("a02", "s1", answer, { final: true }),
+      ],
+      answer,
+    );
+    const { output } = readContinuationEvidence(dir);
+    expect(output).toContain(`:\n\n${answer}\n\n# Retained output`);
+    expect(output.endsWith(`\n\n${note}`)).toBe(true);
+  });
+
   it("keeps equal and contained words of other attempts, tries and turns; leaves out the carried final once", () => {
     const dir = completedRun(
       [

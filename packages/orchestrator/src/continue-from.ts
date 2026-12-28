@@ -195,8 +195,9 @@ function readSource(from: ContinueFromSource): PredecessorFacts {
     ownsSource: ownsContinuationSource(evidence),
     observedModel,
     profileId: held?.capsule.holderProfileId ?? attempt?.profile_id ?? null,
-    // What the predecessor itself was given, else the daemon's chain record.
-    workOrder: readTextSafe(join(from.runDir, WORK_ORDER_FILE))?.trim() || from.workOrder,
+    // Remove only the newline the work-order writer adds to the caller's text.
+    workOrder:
+      readTextSafe(join(from.runDir, WORK_ORDER_FILE))?.replace(/\n$/, "") || from.workOrder,
     output,
     diffStat: diffStatFromPatch(patch),
     root: held?.capsule.cwd ?? resumable?.workspace.root ?? from.scopeRoot ?? null,
@@ -255,7 +256,7 @@ export async function openContinuity(
     listed: route ? (observed) => routeListsModel(route, spec, observed) : null,
   });
   const callerText = deps.workOrder;
-  const workOrder = [pred.workOrder.trim(), callerText.trim()].filter(Boolean).join("\n\n");
+  const workOrder = [pred.workOrder, callerText].filter((text) => text.trim()).join("\n\n");
   await store.writeTextAsync(join(deps.runDir, WORK_ORDER_FILE), `${workOrder}\n`);
   // Another harness cannot resume this session: the evidence index carries it.
   const priorCapsule = pred.capsule?.harness === deps.adapter.id ? pred.capsule : null;
@@ -445,15 +446,19 @@ export async function openContinuity(
       : "";
     const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
     const folderNote = recordedFolderNote(deps.cwd, evidenceSources, previousFolder, native);
-    // Work of the predecessor's other attempts that the resumed session never
-    // received, and answers it may lack, arrive as labelled evidence; a packet
-    // already carries them all.
+    // Native sessions need the work and replies they may lack. A packet carries them all.
     const outside =
       "resumeRef" in prepared && native
-        ? await outsideSession(chain, owner, prepared.resumeRef.nativeSessionId, deps.adapter.id)
+        ? await outsideSession(
+            chain,
+            owner,
+            prepared.resumeRef.nativeSessionId,
+            deps.adapter.id,
+            uncertainInput !== null,
+          )
         : "";
     const withNote = (text: string) =>
-      [expiredNote, folderNote, outside, text.trim()].filter(Boolean).join("\n\n");
+      [expiredNote, folderNote, outside, text].filter((part) => part.trim()).join("\n\n");
     let composed: HarnessRunSpec;
     if (prepared.carrier === "native" || prepared.carrier === "native_moved") {
       if (!move) writeSessionCapsule(deps.attemptDir, prepared.capsule);

@@ -25,10 +25,24 @@ type Turn = {
 };
 
 const COMMAND = { type: "command", source: "shell", command: "node --test", cwd: process.cwd() };
-const ENVELOPE = JSON.stringify({
-  work_report: { state: "completed", required_inputs: [] },
-  output: { rows: [1, 2, 3] },
-});
+const completedReport = (output: unknown) =>
+  JSON.stringify({ work_report: { state: "completed", required_inputs: [] }, output });
+const ENVELOPE = completedReport({ rows: [1, 2, 3] });
+
+function audioAttachment(dir: string): Attachment {
+  const bytes = ogg(87);
+  const path = join(dir, "fixture");
+  writeFileSync(path, bytes);
+  return {
+    path,
+    resource_id: "synthetic-ogg",
+    kind: "file",
+    name: "sample.ogg",
+    mime: "audio/ogg",
+    sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+    size_bytes: bytes.length,
+  };
+}
 
 /** A scripted app-server root thread: each turn/start plays the next turn. */
 function peer(turns: Turn[], authorizationError?: { code: number; message: string }) {
@@ -430,25 +444,47 @@ describe("completed Codex output survives native-denial handback", () => {
     expect(events.at(-1)?.aborted).toBe(true);
   });
 
+  it.each([
+    { name: "no final", text: "", displayed: [], uncertain: true },
+    { name: "empty output", text: completedReport(""), displayed: [""], uncertain: true },
+    { name: "usable output", text: completedReport("Done"), displayed: ["Done"], uncertain: false },
+  ])("settles audio delivery after a declined retry with $name", async (scenario) => {
+    const { text, displayed, uncertain } = scenario;
+    const dir = mkdtempSync(join(tmpdir(), "codex-audio-handback-"));
+    try {
+      const scripted = peer([{ text, denial: {} }]);
+      const run = start(scripted, {
+        outputSchema: true,
+        attachments: [audioAttachment(dir)],
+        reply: (request) => choose(request, "Decline"),
+      });
+      const events = await run.done;
+      expect(run.asked).toHaveLength(1);
+      expectNoRetry(scripted);
+      expect(scripted.writes.find((frame) => frame.method === "turn/start")).toMatchObject({
+        params: { input: [{ type: "text" }, { type: "audio" }] },
+      });
+      expect(finals(events).map((event) => event.text)).toEqual(displayed);
+      expect(keptOutput(events)).toBe(text);
+      const errors = events.filter((event) => event.type === "error");
+      const refusal = {
+        kind: "delivery_unknown",
+        source: "codex_app_server",
+        reason: "provider_error",
+      };
+      expect(errors.map((event) => event.request_refusal)).toEqual(uncertain ? [refusal] : []);
+      expect(events.at(-1)?.type).toBe("completed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each(["Stop", "authorization failure"])(
     "keeps the already answered audio turn separate from %s",
     async (cause) => {
       const dir = mkdtempSync(join(tmpdir(), "codex-audio-handback-"));
       try {
-        const bytes = ogg(87);
-        const path = join(dir, "fixture");
-        writeFileSync(path, bytes);
-        const attachments: Attachment[] = [
-          {
-            path,
-            resource_id: "synthetic-ogg",
-            kind: "file",
-            name: "sample.ogg",
-            mime: "audio/ogg",
-            sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
-            size_bytes: bytes.length,
-          },
-        ];
+        const attachments = [audioAttachment(dir)];
         const abort = new AbortController();
         const scripted = peer(
           [{ text: "Already analyzed the recording", denial: {} }],

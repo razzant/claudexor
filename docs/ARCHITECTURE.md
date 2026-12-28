@@ -5428,9 +5428,9 @@ not retry automatically.
   and leaves the outcome unknown if the terminal facts cannot be read. With
   no text it points to the log for any commands the assistant ran. A successful
   turn without an answer says that no output was recorded.
-  The packet links the latest plan and gives its readiness. A turn sent to implement
-  a plan also names its own frozen copy, which may differ. A verbatim turn
-  keeps up to 4 KiB of output. The start and the parser's chosen Open Questions
+  The packet links the latest plan and shows its readiness. A turn implementing
+  a plan names its frozen copy. Recent prompts and outputs keep their whitespace
+  up to 4 KiB each. The start and the parser's chosen Open Questions
   block each get half when both are long, wherever that block appears.
   An unfinished turn keeps its newest text. Cuts preserve whole UTF-8
   characters and name the complete file outside the allowance.
@@ -6806,9 +6806,9 @@ synchronous removal's order moved off the thread, not a tuning number. Envelope
 disposal (orphans included), the discard of an envelope whose clone failed, the
 delivery verifier's clone, transient capture scratch, Codex's temporary homes and a
 read-only lane's scoped home use it. Disposal prunes its task directory with a
-non-recursive `rmdir`, which removes it only while it is empty, so a sibling
-envelope another `create` makes meanwhile stays; a `create` whose recursive `mkdir`
-finds its task directory pruned under it makes its base again.
+non-recursive `rmdir`, which removes it only while it is empty, so sibling
+envelopes survive. If a prune removes the task directory before `create` makes
+its attempt directory, `create` retries both steps.
 `registerChildProcess` returns its synchronous identity capture and the spawn
 sites reuse it, so the identity helper runs once per spawned child; the signal path
 still reads the leader's identity fresh. The Git watchdog's progress probe
@@ -7893,22 +7893,18 @@ parent is held or has a warden that may act. Startup reconciles in two passes:
 the terminal state of every earlier generation's retained record, then the
 removal of what nothing needs. The sweep covers orphaned envelopes (with their
 seeded-credential homes) in Claudexor's own runtime namespaces and stale
-`claudexor-ro-*`/`claudexor-verify-*` tmp dirs. Envelopes whose creating
-process is STILL ALIVE survive the sweep: `WorkspaceManager.create()` records
-an owner marker (pid + kernel start time — recycling-proof, plus the envelope id
-and in-place/isolated recovery mode) that the sweeper honors, so a workspace
-whose owner is still active is never garbage-collected by a daemon starting
-mid-flight. A dead in-place envelope is reconstructed with that exact identity,
-allowing marker-bound Browser cleanup without treating the live project as an
-isolated worktree. One bounded exception: when the start times do not match
-(a recycled pid, but also a creator whose shell has another language or time zone)
-or one is unavailable (`ps`-less or sandboxed environment, legacy marker), a live
-pid keeps the envelope only while its working dirs are fresh
-(24h window over the newest mtime of the envelope base, owner marker, and
-a bounded recursive walk of tree/home), and not at all when both start times are
-known, differ, and the record predates this boot (the boot time is reckoned from the
-clock, so alone it proves nothing) — a recycled pid must not pin a seeded-credential
-home forever. A second daemon refuses to start while a live daemon
+`claudexor-ro-*`/`claudexor-verify-*` tmp dirs. `WorkspaceManager.create()` records
+the creator's pid and available `ps` start time in `owner.json`. The envelope id
+and workspace mode there let Browser cleanup identify a dead in-place run's files
+without treating the live project as an isolated worktree.
+
+A live pid protects the envelope and its scoped home regardless of age. The
+sweep reports whether the recorded and observed start times match. Missing or
+different `ps` text cannot prove pid reuse across locales or time zones, and a
+clock jump can age even the newest edit. A recycled pid can therefore delay
+recovery and cleanup of a seeded-credential home until a startup finds it gone.
+
+A second daemon refuses to start while a live daemon
 holds the socket — checked BEFORE crash GC so a racing start can never reap
 the live daemon's children. `claudexor daemon rotate-token` rotates the local
 auth token (refused while the daemon is live; takes effect on next start),
@@ -8918,9 +8914,9 @@ record. If the log ends at the question, for example after a crash, the
 reply remains unknown.
 
 `run-exchanges.ts` reads this log for thread packets, evidence indexes, native
-resumes and subsequent attempts. A fresh session receives the question, header,
-ordered options and reply, with the asking attempt identified. Replies follow
-journal order. They carry context, never permission.
+resumes and later attempts. Each list names the attempt and keeps the question,
+header, ordered options and reply with their original whitespace. Replies follow
+journal order and grant no permission.
 A resumed session skips replies proven by the asking call's successful
 result or a delivered or echoed Codex steer. A question from another
 attempt can appear in both the replacement's prompt and its next resume
@@ -10612,14 +10608,15 @@ display target. A typed start never closes anything, repeats add no row, a
 null target never closes a named start, the companion `file_change` of a call
 its result already closed adds nothing, and any other untyped edit frame
 (Claude's edit call, older Codex logs) reads "completion not confirmed" until
-a result closes it. Steering appears once per run, delivered when any attempt
-the packet carries recorded it. So do the questions to the user: the newest runs that asked
-keep theirs within the section budget, and the older ones are counted.
-A work order cut by its section budget names
-its true size and the complete `context/work-order.md` when the run has one; a
-route that cannot read files (`git_patch_envelope`) receives that complete
-work order inline in its packet prompt instead. Full evidence paths and tool counts
-survive prose truncation. Begun continued tries, launched Claude resumes that pass
+a result closes it. The index shows each message once, marks delivery by
+a carried attempt, keeps the newest runs' questions and counts older runs
+omitted. In the index and native resumes, compare message admission with
+the first record of each reply within a run. Later receipts preserve this order.
+Missing numbers leave it unknown. Replies grant no permission.
+A truncated work order names its size and `context/work-order.md` when present.
+A route without file access (`git_patch_envelope`) gets the full text inline.
+Evidence paths and tool counts survive prose truncation.
+Begun continued tries, launched Claude resumes that pass
 account-switch consent, and preparatory Claude moves stopped before launch receive a
 `run.continuity` receipt (try index, carrier, cause, from/to profiles, memory
 full/partial/unknown from the session's recorded origin rather than the carrier
@@ -12248,8 +12245,11 @@ code touching one of these areas must honor it or change it explicitly here.
   first, by renaming the envelope's `owner.json` to `released.json`, which the deletion
   removes last. So what a stop or a crash leaves of a deletion is finished by the next
   start, also when the project is gone by then, and is never taken for an interrupted
-  run whose edits deleted files. An owner record written beside the mark later takes the
-  envelope back to the ordinary verdict. A stop ends a deletion before its next entry.
+  run whose edits deleted files. Deletion rechecks the mark and skips a base with a
+  new owner record, leaving it for the ordinary verdict. `create` claims the attempt
+  directory by exclusive `mkdir`, so the same ids are available again only once the
+  base is gone, even if the mark has just been removed. A stop ends a deletion before
+  its next entry.
   For a caller-owned `execution.workspaceRoot` of a delegated command it disposes only
   Claudexor's envelope scratch; it never deletes the caller's tree or its Git refs. The sweep
   follows no link below the config root, which may itself be a link: like the

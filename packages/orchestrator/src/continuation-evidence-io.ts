@@ -1,19 +1,12 @@
 /**
  * Evidence-index collector — the I/O half of `continuation-evidence.ts`.
  *
- * Reads the predecessor's durable record (the run's `events.jsonl` and, for
- * read-only attempts, the attempt's own `events.jsonl`) into the pure
- * builder's input: tool calls paired by try/session and typed use id (legacy
- * results without an id close the oldest open call) per attempt, admitted
- * steering messages once per run with their delivery status
- * (`message.delivered` by an applicable attempt = confirmed; an `accepted` row
- * with no closing or `delivery_unknown` = uncertain; definite refusal = not sent),
- * the questions its agents asked the user, and the absolute artifact paths.
- * Unreadable evidence yields an empty index section (the one of the questions says
- * so), never a failed continuation.
+ * Reads the run and attempt logs for tool calls, steering, questions
+ * and artifact paths. An unreadable log leaves its section empty, with
+ * an explicit warning for questions, so continuation can still proceed.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   eventRowsWith,
   liveRunEventSeq,
@@ -36,6 +29,7 @@ import {
   askedNote,
   EXCHANGE_ROWS,
   exchangesOf,
+  journalSequence,
   type ExchangeScope,
   type RunExchanges,
 } from "./run-exchanges.js";
@@ -229,18 +223,22 @@ export function unacceptedMoveWork(runDir: string, applicable?: ReadonlySet<stri
     : "";
 }
 
-/**
- * Admitted steering messages of a run, once each, with delivery status, in
- * admission order. A message is delivered when any applicable attempt (all of
- * the run's when unspecified) recorded its delivery; rows of other attempts
- * are not this line's input.
- */
+/** Messages in admission order, once each. Only applicable attempts count for delivery.
+ * In a notice, date them only alongside replies from the same run. */
 export function steeringFromRunLog(
   runDir: string,
   applicable?: ReadonlySet<string>,
+  forNotice = false,
 ): EvidenceSteering[] {
   const rows = readRows(join(runDir, "events.jsonl"));
-  return steeringOf(rows, unacceptedMoveSessions(runDir, rows), applicable);
+  const messages = steeringOf(runDir, rows, applicable);
+  if (!forNotice) return messages;
+  const replied = rows.some(
+    ({ type, payload }) =>
+      (type === "interaction.answered" || type === "interaction.answer_discarded") &&
+      Array.isArray(asRow(payload)?.["answers"]),
+  );
+  return replied ? messages : messages.map(({ text, delivery }) => ({ text, delivery }));
 }
 
 /** A reversed or kept move can leave input outside a thread checkpoint.
@@ -274,17 +272,18 @@ export function threadReversalCorrections(runDir: string): EvidenceSteering[] {
   if (!hasMoveThreadCorrections(runDir) && terminalDenies(log, "unaccepted_move")) return [];
   const rows = readRows(log);
   const discarded = unacceptedMoveSessions(runDir, rows);
-  return discarded.size
-    ? steeringOf(rows, discarded).filter(({ delivery }) => delivery === "uncertain")
-    : [];
+  if (!discarded.size) return [];
+  return steeringOf(runDir, rows, undefined, discarded).filter((m) => m.delivery === "uncertain");
 }
 
 function steeringOf(
+  runDir: string,
   rows: Row[],
-  discarded: ReadonlyMap<string, string>,
   applicable?: ReadonlySet<string>,
+  discarded = unacceptedMoveSessions(runDir, rows),
 ): EvidenceSteering[] {
-  const byId = new Map<string, EvidenceSteering & { refused: boolean }>();
+  type Entry = EvidenceSteering & { refused: boolean };
+  const byId = new Map<string, Entry>();
   const affected = new Set(discarded.values());
   const received = new Set<string>();
   if (affected.size)
@@ -309,9 +308,12 @@ function steeringOf(
     const id = typeof payload?.["message_id"] === "string" ? payload["message_id"] : null;
     const text = typeof payload?.["text"] === "string" ? payload["text"] : null;
     if (!id || text === null) continue;
-    const entry = byId.get(id) ?? { text, delivery: "uncertain" as const, refused: false };
-    if (row["type"] === "message.accepted") byId.set(id, entry);
-    else if (row["type"] === "message.delivered") {
+    const entry: Entry = byId.get(id) ?? { text, delivery: "uncertain", refused: false };
+    if (row["type"] === "message.accepted") {
+      const seq = journalSequence(row);
+      if (seq) entry.admission ??= { run: basename(runDir), seq };
+      byId.set(id, entry);
+    } else if (row["type"] === "message.delivered") {
       const restsInCarriedHistory =
         !affected.has(String(rowAttempt)) || received.has(`${rowAttempt}:${id}`);
       byId.set(id, restsInCarriedHistory ? { ...entry, delivery: "confirmed" } : entry);
@@ -322,9 +324,7 @@ function steeringOf(
       byId.set(id, { ...entry, refused: payload?.["outcome"] !== "delivery_unknown" });
     }
   }
-  return [...byId.values()]
-    .filter((entry) => !entry.refused)
-    .map(({ text, delivery }) => ({ text, delivery }));
+  return [...byId.values()].flatMap(({ refused, ...message }) => (refused ? [] : [message]));
 }
 
 /** A presence hint only, like the one above: the run's log owns the questions and answers. */
@@ -379,18 +379,18 @@ export async function readRunExchanges(runDir: string, scope: AskedBy = {}): Pro
 
 /** The note for a process that goes on in `scope.session`, or in a new one: the exchanges it is
  * not known to have (`exchangesOf`). */
-export async function unheardAnswers(runDir: string, scope: AskedBy = {}): Promise<string> {
+export async function unheardAnswers(
+  runDir: string,
+  { withMessages, ...scope }: AskedBy & { withMessages?: boolean } = {},
+): Promise<string> {
   // A live run's questions are all announced in this process, each after its hint.
   const live = liveRunEventSeq(join(runDir, "events.jsonl")) !== null;
-  return live && !hasUserQuestion(runDir) ? "" : askedNote(await readRunExchanges(runDir, scope));
+  if (live && !hasUserQuestion(runDir)) return "";
+  return askedNote(await readRunExchanges(runDir, scope), withMessages);
 }
 
-/**
- * What a native resume of `held` adds as labelled evidence: the recorded work
- * of the `uncovered` attempts on its line (their output and tool calls) and
- * the steering delivered to them but to no attempt the session holds. Steering
- * never delivered stays the run-level uncertain input of the notice.
- */
+/** Native resumes add uncovered attempts' work and messages delivered only there.
+ * Undelivered messages stay in the notice. Only admission can date a message. */
 export function uncoveredWork(
   runDir: string,
   uncovered: readonly string[],
@@ -398,14 +398,19 @@ export function uncoveredWork(
 ): UncoveredWork {
   const eventsLog = join(runDir, "events.jsonl");
   const rows = readRows(eventsLog);
+  const admitted = new Map<string, NonNullable<EvidenceSteering["admission"]>>();
   const delivered = new Map<string, { text: string; uncovered: boolean; held: boolean }>();
   for (const row of rows) {
     const payload = asRow(row["payload"]);
     const id = payload?.["message_id"];
     const text = payload?.["text"];
+    if (typeof id !== "string" || typeof text !== "string") continue;
+    if (row["type"] === "message.accepted" && !admitted.has(id)) {
+      const seq = journalSequence(row);
+      if (seq) admitted.set(id, { run: basename(runDir), seq });
+    }
+    if (row["type"] !== "message.delivered") continue;
     const attempt = String(payload?.["attempt_id"] ?? row["attempt_id"]);
-    if (row["type"] !== "message.delivered" || typeof id !== "string" || typeof text !== "string")
-      continue;
     const entry = delivered.get(id) ?? { text, uncovered: false, held: false };
     entry.uncovered ||= uncovered.includes(attempt);
     entry.held ||= held.includes(attempt);
@@ -417,10 +422,10 @@ export function uncoveredWork(
       uncovered.includes(String(asRow(row["payload"])?.["attempt_id"])),
   ) as unknown as RunEvent[];
   return {
-    steering: [...delivered.values()]
-      .filter((entry) => entry.uncovered && !entry.held)
-      .map((entry) => entry.text),
-    retainedOutput: output.length ? (retainedOutput(output)?.trim() ?? "") : "",
+    steering: [...delivered]
+      .filter(([, entry]) => entry.uncovered && !entry.held)
+      .map(([id, { text }]) => ({ text, admission: admitted.get(id) })),
+    retainedOutput: retainedOutput(output) ?? "",
     toolCalls: uncovered.flatMap((attemptId) =>
       toolCallIndex(attemptHarnessEvents(runDir, attemptId)).map((call) => ({
         ...call,
@@ -446,16 +451,13 @@ function saidOnce(
     runs.set(source.runDir, new Set([...(runs.get(source.runDir) ?? []), ...attemptsOf(source)]));
   const steering: EvidenceSteering[] = [];
   const questions: RunExchanges[] = [];
-  for (const source of sources) {
-    const { runDir } = source;
+  for (const { runDir, steering: supplied } of sources) {
     const attempts = runs.get(runDir);
-    steering.push(...source.steering);
+    steering.push(...supplied);
     if (!attempts) continue;
     runs.delete(runDir);
     const read = rowsIn(join(runDir, "events.jsonl"));
-    const rows = read ?? [];
-    if (source.steering.length === 0)
-      steering.push(...steeringOf(rows, unacceptedMoveSessions(runDir, rows), attempts));
+    if (!supplied.length) steering.push(...steeringOf(runDir, read ?? [], attempts));
     const asked = runExchanges(runDir, read, { attempts });
     if (asked.items.length || asked.unread) questions.push(asked);
   }

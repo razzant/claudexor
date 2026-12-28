@@ -23,23 +23,18 @@
  * the config root, which may itself be a link, the sweep follows none: what a link
  * leads to may be another store's, so it stays.
  *
- * LIVE-OWNER GUARD: envelopes carry owner.json (pid + kernel start time);
- * a live owner's envelopes survive the sweep. When the start times do not
- * match or one is unavailable (ps-less/sandboxed env, legacy marker), a live
- * pid keeps the envelope only while its working dirs are FRESH (24h window over
- * the newest of base/tree/home/owner.json mtimes); two that differ also need a record
- * of this boot —
- * a declared tradeoff: brief proof-less windows never kill in-flight work,
- * while a recycled pid cannot pin a seeded-credential home forever.
+ * LIVE-OWNER GUARD: a live pid keeps the envelope even when the owner's start
+ * time cannot be confirmed. A recycled pid can delay cleanup of the scoped
+ * home until a later startup sees that pid gone.
  *
  * CONTINUATION CUSTODY: an envelope retained for `continueFrom` is never an
  * orphan — it is kept (route-scoped auth stripped again) until adoption or
  * discard; an envelope whose holder run died mid-attempt with changed files is
  * kept the same way (`host_restart`), so the interrupted run can be continued.
  */
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
-import os, { tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import nodePath, { join } from "node:path";
 import { mapBounded } from "@claudexor/core";
 import {
@@ -49,6 +44,7 @@ import {
   isReleasedEnvelope,
   processStartTime,
   readEnvelopeCustody,
+  readEnvelopeOwner,
   readEnvelopeRecoveryRecord,
   recoverOrphanCustody,
   removeReleasedEnvelope,
@@ -227,10 +223,10 @@ async function sweepEnvelope(
   // LIVE-OWNER GUARD: an envelope created by a still-running process
   // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
   // The startup premise "nothing can own an envelope" only covers
-  // daemon-tracked jobs; owner.json (pid + command, recycling-guarded)
+  // daemon-tracked jobs; owner.json (pid + start time)
   // covers everyone else. Fail-safe: a live-looking owner means KEEP.
-  const owner = envelopeOwner(base);
-  if (owner) return kept(`live owner pid ${owner}`);
+  const owner = liveOwnerReason(base);
+  if (owner) return kept(owner);
   // A tree behind a link may be another store's: nothing of it is recovered or removed.
   const link = execRoot && linkedStoreRoot(execRoot);
   if (link) return kept(link);
@@ -270,62 +266,21 @@ async function sweepEnvelope(
   return `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`;
 }
 
-/** How long an envelope may be KEPT on live-pid evidence alone when
- * the start times do not match or one is unavailable. Bounds scoped
- * auth/scratch retention: a recycled pid cannot pin a route-scoped home forever. */
-const OWNERLESS_PROOF_KEEP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-/** The live owner pid recorded in the envelope's owner.json, or null when the
- * marker is missing or the pid is dead. A live pid whose kernel start time is
- * the recorded one owns it (command names/titles mutate, start times never do).
- * FAIL-SAFE, bounded: when the two do not match or one is unavailable (`ps`
- * missing/sandboxed, legacy marker), a LIVE pid keeps the envelope only while it
- * is FRESH — in-flight work survives, but a recycled pid cannot retain
- * route-scoped homes indefinitely. Different texts are not proof of recycling:
- * `ps` prints them in its reader's language and time zone. A pid alive under another uid (EPERM) counts as alive. */
-function envelopeOwner(envelopeBase: string): number | null {
+/** A clock jump can age even the newest edit. Missing or different `ps` text
+ * (locale, time zone) cannot establish that a live pid was recycled either. */
+function liveOwnerReason(base: string): string | null {
+  const owner = readEnvelopeOwner(base);
+  const pid = owner?.pid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
   try {
-    const raw = JSON.parse(readFileSync(join(envelopeBase, "owner.json"), "utf8")) as {
-      pid?: unknown;
-      started?: unknown;
-    };
-    if (typeof raw.pid !== "number" || !Number.isInteger(raw.pid) || raw.pid <= 0) return null;
-    let alive = false;
-    try {
-      process.kill(raw.pid, 0);
-      alive = true;
-    } catch (err) {
-      // EPERM = the pid EXISTS but belongs to another security boundary —
-      // that is a live process, not a dead one.
-      alive = (err as NodeJS.ErrnoException)?.code === "EPERM";
-    }
-    if (!alive) return null;
-    const recorded = typeof raw.started === "string" ? raw.started : null;
-    const live = processStartTime(raw.pid);
-    if (recorded !== null && live === recorded) return raw.pid;
-    // Pids start over with the machine: no process outlives the boot its record predates.
-    // Only beside two start times that differ. Alone it proves nothing: the boot time is
-    // reckoned from the clock, which may have been set forward since the record was written.
-    const bootedAt = Date.now() - os.uptime() * 1000;
-    const written = safeMtime(join(envelopeBase, "owner.json"));
-    if (recorded !== null && live !== null && written > 0 && written < bootedAt) return null;
-    // Not proven the same process: bounded keep on freshness. Freshness is
-    // the NEWEST mtime across the envelope base, owner.json, and a BOUNDED
-    // recursive walk of the working dirs — editing an EXISTING file bumps
-    // only the file's mtime, not its parent directory's, so directory stats
-    // alone would sweep a live owner that edits in place. A live long-running
-    // owner keeps extending its own window; a recycled pid cannot pin a
-    // route-scoped home forever.
-    const newestMtime = Math.max(
-      safeMtime(envelopeBase),
-      written,
-      newestMtimeUnder(join(envelopeBase, "tree")),
-      newestMtimeUnder(join(envelopeBase, "home")),
-    );
-    return Date.now() - newestMtime < OWNERLESS_PROOF_KEEP_MAX_AGE_MS ? raw.pid : null;
-  } catch {
-    return null;
+    process.kill(pid, 0);
+  } catch (error) {
+    // EPERM also means the process exists.
+    if ((error as NodeJS.ErrnoException)?.code !== "EPERM") return null;
   }
+  return typeof owner?.started === "string" && processStartTime(pid) === owner.started
+    ? `live owner pid ${pid}`
+    : `possible live owner pid ${pid} (start time unconfirmed)`;
 }
 
 /** Read-only scoped homes and verify worktree dirs leak on crash; ro homes can hold injected API-route material. */
@@ -344,40 +299,6 @@ function sweepReadOnlyHomes(): string[] {
     }
   }
   return actions;
-}
-
-function safeMtime(path: string): number {
-  try {
-    return statSync(path).mtimeMs;
-  } catch {
-    return 0;
-  }
-}
-
-/** Newest mtime under a dir via a BOUNDED walk (freshness evidence, not an
- * exhaustive index): caps visited entries so a huge worktree cannot stall the
- * startup sweep; the newest-first ordering is not needed — any fresh entry
- * proves liveness. */
-function newestMtimeUnder(root: string, maxEntries = 512): number {
-  let newest = safeMtime(root);
-  let visited = 0;
-  const stack = [root];
-  while (stack.length > 0 && visited < maxEntries) {
-    const dir = stack.pop()!;
-    for (const entry of safeReaddir(dir)) {
-      if (visited >= maxEntries) break;
-      visited += 1;
-      const full = join(dir, entry);
-      try {
-        const st = statSync(full);
-        if (st.mtimeMs > newest) newest = st.mtimeMs;
-        if (st.isDirectory()) stack.push(full);
-      } catch {
-        /* raced deletion — skip */
-      }
-    }
-  }
-  return newest;
 }
 
 function safeReaddir(dir: string): string[] {

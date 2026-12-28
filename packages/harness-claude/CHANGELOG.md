@@ -1,5 +1,69 @@
 # @claudexor/harness-claude
 
+## 6.12.0
+
+### Minor Changes
+
+- 12d51e6: Detect and withhold hidden Claude Code CLI `refusal_retry` recoveries on raw model calls (returning a settled, non-retryable `content_refusal` without penalizing accounts or leaking synthetic `StructuredOutput`), emit typed `provider_refused` (`source: "claude_stdout"`) on delegated Claude Code terminal content refusals, negotiate `X-Claudexor-Failure-Codes: 4` (including macOS `ClaudexorKit`) with v1–v3 backward-compatible projection, and veto reviewer retries and solo fallback resends on `provider_refused`. Delegated Claude Code runs now set `CLAUDE_CODE_NO_MODEL_FALLBACK=1` to prevent a silent switch inside the CLI.
+- 4b8a2b9: A caller of the opt-in Claude Code model source can now keep its instructions cached in two parts. The new optional `options.cacheSystemMessages` says how many of the leading system and developer messages change least. The system prompt is cut after them and each part gets a cache breakpoint of its own, so a change in the later ones, or a new history, no longer costs the earlier ones. The model reads the same text with blank lines at the cut, and a request without the option is sent as before.
+
+  Send it only if the model's `supportedOptions` lists it: that needs Claude Code 2.1.355 or later, and older engines and Codex refuse the field. Decide on it when a conversation starts: a step that adds or drops it writes the whole prompt again once. On a direct connection to Anthropic, Claude Code would mark the first part with `scope: "global"`; Claudexor turns that off for such a step with the CLI's documented `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`, so both parts are ordinary cache entries. An administrator's managed policy outranks Claudexor: where one turns this variable off, for example with `0` or an empty string, the scope comes back, so do not send the option there. This was checked with the stock CLI against a loopback provider; real cache hits and one-hour writes on a subscription have not been measured.
+
+  Beside a `CLAUDE_CODE_EXTRA_BODY` that sets `cache_control` itself, a step is now sent without the breakpoint of `cachePrefixMessages` or the cut of `cacheSystemMessages`, because the provider would refuse a fifth breakpoint; `promptCacheTtl` still applies. On Windows, native cache controls such as `DISABLE_PROMPT_CACHING` count in any spelling of their names. If Claude Code is replaced while its version is checked for a cache option, the step stops before anything is sent.
+
+  A Claude Code model operation that ends in an API error now has the outcome `unknown` when its result counts any tokens, or when Claude Code announced a compaction of its own, and nothing stronger shows that a reply began. It could be reported as `failed` with no generation started, and so retryable, after a reply that broke off while the model was thinking or after a summary request for that compaction. With a reply already seen the outcome stays `incomplete`. A content refusal is no such error: it stays `failed` and is not retried.
+
+- cef6452: Carry native media on the selected route. Caller-owned Codex model operations preserve the order of audio, text and images in user messages and tool results. Use WAV, MP3, M4A, WebM audio or Ogg. A recording or image the Codex source cannot take, such as a 24-bit WAV, is refused before anything is sent as `unsupported_input`; its context names the message and part, a `reason` and `modelInput`, so a caller can ask again without it. The opt-in Claude Code model source carries inline PDFs on CLI 2.1.353 and later, and refuses a PDF or image it cannot take in the same form; a damaged image or one in a message role that takes none was `invalid_request` before. Discover inline input classes with `includeInputClasses=true` on the model sources account view. A caller can require fresh catalog proof before generation using `inputRequirements`; the Claude picker cannot supply it. The provider still decides whether it can serve the input.
+
+  Codex app-server supports native audio from 0.145.0 on models that declare it and requests original image detail from 0.155.0. With audio, Auto authentication never switches the run's own sends to API-key billing, including its long-thread summary and Deep Scan synthesis; built-in review is a separate request without the recording and follows `paid_fallback` and the paid budget. A run on the ready ChatGPT login is admitted at a $0 paid budget whatever paid for the previous one. Claude Code 2.1.353 and later receives PDFs inline alongside images. Antigravity print 1.6.1 and later offers verified PNG, PDF and MP4 copies through the model's file tools and reports observed reads. The official OpenAI Chat Completions endpoint takes inline WAV, MP3 and PDF separately from OpenRouter's video, audio and PDF support.
+
+  The CLI preserves the order of `--attach`, `--image` and `--attach-resource`. A single existing file takes precedence over a comma-separated list. Use `.weba` for WebM audio. The Mac app adds the official OpenAI route to the manual choices. ACP carries audio and embedded resources through daemon-owned uploads. Thread readers can request attachment labels on reopen. The CLI, the Mac app, ACP editors (live and when a session is reopened) and MCP run results warn when Antigravity was offered a file without observed read output; `--json` and run detail carry the count as `agyUnconfirmedAttachmentReadCount`. A live ACP turn shows that warning once, also when its event stream breaks or ends late. The warning can be absent from `inspect` and standalone Mac run detail. To check aggregate input limits, use `claudexor capabilities --json`; MCP and `doctor` can omit them. A prompt that points a program to the thread's earlier turns says that their files are not attached again.
+
+  Clients can request aggregate limits with `X-Claudexor-Attachment-Input-Limits: 1`. The handshake advertises `X-Claudexor-Failure-Codes: 4`, which includes the native input refusals and delivery details available with `3`. An uncertain delivery stops automatic replay, including a Plan's next harness, and keeps the vendor's own not-retryable refusal beside it. A Claude PDF turn refused before any model output, for example on a spent usage limit, still moves to the next account. It stays when the model had begun, by thinking alone too, when the CLI had begun to compact the conversation, when input tokens were counted beside the refusal, or when the CLI's output was cut short or partly unreadable. A PDF turn that finished without final text counts as delivered. The system prompt of the opt-in Claude model source stays the same when PDFs come and go.
+
+### Patch Changes
+
+- 4acf867: Keep the answer when you return to a session that started a turn another session finished.
+
+  For example, if a fallback model answers on a different account, the first account now receives that exchange when you switch back. This also covers handoffs between harnesses, repairs, Council drafts and best-of candidates. Only the session that delivered the selected result advances its checkpoint after a successful run. An Agent turn that delivers only file changes counts.
+
+  Cancelled, interrupted and failed runs never advance the checkpoint. If the CLI opens a different session before work starts, for example in Plan, Claudexor can retire the rejected session and its checkpoint. The next fresh session receives the prior conversation in a packet.
+
+  When an older checkpoint credits the wrong session, Claudexor includes that turn again if the saved run identifies the conflict. Missing evidence and gaps before the checkpoint can still leave older answers out.
+
+  A new session refused before work starts no longer replaces the thread's session. Parallel candidates on one harness use separate sessions. If Claudexor cannot link a run to the thread, it stops before asking a model for an answer.
+
+  For TypeScript callers, `onSessionObserved` now gets the session directory as argument five instead of the previous account. `onLaneLeft` was removed. Use `onSessionAnswered` to record completion. Both `RunInput` callbacks should return `void` or `boolean`. Returning `false` declines the write. If you collect session IDs in an array, use a block body such as `(_, id) => { ids.push(id) }` to avoid returning the array length.
+
+- 4edfe5c: Keep replies to clarifying questions when another session continues the conversation.
+
+  Previously only the session that asked knew what you answered. A new session now gets the question and your reply when you change accounts or harnesses, continue a stopped run, or let another attempt take over. A resumed session also gets replies it may have missed. Permission decisions stay with the original action.
+
+  The CLI and Mac history show when Claudexor accepted an answer and warn if it discarded the reply. The answer endpoint's `delivered` confirms acceptance by Claudexor. A separate native receipt confirms delivery to the agent. The handover distinguishes an explicit decline or Stop from an unknown reply, and names other attempts that asked questions even when the winning attempt asked none. Long exchanges point to the full run log. Earlier versions saved only answer counts.
+
+  A `native_resume` with `packetTurns: 0` can include missed replies without adding a turn. A question already included in a replacement attempt's prompt may appear again on its next resume.
+
+  For API clients, `interaction.requested` marks ordinary questions with `clarification`. Their `interaction.answered` and `interaction.answer_discarded` events include `answers` in the run log. A failed journal write can produce a discard with reason `journal_failed`. An explicit empty answer set or Stop closes the question with `interaction.withdrawn` and reason `declined` or `run_cancelled` respectively.
+
+- Updated dependencies [4edfe5c]
+- Updated dependencies [56d2e00]
+- Updated dependencies [12d51e6]
+- Updated dependencies [4b8a2b9]
+- Updated dependencies [64e21cd]
+- Updated dependencies [0dd3e00]
+- Updated dependencies [cef6452]
+- Updated dependencies [2cf73ea]
+- Updated dependencies [c784ed5]
+- Updated dependencies [404af49]
+- Updated dependencies [b0edac1]
+- Updated dependencies [2054366]
+- Updated dependencies [11c2346]
+- Updated dependencies [b6f2de3]
+  - @claudexor/schema@6.12.0
+  - @claudexor/util@6.12.0
+  - @claudexor/core@6.12.0
+  - @claudexor/secrets@6.12.0
+
 ## 6.11.0
 
 ### Minor Changes

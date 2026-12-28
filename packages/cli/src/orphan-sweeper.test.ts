@@ -15,7 +15,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import os, { tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import {
   envelopeBaseOf,
@@ -26,6 +26,11 @@ import {
 import { oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
 import { storeSegments, sweepOrphanWorkspaces } from "./orphan-sweeper.js";
 import { sweepAndRemove } from "./test-support/sweep-and-remove.js";
+
+vi.mock("@claudexor/workspace", async (original) => {
+  const workspace = await original<typeof import("@claudexor/workspace")>();
+  return { ...workspace, processStartTime: vi.fn(workspace.processStartTime) };
+});
 
 function initRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "claudexor-sweep-"));
@@ -69,13 +74,12 @@ describe("crash-GC live-owner guard", () => {
   it("keeps envelopes whose recorded owner process is ALIVE or whose record names no root, and sweeps dead ones", async () => {
     const root = initRepo();
     try {
-      // Live owner: THIS test process (same pid + command name).
+      // Live owner: this test process.
       const live = envelope(root, "task-live", "a01", {
         pid: process.pid,
         started: processStartTime(process.pid),
       });
-      // Dead owner: a pid from the far end of the space (guaranteed-ish gone);
-      // even a recycled pid cannot reproduce the recorded start time.
+      // Dead owner: a pid from the far end of the space.
       const dead = envelope(root, "task-dead", "a01", DEAD);
       // Without a record nothing names the tree to dispose against: kept and disclosed.
       const legacy = envelope(root, "task-legacy", "a01");
@@ -114,74 +118,81 @@ describe("crash-GC live-owner guard", () => {
     }
   });
 
-  it("without start-time proof: a live pid keeps only a FRESH envelope; a stale one is swept (bounded credential retention)", async () => {
-    const root = initRepo();
-    try {
-      // Up for a week, whatever machine runs this.
-      vi.spyOn(os, "uptime").mockReturnValue(7 * 24 * 60 * 60);
-      // Live pid, NO recorded start time (legacy/ps-less marker), fresh dir -> kept.
-      const fresh = envelope(root, "task-fresh", "a01", { pid: process.pid, started: null });
-      // Same marker shape but the envelope is OLD -> swept (a recycled pid
-      // must not pin a seeded-credential home forever).
-      const stale = envelope(root, "task-stale", "a01", { pid: process.pid, started: null });
-      const recycled = envelope(root, "task-recycled", "a01", {
-        pid: process.pid,
-        started: "Thu Jan  1 00:00:00 1970",
-      });
-      // A start time in another language is the same process, not a recycled pid.
-      const foreign = envelope(root, "task-foreign", "a01", {
-        pid: process.pid,
-        started: "четверг, 24 декабря 2026 г. 23:47:47",
-      });
-      // Written before this boot: its creator is gone, whoever holds the pid now.
-      const rebooted = envelope(root, "task-rebooted", "a01", {
-        pid: process.pid,
-        started: "Thu Jan  1 00:00:00 1970",
-      });
-      const beforeBoot = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
-      utimesSync(join(rebooted, "owner.json"), beforeBoot, beforeBoot);
-      // The same date without a start time to compare is no proof: the clock may have been
-      // set forward since, and the boot time is reckoned from it.
-      const undated = envelope(root, "task-undated", "a01", { pid: process.pid, started: null });
-      utimesSync(join(undated, "owner.json"), beforeBoot, beforeBoot);
-      const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
-      // Freshness = newest mtime across base + working dirs; age them ALL.
-      for (const base of [stale, recycled])
+  const utc = "Thu Dec 24 20:47:47 2026";
+  it.each([
+    ["a different locale", "четверг, 24 декабря 2026 г. 20:47:47", utc, false],
+    ["a different time zone", "Thu Dec 24 23:47:47 2026", utc, false],
+    ["a possible pid reuse", utc, "Fri Dec 25 20:47:47 2026", false],
+    ["a legacy marker without a start time", null, utc, false],
+    ["no ps", utc, null, false],
+    ["neither start time", null, null, false],
+    ["EPERM and no ps", utc, null, true],
+    ["matching start times", utc, utc, false],
+  ] as const)(
+    "keeps a live owner's work and scoped home across a 25h clock jump with %s",
+    async (_, started, live, denied) => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-sweep-clock-")));
+      try {
+        vi.stubEnv("CLAUDEXOR_CONFIG_DIR", join(root, "config"));
+        for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, root);
+        const probe = vi.spyOn(process, "kill").mockReturnValue(true);
+        if (denied)
+          probe.mockImplementation(() => {
+            throw Object.assign(new Error("denied"), { code: "EPERM" });
+          });
+        vi.mocked(processStartTime).mockReturnValue(live);
+        const written = new Date("2026-12-24T21:00:00Z");
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(written);
+        const base = envelope(root, "task-clock", "a01", { pid: 123, started });
+        writeFileSync(join(base, "private-clone-v1"), "");
+        const auth = join(base, "home", ".codex", "auth.json");
+        mkdirSync(dirname(auth));
+        writeFileSync(auth, "{}");
+        // Date is mocked, filesystem times are real. Age even the newest edit.
+        const work = join(base, "tree", "work.txt");
+        const edited = new Date("2026-12-24T21:15:00Z");
+        utimesSync(work, edited, edited);
         for (const path of [
-          join(base, "tree", "work.txt"),
-          join(base, "tree"),
+          auth,
+          dirname(auth),
           join(base, "home"),
+          dirname(work),
           join(base, "owner.json"),
+          join(base, "private-clone-v1"),
           base,
         ])
-          utimesSync(path, old, old);
-      // Inverse case: dirs are OLD but one nested file is fresh — editing an
-      // existing file bumps only the file's mtime, and that must count as
-      // liveness (the walk looks at files, not just directory entries).
-      const nested = envelope(root, "task-nested", "a01", { pid: process.pid, started: null });
-      for (const path of [
-        join(nested, "tree"),
-        join(nested, "home"),
-        join(nested, "owner.json"),
-        nested,
-      ]) {
-        utimesSync(path, old, old);
+          utimesSync(path, written, written);
+
+        vi.setSystemTime(edited.getTime() + 25 * 60 * 60 * 1000);
+        const { actions, orphans } = await sweepOrphanWorkspaces();
+        const reason =
+          started !== null && started === live
+            ? "live owner pid 123"
+            : "possible live owner pid 123 (start time unconfirmed)";
+        expect(actions).toContain(`kept envelope task-clock/a01 under ${root}: ${reason}`);
+        expect(probe).toHaveBeenCalledWith(123, 0);
+        expect(orphans).toHaveLength(0);
+        expect(readFileSync(work, "utf8")).toBe("in flight\n");
+        expect(readFileSync(auth, "utf8")).toBe("{}");
+
+        probe.mockImplementation(() => {
+          throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        });
+        expect(await sweepAndRemove()).toContain(
+          `disposed orphan envelope task-clock/a01 under ${root}`,
+        );
+        expect(existsSync(base)).toBe(false);
+        expect(existsSync(auth)).toBe(false);
+      } finally {
+        vi.useRealTimers();
+        vi.mocked(processStartTime).mockReset();
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+        rmSync(root, { recursive: true, force: true });
       }
-      // tree/work.txt keeps its fresh mtime (just created).
-      await sweepAndRemove();
-      expect(existsSync(fresh)).toBe(true);
-      expect(existsSync(foreign)).toBe(true);
-      expect(existsSync(stale)).toBe(false);
-      expect(existsSync(recycled)).toBe(false);
-      // Where the platform cannot name a start time there are no two to differ.
-      expect(existsSync(rebooted)).toBe(processStartTime(process.pid) === null);
-      expect(existsSync(undated)).toBe(true);
-      expect(existsSync(nested)).toBe(true);
-    } finally {
-      vi.restoreAllMocks();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 
   it("is strictly read-only on a clean root", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "claudexor-sweep-state-"));

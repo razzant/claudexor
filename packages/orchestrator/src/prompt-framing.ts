@@ -54,11 +54,7 @@ export function threadContinuity(
     return { pointerLine: threadContextPointer(path) };
   return {
     pointerLine: null,
-    lead: [
-      `Earlier conversation context for this thread follows. ${EARLIER_FILES}`,
-      inlineMarkdown.trim(),
-      "## The question to answer now",
-    ].join("\n\n"),
+    lead: `Earlier conversation context for this thread follows. ${EARLIER_FILES}\n\n${inlineMarkdown}\n## The question to answer now`,
   };
 }
 

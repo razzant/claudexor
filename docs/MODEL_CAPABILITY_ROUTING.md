@@ -99,16 +99,22 @@ The typed view preserves ordered `{type: "text", text}` and
 stays a string. Either kind of content refusal is inconclusive in an account
 comparison and leaves model marks and probe deadlines intact.
 
-On the Claude Code model source, the CLI may internally retry a provider
-`stop_reason: "refusal"` response via a synthetic `user` `refusal_retry` turn
-(and/or `system/model_refusal_*` and `<synthetic>` refusal frames), potentially
-emitting a second response or `StructuredOutput` tool call after the refusal.
-Claudexor detects those refusal signals, withholds any post-refusal output
+Claude Code may retry a `stop_reason: "refusal"` internally. Claudexor also
+recognizes a `user` turn marked `refusal_retry`, `system/model_refusal_*`
+and `<synthetic>` refusal frames. It withholds later text and `StructuredOutput` calls
 (`message: null`, `outcome: "failed"`, `retryable: false`, `failure.cause =
-"content_refusal"`), omits `firstInputTokens` after a refusal retry, and reports
-redacted diagnostics (`refusalCategory`, `midLaunchRefusal`, `refusalRetries`)
-in `problem.context` while keeping the refusal out of account penalty and
-substitution ledgers.
+"content_refusal"`) and omits `firstInputTokens` after a refusal retry.
+`problem.context` carries redacted `refusalCategory`, `midLaunchRefusal` and
+`refusalRetries` when observed. The refusal incurs no account penalty or
+substitution mark. Native rate-limit observations are recorded separately.
+
+On a complete stream with one result and no compaction boundary, a trailing
+HTTP 429, server error or overload (HTTP 529) leaves the refusal in place.
+An explicit subscription denial on a 5xx still stands. For a concurrent
+failure without HTTP status, `problem.context.concurrentFailure.code` can be
+`vendor_cli_too_old` (with `installedVersion` when known), `context_overflow`
+(with `terminalReason`) or `provider_refused` (with `entitlementDenial`).
+These diagnostics leave the content refusal terminal and grant no retry.
 
 ## Refusals before generation
 
