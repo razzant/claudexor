@@ -6,16 +6,19 @@ const OAUTH_URL_SIGNATURE_RE =
 /** A CSI control whose final byte is still in the next chunk. */
 // eslint-disable-next-line no-control-regex
 const CUT_CSI_RE = /\u001b\[[0-9;?]*[ -/]*$/;
+const OAUTH_URL_SCAN_WINDOW = 8_192;
+
+export function stripLoginControls(text: string): string {
+  return text.replace(TERM_ESCAPE_RE, "").replace(C0_CONTROL_RE, "");
+}
 
 /**
  * First sign-in-shaped URL in vendor CLI output, or null. Terminal escapes are
  * stripped first; trailing prose punctuation is trimmed; a docs link in a
  * banner never qualifies.
  */
-const OAUTH_URL_SCAN_WINDOW = 8_192;
-
 export function extractOAuthUrl(text: string): string | null {
-  const plain = text.replace(TERM_ESCAPE_RE, "").replace(C0_CONTROL_RE, "");
+  const plain = stripLoginControls(text);
   for (const match of plain.matchAll(/https:\/\/[^\s"'<>()[\]]+/g)) {
     const url = match[0].replace(/[.,;:!?]+$/, "");
     if (OAUTH_URL_SIGNATURE_RE.test(url)) return url;

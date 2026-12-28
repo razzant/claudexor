@@ -17,6 +17,7 @@ import {
   openResultFile,
   readLoginSidecars,
   settleInAppOutcome,
+  signInUrlFacts,
 } from "./lib/win32-agy-acceptance-diagnostics.mjs";
 import {
   descendantsOf,
@@ -122,6 +123,8 @@ try {
     printCommand,
     quota,
     protocol,
+    loginUrl,
+    { projectSetupDeviceCode },
     setupAttachCommand,
     setupJobSupport,
     schema,
@@ -131,6 +134,8 @@ try {
     importFromRepo("packages/harness-agy/dist/print-command.js"),
     importFromRepo("packages/cli/dist/agy-quota-source.js"),
     importFromRepo("packages/cli/dist/setup-login-protocol.js"),
+    importFromRepo("packages/cli/dist/setup-login-url.js"),
+    importFromRepo("packages/cli/dist/setup-client-pty.js"),
     importFromRepo("packages/cli/dist/setup-attach-command.js"),
     importFromRepo("packages/cli/dist/setup-job-support.js"),
     importFromRepo("packages/schema/dist/index.js"),
@@ -364,10 +369,12 @@ try {
       stdoutBytes: 0,
       stderrBytes: 0,
       codeEchoObserved: false,
+      urlEndingObserved: false,
+      stdoutUrl: null,
     };
     const runnerProcess = recordLive(inAppRunnerPid, "in-app runner");
     checkpoint("in_app_runner_started");
-    const inAppFinished = collectChild(inAppRunner, (observation) => {
+    const inAppFinished = collectChild(inAppRunner, loginUrl, (observation) => {
       Object.assign(loginDiagnostics, observation);
       try {
         checkpoint(stage);
@@ -413,20 +420,23 @@ try {
     });
     checkpoint("in_app_permit_issued");
 
+    // Exercise the same job/execution binding as an awaiting-user client read.
+    const job = {
+      jobId: inAppManifest.jobId,
+      authorization: { executionId: inAppManifest.executionId },
+      state: "waiting_for_input",
+      phase: "awaiting_user",
+    };
     let disclosure;
     await Promise.race([
       waitFor(
         () => {
-          const candidate = protocol.readRunnerDeviceCode(inAppManifest.deviceCodePath);
-          if (
-            candidate?.flow !== "oauth_url_input" ||
-            candidate.verificationUrl !== FIXTURE_SIGN_IN_URL ||
-            candidate.userCode !== ""
-          ) {
-            return false;
-          }
-          disclosure = candidate;
-          return true;
+          disclosure = projectSetupDeviceCode(job, inAppManifest.deviceCodePath);
+          return (
+            disclosure?.flow === "oauth_url_input" &&
+            disclosure.verificationUrl === FIXTURE_SIGN_IN_URL &&
+            disclosure.userCode === ""
+          );
         },
         15_000,
         "in-app OAuth URL disclosure",
@@ -437,12 +447,6 @@ try {
         );
       }),
     ]);
-    assert(disclosure?.flow === "oauth_url_input", "in-app disclosure used the wrong flow");
-    assert(
-      disclosure?.verificationUrl === FIXTURE_SIGN_IN_URL,
-      "in-app disclosure did not reconstruct the fragmented OAuth URL",
-    );
-    assert(disclosure?.userCode === "", "in-app URL disclosure persisted an unexpected user code");
     checkpoint("in_app_url_disclosed");
 
     const descendants = descendantsOf(
@@ -502,9 +506,8 @@ try {
       persist: () => checkpoint("in_app_runner_exited"),
     });
 
-    // The production runner intentionally treats stdout as an ignored sink;
-    // this acceptance-only outer pipe proves URL capture and receipt custody,
-    // not scheduler-dependent propagation of the final inherited write.
+    // The client read above verifies disclosure. Only the acceptance test
+    // pipes stdout, whose last inherited write can arrive late.
     assert(
       inAppProcess.stderr === "",
       "helper control frames or diagnostics escaped the production parser",
@@ -780,13 +783,17 @@ function waitForChild(child, diagnostics) {
   });
 }
 
-function collectChild(child, observe) {
+function collectChild(child, loginUrl, observe) {
   if (!child.stdout || !child.stderr) throw new Error("child output pipes were not created");
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => {
     stdout += chunk.toString("utf8");
-    observe({ stdoutBytes: Buffer.byteLength(stdout), codeEchoObserved: stdout.includes("CODE:") });
+    observe({
+      stdoutBytes: Buffer.byteLength(stdout),
+      codeEchoObserved: stdout.includes("CODE:"),
+      ...signInUrlFacts(stdout, loginUrl),
+    });
   });
   child.stderr.on("data", (chunk) => {
     stderr += chunk.toString("utf8");

@@ -50,6 +50,16 @@ export function loginSidecarFacts(
   reads: LoginSidecarReads,
   vocabulary: LoginSidecarVocabulary,
 ): LoginSidecarFacts;
+export function signInUrlFacts(
+  stdout: string,
+  loginUrl: {
+    extractOAuthUrl: (text: string) => string | null;
+    stripLoginControls: (text: string) => string;
+  },
+): {
+  urlEndingObserved: boolean;
+  stdoutUrl: LoginSidecarFacts["disclosure"]["url"];
+};
 export function settleInAppOutcome<
   Exit extends { code: number | null; signal: string | null },
   Receipt,

@@ -99,6 +99,16 @@ export function loginSidecarFacts(
   };
 }
 
+/** The outer pipe can chunk output differently from the login worker. Describe only
+ * what this pipe received, without inferring which URL the worker tried to write. */
+export function signInUrlFacts(stdout, { extractOAuthUrl, stripLoginControls }) {
+  const url = extractOAuthUrl(stdout);
+  return {
+    urlEndingObserved: stripLoginControls(stdout).includes(FIXTURE_SIGN_IN_URL.split("/").at(-1)),
+    stdoutUrl: url === null ? null : signInUrlFact(url),
+  };
+}
+
 /** The worker's in-app outcome check. It awaits the runner itself, so the
  * worker never holds the exit before its facts are kept: exit facts first, then
  * sidecar facts and whether the strict decoder accepted the receipt, then

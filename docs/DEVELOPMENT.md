@@ -615,8 +615,11 @@ Tests and local smokes must never touch real user state:
   timed-out run reports the worker's first failure, stored before cleanup and
   never rewritten, or says that none was stored or why the record is unusable.
   Typed facts follow: the last stage, the login runner's exit, allowlisted
-  sidecar facts, and every process not proven gone with its role. Once its worker
-  has ended, the console host reports the worker's exit, separately from its own,
+  sidecar facts, and every process not proven gone with its role. The test
+  reads the full synthetic link as the client would while awaiting input.
+  The outer stdout pipe can split output differently, so its observations
+  cannot establish which writes the worker attempted.
+  After the worker exits, the console host reports its own and the worker's exit,
   and what is left in its Windows Job or the error that hid it. An unusable
   record hides neither. No report quotes raw vendor or login output, OAuth URLs
   or one-shot input; of stderr it gives only the size and the kind of Node error.
@@ -625,6 +628,10 @@ Tests and local smokes must never touch real user state:
   births. The test stops the host by handle; a deliberately surviving child must
   be visible before this stop and gone afterwards. A cleanup failure is appended
   to the run's own failure instead of replacing it.
+- `setup-login-runner-transport.test.ts` reports the rename with an open reader
+  (#375) and tests retries, cancellation and cleanup before each wait.
+  Its long-link PTY test skips locally without a helper.
+  Windows CI requires the built ConPTY helper.
 - Council regression fixtures exercise actual planner transports and final
   artifacts: retained unverified drafts, original failures, merge selection and
   terminal RunFacts must agree. Check solo/draft/merge prompt guidance through
