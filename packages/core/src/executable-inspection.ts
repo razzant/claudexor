@@ -77,7 +77,8 @@ export function withExecutableInspection<T>(
       size: Number(stat.size),
       mode: Number(stat.mode & 0o7777n),
       device: String(stat.dev),
-      inode: String(stat.ino),
+      // Node can expose a high-bit inode as a signed bigint. Preserve all 64 bits in the wire format.
+      inode: BigInt.asUintN(64, stat.ino).toString(),
       nlink: Number(stat.nlink),
       identityStable,
     };
