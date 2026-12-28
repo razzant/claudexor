@@ -1,5 +1,68 @@
 # @claudexor/harness-codex
 
+## 6.12.0
+
+### Minor Changes
+
+- cef6452: Carry native media on the selected route. Caller-owned Codex model operations preserve the order of audio, text and images in user messages and tool results. Use WAV, MP3, M4A, WebM audio or Ogg. A recording or image the Codex source cannot take, such as a 24-bit WAV, is refused before anything is sent as `unsupported_input`; its context names the message and part, a `reason` and `modelInput`, so a caller can ask again without it. The opt-in Claude Code model source carries inline PDFs on CLI 2.1.353 and later, and refuses a PDF or image it cannot take in the same form; a damaged image or one in a message role that takes none was `invalid_request` before. Discover inline input classes with `includeInputClasses=true` on the model sources account view. A caller can require fresh catalog proof before generation using `inputRequirements`; the Claude picker cannot supply it. The provider still decides whether it can serve the input.
+
+  Codex app-server supports native audio from 0.145.0 on models that declare it and requests original image detail from 0.155.0. With audio, Auto authentication never switches the run's own sends to API-key billing, including its long-thread summary and Deep Scan synthesis; built-in review is a separate request without the recording and follows `paid_fallback` and the paid budget. A run on the ready ChatGPT login is admitted at a $0 paid budget whatever paid for the previous one. Claude Code 2.1.353 and later receives PDFs inline alongside images. Antigravity print 1.6.1 and later offers verified PNG, PDF and MP4 copies through the model's file tools and reports observed reads. The official OpenAI Chat Completions endpoint takes inline WAV, MP3 and PDF separately from OpenRouter's video, audio and PDF support.
+
+  The CLI preserves the order of `--attach`, `--image` and `--attach-resource`. A single existing file takes precedence over a comma-separated list. Use `.weba` for WebM audio. The Mac app adds the official OpenAI route to the manual choices. ACP carries audio and embedded resources through daemon-owned uploads. Thread readers can request attachment labels on reopen. The CLI, the Mac app, ACP editors (live and when a session is reopened) and MCP run results warn when Antigravity was offered a file without observed read output; `--json` and run detail carry the count as `agyUnconfirmedAttachmentReadCount`. A live ACP turn shows that warning once, also when its event stream breaks or ends late. The warning can be absent from `inspect` and standalone Mac run detail. To check aggregate input limits, use `claudexor capabilities --json`; MCP and `doctor` can omit them. A prompt that points a program to the thread's earlier turns says that their files are not attached again.
+
+  Clients can request aggregate limits with `X-Claudexor-Attachment-Input-Limits: 1`. The handshake advertises `X-Claudexor-Failure-Codes: 4`, which includes the native input refusals and delivery details available with `3`. An uncertain delivery stops automatic replay, including a Plan's next harness, and keeps the vendor's own not-retryable refusal beside it. A Claude PDF turn refused before any model output, for example on a spent usage limit, still moves to the next account. It stays when the model had begun, by thinking alone too, when the CLI had begun to compact the conversation, when input tokens were counted beside the refusal, or when the CLI's output was cut short or partly unreadable. A PDF turn that finished without final text counts as delivered. The system prompt of the opt-in Claude model source stays the same when PDFs come and go.
+
+### Patch Changes
+
+- 4edfe5c: Keep replies to clarifying questions when another session continues the conversation.
+
+  Previously only the session that asked knew what you answered. A new session now gets the question and your reply when you change accounts or harnesses, continue a stopped run, or let another attempt take over. A resumed session also gets replies it may have missed. Permission decisions stay with the original action.
+
+  The CLI and Mac history show when Claudexor accepted an answer and warn if it discarded the reply. The answer endpoint's `delivered` confirms acceptance by Claudexor. A separate native receipt confirms delivery to the agent. The handover distinguishes an explicit decline or Stop from an unknown reply, and names other attempts that asked questions even when the winning attempt asked none. Long exchanges point to the full run log. Earlier versions saved only answer counts.
+
+  A `native_resume` with `packetTurns: 0` can include missed replies without adding a turn. A question already included in a replacement attempt's prompt may appear again on its next resume.
+
+  For API clients, `interaction.requested` marks ordinary questions with `clarification`. Their `interaction.answered` and `interaction.answer_discarded` events include `answers` in the run log. A failed journal write can produce a discard with reason `journal_failed`. An explicit empty answer set or Stop closes the question with `interaction.withdrawn` and reason `declined` or `run_cancelled` respectively.
+
+- 4b8a2b9: A caller of the opt-in Claude Code model source can now keep its instructions cached in two parts. The new optional `options.cacheSystemMessages` says how many of the leading system and developer messages change least. The system prompt is cut after them and each part gets a cache breakpoint of its own, so a change in the later ones, or a new history, no longer costs the earlier ones. The model reads the same text with blank lines at the cut, and a request without the option is sent as before.
+
+  Send it only if the model's `supportedOptions` lists it: that needs Claude Code 2.1.355 or later, and older engines and Codex refuse the field. Decide on it when a conversation starts: a step that adds or drops it writes the whole prompt again once. On a direct connection to Anthropic, Claude Code would mark the first part with `scope: "global"`; Claudexor turns that off for such a step with the CLI's documented `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`, so both parts are ordinary cache entries. An administrator's managed policy outranks Claudexor: where one turns this variable off, for example with `0` or an empty string, the scope comes back, so do not send the option there. This was checked with the stock CLI against a loopback provider; real cache hits and one-hour writes on a subscription have not been measured.
+
+  Beside a `CLAUDE_CODE_EXTRA_BODY` that sets `cache_control` itself, a step is now sent without the breakpoint of `cachePrefixMessages` or the cut of `cacheSystemMessages`, because the provider would refuse a fifth breakpoint; `promptCacheTtl` still applies. On Windows, native cache controls such as `DISABLE_PROMPT_CACHING` count in any spelling of their names. If Claude Code is replaced while its version is checked for a cache option, the step stops before anything is sent.
+
+  A Claude Code model operation that ends in an API error now has the outcome `unknown` when its result counts any tokens, or when Claude Code announced a compaction of its own, and nothing stronger shows that a reply began. It could be reported as `failed` with no generation started, and so retryable, after a reply that broke off while the model was thinking or after a summary request for that compaction. With a reply already seen the outcome stays `incomplete`. A content refusal is no such error: it stays `failed` and is not retried.
+
+- 64e21cd: Keep the long context window of a Codex session when an answer at its start is read late (#882). Before opening a session on a subscription login, Claudexor asks Codex for its settings, the saved session when it continues one, and the model list. If this process was busy for a second or two, it gave up on an answer that had already arrived, and the session kept the ordinary window until its end: 258,400 usable tokens instead of 828,400 for `gpt-6.3-astra`. It now reads what has arrived before it gives up, and it waits longer: up to 10 seconds for each answer and 20 for the model list, not counting the time in which it could not read, at most about twice that by the clock, and about 35 seconds for all of them together. When the model list takes more than five seconds, a longer window last read for the same model, login, service address and Codex program is used, however old it is, until a list is read in time again. If Codex does not answer at all, the session still opens with the ordinary window, up to that much later. Stop ends the wait at once, unless the list command has exited and another process still holds its output; Stop then waits a few seconds, as before, or longer if this process is blocked again during that wait.
+
+  The end of the output of a program that runs through the shared process runner is no longer lost when the engine process is blocked just after that program exits and the end arrives meanwhile or within about a second and a half afterwards. Output that was read in full is no longer marked as cut off after such a block. The two seconds of silence after which Claudexor stops waiting for output held by another process no longer include the time in which it could not read. The overall limit of 30 seconds after the exit stays. The Antigravity adapter drains its output by itself and is unchanged.
+
+  When a program run through the shared process runner is stopped on macOS or Linux and the checks block this process until the time for the stop is over, Claudexor now rechecks for up to half a second before it reports the killed program as still running. Before, a model list that hung and was stopped on a loaded machine could keep the Codex session from opening at all, with `termination_unconfirmed`. A program whose process group could not be looked up at all is no longer taken for gone: Claudexor waits for it and reports it if it stays.
+
+  A run for which Claudexor requested no longer window now says why, for example `model_list_late`, or `explicit_window` when your Codex settings already name a size: `default_reason` in `claudexor inspect`, `native_context_window_default_reason` beside `native_context_window` in `final/telemetry.yaml` and `inspect --json`. Earlier versions of Claudexor skip the new field when they read such records. If you validate them with the published strict JSON Schema, update it.
+
+- 0dd3e00: Codex could refuse every message after losing a local chat. When a managed subscription rejects the saved chat before the turn starts and Claudexor confirms it is missing, Ask and Agent can start a new session on the same account with the recorded conversation. Plan, single-try runs and Auto without a named account leave the message unsent and clear the stale reference for the next turn. Windows does the same when the server exited and only process-tree verification was unavailable. The warning stays visible.
+
+  If the next message goes to another account, the CLI and Mac app name the profile that last answered when the thread still has that evidence. Returning to that profile no longer shows a switch from an older session.
+
+- Updated dependencies [4edfe5c]
+- Updated dependencies [56d2e00]
+- Updated dependencies [12d51e6]
+- Updated dependencies [4b8a2b9]
+- Updated dependencies [64e21cd]
+- Updated dependencies [0dd3e00]
+- Updated dependencies [cef6452]
+- Updated dependencies [2cf73ea]
+- Updated dependencies [c784ed5]
+- Updated dependencies [404af49]
+- Updated dependencies [b0edac1]
+- Updated dependencies [2054366]
+- Updated dependencies [11c2346]
+- Updated dependencies [b6f2de3]
+  - @claudexor/schema@6.12.0
+  - @claudexor/util@6.12.0
+  - @claudexor/core@6.12.0
+  - @claudexor/secrets@6.12.0
+
 ## 6.11.0
 
 ### Patch Changes

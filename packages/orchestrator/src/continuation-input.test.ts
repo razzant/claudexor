@@ -13,6 +13,48 @@ afterEach(
 ); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 
 describe("continuation caller delivery", () => {
+  it("retains each earlier run's admission number across an unstarted continuation", () => {
+    const root = mkdtempSync(join(tmpdir(), "cx-continuation-input-"));
+    roots.push(root);
+    const sources = ["new", "old"].map((runId, i) => {
+      const runDir = join(root, runId);
+      mkdirSync(runDir);
+      const events = [
+        { type: "interaction.answered", payload: { answers: [] } },
+        { type: "message.accepted", payload: { message_id: "correction", text: "Use green." } },
+      ];
+      writeFileSync(
+        join(runDir, "events.jsonl"),
+        events
+          .map((event, j) =>
+            JSON.stringify({
+              ...event,
+              run_id: runId,
+              task_id: "task",
+              ts: new Date().toISOString(),
+              seq: 1 + j + 10 * i,
+            }),
+          )
+          .join("\n") + "\n",
+      );
+      return { runId, runDir, state: "failed" as const };
+    });
+    const inputs = unconfirmedContinuationInputs(sources);
+    expect(uncertainInputFor(sources[0]!.runDir, inputs, undefined, root)).toBe(
+      "[new, admission event 2]\nUse green.\n\n[old, admission event 12]\nUse green.",
+    );
+  });
+
+  it("cuts uncertain input before a split emoji and counts the actual prefix", () => {
+    const runDir = mkdtempSync(join(tmpdir(), "cx-continuation-input-"));
+    roots.push(runDir);
+    const prefix = "x".repeat(2047);
+    const text = `${prefix}🪁\n`;
+    const note = uncertainInputFor(runDir, [{ text, runDir }], undefined)!;
+    expect(note.startsWith(`${prefix}\n[cut: 2047 of 2050 characters;`)).toBe(true);
+    expect(readFileSync(note.split("complete text is in ")[1]!.slice(0, -1), "utf8")).toBe(text);
+  });
+
   it("marks every cut entry, including zero inline characters, with its complete durable text", () => {
     const runDir = mkdtempSync(join(tmpdir(), "cx-continuation-input-"));
     roots.push(runDir);

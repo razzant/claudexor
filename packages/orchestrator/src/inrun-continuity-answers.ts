@@ -27,15 +27,18 @@ export async function outsideSession(
   run: SourceRun,
   session: string,
   harness: string,
+  hasUncertainInput = false,
 ): Promise<string> {
   const { runDir, uncovered } = run;
   const attempts = new Set(run.attempts);
   const held = run.attempts.filter((id) => !uncovered.includes(id));
+  const work = uncoveredWork(runDir, uncovered, held);
+  const withMessages = work.steering.length > 0 || hasUncertainInput;
   const answers: string[] = [];
   let remaining = EVIDENCE_SECTION_BUDGET_BYTES;
   let source = run.runId;
   for (const link of chain) {
-    const note = await unheardAnswers(link.runDir, { session, harness });
+    const note = await unheardAnswers(link.runDir, { session, harness, withMessages });
     if (note) {
       remaining -= Buffer.byteLength(note) + 2;
       if (remaining < 0 && answers.length) {
@@ -50,7 +53,7 @@ export async function outsideSession(
   }
   return [
     unacceptedMoveWork(runDir, attempts),
-    uncoveredWorkSection(uncoveredWork(runDir, uncovered, held)),
+    uncoveredWorkSection(work, answers.length > 0),
     ...answers,
   ]
     .filter(Boolean)
@@ -111,11 +114,17 @@ export async function outsideCarrier(
   { adapter, runDir }: InRunContinuityDeps,
   carried: ReadonlySet<string>,
   resumed: string | null,
+  hasUncertainInput = false,
 ): Promise<string> {
   return [
     adapter.id === "claude" ? unacceptedMoveWork(runDir, carried) : "",
     resumed
-      ? await unheardAnswers(runDir, { attempts: carried, session: resumed, harness: adapter.id })
+      ? await unheardAnswers(runDir, {
+          attempts: carried,
+          session: resumed,
+          harness: adapter.id,
+          withMessages: hasUncertainInput,
+        })
       : "",
   ]
     .filter(Boolean)

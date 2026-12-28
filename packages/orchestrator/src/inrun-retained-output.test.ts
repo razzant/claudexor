@@ -199,11 +199,11 @@ describe("in-run packet carries the journal projection (scripted fake harness)",
     expect(o.receipts.map((r) => r["carrier"])).toEqual(["packet"]);
     const prompt = o.spawns[1]!.prompt;
     const file = prompt.match(/- Complete retained assistant output: ([^\n]+)/)?.[1];
-    // The in-prompt section is a bounded display (its blank-line runs folded);
-    // the complete file beside the index holds the exact projection.
-    expect(prompt).toMatch(/\n\nleft\n\n### Streamed text · events \d+–\d+\n\n \n/);
-    expect(readFileSync(file!, "utf8")).toMatch(
+    const retained = readFileSync(file!, "utf8");
+    expect(retained).toMatch(
       /\n\nleft\n\n### Streamed text · events \d+–\d+\n\n \n\n\n### Streamed text · events \d+–\d+\n\nright\n/,
     );
+    // The fragment's own newline and both separator newlines survive in the prompt too.
+    expect(prompt).toContain(retained);
   });
 });

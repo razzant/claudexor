@@ -200,8 +200,8 @@ describe(
         lifecycle.makeOf = baseB;
         lifecycle.atMake = async () => {
           if (!pruned) throw Object.assign(new Error("EACCES: refused"), { code: "EACCES" });
-          // dispose(A) prunes the empty task folder between the recursive mkdir's
-          // parent and its leaf: the leaf's own mkdir finds no parent.
+          // dispose(A) prunes the empty task folder between its creation and
+          // the attempt's exclusive mkdir. The leaf finds no parent.
           await manager.dispose(a);
           return fs.promises.mkdir(baseB);
         };

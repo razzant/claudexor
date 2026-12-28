@@ -508,13 +508,13 @@ export async function* runCodexAppServer(
         const retry =
           !audio && !exact && !compaction.handedBack && drained && owns && same && !blocked;
         media.settled ||= codexHasCompletedAnswer(settledTurn?.["status"], current, settled.events);
-        if (!handback || settled !== terminal)
-          yield* codexSettledTerminal(
-            settled.events,
-            failure,
-            retry,
-            audioUncertain() ? { sessionId, aborted } : undefined,
-          );
+        // Handback already emitted the original answer. Audio delivery still needs settlement.
+        yield* codexSettledTerminal(
+          handback && settled === terminal ? [] : settled.events,
+          failure,
+          retry,
+          audioUncertain() ? { sessionId, aborted } : undefined,
+        );
         const ids = compaction.identity(settledTurn, harnessReportedError, failedTurn, legacyTurn);
         const payload: JsonObject = { native_session_id: threadId, ...ids };
         if (subagents.count) payload["subagent_threads"] = subagents.count;

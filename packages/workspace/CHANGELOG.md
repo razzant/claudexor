@@ -1,5 +1,64 @@
 # @claudexor/workspace
 
+## 6.12.0
+
+### Patch Changes
+
+- 4acf867: Keep the answer when you return to a session that started a turn another session finished.
+
+  For example, if a fallback model answers on a different account, the first account now receives that exchange when you switch back. This also covers handoffs between harnesses, repairs, Council drafts and best-of candidates. Only the session that delivered the selected result advances its checkpoint after a successful run. An Agent turn that delivers only file changes counts.
+
+  Cancelled, interrupted and failed runs never advance the checkpoint. If the CLI opens a different session before work starts, for example in Plan, Claudexor can retire the rejected session and its checkpoint. The next fresh session receives the prior conversation in a packet.
+
+  When an older checkpoint credits the wrong session, Claudexor includes that turn again if the saved run identifies the conflict. Missing evidence and gaps before the checkpoint can still leave older answers out.
+
+  A new session refused before work starts no longer replaces the thread's session. Parallel candidates on one harness use separate sessions. If Claudexor cannot link a run to the thread, it stops before asking a model for an answer.
+
+  For TypeScript callers, `onSessionObserved` now gets the session directory as argument five instead of the previous account. `onLaneLeft` was removed. Use `onSessionAnswered` to record completion. Both `RunInput` callbacks should return `void` or `boolean`. Returning `false` declines the write. If you collect session IDs in an array, use a block body such as `(_, id) => { ids.push(id) }` to avoid returning the array length.
+
+- 56d2e00: Keep the files a run saves through the Browser after its workspace is cleaned up: PDFs, screenshots and finished downloads, in Git and directory runs, including runs that work directly in the project folder and runs that change nothing else. They are copied before the run's checks, which could rewrite or delete them. The delivered attempt's files, with those that earlier attempts saved in the same workspace, are in the run's own file list, `GET /v2/runs/:id/artifacts` (in the macOS app, Artifacts in the Evidence tab), and `GET /v2/runs/:id/artifacts/<path>` returns each of them whole as a download. A run that continues another one lists the files it saved or changed itself; the earlier ones stay with the run that saved them. Page snapshots and console logs that the Browser writes by itself are left out.
+
+  The limits stay at 16 MiB per file and 32 MiB per attempt. The run summary reports the files that the delivered attempt did not save, or, when no attempt is delivered, those of every attempt. When a file could not be copied, Claudexor keeps the original, and the summary says where it is, whether cleanup after a crash could still remove it and whether the file has changed since. Kept in the project folder, it stays there until you remove it, and reverting the run does not touch it.
+
+  A directory run no longer lists the empty `.claudexor-artifacts` folder made by Claudexor as a change. In a Git project that ignores that folder, capturing the changes of a run with the Browser no longer fails. On Windows, in a project that is a subfolder of its repository, and where that folder already existed under another letter case, a run's Browser files no longer end up in its patch or directory result.
+
+- 146fe7a: Keep a workspace at daemon start when it is not certain that nobody needs it. Since 6.11.0 the crash cleanup looks at every workspace in the store, and three uncertain answers let it delete one:
+
+  - The recorded process number is live, even when the start time differs or is unavailable. Clock jumps and changes in time zone can no longer age out a live workspace. A recycled process number can keep the workspace and scoped home until a later startup sees the process gone. A new workspace cannot reclaim the same run and attempt IDs while the old directory exists.
+  - The daemon's data folder was moved or copied, so the record of an interrupted run names its old place. Its workspace stays on disk and the log names it. The daemon cannot continue such a run, and it does not delete the workspace later either: remove it yourself once nobody needs it.
+  - The session of an interrupted run could not be read, and the run left no edits.
+
+- c784ed5: Before another agent gets a folder, look for processes an earlier run left in it. After a crash the next daemon ends the processes of the interrupted runs, but on a busy machine it may run out of time. Such a run could then be continued, its thread could get the next message, or separate work could start in the same folder while the old agent was still changing files there.
+
+  Claudexor now checks the folder again first and ends what is left. If it finds a process of the earlier run and cannot confirm that it stopped, it starts nothing and names the process and the run (`workspace_still_in_use`); Retry checks again, and work with a deadline can be sent again. If the check proves nothing, or cannot tell in time whether an earlier run worked in this folder, work starts. Observers see the warning in the new run's timeline and events, in `claudexor follow` and on the macOS turn card when its events are loaded. A terminal result alone can omit it. The executor gets no prompt about it. A start can wait for the check for at most five seconds, and only while a run from before the restart is still on record. If the project's default access changes between read-only and writing while a start is being prepared, that start is refused as well and can be repeated (`access_default_changed`): the agent could get another folder than the one that was checked.
+
+  This works on macOS and Linux. On Windows the daemon cannot look through processes, so nothing changes there. On Linux, a process that ended with all its threads and was never collected by its parent no longer counts as a running one, neither here nor when a run's leftovers are ended.
+
+  Settling what an earlier daemon's runs left also got more careful, at the daemon's start and in this check. Claudexor records on disk each process it finds there before it signals it, so one that answers by changing its environment or its process group is still known to the next attempt, also after another crash. While that write fails, such a process gets no signal and stays unresolved. Where `ps` is missing or tells no start times, a confirmed member can be signalled by kernel identity without a recorded table birth. Runs of the current daemon are ended as before, whether or not that file can be written. And for every run, `ps` failing with an error no longer passes for the end of a process.
+
+- b0edac1: Accept new work sooner after a restart that interrupted runs. The daemon used to delete the workspaces of those runs one by one before it accepted anything: with 21 of them on a busy machine that took more than three minutes. It still decides before it accepts work which workspaces are leftovers and which hold somebody's edits, and clears what a leftover put into your project. The leftover's own files are now deleted afterwards.
+
+  Stopping the daemon ends that deletion at once, and the next start finishes it. A deletion cut off half way during startup is no longer taken for an interrupted run whose edits deleted files.
+
+- Updated dependencies [4edfe5c]
+- Updated dependencies [56d2e00]
+- Updated dependencies [12d51e6]
+- Updated dependencies [4b8a2b9]
+- Updated dependencies [64e21cd]
+- Updated dependencies [0dd3e00]
+- Updated dependencies [cef6452]
+- Updated dependencies [2cf73ea]
+- Updated dependencies [c784ed5]
+- Updated dependencies [404af49]
+- Updated dependencies [b0edac1]
+- Updated dependencies [2054366]
+- Updated dependencies [11c2346]
+- Updated dependencies [b6f2de3]
+  - @claudexor/schema@6.12.0
+  - @claudexor/util@6.12.0
+  - @claudexor/event-log@6.12.0
+  - @claudexor/core@6.12.0
+
 ## 6.11.0
 
 ### Patch Changes

@@ -23,6 +23,8 @@ export function markEnvelopeReleased(base: string): void {
 /** Delete a released envelope and its task directory once that is empty. Best effort:
  * false while the base is still there, for the next startup sweep to finish. */
 export async function removeReleasedEnvelope(base: string, signal?: AbortSignal): Promise<boolean> {
+  // Admission has opened since the verdict. A later owner supersedes it.
+  if (!isReleasedEnvelope(base)) return !existsSync(base);
   try {
     await removeTree(base, { lastEntry: RELEASED_OWNER, signal });
     await withPoolWriteSlot(undefined, () => rmdir(dirname(base)));

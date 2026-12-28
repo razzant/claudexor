@@ -151,9 +151,9 @@ describe("questions and their answers", () => {
     );
   });
 
-  it("keeps the lines of a question or an answer inside its entry", () => {
+  it("indents the arrow without indenting any line of the question or answer", () => {
     const rows = [ask("Where to?\nThe table:\n\na | b"), answer({ q1: "Here:\nx" }), returned()];
-    expect(list(rows)).toBe(`${LIST}1. Where to?\n   The table:\n\n   a | b\n   → Here:\n   x`);
+    expect(list(rows)).toBe(`${LIST}1. Where to?\nThe table:\n\na | b\n   → Here:\nx`);
   });
 
   it.each([
@@ -725,7 +725,9 @@ describe("the log of a run", () => {
       log.emit(type as "harness.event", payload);
     expect(await readRunExchanges(root)).toEqual({
       log: path,
-      items: [{ attempt: "a01", asked: "Which port?", answer: "8080", reached: "unknown" }],
+      items: [
+        { attempt: "a01", asked: "Which port?", answer: "8080", reached: "unknown", replySeq: 3 },
+      ],
     });
     log.dispose();
   });

@@ -1,11 +1,5 @@
-/**
- * The in-run continuation's I/O-bearing seams, split out of the per-attempt
- * controller (`inrun-continuity.ts`) so the controller stays a readable state
- * machine: composing the spec of a continued try (carrier → prompt/resume id),
- * the moved-session thread disclosure (INV-137), the uncertain-input
- * reference, the per-try receipt and the terminal `resumable` block. Free
- * functions over explicit inputs; the controller owns the mutable state.
- */
+/** Compose a continued try, its receipt and the terminal resumable block.
+ * The per-attempt controller in `inrun-continuity.ts` owns the mutable state. */
 import { join } from "node:path";
 import { NATIVE_SESSION_SOURCE_CHANGED, type SessionMoveSourceProof } from "@claudexor/core";
 import {
@@ -19,6 +13,7 @@ import {
   type SessionCapsule,
 } from "@claudexor/schema";
 import { readRunEvents } from "@claudexor/event-log";
+import { wholeCharPrefix } from "@claudexor/util";
 import { carryingAttempt, runExecutionFacts, type RecordedCredential } from "@claudexor/workspace";
 import { laneStorePreference, type LaneStorePreference } from "./auth-route-classification.js";
 import {
@@ -34,7 +29,7 @@ import {
   unprovedWriterError,
 } from "./moved-session.js";
 import { emitMoveCustodyStatus } from "./laneStreamEvents.js";
-import { readlessWorkOrder } from "./continuation-evidence.js";
+import { admissionLabel, readlessWorkOrder } from "./continuation-evidence.js";
 import {
   diffStatFromPatch,
   recordedFolderNote,
@@ -362,7 +357,8 @@ export async function composeContinuedTry(
       seeded ? previousFolder : undefined,
       resumed !== null,
     );
-    const unheld = await outsideCarrier(deps, carriedRunAttempts(deps), resumed);
+    const carried = carriedRunAttempts(deps);
+    const unheld = await outsideCarrier(deps, carried, resumed, ctx.uncertainInput !== null);
     const notice = continuationNotice({
       cause,
       completed,
@@ -427,34 +423,33 @@ export async function composeContinuedTry(
   });
 }
 
-/** The predecessor's input that may not be in the vendor history: the last
- * caller-authored work order if the first try died before `started`, plus unconfirmed
- * steering messages (`message.accepted` with no `message.delivered`), the chain's
- * included while no newer run has started. */
+/** Unconfirmed caller text and steering, including the chain until a newer run starts. */
 export function uncertainInputFor(
   runDir: string,
   previousInputs: readonly UncertainInput[],
   attempts: ReadonlySet<string> | undefined,
   currentRunDir = runDir,
 ): string | null {
-  // Caller inputs arrive newest first. Steering is newer than the caller
-  // text of its own run, but older than any subsequent continuation's text.
-  const inputs = [...previousInputs];
-  const sameRun = inputs.findIndex((input) => input.runDir === runDir);
-  const steering = steeringFromRunLog(runDir, attempts)
+  const sameRun = previousInputs.findIndex((input) => input.runDir === runDir);
+  const steering = steeringFromRunLog(runDir, attempts, true)
     .filter((message) => message.delivery === "uncertain")
     .reverse()
-    .map(({ text }) => ({ text, runDir }))
-    .filter((message) => !inputs.some((i) => i.runDir === runDir && i.text === message.text));
-  inputs.splice(sameRun < 0 ? inputs.length : sameRun, 0, ...steering);
+    .map(({ text, admission }) => ({ text, runDir, admission }));
+  // The chain already includes each stopped run's admission facts, newest first.
+  const inputs = [...previousInputs];
+  const extra = steering.filter(
+    (m) => !inputs.some((i) => i.runDir === runDir && i.text === m.text),
+  );
+  inputs.splice(sameRun < 0 ? inputs.length : sameRun, 0, ...extra);
   let remaining = 2048;
   const parts = inputs.map((input) => {
-    const shown = Math.min(remaining, input.text.length);
-    remaining -= shown;
-    const quote = input.text.slice(0, shown);
-    return shown === input.text.length
-      ? quote
-      : `${quote}\n[cut: ${shown} of ${input.text.length} characters; the complete text is in ${completeInputPath(input, currentRunDir)}]`;
+    const quote = wholeCharPrefix(input.text, remaining);
+    remaining -= quote.length;
+    const body =
+      quote.length === input.text.length
+        ? quote
+        : `${quote}\n[cut: ${quote.length} of ${input.text.length} characters; the complete text is in ${completeInputPath(input, currentRunDir)}]`;
+    return input.admission ? `${admissionLabel(input.admission)}\n${body}` : body;
   });
   return parts.length ? parts.join("\n\n") : null;
 }

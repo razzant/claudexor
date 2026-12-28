@@ -426,6 +426,12 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     expect(unavailableRecords(events)).toEqual([]);
     expect(questionRecord(events)).toBeUndefined();
     // That result proves the answer arrived: another session is told it without a mark (INV-137).
+    const replySeq = interactionEvents(run.runDir).find(
+      (row) =>
+        row["type"] === "interaction.answered" &&
+        row["payload"]["interaction_id"] === interaction!.interactionId,
+    )?.["seq"];
+    expect(replySeq).toBeGreaterThan(0);
     expect((await readRunExchanges(run.runDir)).items).toEqual([
       {
         attempt: "a01",
@@ -433,6 +439,7 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
         header: "Rollout",
         options: native[0]!.options,
         answer: freeText,
+        replySeq,
       },
     ]);
   }, 30_000);

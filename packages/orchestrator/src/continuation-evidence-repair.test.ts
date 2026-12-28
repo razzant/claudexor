@@ -262,7 +262,7 @@ describe("work a resumed session never received", () => {
       }),
     ).toBe("");
     const section = uncoveredWorkSection({
-      steering: ["keep the API"],
+      steering: [{ text: "keep the API" }],
       retainedOutput: "x".repeat(40_000),
       toolCalls: Array.from({ length: 70 }, (_, i) => ({
         name: "Read",
@@ -282,7 +282,7 @@ describe("work a resumed session never received", () => {
 
     // Each message fits by itself. The combined cut must still leave the full record address.
     const total = uncoveredWorkSection({
-      steering: Array.from({ length: 4 }, (_, i) => `note ${i} ${"é".repeat(4000)}`),
+      steering: Array.from({ length: 4 }, (_, i) => ({ text: `note ${i} ${"é".repeat(4000)}` })),
       retainedOutput: "",
       toolCalls: [],
       eventsLog: "/r/events.jsonl",

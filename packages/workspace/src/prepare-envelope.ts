@@ -1,5 +1,5 @@
-import { stat } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type {
   AccessProfile,
   DirtyPolicy,
@@ -8,7 +8,7 @@ import type {
 } from "@claudexor/schema";
 import { WorkspaceEnvelope as WorkspaceEnvelopeSchema } from "@claudexor/schema";
 import { WorkspaceError } from "@claudexor/core";
-import { ensureDirAsync, newId, nowIso, writeTextAsync } from "@claudexor/util";
+import { ensureDirAsync, newId, nowIso, withPoolWriteSlot, writeTextAsync } from "@claudexor/util";
 import { discardUnstartedEnvelope, noteCleanupFault } from "./cleanup-fault.js";
 import { isolatedBaseCustody } from "./capture-objects.js";
 import { repositoryObjectFormat } from "./git-result.js";
@@ -85,19 +85,30 @@ export async function prepareEnvelope(input: {
 }): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
   const { base, opts } = input;
   throwIfCancelled(opts.signal);
-  // Lane start awaits the disk (#688); only an envelope this call made is removed on refusal.
-  const madeHere = (await stat(base).catch(() => null)) === null;
+  // Claim the leaf exclusively. A released envelope belongs to its delayed
+  // removal even between the removal of released.json and that of the base.
+  const makeBase = async () => {
+    await ensureDirAsync(dirname(base));
+    await withPoolWriteSlot(undefined, () => mkdir(base, { mode: 0o700 }));
+  };
   // A sibling's dispose prunes the task folder only while it is empty, also
   // while this makes it: a parent gone under the mkdir is made again (#704).
-  await ensureDirAsync(base)
+  await makeBase()
     .catch((error: { code?: string }) =>
-      error?.code === "ENOENT" ? ensureDirAsync(base) : Promise.reject(error),
+      error?.code === "ENOENT" ? makeBase() : Promise.reject(error),
     )
-    .catch((error: unknown) => Promise.reject(directorySpaceFailure(opts, error)));
+    .catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code === "EEXIST")
+        throw new WorkspaceError(
+          `workspace envelope already exists for ${opts.taskId}/${opts.attemptId}`,
+          { cause: error },
+        );
+      throw directorySpaceFailure(opts, error);
+    });
   // Under way until this call returns: an operator's confirmation never takes it.
   const done = preparationUnderWay(base);
   try {
-    return await prepareOrKeep(input, madeHere);
+    return await prepareOrKeep(input);
   } finally {
     done();
   }
@@ -105,7 +116,6 @@ export async function prepareEnvelope(input: {
 
 async function prepareOrKeep(
   input: Parameters<typeof prepareEnvelope>[0],
-  madeHere: boolean,
 ): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
   const { base, opts } = input;
   try {
@@ -118,7 +128,6 @@ async function prepareOrKeep(
   } catch (thrown) {
     // Before the removal below, so its cleanup facts join the typed refusal.
     const error = directorySpaceFailure(opts, thrown);
-    if (!madeHere) throw error;
     const isolated = !opts.inPlace && opts.workspaceKind !== "directory";
     // An isolated base whose stopped Git (or what it started) may still run is
     // kept with that fact, never removed under it nor reused (its path is

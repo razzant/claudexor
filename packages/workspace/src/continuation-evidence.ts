@@ -150,7 +150,9 @@ export function unrepresentedOutput(
   const represented =
     representedAttempt !== null && session ? { attempt: representedAttempt, session } : undefined;
   const harness = events.filter((event) => event.type === "harness.event");
-  return retainedOutput(harness, 0, false, represented ? { represented } : {})?.trim() || null;
+  // Remove only the projection's final LF, keeping the last message verbatim.
+  const output = retainedOutput(harness, 0, false, represented ? { represented } : {});
+  return output?.replace(/\n$/, "") ?? null;
 }
 
 /**
@@ -167,6 +169,11 @@ export function ownsContinuationSource(evidence: {
   return evidence.resumable !== undefined || evidence.held !== null || evidence.hasEvidence;
 }
 
+function readNonblank(path: string): string {
+  const text = readTextSafe(path);
+  return text?.trim() ? text : "";
+}
+
 /**
  * A run's recorded assistant output, by one rule for every reader that carries
  * it forward (a `continueFrom` successor, a thread's next lane): its
@@ -181,8 +188,8 @@ export function recordedOutput(
     readRunEvents(join(runDir, "events.jsonl")),
 ): { text: string; source: string } | null {
   const stored = join(runDir, RETAINED_OUTPUT_PATH);
-  const text = readTextSafe(stored);
-  if (text?.trim()) return { text, source: stored };
+  const text = readNonblank(stored);
+  if (text) return { text, source: stored };
   const { events, malformed } = log();
   const rendered = retainedOutput(events, malformed);
   return rendered ? { text: rendered, source: join(runDir, "events.jsonl") } : null;
@@ -196,8 +203,8 @@ function sourceFiles(runDir: string, attemptId: string) {
       readTextSafe(join(runDir, "attempts", attemptId, "patch.diff")) ??
       readTextSafe(join(finalDir, "patch.diff")) ??
       "",
-    answer: readTextSafe(join(finalDir, "answer.md"))?.trim() ?? "",
-    retained: readTextSafe(join(finalDir, "retained-output.md"))?.trim() ?? "",
+    answer: readNonblank(join(finalDir, "answer.md")),
+    retained: readNonblank(join(runDir, RETAINED_OUTPUT_PATH)),
   };
 }
 
@@ -309,9 +316,10 @@ export function readContinuationEvidence(runDir: string) {
   // it as evidence, once under its attempt and try.
   const winner = telemetry?.final_attempt_id ?? null;
   const unrepresented = answer ? unrepresentedOutput(events.events, facts, winner) : null;
+  const gap = answer.endsWith("\n") ? "\n" : "\n\n";
   const output = answer
     ? unrepresented
-      ? `Final answer (final/answer.md${winner ? `, attempt ${winner}` : ""}):\n\n${answer}\n\n${unrepresented}`
+      ? `Final answer (final/answer.md${winner ? `, attempt ${winner}` : ""}):\n\n${answer}${gap}${unrepresented}`
       : answer
     : retained || recordedOutput(runDir, () => events)?.text || "";
   return {

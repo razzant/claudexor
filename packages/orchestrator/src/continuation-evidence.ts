@@ -17,16 +17,26 @@
  * continuation keep that packet; the evidence index serves in-run packet hops
  * and `continueFrom`.
  */
-import { basename, dirname } from "node:path";
 import { commandOutcomeLabel, type ResumableCause } from "@claudexor/schema";
-import { wholeCharPrefix } from "@claudexor/util";
-import { exchangeList, type RunExchanges } from "./run-exchanges.js";
+import { bytePreview, wholeCharPrefix } from "@claudexor/util";
+import {
+  exchangeHeading,
+  exchangeList,
+  INPUT_EVENT_ORDER,
+  type RunExchanges,
+} from "./run-exchanges.js";
 
 /** Admitted steering message of the predecessor (POST /v2/runs/:id/messages). */
 export interface EvidenceSteering {
   text: string;
   /** confirmed: the vendor echoed it into its history; uncertain: it may not have been delivered. */
   delivery: "confirmed" | "uncertain";
+  /** Where this message was admitted. A delivery receipt alone cannot date the admission. */
+  admission?: { run: string; seq: number };
+}
+
+export function admissionLabel(at: NonNullable<EvidenceSteering["admission"]>): string {
+  return `[${at.run}, admission event ${at.seq}]`;
 }
 
 /** Where the I/O collector reads the predecessor's evidence. */
@@ -123,18 +133,7 @@ function bytes(text: string): number {
 function bound(text: string, maxBytes: number): { text: string; cut: boolean } {
   if (bytes(text) <= maxBytes) return { text, cut: false };
   const marker = "\n…[truncated]";
-  const buf = Buffer.from(text, "utf8").subarray(0, Math.max(0, maxBytes - bytes(marker)));
-  for (let trim = 0; trim <= 3 && trim <= buf.length; trim += 1) {
-    try {
-      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
-        trim === 0 ? buf : buf.subarray(0, buf.length - trim),
-      );
-      return { text: `${decoded}${marker}`, cut: true };
-    } catch {
-      /* prefix ended inside a scalar; back off */
-    }
-  }
-  return { text: `${buf.toString("utf8")}${marker}`, cut: true };
+  return { text: bytePreview(text, Math.max(0, maxBytes - bytes(marker)), marker), cut: true };
 }
 
 const CAUSE_LINE: Record<ResumableCause, string> = {
@@ -158,13 +157,13 @@ export const OTHER_FOLDER_LINE =
 
 /** The questions of each run, within the section budget: the newest runs keep theirs, and the
  * logs of the others are among the paths the index ends with. */
-function questionsSection(runs: readonly RunExchanges[]): { text: string; cut: boolean } {
+function questionsSection(runs: readonly RunExchanges[], withMessages: boolean) {
   const shown: string[] = [];
   let left = EVIDENCE_SECTION_BUDGET_BYTES;
   let cut = false;
   for (const run of runs.toReversed()) {
-    const list = exchangeList(run);
-    const name = runs.length > 1 ? `### ${basename(dirname(run.log))}\n\n` : "";
+    const list = exchangeList(run, withMessages);
+    const name = withMessages || runs.length > 1 ? exchangeHeading(run) : "";
     left -= bytes(name + list.text);
     if (left < 0 && shown.length > 0) break;
     shown.unshift(name + list.text);
@@ -182,13 +181,13 @@ function questionsSection(runs: readonly RunExchanges[]): { text: string; cut: b
 export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
   let summarized = false;
   const section = (text: string): string => {
-    const b = bound(text.trim(), EVIDENCE_SECTION_BUDGET_BYTES);
+    const b = bound(text, EVIDENCE_SECTION_BUDGET_BYTES);
     summarized ||= b.cut;
     return b.text;
   };
   const unresolved = input.toolCalls.filter((call) => !call.resolved);
   const unconfirmed = unresolved.filter((call) => call.unconfirmed).length;
-  const workOrder = input.workOrder.trim();
+  const workOrder = input.workOrder;
   const shownWorkOrder = bound(workOrder, EVIDENCE_SECTION_BUDGET_BYTES);
   summarized ||= shownWorkOrder.cut;
   const parts: string[] = [
@@ -213,9 +212,12 @@ export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
   // Several long steering messages can exhaust the whole prose budget.
   // Reserve the bounded clarification section before those messages.
   if (input.questions?.length) {
-    const questions = questionsSection(input.questions);
+    const withMessages = input.steering.length > 0;
+    const questions = questionsSection(input.questions, withMessages);
     summarized ||= questions.cut;
-    parts.push("## Questions it asked the user", "", questions.text, "");
+    parts.push("## Questions it asked the user", "");
+    if (withMessages) parts.push(INPUT_EVENT_ORDER, "");
+    parts.push(questions.text, "");
   }
   if (input.steering.length > 0) {
     parts.push("## Messages sent while it ran", "");
@@ -224,11 +226,13 @@ export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
         message.delivery === "confirmed"
           ? "delivered"
           : "delivery uncertain — reconcile against the work, do not replay blindly";
-      parts.push(`### Message ${index + 1} (${delivery})`, "", section(message.text), "");
+      const at = input.questions?.length && message.admission;
+      const when = at ? ` ${admissionLabel(at)}` : "";
+      parts.push(`### Message ${index + 1} (${delivery})${when}`, "", section(message.text), "");
     }
   }
   parts.push("## Retained assistant output", "");
-  const output = bound(input.retainedOutput.trim(), EVIDENCE_SECTION_BUDGET_BYTES);
+  const output = bound(input.retainedOutput, EVIDENCE_SECTION_BUDGET_BYTES);
   summarized ||= output.cut;
   parts.push(output.text || "(no output retained)");
   if (output.cut && input.completeRetainedOutput)
@@ -273,11 +277,7 @@ export function buildEvidenceIndex(input: EvidenceIndexInput): EvidenceIndex {
     `Tool calls: ${input.toolCalls.length}; unresolved: ${unresolved.length}${unconfirmed ? ` (completion not confirmed: ${unconfirmed})` : ""}.`,
     "",
   ].join("\n");
-  const prose = parts
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trimEnd();
-  const total = bound(prose, EVIDENCE_TOTAL_BUDGET_BYTES - bytes(footer));
+  const total = bound(parts.join("\n"), EVIDENCE_TOTAL_BUDGET_BYTES - bytes(footer));
   summarized ||= total.cut;
   const markdown = total.text + footer;
   return {
@@ -300,34 +300,36 @@ export function readlessWorkOrder(
   workOrder: string,
   prompt: string,
 ): string | null {
-  const whole = workOrder.trim();
   return route?.implementationTransport === "git_patch_envelope" &&
-    bytes(whole) > EVIDENCE_SECTION_BUDGET_BYTES &&
-    !prompt.includes(whole)
-    ? whole
+    bytes(workOrder) > EVIDENCE_SECTION_BUDGET_BYTES &&
+    !prompt.includes(workOrder)
+    ? workOrder
     : null;
 }
 
 /** Recorded work of the previous run's other processes that a resumed native session never received. */
 export interface UncoveredWork {
   /** Steering delivered only to those processes. */
-  steering: string[];
+  steering: Pick<EvidenceSteering, "text" | "admission">[];
   retainedOutput: string;
   toolCalls: EvidenceToolCall[];
   eventsLog: string | null;
 }
 
 /** Pure: the bounded, labelled evidence a native resume adds for work outside its session ("" when none). */
-export function uncoveredWorkSection(work: UncoveredWork): string {
+export function uncoveredWorkSection(work: UncoveredWork, withReplies = false): string {
   if (!work.steering.length && !work.retainedOutput.trim() && !work.toolCalls.length) return "";
-  const section = (text: string) => bound(text.trim(), EVIDENCE_SECTION_BUDGET_BYTES).text;
+  const section = (text: string) => bound(text, EVIDENCE_SECTION_BUDGET_BYTES).text;
   const parts = [
     "Other processes of the previous run recorded the work below after or apart from the session you are resuming. It is not part of the resumed session's history: reconcile it against the workspace; do not replay it blindly.",
   ];
-  if (work.steering.length)
-    parts.push(
-      `Messages delivered to them:\n\n${work.steering.map((text, i) => `### Message ${i + 1}\n\n${section(text)}`).join("\n\n")}`,
-    );
+  if (work.steering.length) {
+    const messages = work.steering.map(({ text, admission }, i) => {
+      const when = withReplies && admission ? ` ${admissionLabel(admission)}` : "";
+      return `### Message ${i + 1}${when}\n\n${section(text)}`;
+    });
+    parts.push(`Messages delivered to them:\n\n${messages.join("\n\n")}`);
+  }
   if (work.retainedOutput.trim()) parts.push(`Their output:\n\n${section(work.retainedOutput)}`);
   if (work.toolCalls.length) {
     const shown = work.toolCalls.slice(-EVIDENCE_TOOL_ROWS);

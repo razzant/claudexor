@@ -25,14 +25,14 @@ describe("continuation notice", () => {
     const notice = continuationNotice({
       cause: "transport",
       uncertainInput: "  Also rename the helper.  ",
-      callerText: "Then run the tests.",
+      callerText: "  Then run the tests.\n",
     });
     expect(notice).toContain("(an error without a typed cause)");
     expect(notice).not.toContain("died");
     expect(notice).toContain(
-      "may not have been delivered. It was:\n\nAlso rename the helper.\n\nReconcile it",
+      "may not have been delivered. It was:\n\n  Also rename the helper.  \n\nReconcile it",
     );
-    expect(notice.endsWith("Then run the tests.")).toBe(true);
+    expect(notice.endsWith("\n\n  Then run the tests.\n")).toBe(true);
     expect(notice.indexOf("may not have been delivered")).toBeLessThan(
       notice.indexOf("Then run the tests."),
     );

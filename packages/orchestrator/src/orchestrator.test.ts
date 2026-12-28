@@ -54,7 +54,7 @@ import {
 } from "@claudexor/schema";
 import { controlRoute } from "../../control-api/src/run-card-facts.js";
 import { hashJson, noProjectRepoRoot, projectRuntimeDir, sha256 } from "@claudexor/util";
-import { readRevertAnchor } from "@claudexor/workspace";
+import { readContinuationEvidence, readRevertAnchor } from "@claudexor/workspace";
 import type { ReviewCandidateResult, ReviewerSpec } from "@claudexor/review";
 import { Orchestrator } from "./orchestrator.js";
 import type { OrchestratorResult, RunInput } from "./orchestrator.js";
@@ -2903,6 +2903,40 @@ describe("Orchestrator", () => {
     expect(existsSync(join(res.runDir, "context", "context_error.md"))).toBe(true);
     expect(readFileSync(join(res.runDir, "final", "summary.md"), "utf8")).toContain(
       "Lifecycle: failed",
+    );
+  });
+
+  it("carries an Ask prompt and its delivered answer verbatim into the next turn", async () => {
+    const repo = await initRepo();
+    const prompt = "\tShow the indented block.  \r\n";
+    const answer = "    first line  \r\n\tsecond line  \n\n";
+    const asker = finalTextAdapter(answer);
+    const orch = new Orchestrator({ registry: new Map([[asker.id, asker]]), reviewers: [] });
+    const run = { repoRoot: repo, mode: "ask" as const, harnesses: [asker.id] };
+    const first = await orch.run({ ...run, prompt });
+    expect(first.lifecycle).toBe("succeeded");
+    const task = new ArtifactStore(repo).readYaml<TaskContract>(
+      join(first.runDir, "context/task.yaml"),
+    );
+    expect(task?.user_intent.raw).toBe(prompt);
+    const saved = `# Answer\n\n${answer}\n`;
+    expect(readFileSync(join(first.runDir, "final", "answer.md"), "utf8")).toBe(saved);
+    expect(readContinuationEvidence(first.runDir).output).toBe(saved);
+
+    const next = await orch.run({
+      ...run,
+      prompt: "Explain the indentation.",
+      threadId: "th-verbatim",
+      threadContinuity: {
+        turnId: "t2",
+        profileId: null,
+        priorTurns: [{ id: "t1", prompt: task!.user_intent.raw, runId: first.runId }],
+        laneCheckpoints: [],
+      },
+    });
+    expect(next.lifecycle).toBe("succeeded");
+    expect(readFileSync(join(next.runDir, "context", "THREAD.md"), "utf8")).toContain(
+      `**User asked:**\n\n${prompt}\n\n**The assistant answered:**\n\n${saved}\n`,
     );
   });
 

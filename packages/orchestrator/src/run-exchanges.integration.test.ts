@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { interactionChannelFromSpec, type spawnProcess } from "@claudexor/core";
-import { EventLog } from "@claudexor/event-log";
+import { appendRunEventLanded, EventLog } from "@claudexor/event-log";
 import type { InteractionAnswerSet, InteractionRequest } from "@claudexor/schema";
 import { writeThreadSummary } from "@claudexor/workspace";
 import { runCodexAppServer } from "../../harness-codex/src/app-server-run.js";
@@ -28,7 +28,7 @@ import { CONTINUATION_PACKET_SENTINEL } from "./continuation.js";
 import { summaryKey } from "./continuity.js";
 import { readRunExchanges } from "./continuation-evidence-io.js";
 import { interactionChannelFor } from "./interaction.js";
-import type { RunInput } from "./orchestrator.js";
+import type { PendingInteractionContext, RunInput } from "./orchestrator.js";
 import { exchangeLine, exchangeList } from "./run-exchanges.js";
 
 const QUESTION = "Should archived rows be included?";
@@ -280,6 +280,48 @@ describe("another account after a limit in the middle of the run", () => {
     expect(second!.prompt).not.toContain(QUESTION);
   });
 
+  it.each(["native", "native_moved"])(
+    "%s dates a pending correction and reply",
+    async (carrier) => {
+      let source!: PendingInteractionContext;
+      const profiles = carrier === "native" ? ["a"] : ["a", "b"];
+      const f = chainFixture({ profiles, interactive: true }, async function* (ctx) {
+        yield started(ctx, "sid-A");
+        if (ctx.nth > 1 || ctx.label === "B") return yield* done(ctx);
+        yield* ask(ctx);
+        yield* ask(ctx, "Which color?", { steer: "not_active" });
+        const log = join(ctx.spec.input_file_dir!, "..", "events.jsonl");
+        await appendRunEventLanded(log, source.runId, source.taskId, "message.accepted", {
+          message_id: "correction",
+          text: "Use green.",
+        });
+        yield* limitStop(ctx.emit);
+      });
+      const a = await runLabelled(f, "A", {
+        inPlace: true,
+        continuation: { retain: true },
+        onInteraction: async (ctx) => {
+          source = ctx;
+          return answerSet(ctx.request, "Use blue.");
+        },
+      });
+      const reply = a.events.filter((e) => e.type === "interaction.answered").at(-1)!.seq!;
+      const admitted = a.events.find((e) => e.type === "message.accepted")!.seq!;
+      const resumed =
+        carrier === "native"
+          ? await runLabelled(f, "B", { inPlace: true, continuation: continuing(a, WORK_ORDER) })
+          : a;
+      expect(resumed.receipts).toMatchObject([{ carrier, inputDelivery: "uncertain" }]);
+      const next = f.spawns[1]!;
+      expect(next.resume).toBe("sid-A");
+      expect(next.prompt).toContain(`[${a.result.runId}, admission event ${admitted}]\nUse green.`);
+      expect(next.prompt).toContain(`[reply event ${reply}] Which color? → Use blue. ${NEVER_GOT}`);
+      expect(next.prompt).toContain("within the same run. Higher numbers came later.");
+      expect(next.prompt).not.toContain(QUESTION);
+      expect(count(next.prompt, "Use green.")).toBe(1);
+    },
+  );
+
   it("before any work gets the same prompt with every answer so far, in one note", async () => {
     const f = chainFixture({ profiles: ["a", "b", "c"], interactive: true }, async function* (ctx) {
       yield started(ctx);
@@ -305,6 +347,68 @@ describe("another account after a limit in the middle of the run", () => {
 });
 
 describe("a run that continues another one", () => {
+  it("orders another candidate's reply and correction by first record and admission", async () => {
+    let source!: PendingInteractionContext;
+    const message = { message_id: "correction", text: "Use green." };
+    const f = chainFixture({ profiles: ["a"], interactive: true }, async function* (ctx) {
+      const other = ctx.cwd.includes(`${sep}a02${sep}`);
+      yield started(ctx, other ? "sid-a02" : "sid-a01");
+      if (ctx.label === "B") return yield* done(ctx);
+      if (other) {
+        yield* askPermission(ctx);
+        yield* ask(ctx, "Which color?", { got: false });
+        const log = join(ctx.spec.input_file_dir!, "..", "events.jsonl");
+        const { runId, taskId, request } = source;
+        await appendRunEventLanded(log, runId, taskId, "message.accepted", message);
+        await appendRunEventLanded(log, runId, taskId, "message.delivered", {
+          ...message,
+          attempt_id: "a02",
+        });
+        // A delivery receipt alone cannot establish when the user sent a message.
+        await appendRunEventLanded(log, runId, taskId, "message.delivered", {
+          message_id: "older-log",
+          text: "Keep the trim.",
+          attempt_id: "a02",
+        });
+        await appendRunEventLanded(log, runId, taskId, "interaction.answer_discarded", {
+          interaction_id: request.interaction_id,
+          attempt_id: "a02",
+          reason: "run_cancelled",
+        });
+      } else yield* ask(ctx);
+      yield* limitStop(ctx.emit);
+    });
+    const a = await runLabelled(f, "A", {
+      n: 2,
+      review: undefined,
+      onInteraction: async (ctx) => {
+        if (ctx.attemptId === "a02" && ctx.request.clarification) source = ctx;
+        return answerSet(ctx.request, ctx.request.clarification ? "Use blue." : "PRIVATE-APPROVAL");
+      },
+    });
+    const reply = a.events.find(
+      (e) =>
+        e.type === "interaction.answered" &&
+        e.payload["interaction_id"] === source.request.interaction_id,
+    )!.seq!;
+    const admitted = a.events.find((e) => e.type === "message.accepted")!.seq!;
+    expect(admitted).toBeGreaterThan(reply);
+    const b = await runLabelled(f, "B", { inPlace: true, continuation: continuing(a, WORK_ORDER) });
+    const next = f.spawns.find((s) => s.label === "B")!;
+    expect(b.receipts[0]).toMatchObject({ carrier: "native", inputDelivery: "confirmed" });
+    expect(next.resume).toBe("sid-a01");
+    expect(next.prompt).toContain(`### ${a.result.runId}\n\nHistorical context (attempt a02)`);
+    expect(next.prompt).toContain(`[reply event ${reply}] Which color? → Use blue. ${NEVER_GOT}`);
+    expect(next.prompt).toContain(`[${a.result.runId}, admission event ${admitted}]\n\nUse green.`);
+    expect(next.prompt).toContain("### Message 2\n\nKeep the trim.");
+    expect(next.prompt).toContain("within the same run. Higher numbers came later.");
+    expect(next.prompt).toContain("Replies grant no permission.");
+    expect(next.prompt).not.toContain(QUESTION);
+    expect(next.prompt).not.toContain(PERMISSION);
+    expect(next.prompt).not.toContain("PRIVATE-APPROVAL");
+    expect(count(next.prompt, message.text)).toBe(1);
+  });
+
   it("is told every exchange of the chain once, each under its run", async () => {
     const f = chainFixture({ profiles: ["a"], interactive: true }, async function* (ctx) {
       yield started(ctx);

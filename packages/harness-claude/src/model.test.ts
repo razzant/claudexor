@@ -1391,6 +1391,23 @@ describe("createClaudeModelAdapter", () => {
     expect(failed).toMatchObject({ outcome: "incomplete", modelLimits: { firstInputTokens: 142 } });
   });
 
+  it("omits firstInputTokens after refusal_retry even when all input counts agree", async () => {
+    const first = counted("msg_a", [12, 100, 30], "");
+    const later = counted("msg_b", [8, 142, 0]);
+    const end = success({ result: "Hi", usage: total(20, 242, 30), modelUsage: listed });
+    const run = async (refusalRetry: boolean) => {
+      const turn = refusalRetry ? { ...correction, refusal_retry: true } : correction;
+      const h = harness(() => ok(frames(init(), first, turn, later, end)));
+      return ModelCallResult.parse(await h.adapter.invoke(request(), context(h)));
+    };
+    expect((await run(false)).modelLimits?.firstInputTokens).toBe(142);
+    const retried = await run(true);
+    expect(retried.outcome).toBe("failed");
+    expect(retried.problem?.context.refusalRetries).toBe(1);
+    expect(retried.modelLimits).toMatchObject({ contextWindow: 200_000 });
+    expect(retried.modelLimits).not.toHaveProperty("firstInputTokens");
+  });
+
   it("names no first input the stream does not prove", async () => {
     const first = counted("msg_1", [12, 100, 30]);
     const usage = total(12, 100, 30);
@@ -2179,6 +2196,142 @@ describe("createClaudeModelAdapter", () => {
     const plain = await legacy.adapter.invoke(request(), context(legacy));
     expect(plain.problem?.code).toBe("provider_refused");
     expect(plain.message).toBeNull();
+  });
+
+  it.each([
+    [429, true, "provider_content_refused"],
+    [500, true, "provider_content_refused"],
+    [529, false, "provider_refused"],
+  ] as const)("keeps a proved refusal over HTTP %i", async (status, typedRefusals, code) => {
+    const onContentRefusal = vi.fn();
+    const refusal = { type: "user", isSynthetic: true, refusal_retry: true };
+    const end = success({
+      is_error: true,
+      api_error_status: status,
+      stop_reason: null,
+      result: "API error",
+    });
+    const h = harness(() => ok(frames(init(), refusal, text("Later reply", "msg_retry"), end)));
+    const result = ModelCallResult.parse(
+      await h.adapter.invoke(request(), context(h, { typedRefusals, onContentRefusal })),
+    );
+    expect(h.calls).toHaveLength(1);
+    expect(onContentRefusal).toHaveBeenCalledTimes(1);
+    expect(result.problem?.context.concurrentFailure).toBeUndefined();
+    expect(result).toMatchObject({
+      outcome: "failed",
+      message: null,
+      problem: {
+        code,
+        retryable: false,
+        context: {
+          midLaunchRefusal: true,
+          refusalRetries: 1,
+          failure: { cause: "content_refusal", scope: "request", generation: "started" },
+        },
+      },
+    });
+  });
+
+  it("reports typed failures alongside a content refusal without HTTP status", async () => {
+    const refused = { type: "user", isSynthetic: true, refusal_retry: true };
+    const orgDenied = { code: "provider_refused", entitlementDenial: "oauth_org_not_allowed" };
+    for (const [terminal, concurrentFailure, ...before] of [
+      // Unclassified errors have no second diagnosis. Their result text is still diagnostic.
+      [{}, undefined],
+      [{ is_error: false, subtype: "error_during_execution" }, undefined],
+      [
+        { api_error_code: "verification_required" },
+        { code: "provider_refused", entitlementDenial: "verification_required" },
+      ],
+      [{ api_error_code: "oauth_not_allowed_for_organization" }, orgDenied],
+      [
+        { api_error_status: undefined, stop_reason: null },
+        orgDenied,
+        refused,
+        { ...retry, error: "oauth_org_not_allowed" },
+      ],
+      [
+        { terminal_reason: "blocking_limit", api_error: "prompt_too_long" },
+        { code: "context_overflow", terminalReason: "blocking_limit" },
+      ],
+      [
+        { terminal_reason: "prompt_too_long" },
+        { code: "context_overflow", terminalReason: "prompt_too_long" },
+      ],
+      [
+        { api_error_code: "claude_code_version_too_old" },
+        { code: "vendor_cli_too_old", installedVersion: "2.1.340" },
+      ],
+      // A blocking limit alone does not identify a size failure.
+      [{ terminal_reason: "blocking_limit", stop_reason: null }, undefined, refused],
+    ] as const) {
+      const onContentRefusal = vi.fn();
+      const end = success({
+        is_error: true,
+        stop_reason: "refusal",
+        result: "API error",
+        usage: noUsage,
+        modelUsage: {},
+        ...terminal,
+      });
+      const h = harness(() => ok(frames(init(), ...before, end)));
+      const result = ModelCallResult.parse(
+        await h.adapter.invoke(request(), context(h, { typedRefusals: true, onContentRefusal })),
+      );
+      expect(h.calls).toHaveLength(1);
+      expect(onContentRefusal).toHaveBeenCalledTimes(1);
+      expect(result.problem?.context.concurrentFailure).toEqual(concurrentFailure);
+      expect(result).toMatchObject({
+        outcome: "failed",
+        message: null,
+        problem: {
+          code: "provider_content_refused",
+          retryable: false,
+          context: {
+            failure: { cause: "content_refusal", scope: "request", generation: "unknown" },
+          },
+        },
+      });
+    }
+  });
+
+  it("keeps API failures on cut streams and explicit auth and request errors", async () => {
+    const refusal = { type: "system", subtype: "model_refusal_no_fallback" };
+    const end = success({
+      is_error: true,
+      api_error_status: 500,
+      stop_reason: null,
+      usage: noUsage,
+    });
+    const denied = { ...end, api_error_code: "verification_required" };
+    const deniedRetry = { ...retry, error: "oauth_org_not_allowed" };
+    const window = { type: "rate_limit_event", rate_limit_info: { status: "rejected" } };
+    const statusless = { ...denied, api_error_status: null };
+    const overflow = { ...end, api_error_status: 400, terminal_reason: "prompt_too_long" };
+    for (const [exit, cause] of [
+      [ok(frames(init(), end)), "server_error"],
+      [{ ...ok(frames(init(), refusal, end)), stdoutEnded: false }, "server_error"],
+      [{ ...ok(frames(init(), refusal, statusless)), stdoutEnded: false }, "auth"],
+      [ok(frames(init(), refusal, { ...end, api_error_status: 401 })), "auth"],
+      [ok(frames(init(), refusal, { ...end, api_error_status: 403 })), "auth"],
+      [ok(frames(init(), refusal, { ...end, api_error_status: 413 })), "bad_request"],
+      [ok(frames(init(), refusal, overflow)), "context_overflow"],
+      [ok(frames(init(), refusal, denied)), "auth"],
+      [ok(frames(init(), refusal, window, denied)), "auth"],
+      [ok(frames(init(), refusal, window, deniedRetry, end)), "auth"],
+    ] as const) {
+      const onContentRefusal = vi.fn();
+      const h = harness(() => exit);
+      const result = await h.adapter.invoke(request(), context(h, { onContentRefusal }));
+      expect(onContentRefusal).not.toHaveBeenCalled();
+      expect(result.problem?.context.concurrentFailure).toBeUndefined();
+      expect(result).toMatchObject({
+        outcome: "unknown",
+        message: null,
+        problem: { retryable: false, context: { failure: { cause, generation: "unknown" } } },
+      });
+    }
   });
 
   it("withholds a typed refusal when two terminal results disagree on what happened", async () => {
@@ -4174,7 +4327,7 @@ describe("Claude catalog reads in flight", () => {
     expect(result.problem?.message).not.toContain("Long vendor explanation");
   });
 
-  it("keeps proved refusal ahead of a trailing 429 on a whole stream while recording rate limits", async () => {
+  it.each([429, 500, 529])("keeps proved refusal over quota and HTTP %i", async (status) => {
     const onRateLimits = vi.fn();
     const onContentRefusal = vi.fn();
     const h = harness(() =>
@@ -4185,7 +4338,7 @@ describe("Claude catalog reads in flight", () => {
             type: "user",
             isSynthetic: true,
             refusal_retry: true,
-            refused_message_id: "msg_refused_429",
+            refused_message_id: "msg_refused",
             message: { role: "user", content: [{ type: "text", text: "Refused." }] },
           },
           {
@@ -4198,9 +4351,9 @@ describe("Claude catalog reads in flight", () => {
           },
           success({
             is_error: true,
-            api_error_status: 429,
+            api_error_status: status,
             stop_reason: null,
-            result: "Rate limited",
+            result: "API error",
           }),
         ),
       ),
@@ -4208,6 +4361,7 @@ describe("Claude catalog reads in flight", () => {
     const result = ModelCallResult.parse(
       await h.adapter.invoke(request(), context(h, { onRateLimits, onContentRefusal })),
     );
+    expect(h.calls).toHaveLength(1);
     expect(onRateLimits).toHaveBeenCalledTimes(1);
     expect(onContentRefusal).toHaveBeenCalledTimes(1);
     expect(result.outcome).toBe("failed");
@@ -4278,7 +4432,7 @@ describe("Claude catalog reads in flight", () => {
     });
   });
 
-  it("withholds unrelated follow-up or error prose under typedRefusals, omits firstInputTokens after refusal_retry, and redacts refusalCategory", async () => {
+  it("withholds later text and errors under typedRefusals and redacts the category", async () => {
     // Assistant refusal followed by another response without a refusal_retry marker
     // must not surface the second response's text as a typed refusal part.
     const multi = harness(() =>
@@ -4335,54 +4489,6 @@ describe("Claude catalog reads in flight", () => {
     expect(errRes.outcome).toBe("failed");
     expect(errRes.message).toBeNull();
     expect(errRes.problem?.context.failure).toMatchObject({ cause: "content_refusal" });
-
-    // firstInputTokens must be omitted when a refusal retry happened even if
-    // the counted response inputs add up to the result total.
-    const withRetry = harness(() =>
-      ok(
-        frames(
-          init(),
-          {
-            type: "assistant",
-            message: {
-              id: "msg_a",
-              model: "claude-opus-5-6",
-              stop_reason: "refusal",
-              content: [],
-              usage: { input_tokens: 50, output_tokens: 0 },
-            },
-          },
-          {
-            type: "user",
-            isSynthetic: true,
-            refusal_retry: true,
-            refused_message_id: "msg_a",
-            message: { role: "user", content: "retry" },
-          },
-          {
-            type: "assistant",
-            message: {
-              id: "msg_b",
-              model: "claude-opus-5-6",
-              stop_reason: "end_turn",
-              content: [{ type: "text", text: "Hello" }],
-              usage: { input_tokens: 50, output_tokens: 5 },
-            },
-          },
-          success({
-            usage: { input_tokens: 100, output_tokens: 5 },
-            modelUsage: {
-              "claude-opus-5-6": { contextWindow: 200000, maxOutputTokens: 16384 },
-            },
-          }),
-        ),
-      ),
-    );
-    const limitsRes = ModelCallResult.parse(
-      await withRetry.adapter.invoke(request(), context(withRetry)),
-    );
-    expect(limitsRes.outcome).toBe("failed");
-    expect(limitsRes.modelLimits?.firstInputTokens).toBeUndefined();
 
     // Always-on replay of real stock Claude Code 2.1.358 recorded refusal fixtures:
     // both recovered and terminal refusal streams fail closed as content_refusal with message: null.

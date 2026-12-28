@@ -10,10 +10,10 @@ import {
   runExecutionFacts,
 } from "@claudexor/workspace";
 import { readTextSafe } from "@claudexor/util";
+import type { EvidenceSteering } from "./continuation-evidence.js";
 import { steeringFromRunLog } from "./continuation-evidence-io.js";
 
-export interface UncertainInput {
-  text: string;
+export interface UncertainInput extends Pick<EvidenceSteering, "text" | "admission"> {
   runDir: string;
 }
 
@@ -47,10 +47,14 @@ export function unconfirmedContinuationInputs(sources: ContinuationSources): Unc
     // The live run's own steering is read per attempt by `uncertainInputFor`.
     if (!newerStarted && source.state !== "running") {
       uncertain.push(
-        ...steeringFromRunLog(source.runDir)
+        ...steeringFromRunLog(source.runDir, undefined, true)
           .filter((message) => message.delivery === "uncertain")
           .reverse()
-          .map(({ text }) => ({ text, runDir: source.runDir })),
+          .map(({ text, admission }) => ({
+            text,
+            runDir: source.runDir,
+            ...(admission && { admission }),
+          })),
       );
     }
     newerStarted ||= startedHere;

@@ -13,6 +13,7 @@
  * permission, an approval or an offer to retry was meant for that one action:
  * it is never told, a refusal included.
  */
+import { basename, dirname } from "node:path";
 import {
   InteractionAnswer,
   type InteractionQuestion,
@@ -24,6 +25,8 @@ import { byteEndsPreview, bytePreview } from "@claudexor/util";
 
 /** UTF-8 bytes of one run's exchanges as a list; its closing note comes on top. */
 export const EXCHANGES_BUDGET_BYTES = 2 * 1024;
+export const INPUT_EVENT_ORDER =
+  "Compare reply and message admission events within the same run. Higher numbers came later. Without both numbers their order is unknown.";
 /** UTF-8 bytes of one run's exchanges within a one-line entry. */
 const EXCHANGES_LINE_BYTES = 600;
 /** No question or answer is cut below this. */
@@ -40,6 +43,8 @@ export interface Exchange {
   multiSelect?: true;
   /** The user's own choices and words, or that they were not kept; null when none are recorded. */
   answer: string | null;
+  /** First record of the reply in this run's log, for comparison with live messages. */
+  replySeq?: number;
   /** Set unless the agent is known to have the answer: it never got it (`no`), nothing proves
    * that it did (`unknown`), or it had gone on without one when the user replied (`late`). */
   reached?: "no" | "unknown" | "late" | "journal_failed" | "unrecorded" | "text_only" | "shared";
@@ -70,6 +75,12 @@ export interface ExchangeScope {
 }
 
 type Row = Record<string, unknown>;
+
+/** Only the event writer's sequence can be compared across projections of one log. */
+export function journalSequence(row: Row): number | undefined {
+  const seq = row["seq"];
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0 ? seq : undefined;
+}
 
 function objectOf(value: unknown): Row | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Row) : null;
@@ -258,7 +269,12 @@ export function exchangesOf(rows: readonly Row[], scope: ExchangeScope = {}): Ex
       const reached = reachedOf(entry, delivered(entry));
       const has =
         by && held.has(keyOf(entry.attempt, by.session_id)) && !scope.lost?.has(by.session_id);
-      return itemsOf(entry, reached).filter((item) => !has || item.reached);
+      const items = itemsOf(entry, reached).filter((item) => !has || item.reached);
+      const seq = entry.said && journalSequence(rows[entry.order]);
+      for (const item of items) {
+        if (seq && item.answer !== null) item.replySeq = seq;
+      }
+      return items;
     });
 }
 
@@ -357,9 +373,13 @@ interface Fitted {
 }
 
 /** One render for both handovers. Count the actual UTF-8 cost of the
- * framing, indentation and cut marks too. A line includes its log pointer,
+ * framing and cut marks too. A line includes its log pointer,
  * a list has a separate closing note. */
-function fit(items: readonly Exchange[], maxBytes: number, lineLog?: string): Fitted {
+function fit(
+  items: readonly Exchange[],
+  maxBytes: number,
+  { lineLog, withMessages }: { lineLog?: string; withMessages?: boolean } = {},
+): Fitted {
   if (!items.length) return { text: "", omitted: 0, cut: null };
   const line = lineLog !== undefined;
   const first = items[0]!.attempt;
@@ -377,9 +397,10 @@ function fit(items: readonly Exchange[], maxBytes: number, lineLog?: string): Fi
       const outcome = outcomeOf({ ...item, answer });
       const choices = offered(item, question);
       if (line) return `${asked} → ${outcome}${choices ? ` [${choices}]` : ""}`;
-      const arrow = asked.includes("\n") || outcome.includes("\n") ? "\n→" : " →";
-      const entry = `${index + 1}. ${asked}${arrow} ${outcome}${choices ? `\n${choices}` : ""}`;
-      return entry.replace(/\n(?!\n)/g, "\n   ");
+      // Indent only the framing. A line break inside any field belongs to its author.
+      const arrow = asked.includes("\n") || outcome.includes("\n") ? "\n   →" : " →";
+      const when = withMessages && item.replySeq ? `[reply event ${item.replySeq}] ` : "";
+      return `${index + 1}. ${when}${asked}${arrow} ${outcome}${choices ? `\n   ${choices}` : ""}`;
     });
     if (!line) return `${history}\n\n${shown.join("\n")}`;
     const omitted = items.length - kept.length;
@@ -441,10 +462,13 @@ function fit(items: readonly Exchange[], maxBytes: number, lineLog?: string): Fi
 
 /** A run's exchanges as a numbered list, and whether anything of them is missing. What is
  * cut or was never kept is said below the list, with the log. */
-export function exchangeList(run: RunExchanges): { text: string; cut: boolean } {
+export function exchangeList(
+  run: RunExchanges,
+  withMessages = false,
+): { text: string; cut: boolean } {
   const { log, items, unread } = run;
   if (unread) return { text: `[They could not be read. Event log: ${log}]`, cut: true };
-  const { text, omitted, cut } = fit(items, EXCHANGES_BUDGET_BYTES);
+  const { text, omitted, cut } = fit(items, EXCHANGES_BUDGET_BYTES, { withMessages });
   const notes = [
     omitted ? `${omitted} left out.` : "",
     cut
@@ -475,13 +499,19 @@ export function exchangeLine({ log, items, unread }: RunExchanges): string {
       description: description && flat(description),
     })),
   }));
-  return fit(entries, EXCHANGES_LINE_BYTES, path).text;
+  return fit(entries, EXCHANGES_LINE_BYTES, { lineLog: path }).text;
+}
+
+/** Sequence numbers refer to this run's journal only. */
+export function exchangeHeading(run: RunExchanges): string {
+  return `### ${basename(dirname(run.log))}\n\n`;
 }
 
 /** What goes with the prompt of a process that may lack a run's exchanges; "" without any. */
-export function askedNote(run: RunExchanges): string {
+export function askedNote(run: RunExchanges, withMessages = false): string {
   if (run.unread)
     return `Earlier questions and replies could not be checked. Event log: ${run.log}`;
   if (!run.items.length) return "";
-  return `Earlier, while the assistant was working, the user was asked the following, and your history may lack it. ${exchangeList(run).text}`;
+  const order = withMessages ? `${INPUT_EVENT_ORDER}\n\n${exchangeHeading(run)}` : "";
+  return `Earlier, while the assistant was working, the user was asked the following, and your history may lack it. ${order}${exchangeList(run, withMessages).text}`;
 }

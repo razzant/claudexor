@@ -49,27 +49,29 @@ describe("continuationForRun (daemon runner)", () => {
     expect(continuationForRun(child, commandsWith([]))).toEqual({ retain: false });
   });
 
-  it("hands the successor the chain's work order, root first", () => {
+  it("hands the successor nonblank prompts verbatim, root first", () => {
+    const root = "    build it  \r\n";
+    const followUp = "\n\tnow the tests  ";
     const commands = commandsWith([
-      { runId: "run-a", runDir: "/r/a", state: "failed", params: { prompt: "build it" } },
+      { runId: "run-a", runDir: "/r/a", state: "failed", params: { prompt: root } },
       {
         runId: "run-b",
         runDir: "/r/b",
         state: "failed",
-        params: { prompt: "", continueFrom: "run-a" },
+        params: { prompt: " \n\t ", continueFrom: "run-a" },
       },
       {
         runId: "run-c",
         runDir: temp("source-c"),
         state: "cancelled",
-        params: { prompt: "now the tests", continueFrom: "run-b" },
+        params: { prompt: followUp, continueFrom: "run-b" },
       },
     ]);
     const next = continuationForRun(
       ControlRunStartRequest.parse({ prompt: "", continueFrom: "run-c" }),
       commands,
     );
-    expect(next.from?.workOrder).toBe("build it\n\nnow the tests");
+    expect(next.from?.workOrder).toBe(`${root}\n\n${followUp}`);
   });
 
   it("names the predecessor and adopts its kept envelope only in the same project and isolation", async () => {

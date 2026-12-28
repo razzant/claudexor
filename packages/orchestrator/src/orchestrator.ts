@@ -6790,10 +6790,10 @@ export class Orchestrator {
         readonlyWorkMode,
         { sideToolReport: telemetry.sideToolWorkReport ?? undefined },
       );
-      // Trim symmetrically with the plan path: a whitespace-only answer is not
-      // a delivered report (the final-artifact wrapper heading would otherwise
-      // make it read as present content by construction).
-      const report = roUnwrapped.deliverable.trim();
+      // Check for content before adding the artifact heading. A delivered
+      // answer keeps its exact indentation and line endings for the next turn.
+      const { deliverable } = roUnwrapped;
+      const report = deliverable.trim() ? deliverable : "";
       const unrecovered = unrecoveredToolErrors(telemetry);
       const webBlocked =
         !(processingRefusal instanceof AskReadinessRefusal) &&
@@ -6838,7 +6838,7 @@ export class Orchestrator {
         workState: roFinalized.workState,
         // A read-only attempt that completed CLEANLY with an honestly empty
         // answer is a success with deliverable_present=false ("(no output)"),
-        // never a fake contract failure — the trim above must not convert a
+        // never a fake contract failure — the blank check must not convert a
         // phantom deliverable into a phantom harness failure. Only the clean
         // finalizer class qualifies: contract failures, vetoes, and context
         // interruptions keep the strict deliverable requirement.

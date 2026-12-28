@@ -198,8 +198,12 @@ describe(
       mkdirSync(envelopeBase(w), { recursive: true });
       writeFileSync(join(envelopeBase(w), "earlier.txt"), "kept\n");
       const refused = await refusal(create(w));
-      expect(refused).toContain("is incomplete");
+      // Occupied ids refuse before any checkout or owner write.
+      expect(refused).toContain("workspace envelope already exists for t1/a01");
+      expect(readdirSync(envelopeBase(w))).toEqual(["earlier.txt"]);
       expect(read(join(envelopeBase(w), "earlier.txt"))).toBe("kept\n");
+      renameSync(envelopeBase(w), join(w.root, "earlier"));
+      expect(await refusal(create(w))).toContain("is incomplete");
     });
 
     it("a shallow sparse partial clone refuses at its copy, naming the file beside Git's own error", async () => {

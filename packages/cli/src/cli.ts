@@ -1354,7 +1354,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
         print(`mcp tools: ${catalog.mcpTools.join(", ")}`);
         print(`run-control keys: ${catalog.runControlKeys.join(", ")}`);
         print(
-          `full JSON: claudexor capabilities --json (or GET /agent-capabilities on the daemon)`,
+          `full JSON: claudexor capabilities --json (or GET /v2/agent-capabilities with X-Claudexor-Attachment-Input-Limits: 1)`,
         );
       }
       return 0;

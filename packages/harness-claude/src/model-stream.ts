@@ -158,6 +158,18 @@ function factGeneration(value: ControlProblem): Generation {
   return generation === "not_started" || generation === "started" ? generation : "unknown";
 }
 
+/** Preserve a second diagnosis without giving the host a new retry or
+ * account signal. Only copy recognized facts, never the CLI's error text. */
+function statuslessDiagnostic({ code, context }: ControlProblem) {
+  if (context.httpStatus !== undefined) return null;
+  if (code === "provider_refused" && context.entitlementDenial !== undefined)
+    return { code, entitlementDenial: context.entitlementDenial };
+  if (code === "context_overflow") return { code, terminalReason: context.terminalReason };
+  if (code !== "vendor_cli_too_old") return null;
+  const version = nonBlank(context.installedVersion);
+  return { code, ...(version ? { installedVersion: redactSecrets(version).slice(0, 80) } : {}) };
+}
+
 /** Map one finished child to a result. Pure over the captured stream. A
  * terminal result the stream holds whole stands even when the caller
  * cancelled after it; a cut stream returns no reply and no tool call. */
@@ -318,21 +330,28 @@ export function mapClaudeRun(args: {
     },
   };
   const refusalProved = frame.stop_reason === "refusal" || stream.refusal !== null;
-  const captureWhole =
-    !cut && stream.unreadable === 0 && stream.results.length === 1 && !compaction;
-  // On a whole stream with proved content refusal, do not let a trailing 429
-  // or uncoded error overwrite the request-scoped content refusal into an
-  // account-retryable failure; auth/entitlement errors (e.g. 401/403) still surface.
+  const wholeRefusal =
+    refusalProved && !cut && stream.unreadable === 0 && stream.results.length === 1 && !compaction;
+  // A refusing window wins inside apiFailureProblem. We already reported it
+  // above, so classify a trailing 5xx separately to retain any subscription denial.
+  const status = counter(frame.api_error_status);
+  const failureStream =
+    wholeRefusal && status !== null && status >= 500 && status < 600
+      ? { ...stream, rateLimits: [], rateLimitTimes: [] }
+      : stream;
   const apiFailure =
-    frame.is_error === true &&
-    !(
-      refusalProved &&
-      captureWhole &&
-      (frame.api_error_status === 429 || frame.api_error_status == null)
-    )
-      ? apiFailureProblem(frame, stream, generation, args.nowMs)
+    frame.is_error === true
+      ? apiFailureProblem(frame, failureStream, generation, args.nowMs)
       : null;
-  if (apiFailure) {
+  const competing = wholeRefusal ? apiFailure : null;
+  const concurrentFailure = competing && statuslessDiagnostic(competing);
+  const keepRefusal =
+    concurrentFailure !== null ||
+    competing?.code === "provider_failed" ||
+    competing?.code === "rate_limited" ||
+    (competing?.code === "subscription_window_exhausted" &&
+      (competing.context.httpStatus === 429 || competing.context.httpStatus === undefined));
+  if (apiFailure && !keepRefusal) {
     // Output already streamed keeps the generation started, whatever failed after it.
     const failed = factGeneration(apiFailure);
     if (failed !== "started") result.route = { ...args.route, model: null };
@@ -388,6 +407,7 @@ export function mapClaudeRun(args: {
       undefined,
       extra,
     );
+  const failedResult = frame.is_error === true || frame.subtype !== "success";
   if (refusalProved) {
     // The host keeps a refusal out of account evidence even when its text is withheld.
     context.onContentRefusal?.();
@@ -400,6 +420,7 @@ export function mapClaudeRun(args: {
     // is unconditionally withheld. Only a single clean terminal refusal keeps
     // its typed refusal message contract.
     const singleCleanRefusal =
+      !failedResult &&
       refusalRetries === 0 &&
       frame.stop_reason === "refusal" &&
       !Number.isInteger(frame.api_error_status) &&
@@ -421,6 +442,7 @@ export function mapClaudeRun(args: {
           stopReason: "refusal",
           ...(refusalCategory ? { refusalCategory } : {}),
           ...(refusalRetries > 0 ? { midLaunchRefusal: true } : {}),
+          ...(concurrentFailure ? { concurrentFailure } : {}),
           failure: {
             cause: "content_refusal",
             scope: "request",
@@ -446,7 +468,7 @@ export function mapClaudeRun(args: {
       ),
     );
   }
-  if (frame.is_error === true || frame.subtype !== "success") {
+  if (failedResult) {
     // No API status says the request was refused before generating.
     return fail(
       generation === "started" ? "incomplete" : "unknown",

@@ -112,7 +112,6 @@ export function continuationForRun(
         .map((record) => paramsOf(record)["prompt"])
         .filter((prompt): prompt is string => typeof prompt === "string" && !!prompt.trim())
         .reverse()
-        .map((prompt) => prompt.trim())
         .join("\n\n"),
       ancestors: sources.slice(1),
       ...(expiredAncestors.length ? { expiredAncestors } : {}),

@@ -122,11 +122,12 @@ contract throughout these steps, including repair and connection recovery.
    names, and the run-apply-state vocabulary (runApplyStates), including each
    current harness's effective `setupLogin` mode. Use `in_app` as daemon
    transport and `external_terminal` as `client_pty`; do not infer a
-   harness-specific mechanism from the global setup operation. The same
-   catalog is served at `GET /v2/agent-capabilities` on the daemon and by the MCP
+   harness-specific mechanism from the global setup operation. The daemon
+   serves the catalog at `GET /v2/agent-capabilities` and through the MCP
    `claudexor_capabilities` tool, possibly from a recent composition dated by
    `generatedAt` ([readiness projections](ARCHITECTURE.md#readiness-projections));
-   the CLI verb composes it live.
+   the CLI verb composes it live. For aggregate attachment limits, use the CLI
+   or send `X-Claudexor-Attachment-Input-Limits: 1` with the GET request.
 4. **Check harness health.** `claudexor doctor` (human) or
    `claudexor doctor --json`. Doctor is the aggregate/default-store projection,
    not a universal admission veto. An unpinned request first uses the canonical
