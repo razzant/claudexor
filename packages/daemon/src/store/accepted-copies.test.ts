@@ -229,7 +229,11 @@ describe("an accepted request is stored once", () => {
       stop.abort();
       return collect(sha256);
     });
-    expect(await f.reclaim(stop.signal)).toMatchObject({ dropped: 3, kept: 0 });
+    // One page whatever the machine: read without a limit of time.
+    const read = async (after: StoredEventCursor) =>
+      readRepeatedRequests(f.store, f.store.paths.blobs, after, Infinity);
+    const walk = dropRepeatedRequests(f.store, f.graph.blobs, read, stop.signal);
+    expect(await walk).toMatchObject({ dropped: 3, kept: 0 });
     expect(gc).toHaveBeenCalledTimes(1);
     // Unowned files without a row, as after a crash: what the sweep of a start is for.
     expect(copies.filter(existsSync)).toHaveLength(2);
@@ -295,8 +299,10 @@ describe("an accepted request is stored once", () => {
       ...(await f.graph.maintenance.repeatedRequests(after)),
       next: ["f".repeat(64), 0, 0] as const,
     }));
-    const walk = dropRepeatedRequests(f.store, f.graph.blobs, read, stop.signal);
-    await vi.waitFor(() => expect(f.event("job-1").payload_sha).toBeNull());
+    // A rest far longer than the test: no machine is slow enough to reach the second read.
+    const walk = dropRepeatedRequests(f.store, f.graph.blobs, read, stop.signal, 600_000);
+    const replaced = () => expect(f.event("job-1").payload_sha).toBeNull();
+    await vi.waitFor(replaced, { timeout: 30_000 });
     await f.store.flushed();
     await new Promise((resolve) => setTimeout(resolve, 50));
     stop.abort();

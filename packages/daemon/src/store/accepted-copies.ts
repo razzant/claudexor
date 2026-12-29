@@ -123,6 +123,7 @@ export async function dropRepeatedRequests(
   blobs: BlobFiles,
   read: (after: StoredEventCursor) => Promise<RepeatedRequestPage>,
   signal: AbortSignal,
+  restMs = PAGE_REST_MS,
 ): Promise<{ dropped: number; freedBytes: number; kept: number }> {
   const total = { dropped: 0, freedBytes: 0, kept: 0 };
   let after: StoredEventCursor | null = FIRST_STORED_EVENT;
@@ -155,7 +156,7 @@ export async function dropRepeatedRequests(
     }
     if (!after || released.size === 0) continue;
     try {
-      await rest(PAGE_REST_MS, undefined, { signal, ref: false });
+      await rest(restMs, undefined, { signal, ref: false });
     } catch {
       break; // stopped while resting
     }
