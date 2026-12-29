@@ -81,9 +81,8 @@ export interface CommandStorePort {
   prunedScopeRoots(): string[];
   recoverDurableTerminal(id: string): JobRecord | null;
   flushed(): Promise<void>;
-  /** Off-loop staging of the bodies `accept` will own; resolves the creation
-   * time they carry, for `accept` to reuse (stores with file bodies only). */
-  stageAcceptance?(input: AcceptCommand): Promise<string>;
+  /** Off-loop staging of the bodies `accept` will own (stores with file bodies only). */
+  stageAcceptance?(input: AcceptCommand): Promise<void>;
   /** Off-loop staging of the bodies `update` will own (stores with file bodies only). */
   stageUpdate?(id: string, patch: Partial<JobRecord>): Promise<void>;
 }

@@ -4764,7 +4764,8 @@ partition recovery and whole-store physical recovery remain distinct. See
 [Legacy import and recovery](ARCHITECTURE.md#legacy-import-and-recovery) for
 publication order and diagnostic export limits, and the
 [event-stream contract](ARCHITECTURE.md#event-streaming-contract-snapshot-then-subscribe)
-for retained-stream changes.
+for retained-stream changes, among them `command.accepted`, which names its request by digest
+and size: an integration that copied requests out of the stream keeps the ones it sends.
 
 ## Stability Rules
 

@@ -234,11 +234,10 @@ export class DeferredMessages {
     }
     // The successor's large bodies are written off the request thread first;
     // promotion rechecks and decides everything synchronously after this await.
-    const stamp = (owner.stagePromotion
-      ? await owner.stagePromotion(id, draft.revision).catch(() => undefined)
-      : undefined) ?? { jobId: newId("job") };
+    await owner.stagePromotion?.(id, draft.revision).catch(() => undefined);
+    const jobId = newId("job");
     try {
-      await this.deps.successorDeadline?.prepareSuccessor(stamp.jobId, request);
+      await this.deps.successorDeadline?.prepareSuccessor(jobId, request);
     } catch (error) {
       const current = owner.get(id);
       if (current?.revision === draft.revision && current.state === "waiting")
@@ -255,7 +254,7 @@ export class DeferredMessages {
         (start, draftId) => {
           admitCommandRequest(this.deps.commands, start, undefined, undefined, draftId);
         },
-        stamp,
+        jobId,
       );
       successorId = accepted.record && !accepted.reused ? accepted.record.id : null;
       if (accepted.record && !accepted.reused) this.deps.publish(accepted.record);
@@ -272,8 +271,8 @@ export class DeferredMessages {
       else throw error;
     } finally {
       // A deadline record staged for a job that was not committed goes.
-      if ((successorId ?? owner.get(id)?.successorJobId) !== stamp.jobId)
-        this.deps.successorDeadline?.release(stamp.jobId);
+      if ((successorId ?? owner.get(id)?.successorJobId) !== jobId)
+        this.deps.successorDeadline?.release(jobId);
     }
   }
   private fence(record: JobRecord, draftId: string): DeferredMessageHold | null {
