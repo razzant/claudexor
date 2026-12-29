@@ -373,10 +373,8 @@ export async function* runAgyTurn(
         }
       }
     }
-    if (identity !== "rejected") {
-      observeInput?.(obj, frameIds[0]);
-      recordStepUsage(obj, stepUsagesByIndex, unindexedStepUsages);
-    }
+    if (identity === "confirmed") observeInput?.(obj);
+    if (identity !== "rejected") recordStepUsage(obj, stepUsagesByIndex, unindexedStepUsages);
     return parsed;
   };
 
@@ -577,6 +575,8 @@ export async function* runAgyTurn(
     yield* projected.events;
   }
 
+  if (identity === "confirmed" && reportedConversation)
+    options.ownInput?.confirmConversation(reportedConversation);
   return {
     completed,
     ownAborted: own.signal.aborted,

@@ -6,7 +6,12 @@ import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
 
 /** Parts of the original input, in reading order. */
-export type AgyInputParts = { directory: string; names: readonly string[] };
+export type AgyInputParts = {
+  directory: string;
+  names: readonly string[];
+  /** The directory digest also covers the task, which changes on a native retry. */
+  instructionDigests?: ReadonlyMap<string, string>;
+};
 
 /**
  * Claudexor's conservative inline limit, not the vendor's cut. agy keeps only
@@ -156,7 +161,15 @@ export function agyInputDelivery(args: {
   return {
     kind: "files",
     input: bootstrap,
-    parts: { directory, names: files.map((file) => file.name) },
+    parts: {
+      directory,
+      names: files.map((file) => file.name),
+      instructionDigests: new Map(
+        files
+          .filter((file) => file.section.role === "instructions")
+          .map(({ name, bytes }) => [name, createHash("sha256").update(bytes).digest("hex")]),
+      ),
+    },
     withNotes: composeBootstrap,
     status: {
       type: "status",

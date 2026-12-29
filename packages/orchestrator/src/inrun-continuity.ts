@@ -11,13 +11,11 @@ import {
 import { errorCode, orderedAppender, type AppendPacing } from "@claudexor/util";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import {
-  carriedRunAttempts,
   composeContinuedTry,
   pinnedPreProgressLimitApplies,
   relocateCapsule,
   resumableBlock,
   rotateAttemptProfile,
-  uncertainInputFor,
   type ContinuedTry,
   type LimitEvidenceState,
 } from "./inrun-continuity-carrier.js";
@@ -85,7 +83,7 @@ export class InRunContinuity {
   private threadSwitch: { harness: string; profileId: string | null } | null = null;
   private readonly retainedOutput: RetainedAttemptOutput;
   private settledCarrier: RunContinuityReceipt["carrier"] | null = null;
-  private unstartedInputs: UncertainInput[] = [];
+  private unstartedInputs: UncertainInput[] | null = null;
   private refusal: PreProgressRefusalSubject | null = null;
   private readonly poolEvidence: PoolAttemptEvidence;
   private workspaceBefore: string | null | undefined; // the last settled try's tree identity
@@ -289,7 +287,7 @@ export class InRunContinuity {
       !this.nativeTry.identity.startsWith("mismatch") &&
       (moveOutcome === undefined || moveOutcome === "accepted")
     )
-      this.unstartedInputs = [];
+      this.unstartedInputs = null;
     else if (this.tryIndex === 0) this.unstartedInputs = undeliveredInputs(this.deps);
     if (facts.budgetStopped) return this.breakWith("other");
     if (facts.aborted) return { kind: "break" };
@@ -553,11 +551,7 @@ export class InRunContinuity {
         sourceWritersGone: (capsule) => claudeSourceWritersGone(this.deps, capsule),
         expectedMoveSource: reversedMove?.sourceProof,
         tryIndex: this.tryIndex,
-        uncertainInput: uncertainInputFor(
-          this.deps.runDir,
-          this.unstartedInputs,
-          carriedRunAttempts(this.deps),
-        ),
+        unstartedInputs: this.unstartedInputs,
         retainedOutput: () => this.retainedOutput.text(),
         sessionMemory: this.sessionMemory,
       },

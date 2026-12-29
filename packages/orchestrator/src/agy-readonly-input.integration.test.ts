@@ -137,12 +137,17 @@ if (scenario.kind === 'deny') {
   if (!args.includes('--conversation')) {
     const listed = readListed();
     fs.writeFileSync(scenario.memory, JSON.stringify(listed));
-    const Path = listed.task[0];
+    const Path = scenario.instruction ? listed.instructions[0] : listed.task[0];
+    if (scenario.instruction) openFiles([...listed.instructions.slice(1), ...listed.task]);
     tool(1, 'ACTIVE', 'read_file', { Path });
-    tool(1, 'ERROR', 'read_file', { Path }, { error: 'read interrupted' });
-    process.exit(0); // no terminal result: the engine continues this session
-  }
-  if (scenario.fromMemory) result('I remember everything.');
+    tool(1, 'ERROR', 'read_file', { Path }, { error: scenario.instruction ? 'permission denied' : 'read interrupted' });
+    // Let stdout drain without a terminal result. The engine continues this session.
+  } else if (scenario.instruction) {
+    const listed = readListed();
+    if (listed.task) openFiles(listed.task);
+    if (scenario.instruction === 'reread') openFiles([listed.instructions[0]]);
+    result('I remember everything.');
+  } else if (scenario.fromMemory) result('I remember everything.');
   else if (scenario.longRetry) {
     openFiles(Object.values(readListed()).flat());
     const Path = JSON.parse(fs.readFileSync(scenario.memory, 'utf8')).task[0];
@@ -528,6 +533,37 @@ describe("AGY on a subscription an organization manages", () => {
       expect(second.input).toContain("task-001.txt");
       expect(second.input?.includes("input delivered as files")).toBe(how !== "from memory");
       expect(out.journal).toContain('"code":"agy_own_input_unread"');
+    },
+  );
+
+  it.each(["unread", "reread", "inline"])(
+    "tracks a failed instruction read across a transport retry (%s)",
+    async (instruction) => {
+      const { root, repo } = sandbox();
+      fixture.scenario = { kind: "resume", memory: join(root, "conversation.json"), instruction };
+      const out = await ask(repo, prompt, {
+        instructions: instruction === "inline" ? "Follow the ledger." : instructions,
+      });
+      expect(fixture.spawns).toHaveLength(2);
+      const second = fixture.spawns[1]!;
+      expect(second.spec.resume_session_id).toBe("fixture");
+      expect(second.spec.instructions).toBe(fixture.spawns[0]!.spec.instructions);
+      expect(second.input?.includes("input delivered as files")).toBe(instruction !== "inline");
+      const events = harnessEvents(out.events);
+      if (instruction === "unread") {
+        expect(out.result.lifecycle).toBe("failed");
+        expect(events.some((event) => event.final)).toBe(false);
+        expect(events.filter((event) => event.type === "error").at(-1)).toMatchObject({
+          payload: {
+            code: "agy_own_input_unread",
+            unread_files: ["instructions-001.txt"],
+            denied_actions: [],
+          },
+        });
+      } else {
+        expect(out.result.lifecycle, out.result.summary).toBe("succeeded");
+        expect(out.journal).not.toContain("agy_own_input_unread");
+      }
     },
   );
 

@@ -4240,12 +4240,13 @@ Claudexor therefore passes the id only to a run in the creation folder and
 [starts a new conversation from the recorded work](ARCHITECTURE.md#7-control-api)
 anywhere else. agy keeps only the first 192,000 bytes of a larger piped prompt,
 counting a 15-byte wrapper (measured on 1.1.13 through 1.5.3; also all 24
-retained inputs of an 8 November 2026 triage). Above
-128 KiB the adapter saves the unchanged instructions and task as parts of
-at most 32 KiB in the run's `context/` (`input_file_dir`, outside worktrees,
+retained inputs of an 8 November 2026 triage). Above 128 KiB of caller input
+or 160 KiB including engine notes, the adapter saves instructions and task
+in parts of at most 32 KiB in the run's `context/` (`input_file_dir`, outside worktrees,
 retired with the run, shared with its thread summary pass). Stdin keeps
 the engine notes and names the directory once with numbered ranges,
-instructions first. `agy_input_file_delivery` records sizes and digests.
+instructions first. If this bootstrap exceeds 128 KiB, dispatch stops.
+`agy_input_file_delivery` records sizes and digests.
 Model-free probes on 1.1.13 through 1.5.3 returned whole 32 KiB lines.
 A live run returned the end marker of a 32,042-byte line.
 File delivery requires a run directory and no blanket `read_file(*)` denial.
@@ -4355,12 +4356,12 @@ measured which files or network destinations the OS blocks.
 agy 1.5.0 probes confirmed independent list replacement in `--settings` and
 rejection of unknown top-level keys. Readonly carries all three lists with
 the grant and denials (`agy_readonly_session_policy`). A denied step can
-return control to the model. For the folder rule `workspace_write` replaces
-only `allow`. The profile supplies `deny` and `ask`. Just before spawn,
-the adapter checks that the profile still allows every copied rule.
-A missing rule or unverifiable list stops dispatch without retry.
-Order and additions do not matter. The check takes no lock.
-A replaced list stays fixed for that launch.
+return control to the model. When `workspace_write` copies only `allow` to add
+the folder rule, the profile supplies `deny` and `ask`. Just before the first
+launch the adapter checks that the profile still contains every copied rule.
+A symlink to a readable regular file suffices. A missing rule or unverifiable
+list stops dispatch without retry. Reordering and additions pass this check,
+but the session uses the original copy. The check takes no lock.
 Without a folder rule `workspace_write` normally replaces no list.
 An unsaved grant travels with all three lists on readonly and on
 `workspace_write` from 1.5.7. File input relying on that grant requires a
@@ -4432,31 +4433,37 @@ or `agy:` headless stderr diagnostic alone also cuts the turn
 (`agy_native_stderr`). The adapter holds the final until exit and retains
 rejected text and usage without duplicating a refusal.
 
-Only a successful `read_file` or `view_file` with output confirms a task
-part. A file-read cut ends the attempt if this call requested an exact part
-and none was confirmed. Other cuts can continue the conversation twice
-(`--conversation <id>`), listing unread ranges. After a transport break,
-the same attempt on that profile and conversation keeps its task reads
-and failures in memory. Instructions arrive afresh. The adapter rejects an
-answer (`agy_own_input_unread`) if a requested part stayed unread (including
-a failed read under a mistyped input folder), a named file refusal left any
-part unread, or a failed or empty folder listing left all parts unread.
-Commands cannot confirm reads. A skipped task without an attempt or refusal
-goes undetected. No automatic retry, fallback model or Agent repair follows.
-The login and model remain available. Native Continue after this error
-includes the complete work order for delivery in the new run.
-If agy named no refusal, start the run again. Check the reported path and
-version, shorten the input to under 128 KiB, use another account or ask the
-administrator to allow reads only in each run's own `context/` directory.
-The error gives the path for this run.
-Each launch gets its own freshly materialized `--settings` file from the parent's
-immutable policy snapshot (Turn 0's file is deleted when Turn 0 exits), and before
-every continuation the adapter compares the regular profile `settings.json` or its
-confirmed absence with the initial revision. This compares the file at launch; it
-does not lock settings against other programs on the host. If the revision cannot
-be verified, or the initial launch lacked a requested settings file, continuation
-stops with `policy_changed` or `policy_unverifiable` and preserves the saved
-`permission_denial`. Every dispatch enforces one irreversible conversation-identity
+Only a successful `read_file` or `view_file` with nonblank output confirms an input
+part. On resume, reads count only after a matching `init`. A file-read cut
+ends the attempt if the call requested an exact part and none was confirmed.
+Other cuts can continue the conversation up to twice (`--conversation <id>`),
+listing unread ranges. Within one attempt, transport retries on the same
+profile and confirmed conversation retain reads and failed requests for task
+files and for instruction parts with the same number and bytes. Reading
+either copy counts. Inline instructions replace their files.
+
+`agy_own_input_unread` rejects an answer if a requested part stayed unread
+(including a failed read under a mistyped folder), a reported file refusal
+left any part unread, or a failed or empty folder listing left all parts
+unread. Skips without a request or refusal go undetected. This error stops
+retries and Ask's `fallback_model`. Agent stops even with another harness
+available because commands may already have run. Solo Plan may try the next
+planner. Ordinary `permission_denied` alone still permits configured fallback
+and repair. After `agy_own_input_unread`, explicit native Continue carries
+the full work order with undelivered follow-ups as uncertain input until
+an accepted start. Steering stays separate. The login and model remain available.
+Check the reported path and version. If agy reported no refusal, check for
+prior effects before restarting. Otherwise shorten the input to fit inline,
+choose another account or ask the administrator to allow reads only in
+each run's own `context/`.
+
+Before each permission continuation within a call, the adapter verifies that
+the profile's `settings.json` remains absent or is a regular file with identical
+bytes. A symlink cannot prove this. Each `--settings` file comes from the
+initial snapshot and is removed after use. A changed or unverifiable revision
+or a missing requested session file stops continuation with `policy_changed`
+or `policy_unverifiable`, preserving the saved `permission_denial`.
+Every dispatch enforces one irreversible conversation-identity
 confirmation (including Turn 0 of an explicit resume and conflicting IDs across frames
 of a fresh turn): mismatched or conflicting IDs or vendor output before `init` reject
 foreign finals, prevent continuation, and cannot be overridden by a late `init`
@@ -4472,17 +4479,18 @@ error before `init` terminates the call under its own cause without emitting
 keeps the genuine `rate_limit` for account quota accounting alongside the saved
 `permission_denial` so the orchestrator stops without rotating to a new account or
 conversation. Stop, `adapter.cancel` and the attempt deadline are checked after async
-preparation right before process spawn (never spending `processingAdmission` on a
-cancelled step), the program, the session policy and live `(profile, model)` quota
+preparation right before process spawn. The program (when versioned),
+the session policy and live `(profile, model)` quota
 admission (for both `family/<key>` selectors and explicit model IDs; for an implicit
 model, the model the confirmed conversation reported) are confirmed again before each
 extra send, after the consumer has taken that continuation's status and with no further
 event before the send, together with the profile's credential binding captured at the
-call's first dispatch (a sign-in or replacement of that profile since then refuses the
-send with `credential_binding_changed` as `admission_refused`; that binding alone is
-checked once more, synchronously, after the run loop's native-program preparation and
-immediately before spawn, without re-running `processingAdmission`; the initial dispatch
-is not fenced there), and a dispatch admitted as the only native send
+call's first dispatch. A sign-in or profile replacement since then refuses the
+send with `credential_binding_changed` as `admission_refused`.
+Immediately before each extra spawn, after native-program
+preparation, the adapter rechecks the binding and, when only `allow` was copied,
+the full settings revision. Neither check locks the profile or repeats
+`processingAdmission`. A dispatch admitted as the only native send
 (`spec.extra.singleNativeDispatch`, set by the dispatch owner after a readiness timeout
 or for bounded `max_turns: 1` summary sends) never continues. Externally it stays one
 try: one `started`, one `completed`, an `agy_permission_denial_continued` status per
@@ -4498,9 +4506,11 @@ as new or fabricating zero); a final after one carries `refused_actions` beside 
 `ReviewerTextProjection` parses them once while keeping the full transcript, excludes
 still-open keyed draft speech from timeout/cancel verdict recovery while keeping exact
 bytes in `transcript.md`, and abandons a cut turn's speech on both continuation and
-terminal refusal so unfinished output never reaches the decision parser. After the bound, the same
-refusal without progress, or when it cannot continue, one typed
-`permission_denial` error ends the attempt (resumable, partial text retained).
+terminal refusal so unfinished output never reaches the decision parser.
+An unresolved permission cut ends the attempt with one `permission_denial`
+after the bound or an earlier stop, including a repeated refusal without
+progress. The attempt remains resumable with partial text retained.
+Unread input alone proves no denial.
 Every event emitted from the prepared native session path (statuses,
 `rate_limit`, `request_refusal`, `permission_denial`, and `completed`) carries
 the active profile's `credential_route` and `credential_profile_id`.

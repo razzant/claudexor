@@ -5246,12 +5246,14 @@ not retry automatically.
   session briefed by the evidence index) or `fresh` (the predecessor did no
   work: the index carries its work order). Another harness, a session bound to
   another or an unrecorded folder or missing from the store the successor reads,
-  and `continueCarrier: "packet"` leave only the last two. A native carrier never
-  resends the original prompt: the continuation notice (cause, any undelivered
-  input) plus the caller's text is the user prompt, and a follow-up on
-  finished work uses the caller's text alone when delivery is certain; an empty
-  follow-up gets a neutral continue notice, including with a packet carrier
-  and when a rejected native first try falls back to a later in-run packet.
+  and `continueCarrier: "packet"` leave only the last two. Native Continue sends
+  a notice (cause, undelivered input) and the caller's text. Only after
+  `agy_own_input_unread` does it include the full work order as uncertain input.
+  Until an accepted start, native retries and successors linked to the same
+  source attempt, conversation and profile carry it with undelivered follow-ups.
+  Finished work with confirmed delivery needs only the caller's text.
+  Empty follow-ups get a neutral notice, including on packets and after a
+  rejected native first try falls back to a packet.
   When recorded work was, or may have been, done outside the run's folder, a
   process that does not resume a session of that folder is told to work there,
   whether the previous process or only earlier work ran elsewhere, and where that
@@ -5270,10 +5272,10 @@ not retry automatically.
   included) whose receipt joins its own accepted start on attempt, process
   session id and event order; a mismatched handshake, a later start or a
   reviewer/repair process without a receipt proves nothing.
-  Each uncertain input stays separate across run successors and unstarted
+  Other uncertain inputs stay separate across run successors and unstarted
   in-run retries, including a stopped ancestor's admitted steering message
   without delivery proof, until a newer run of the chain has started a
-  continued try with it. Inline quotes share a 2,048-character
+  continued try with them. These quotes share a 2,048-character
   budget filled newest first; every cut gives the shown and complete character
   counts and an absolute path to the complete text. The engine reuses the saved
   work order when it contains that text, otherwise it saves a context file.
@@ -10429,9 +10431,11 @@ continue the same conversation twice without upgrading access or repeating a
 refused action. An unresolved cut emits `permission_denial` (`capability_refused`).
 A read cut after requests for parts with none seen stops immediately.
 `agy_own_input_unread` rejects answers missing a requested part, any part after a
-file refusal, or all parts after a failed directory read. Native retries keep
-task reads within the same attempt. This error stops retries, model fallback
-and Agent repair. Native Continue supplies the work order again.
+file refusal, or all parts after a failed directory read. It stops retries,
+Ask's `fallback_model` and further Agent rounds on any harness, since commands
+may already have run. Solo Plan can try the next planner. A permission denial
+alone still allows configured fallback or repair. Only unread input triggers
+the full work order on explicit native Continue.
 
 <a id="claude-moved-session-custody"></a>
 After progress: a typed vendor limit on an
@@ -10550,8 +10554,9 @@ A later typed non-quota failure of the same try (a final login refusal or an
 or retry is decided. On a native carrier
 the user prompt is one constant notice ("the previous process stopped …
 continue from where it stopped … a cut-off tool call may or may not have taken
-effect … finish with a self-contained final message") — the original prompt
-is never resent and `instructions` are untouched (Claude resends its recorded
+effect … finish with a self-contained final message"). Only explicit Continue
+after `agy_own_input_unread` adds the full work order, until an accepted start.
+`instructions` are untouched (Claude resends its recorded
 system prompt on resume). Native and packet continuations pin an initially
 unspecified model to its attested id only when the route lists that id; observed
 display labels are never sent as model ids. An input whose delivery is uncertain (a try that died

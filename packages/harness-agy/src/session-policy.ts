@@ -11,7 +11,6 @@ import {
   type AgyProfileSettingsRevision,
   type AgyReadGrant,
 } from "./read-grant.js";
-import type { AgyPolicyConfirmation } from "./permission-continuation.js";
 import {
   AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION,
   AGY_WORKSPACE_WRITE_MIN_CLI_VERSION,
@@ -441,6 +440,31 @@ export async function* withAgySessionSettings(
   }
 }
 
+type PolicyRefusal = Extract<ReturnType<typeof agyProfileSettingsRevisionMatch>, { ok: false }>;
+export type AgyPolicyConfirmation =
+  { ok: true; settingsArgs?: readonly string[]; dispose?: () => void } | PolicyRefusal;
+
+export function agyContinuationPolicyRefusal(
+  sessionId: string,
+  continuation: number,
+  { reason, detail }: PolicyRefusal,
+): HarnessEvent {
+  return {
+    type: "status",
+    session_id: sessionId,
+    ts: nowIso(),
+    text: `agy continuation ${continuation} stopped because approved policy could not be confirmed: ${detail}`,
+    payload: { code: `agy_permission_continuation_${reason}`, continuation, reason: detail },
+  };
+}
+
+/** A continuation lost its policy after admission, before its child started. */
+export class AgyContinuationPolicyError extends Error {
+  constructor(readonly policy: PolicyRefusal) {
+    super(policy.detail);
+  }
+}
+
 export type AgyTurnSessionPolicyHandle = {
   settingsArgs: string[];
   settingsWritten: boolean;
@@ -448,6 +472,7 @@ export type AgyTurnSessionPolicyHandle = {
   disposeInitial: () => void;
   /** Verify profile settings revision and materialize a fresh `--settings` file from the parent snapshot. */
   confirmContinuationPolicy: () => AgyPolicyConfirmation;
+  assertContinuationPolicy: () => void;
 };
 
 /**
@@ -471,11 +496,13 @@ export async function* withAgyTurnSessionPolicy(
   run: (policy: AgyTurnSessionPolicyHandle) => AsyncIterable<HarnessEvent>,
 ): AsyncGenerator<HarnessEvent> {
   const settingsJson = options.settings ? `${JSON.stringify(options.settings)}\n` : null;
-  const confirmContinuationPolicy = (settingsWritten: boolean): AgyPolicyConfirmation => {
-    const check = agyProfileSettingsRevisionMatch(
+  const checkRevision = () =>
+    agyProfileSettingsRevisionMatch(
       options.policyRevision,
       snapshotAgyProfileSettingsRevision(options.profileHome),
     );
+  const confirmContinuationPolicy = (settingsWritten: boolean): AgyPolicyConfirmation => {
+    const check = checkRevision();
     if (!check.ok) return check;
     if (settingsJson === null) return { ok: true, settingsArgs: [] };
     if (!settingsWritten)
@@ -504,6 +531,10 @@ export async function* withAgyTurnSessionPolicy(
         settingsWritten,
         disposeInitial,
         confirmContinuationPolicy: () => confirmContinuationPolicy(settingsWritten),
+        assertContinuationPolicy: () => {
+          const check = checkRevision();
+          if (!check.ok) throw new AgyContinuationPolicyError(check);
+        },
       });
     },
     {

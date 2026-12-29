@@ -56,15 +56,44 @@ type Options = {
   settingsFailed?: boolean;
 };
 
-type Part = { path: string; asked?: boolean; read?: boolean };
+type Part = { path: string; instructionDigest?: string; asked?: boolean; read?: boolean };
 export class AgyInputReads {
-  readonly files = new Map<string, Part>();
+  readonly byPath = new Map<string, Part>();
   conversation?: string;
   denial?: Denial;
   folderFailed = false;
   constructor(readonly profile?: string) {}
-  missingPaths = () =>
-    [...this.files.values()].filter((file) => !file.read).map((file) => file.path);
+
+  get tasks() {
+    return [...this.byPath.values()].filter((file) => basename(file.path).startsWith("task-"));
+  }
+
+  /** A retry sends the instructions again. Inline replaces their files outright.
+   * For identical numbered parts either copy can satisfy the same read. */
+  offer(parts: AgyInputParts | null): Part[] {
+    const repeated = new Map<string, Part>();
+    for (const [key, file] of this.byPath) {
+      const name = basename(file.path);
+      if (!name.startsWith("instructions-")) continue;
+      if (file.instructionDigest && file.instructionDigest === parts?.instructionDigests?.get(name))
+        repeated.set(name, file);
+      else this.byPath.delete(key);
+    }
+    if (parts) {
+      for (const name of parts.names) {
+        const path = join(parts.directory, name);
+        const key = suffix(path);
+        const file = repeated.get(name) ??
+          this.byPath.get(key) ?? {
+            path,
+            instructionDigest: parts.instructionDigests?.get(name),
+          };
+        file.path = path;
+        this.byPath.set(key, file);
+      }
+    }
+    return [...new Set(this.byPath.values())];
+  }
 }
 
 // Session ids change on every try. The controller supplies a fresh object
@@ -80,19 +109,16 @@ export function readsForTry(spec: HarnessRunSpec): AgyInputReads {
     prior.profile === profile &&
     spec.resume_session_id &&
     prior.conversation === spec.resume_session_id.trim()
-  ) {
-    // The caller's instructions are delivered again, possibly inline.
-    for (const [key, file] of prior.files)
-      if (basename(file.path).startsWith("instructions-")) prior.files.delete(key);
+  )
     return prior;
-  }
   const fresh = new AgyInputReads(profile);
   attempts.set(token, fresh);
   return fresh;
 }
 
 export type AgyOwnInputWatch = {
-  turn: () => (obj: unknown, conversation?: string) => void;
+  turn: () => (obj: unknown) => void;
+  confirmConversation: (id: string) => void;
   settle: (stream: AsyncIterable<HarnessEvent>) => AsyncGenerator<HarnessEvent>;
   missingPaths: () => string[];
 };
@@ -107,22 +133,17 @@ export function watchAgyOwnInput(
   options: Options,
   reads = new AgyInputReads(),
 ): AgyOwnInputWatch | undefined {
-  const { files, missingPaths } = reads;
-  parts?.names.forEach((name) => {
-    const path = join(parts.directory, name);
-    const key = suffix(path);
-    if (!files.has(key)) files.set(key, { path });
-  });
-  if (!files.size) return;
-  const folders = new Set([...files.keys()].map((key) => posix.dirname(key)));
+  const files = reads.offer(parts);
+  if (!files.length) return;
+  const missingPaths = () => files.filter((file) => !file.read).map((file) => file.path);
+  const folders = new Set([...reads.byPath.keys()].map((key) => posix.dirname(key)));
   let askedHere = false;
   let result: Record<string, unknown> | undefined;
 
   function turn() {
     const active = new Map<number, string>();
     result = undefined;
-    return (obj: unknown, conversation?: string) => {
-      reads.conversation ??= conversation;
+    return (obj: unknown) => {
       const frame = fields(obj);
       if (frame.event === "result") {
         result = fields(frame.result);
@@ -154,7 +175,7 @@ export function watchAgyOwnInput(
         typeof info.output === "string" &&
         !!info.output.trim();
       const folder = folders.has(posix.basename(key));
-      const part = files.get(key);
+      const part = reads.byPath.get(key);
       if (!folder && (!reading || (!part && !key.startsWith("agy-input-")))) return;
       if (indexed && step.state === "ACTIVE") active.set(index, key);
       if (folder) {
@@ -165,7 +186,7 @@ export function watchAgyOwnInput(
       } else if (step.state !== "ACTIVE" && !shown) {
         // A mistyped digest counts only against the answer. It cannot prove
         // that a refusal cut off access to the real directory.
-        const file = [...files.values()].find((f) => basename(f.path) === posix.basename(key));
+        const file = files.find((f) => !f.read && basename(f.path) === posix.basename(key));
         if (file) file.asked = true;
       }
     };
@@ -183,8 +204,8 @@ export function watchAgyOwnInput(
       const cut = result && result.status !== "SUCCESS" ? undefined : refusal;
       const answer = event.final || event.payload?.code === "agy_empty_success";
       if (answer || cut) {
-        const absent = [...files.values()].filter((file) => !file.read);
-        const none = absent.length === files.size;
+        const absent = files.filter((file) => !file.read);
+        const none = absent.length === files.length;
         const reject = cut
           ? refusedRead && askedHere && none
           : absent.some((file) => file.asked) || (reads.folderFailed && none) || reads.denial;
@@ -206,8 +227,8 @@ export function watchAgyOwnInput(
   }
   function ownInputError(event: HarnessEvent, missing: string[]): HarnessEvent {
     const { denial } = reads;
-    const total = files.size;
-    const directory = dirname(files.values().next().value!.path);
+    const total = files.length;
+    const directory = dirname(files[0]!.path);
     const profile = options.profileId ? ` (profile ${options.profileId})` : "";
     const report = denial
       ? "agy reported a file read refusal."
@@ -239,7 +260,14 @@ export function watchAgyOwnInput(
     };
   }
 
-  return { turn, settle, missingPaths };
+  return {
+    turn,
+    settle,
+    missingPaths,
+    confirmConversation: (id) => {
+      reads.conversation = id;
+    },
+  };
 }
 
 function remedy(options: Options, directory: string): string {

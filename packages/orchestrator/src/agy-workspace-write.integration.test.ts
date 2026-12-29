@@ -18,7 +18,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -361,6 +364,7 @@ async function agent(
   );
   return {
     result,
+    events,
     journal: readFileSync(join(result.runDir, "events.jsonl"), "utf8"),
     resumable: terminal?.payload["resumable"],
     seen: existsSync(final("answer.md"))
@@ -643,9 +647,74 @@ describe("AGY on a subscription an organization manages: input and attachments",
     },
   );
 
-  it
-    .skipIf(process.platform === "win32")
-    .each(["revoked", "unreadable", "reordered", "revoked before repair"])(
+  function linkSettings(path: string): string {
+    const target = path + ".target";
+    renameSync(path, target);
+    symlinkSync(target, path);
+    return target;
+  }
+
+  it.skipIf(process.platform === "win32").each(["policy_changed", "policy_unverifiable"])(
+    "keeps the command refusal and prior work when checking borrowed allow at continuation spawn (%s)",
+    async (reason) => {
+      fixture.version = "1.6.5";
+      const original = { permissions: { ...lists, allow: [...lists.allow, GRANT] } };
+      const { repo, settingsPath } = sandbox(original, 2);
+      const revoked = { permissions: { ...lists, allow: [GRANT] } };
+      fixture.onFirstSpawnFinished = () => {
+        fixture.beforeSpawn = () => {
+          // Admission passed. Even an identical list behind a link cannot prove the revision.
+          if (reason === "policy_changed") writeFileSync(settingsPath, JSON.stringify(revoked));
+          else linkSettings(settingsPath);
+        };
+      };
+      const out = await agent(repo, prompt, { refuse: true });
+      expect(fixture.spawns).toHaveLength(2);
+      expect(fixture.launched).toBe(1);
+      const args = fixture.spawns[1]!.args;
+      expect(args).toContain("--conversation");
+      expect(args).toContain("--settings");
+      expect(existsSync(args[args.indexOf("--settings") + 1]!)).toBe(false);
+      expect(savedProfile(settingsPath)).toEqual(reason === "policy_changed" ? revoked : original);
+      expect(changed(repo)).toEqual(["?? notes.md"]);
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.resumable).toMatchObject({
+        cause: "permission_denied",
+        carriers: expect.arrayContaining(["native", "packet"]),
+        session: { nativeSessionId: "fixture" },
+      });
+      const events = out.events
+        .filter((event) => event.type === "harness.event")
+        .map((event) => event.payload);
+      expect(events.filter((event) => event.type === "error")).toMatchObject([
+        {
+          permission_denial: { permission: "command", source: "agy_result_denied_actions" },
+          payload: {
+            code: "permission_denied",
+            continuations: 0,
+            continuation_stopped: reason,
+          },
+        },
+      ]);
+      expect(events.filter((event) => event.type === "completed")).toMatchObject([
+        { payload: { exit_code: 0 } },
+      ]);
+      expect(out.journal).toContain(`"code":"agy_permission_continuation_${reason}"`);
+      expect(out.journal).not.toContain("route.transient.retry_scheduled");
+    },
+  );
+
+  const edits = [
+    "revoked",
+    "deleted",
+    "unreadable",
+    "reordered",
+    "revoked before repair",
+    "reordered symlink",
+    "revoked symlink",
+    "broken symlink",
+  ];
+  it.skipIf(process.platform === "win32").each(edits)(
     "checks borrowed allow rules right before the first launch (%s)",
     async (edit) => {
       fixture.version = "1.6.5";
@@ -654,6 +723,7 @@ describe("AGY on a subscription an organization manages: input and attachments",
         { toolPermission, permissions: { allow: [...lists.allow, GRANT] } },
         2,
       );
+      const target = edit.endsWith("symlink") ? linkSettings(settingsPath) : settingsPath;
       const updated =
         edit === "unreadable"
           ? "{"
@@ -668,7 +738,8 @@ describe("AGY on a subscription an organization manages: input and attachments",
                 ask: lists.ask,
               },
             });
-      fixture.beforeSpawn = () => writeFileSync(settingsPath, updated);
+      const removed = edit === "deleted" || edit === "broken symlink";
+      fixture.beforeSpawn = () => (removed ? rmSync(target) : writeFileSync(settingsPath, updated));
       const out = await agent(
         repo,
         prompt,
@@ -676,15 +747,18 @@ describe("AGY on a subscription an organization manages: input and attachments",
         true,
         edit === "revoked before repair" ? { attempts: 2 } : {},
       );
-      expect(readFileSync(settingsPath, "utf8")).toBe(updated);
+      if (removed) expect(existsSync(settingsPath)).toBe(false);
+      else expect(readFileSync(settingsPath, "utf8")).toBe(updated);
       expect(fixture.spawns).toHaveLength(1);
-      if (edit === "reordered") {
+      if (edit.startsWith("reordered")) {
         expect(fixture.launched).toBe(1);
         expect(out.result.lifecycle).toBe("succeeded");
         expect(out.seen?.ran).toBe("allow rule");
+        const context = join(out.result.runDir, "context");
+        const folders = [...new Set([context, realpathSync.native(context)])];
         expect(out.seen?.session).toMatchObject({
           permissions: {
-            allow: [...lists.allow, GRANT, `read_file(${join(out.result.runDir, "context")})`],
+            allow: [...lists.allow, GRANT, ...folders.map((path) => `read_file(${path})`)],
           },
         });
       } else {

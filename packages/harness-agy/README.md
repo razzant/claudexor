@@ -1,7 +1,7 @@
 # @claudexor/harness-agy
 
 Adapter for Google's Antigravity CLI (`agy`): translates
-`agy -p --output-format stream-json` into typed `HarnessEvent`s.
+`agy --output-format stream-json` with piped stdin into typed `HarnessEvent`s.
 
 Accounts use NAMED credential-profile bindings only (there is no engine-default
 agy credential). Every binding has a Claudexor-owned HOME that scopes vendor
@@ -39,9 +39,13 @@ File input that depends on this grant requires a writable session file.
 
 Managed subscriptions may drop wildcard grants. On macOS and Linux, readonly
 also names the run's `context/` directory if its exact path fits a rule.
-From agy 1.5.22 `workspace_write` adds this rule to the profile's `allow` for
-file input, attachment copies or prompt references there, leaving `deny` and
-`ask` to the profile. Other exact grants still apply. Neither `full` nor
+From agy 1.5.22 `workspace_write` adds this rule to a session copy of `allow`
+for file input, attachment copies or prompt references there. When only
+`allow` is copied, the profile supplies `deny` and `ask`. The first launch
+stops unless the adapter can still verify every copied rule. A symlink to
+a readable regular file suffices. Before spawning a permission continuation
+in that call, the adapter requires a regular file with unchanged bytes.
+Other exact grants still apply. Neither `full` nor
 `inherit_native` adds the rule. Administrator limits can apply even to `full`.
 
 Before 1.5.7 `workspace_write` refuses strict profiles because accept-edits
@@ -54,14 +58,21 @@ agy lifts these refusals. Other older installations keep ordinary edits.
 The adapter rechecks program identity at launch (`src/workspace-write-cli.ts`,
 `src/run-input.ts`).
 
-Input over a conservative 128 KiB limit (agy cut larger
-piped input at 192,000 bytes) is saved unchanged in the run's `context/`
-directory and named by a bootstrap that does not grow with it
-(`src/input-file.ts`). A blanket read denial stops delivery. Outside `full`
-so do strict mode, a blanket read prompt or no grant. The adapter rejects an answer (`agy_own_input_unread`)
+agy 1.1.13 through 1.5.3 cut piped input at 192,000 bytes. Above 128 KiB of
+caller input or 160 KiB including notes, the adapter saves parts in the
+run's `context/` and pipes a bounded file list (`src/input-file.ts`).
+A blanket read denial stops file delivery. Outside `full`
+so do strict mode, a blanket read prompt or no grant.
+The adapter rejects an answer (`agy_own_input_unread`)
 when a requested part stayed unread, a file refusal left any part unread or a
-directory failure left all parts unread. A transport retry keeps this attempt's
-task reads. The check misses a skipped task with no attempt or refusal.
+directory failure left all parts unread. The check misses a skipped task
+with no attempt or refusal. Within an attempt, a transport retry on the same
+profile and confirmed conversation retains reads and failed requests for
+task files and identical numbered instruction parts. Inline instructions
+replace their files. Unread input stops Agent even if another harness is
+available. Ask skips its fallback model. Solo Plan may try the next planner.
+Explicit native Continue carries the full work order and undelivered
+follow-ups as uncertain input until a process starts with them.
 
 Print mode has no native media input (its `--input-format stream-json` carries
 text only), so a PNG, PDF or MP4 attachment is offered as an exact private copy,

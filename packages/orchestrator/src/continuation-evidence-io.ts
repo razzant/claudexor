@@ -63,7 +63,7 @@ function asRow(value: unknown): Row | null {
 }
 
 /** The attempt's harness events: attempt-local log first, else the run log filtered by attempt. */
-export function attemptHarnessEvents(runDir: string, attemptId: string): Row[] {
+function attemptHarnessEvents(runDir: string, attemptId: string): Row[] {
   const own = readRows(join(runDir, "attempts", attemptId, "events.jsonl"));
   if (own.length > 0) return own;
   return readRows(join(runDir, "events.jsonl")).flatMap((row) => {

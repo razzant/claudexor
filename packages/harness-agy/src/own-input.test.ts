@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { HarnessRunSpec, type HarnessEvent } from "@claudexor/schema";
-import { agyOwnInputRules, watchAgyOwnInput, withAllowRules } from "./own-input.js";
+import { AgyInputReads, agyOwnInputRules, watchAgyOwnInput, withAllowRules } from "./own-input.js";
 import { runAgyWithPermissionContinuation } from "./permission-continuation.js";
 
 const roots: string[] = [];
@@ -107,16 +107,21 @@ describe("agy input reads over a whole conversation dispatch", () => {
       access?: "workspace_write" | "full";
       inline?: boolean;
       invalidPath?: boolean;
+      reads?: AgyInputReads;
     } = {},
   ) {
     const directory = folder(opts.invalidPath ? "broken(" : "run-1", "context", leaf);
     names.forEach((name, i) => writeFileSync(join(directory, name), contents[i]!));
     const parts = opts.inline ? null : { directory, names };
     const context = join(directory, "..");
-    const ownInput = watchAgyOwnInput(parts, {
-      profileId: "sample",
-      access: opts.access ?? "readonly",
-    });
+    const ownInput = watchAgyOwnInput(
+      parts,
+      {
+        profileId: "sample",
+        access: opts.access ?? "readonly",
+      },
+      opts.reads,
+    );
     const inputs: string[] = [];
     const stream = runAgyWithPermissionContinuation({
       args: [],
@@ -282,9 +287,32 @@ describe("agy input reads over a whole conversation dispatch", () => {
     },
   );
 
-  it("observes tool frames even when the launcher uses the supplied parser directly", async () => {
-    const out = await run([[refused(1), ends()]]);
-    expect(out.errors).toMatchObject([{ payload: { code: "agy_own_input_unread" } }]);
+  it("shares an instruction read between copies only for identical numbered parts", () => {
+    const reads = new AgyInputReads();
+    const names = ["instructions-001.txt", "instructions-002.txt"];
+    const offer = (directory: string, last: string) =>
+      watchAgyOwnInput(
+        {
+          directory,
+          names,
+          instructionDigests: new Map([
+            [names[0]!, "same"],
+            [names[1]!, last],
+          ]),
+        },
+        { access: "readonly" },
+        reads,
+      )!;
+    const first = offer(leaf, "old").turn();
+    first(read(1, "ERROR", join(leaf, names[0]!), failure));
+    first(read(2, "DONE", join(leaf, names[1]!), { output: "prior instructions" }));
+    const nextDir = "agy-input-" + "f".repeat(64);
+    const next = offer(nextDir, "changed");
+    expect(next.missingPaths()).toEqual(names.map((name) => join(nextDir, name)));
+    const retry = next.turn();
+    retry(read(3, "DONE", join(leaf, names[0]!), { output: "same instructions" }));
+    retry(read(4, "DONE", join(leaf, names[1]!), { output: "prior instructions" }));
+    expect(next.missingPaths()).toEqual([join(nextDir, names[1]!)]);
   });
 
   it("keeps the indexed path across a second ACTIVE without parameters", async () => {
@@ -461,6 +489,21 @@ describe("agy input reads over a whole conversation dispatch", () => {
   const wrongFolder = leaf.slice(0, 34) + leaf.slice(50); // 16 digits missing from the middle
   const absent = { error: "file does not exist" };
   const wrongFile = read(2, "ERROR", join(wrongFolder, names[1]!), absent);
+  it("counts a mistyped folder against the unread task with the same filename", async () => {
+    const reads = new AgyInputReads();
+    const directory = join("previous", "agy-input-" + "f".repeat(64));
+    const previous = watchAgyOwnInput(
+      { directory, names: [names[1]!] },
+      { access: "readonly" },
+      reads,
+    );
+    previous!.turn()(read(1, "DONE", join(directory, names[1]!), { output: "first task" }));
+    const out = await run([[shown(0), shown(2), wrongFile, ends()]], { reads });
+    expect(out.errors).toMatchObject([
+      { payload: { code: "agy_own_input_unread", unread_files: [names[1]], input_files: 4 } },
+    ]);
+  });
+
   it.each([wrongFolder, leaf + "abc", "agy-input-" + "b".repeat(64)])(
     "counts a failed read of a known filename under %s",
     async (dir) => {

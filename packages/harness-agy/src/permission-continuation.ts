@@ -6,6 +6,11 @@ import {
 } from "@claudexor/core";
 import { remainingInputNote } from "./input-file.js";
 import type { AgyOwnInputWatch } from "./own-input.js";
+import {
+  AgyContinuationPolicyError,
+  agyContinuationPolicyRefusal,
+  type AgyPolicyConfirmation,
+} from "./session-policy.js";
 import { nowIso, redactSecrets } from "@claudexor/util";
 import {
   runAgyTurn,
@@ -23,11 +28,6 @@ export const AGY_MAX_PERMISSION_CONTINUATIONS = 2;
 
 /** `spec.extra` key a dispatch owner sets when exactly one native process may run. */
 export const AGY_SINGLE_NATIVE_DISPATCH = "singleNativeDispatch";
-
-/** Outcome of verifying policy immutability and materializing fresh settings before a continuation. */
-export type AgyPolicyConfirmation =
-  | { ok: true; settingsArgs?: readonly string[]; dispose?: () => void }
-  | { ok: false; reason: "policy_changed" | "policy_unverifiable"; detail: string };
 
 export type AgyContinuationOptions = {
   ownInput?: AgyOwnInputWatch;
@@ -408,20 +408,7 @@ async function* prepareContinuation(args: {
       return { reason: "stopped" };
     }
     if (!policy.ok) {
-      yield {
-        type: "status",
-        session_id: options.spec.session_id,
-        ts: nowIso(),
-        text: `agy continuation ${turnIndex + 1} stopped because approved policy could not be confirmed: ${policy.detail}`,
-        payload: {
-          code:
-            policy.reason === "policy_changed"
-              ? "agy_permission_continuation_policy_changed"
-              : "agy_permission_continuation_policy_unverifiable",
-          continuation: turnIndex + 1,
-          reason: policy.detail,
-        },
-      };
+      yield agyContinuationPolicyRefusal(options.spec.session_id, turnIndex + 1, policy);
       return { reason: policy.reason };
     }
     settingsArgs = policy.settingsArgs;
@@ -510,14 +497,20 @@ export async function* runAgyWithPermissionContinuation(
           speechKey: options.speechKeys ? `agy-turn-${spec.session_id}-${n}` : null,
         });
       } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code;
-        if (!pending || code !== "credential_binding_changed") throw error;
-        // A continuation's pre-spawn check refused: nothing ran, the saved denial stands.
-        const refusal = admissionRefused(spec.session_id, n, error);
-        yield refusal.status;
-        yield annotateCut(pending.cut, pending.continuations, "admission_refused", {
-          admission_refusal: refusal.detail,
-        });
+        if (!pending) throw error;
+        // Only the proposed continuation was refused. The previous turn's work stands.
+        if (error instanceof AgyContinuationPolicyError) {
+          yield agyContinuationPolicyRefusal(spec.session_id, n, error.policy);
+          yield annotateCut(pending.cut, pending.continuations, error.policy.reason);
+        } else {
+          const code = (error as { code?: unknown } | null)?.code;
+          if (code !== "credential_binding_changed") throw error;
+          const refusal = admissionRefused(spec.session_id, n, error);
+          yield refusal.status;
+          yield annotateCut(pending.cut, pending.continuations, "admission_refused", {
+            admission_refusal: refusal.detail,
+          });
+        }
         if (pending.completed) yield pending.completed;
         return;
       } finally {

@@ -561,7 +561,11 @@ async function* runAgy(
                 parseEvent: watch.parser(vendor.parseEvent),
                 beforeSpawn: () => {
                   vendor.beforeSpawn?.();
-                  if (policy.settingsWritten) access.confirmAllow?.();
+                  if (policy.settingsWritten && access.confirmAllow) {
+                    // In-call continuations also require the same regular-file revision.
+                    if (vendor.beforeSpawn) policy.assertContinuationPolicy();
+                    else access.confirmAllow();
+                  }
                 },
                 onLaunched: watch.started,
               }),

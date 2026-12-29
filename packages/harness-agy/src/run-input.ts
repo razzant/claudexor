@@ -198,7 +198,10 @@ export function* prepareAgyRunInput(
   }
   // Inline beside the access note, also when the input itself goes to files.
   const notes = offer.kind === "offered" ? [offer.note] : [];
-  const reminder = remainingInputNote(prior?.missingPaths() ?? []);
+  const priorTasks = prior?.tasks ?? [];
+  const reminder = remainingInputNote(
+    priorTasks.filter((file) => !file.read).map((file) => file.path),
+  );
   if (reminder) notes.push(reminder.trim());
   const delivery = agyInputDelivery({
     prompt: spec.prompt,
@@ -243,7 +246,7 @@ export function* prepareAgyRunInput(
   // may point into it even though this adapter itself saved nothing there.
   const dir = spec.input_file_dir;
   const needsFolder =
-    prior?.files.size ||
+    priorTasks.length ||
     delivery.kind === "files" ||
     offer.kind === "offered" ||
     (dir && (namesContext(spec.prompt, dir) || namesContext(callerInstructions, dir)));
@@ -263,7 +266,7 @@ export function* prepareAgyRunInput(
     const current = readAgyProfileSettings(profileHome);
     if (
       current.state === "read" &&
-      current.revision?.state === "file" &&
+      (current.revision?.state === "file" || current.symlink) &&
       current.rules.state === "valid"
     ) {
       const allowed = new Set(current.rules.lists.allow);
@@ -283,7 +286,7 @@ export function* prepareAgyRunInput(
     settingsRequired:
       sessionPolicy !== null ||
       (unsavedGrant !== null &&
-        (delivery.kind === "files" || offer.kind === "offered" || !!prior?.files.size)),
+        (delivery.kind === "files" || offer.kind === "offered" || priorTasks.length > 0)),
     carried: { unsavedGrant: unsavedGrant !== null, ownInputRules },
     terminalRequested,
     policyRevision,
