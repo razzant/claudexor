@@ -48,6 +48,7 @@ vi.mock("./object-transfer.js", async (original) => {
 let freeBlocks: number | null = null;
 let onSize: ((path: string) => void) | null = null;
 let onRemove: ((path: string) => void) | null = null;
+let unseen: ((path: string) => boolean) | null = null;
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
@@ -58,10 +59,13 @@ vi.mock("node:fs", async (original) => {
       onSize?.(String(args[0]));
       return fs.lstatSync(...args);
     },
-    rmSync: (...args: Parameters<typeof fs.rmSync>) => {
+    unlinkSync: (...args: Parameters<typeof fs.unlinkSync>) => {
       onRemove?.(String(args[0]));
-      return fs.rmSync(...args);
+      return fs.unlinkSync(...args);
     },
+    // As a lookup that fails answers: a file that cannot be seen "does not exist".
+    existsSync: (...args: Parameters<typeof fs.existsSync>) =>
+      !unseen?.(String(args[0])) && fs.existsSync(...args),
   };
 });
 
@@ -82,7 +86,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   Object.assign(observed, { steps: [], before: null, otherVolume: false });
-  freeBlocks = onSize = onRemove = null;
+  freeBlocks = onSize = onRemove = unseen = null;
   vi.unstubAllEnvs();
   process.env["CLAUDEXOR_CONFIG_DIR"] = configDir;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -568,12 +572,25 @@ describe("the store's prune", () => {
 
     await prune(repo);
     expect(files(packs)).toEqual([]);
-    // What a removal cut off after the pack leaves.
+    // What a removal cut off after the pack leaves holds nothing and keeps nothing.
     writeFileSync(join(packs, index!), "");
-    await prune(repo);
     await prune(repo, 0, true);
 
     expect(existsSync(objectStorePath(repo))).toBe(false);
+  });
+
+  it("removes no pack that it could not look at", async () => {
+    const repo = dirtyRepository();
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "core.bigFileThreshold");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", "4");
+    const snapshot = await snapshotOf(repo, custody(repo));
+    unseen = (path) => path.endsWith(".pack");
+
+    await prune(repo, 0, true);
+
+    unseen = null;
+    expect(inStore(repo, ["show", `${snapshot}:untracked.txt`])).toBe("only on disk");
   });
 
   it("hands Git its roots on stdin, so their number meets no command-line limit", async () => {

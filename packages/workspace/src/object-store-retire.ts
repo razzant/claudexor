@@ -19,14 +19,15 @@ function olderThan(path: string, cutoff: number): boolean {
   }
 }
 
-/** A pack of the store by the name of its index, with all that Git put beside it (a fetched
- * one's `.promisor` and `.rev`): a file left there would keep the store from ever being
- * empty. The pack goes first: one that something still holds open fails here with nothing
- * gone, and the next prune finds it again by its index; without that nobody would. An
- * index alone (Git writes it after its pack) is what a removal cut off here left. */
+/** What Git puts beside a pack. Without the pack it holds no object, and Git passes it by. */
+const BESIDE_A_PACK = /\.(idx|rev|promisor|mtimes|bitmap)$/;
+
+/** Remove a pack of the store, named by its index, and all that stands beside it. The pack
+ * goes first: one that something still holds open fails here with nothing gone, and the next
+ * prune finds it again by its index; without that nobody would. */
 export function removePack(packDir: string, index: string): void {
   const stem = index.slice(0, -"idx".length);
-  rmSync(join(packDir, `${stem}pack`), { force: true });
+  unlinkSync(join(packDir, `${stem}pack`));
   for (const name of readdirSync(packDir))
     if (name.startsWith(stem)) unlinkSync(join(packDir, name));
 }
@@ -40,7 +41,7 @@ function strictlyEmpty(store: string, cutoff: number): boolean {
     entries(pending).length === 0 &&
     entries(roots).length === 0 &&
     entries(objects).every((name) => name === "info" || name === "pack") &&
-    entries(join(objects, "pack")).length === 0 &&
+    entries(join(objects, "pack")).every((name) => BESIDE_A_PACK.test(name)) &&
     [store, objects, pending, roots].every((path) => olderThan(path, cutoff))
   );
 }
