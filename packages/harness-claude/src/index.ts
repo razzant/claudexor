@@ -327,7 +327,7 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
       });
     },
     doctor: (spec) => claudeDoctor(spec, runtime, claudeNativeEnv),
-    ...claudePersistence,
+    ...claudePersistence(),
 
     run: (spec) => runClaude(spec, runtime, live),
     runWithContext: (spec, context) => runClaude(spec, runtime, live, context),

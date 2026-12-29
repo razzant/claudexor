@@ -156,4 +156,6 @@ const nativeHomeLifetime: NativeHomeLifetime = {
   prune,
 };
 
-export const claudePersistence = { ...claudeSessionPersistence, nativeHomeLifetime };
+/** Asked for when the adapter is made: `continuity.js` reaches this module through the adapter's
+ * index, so its own exports may not be there yet while this one loads. */
+export const claudePersistence = () => ({ ...claudeSessionPersistence, nativeHomeLifetime });
