@@ -402,6 +402,7 @@ const TARGET = { ...IDENTITY, leaseOwner: LEASE };
 const PASS_RECEIPT = {
   freed_bytes: 0,
   deleted_runs: [],
+  released_copies: [],
   deleted_reviews: [],
   errors: [],
 } as unknown as ControlGcReceipt;
