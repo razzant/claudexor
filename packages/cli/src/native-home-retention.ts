@@ -202,6 +202,23 @@ export function createNativeHomeRetention(deps: {
           }
         }
       }
+      // Last, because it may take minutes and the proofs above would age meanwhile.
+      for (const report of request.dryRun ? [] : result.reports) {
+        const lifetime = registry.get(report.harness_id)?.nativeHomeLifetime;
+        if (report.status !== "checked" || lifetime?.status !== "managed") continue;
+        if (request.signal?.aborted) break;
+        try {
+          const tidied = await lifetime.tidy?.(report.home!, request.signal);
+          if (!tidied) continue;
+          report.freed_bytes += tidied.freedBytes;
+          result.freedBytes += tidied.freedBytes;
+          report.truncated ||= tidied.more;
+          result.truncated ||= tidied.more;
+        } catch (error) {
+          report.errors.push(String(error));
+          result.errors.push(`native home ${report.harness_id}: ${String(error)}`);
+        }
+      }
       if (request.signal?.aborted) {
         result.truncated = true;
         result.errors.push("native retention cancelled; remaining homes kept for next pass");

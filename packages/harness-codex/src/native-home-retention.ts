@@ -10,25 +10,9 @@ import { codexContinuity, codexStoreHome } from "./continuity.js";
 import { forgetVanishedConversations } from "./history-view.js";
 import { CODEX_SESSION_ID, RolloutInventory, rolloutPathDisappeared } from "./rollout-lineage.js";
 
-/** Conversations first, then Codex's index of them, which never forgets one by itself. */
-async function prune(input: NativeHomeRetentionInput): Promise<NativeHomeRetentionResult> {
-  const result = await pruneRollouts(input);
-  // A preview leaves the index out: what a visit gives back is known only afterwards.
-  if (input.dryRun || input.signal?.aborted) return result;
-  try {
-    if (!input.canPrune()) return result;
-    const index = await forgetVanishedConversations(input.home, input.signal);
-    result.freed_bytes += index.freedBytes;
-    result.truncated ||= index.more;
-  } catch (error) {
-    result.errors.push(error instanceof Error ? error.message : String(error));
-  }
-  return result;
-}
-
 /** Retire cold dated rollout files only after the inventory has accounted for
  * every part that can supply a history base or affect the group's age. */
-async function pruneRollouts(input: NativeHomeRetentionInput) {
+async function prune(input: NativeHomeRetentionInput) {
   const result: NativeHomeRetentionResult = {
     deleted_files: [],
     errors: [],
@@ -214,9 +198,10 @@ async function pruneRollouts(input: NativeHomeRetentionInput) {
 const codexNativeHomeLifetime: NativeHomeLifetime = {
   status: "managed",
   preserves:
-    "Credentials, configuration, SQLite logs/indexes, archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass. In its history index only the rows of conversations without a file go.",
+    "Credentials, configuration, SQLite logs/indexes (of the history index all but the rows of conversations without a file), archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass.",
   home: (env) => canonicalIsolationLocator(codexStoreHome(env), "Codex retention home"),
   prune,
+  tidy: forgetVanishedConversations,
 };
 
 export const codexPersistence = {

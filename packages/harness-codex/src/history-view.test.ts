@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as pause } from "node:timers/promises";
 import { afterEach, expect, it } from "vitest";
 import { forgetVanishedConversations } from "./history-view.js";
 import { createCodexAdapter } from "./index.js";
@@ -32,19 +33,22 @@ function fixture(indexed: number, files: string[], { vacuum = 2, without = "" } 
   open.push(db);
   db.exec(`PRAGMA auto_vacuum=${vacuum}; PRAGMA journal_mode=WAL;
     CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY)`);
-  for (const table of TABLES.filter((name) => name !== without)) {
+  const tables = TABLES.filter((name) => name !== without);
+  for (const table of tables)
     db.exec(`CREATE TABLE ${table}(thread_id TEXT, item TEXT, PRIMARY KEY(thread_id, item))`);
-    const row = db.prepare(`INSERT INTO ${table} VALUES(?, ? || zeroblob(1300))`);
-    db.exec("BEGIN");
-    for (let n = 0; n < indexed; n += 1)
-      for (let item = 0; item < 40; item += 1) row.run(id(n), String(item));
-    db.exec("COMMIT");
-  }
-  for (let n = 0; n < indexed; n += 1)
+  /** One conversation as Codex indexes it: its rows and its checkpoint together. */
+  const index = (n: number) => {
+    for (const table of tables)
+      for (let item = 0; item < 40; item += 1)
+        db.prepare(`INSERT INTO ${table} VALUES(?, ? || zeroblob(1300))`).run(id(n), String(item));
     db.prepare("INSERT INTO thread_history_projection_state VALUES(?)").run(id(n));
+  };
+  db.exec("BEGIN");
+  for (let n = 0; n < indexed; n += 1) index(n);
+  db.exec("COMMIT");
   /** The ids each table still names. */
   const named = () =>
-    ["thread_history_projection_state", ...TABLES.filter((name) => name !== without)].map((table) =>
+    ["thread_history_projection_state", ...tables].map((table) =>
       db
         .prepare(`SELECT DISTINCT thread_id AS id FROM ${table} ORDER BY 1`)
         .all()
@@ -52,16 +56,8 @@ function fixture(indexed: number, files: string[], { vacuum = 2, without = "" } 
     );
   const lifetime = createCodexAdapter().nativeHomeLifetime!;
   if (lifetime.status !== "managed") throw new Error("missing native owner");
-  const prune = (dryRun = false) =>
-    lifetime.prune({
-      home,
-      protectedSessionIds: new Set<string>(),
-      olderThan: Date.now() - 30 * 86_400_000,
-      dryRun,
-      maxDeletions: 500,
-      canPrune: () => true,
-    });
-  return { home, view, db, named, prune };
+  const tidy = () => lifetime.tidy!(home);
+  return { home, view, db, index, named, tidy };
 }
 const dated = (n: number) => `sessions/2026/01/01/rollout-2026-01-01T00-00-00-${id(n)}.jsonl`;
 const all = (n: number) => Array.from({ length: n }, (_, index) => index);
@@ -75,58 +71,77 @@ it("forgets the conversations without a file, beside an open connection, and shr
     `${dated(5)}.zst`,
   ]);
   const bytes = lstatSync(f.view).size;
-  expect(await f.prune(true)).toMatchObject({ deleted_files: [], freed_bytes: 0, errors: [] });
-  expect(f.named()).toEqual(four(all(12)));
-
-  const result = await f.prune();
-  expect(result).toMatchObject({ deleted_files: [], errors: [], truncated: false });
+  const { freedBytes, more } = await f.tidy();
+  expect(more).toBe(false);
   expect(f.named()).toEqual(four([1, 3, 5]));
   expect(f.db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
   expect(f.db.prepare("PRAGMA freelist_count").get()).toEqual({ freelist_count: 0 });
-  open.pop()!.close(); // the last connection writes the log back
-  const left = lstatSync(f.view).size;
-  expect(left).toBeLessThan(bytes / 2);
-  expect(result.freed_bytes).toBeGreaterThan(bytes / 2);
-
-  expect(await f.prune()).toMatchObject({ freed_bytes: 0, errors: [], truncated: false });
+  expect(lstatSync(f.view).size).toBeLessThan(bytes / 2);
+  expect(freedBytes).toBeGreaterThan(bytes / 2);
+  expect(await f.tidy()).toEqual({ freedBytes: 0, more: false });
 });
 
-it("stops with its time or its signal, and the next visit goes on from there", async () => {
+it("stops with its time or its signal between whole conversations, and goes on from there", async () => {
   const f = fixture(6, [dated(0)]);
   expect(await forgetVanishedConversations(f.home, undefined, 0)).toMatchObject({ more: true });
-  expect(await forgetVanishedConversations(f.home, AbortSignal.timeout(1))).toMatchObject({
-    more: true,
-  });
-  expect(f.db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
-  expect(f.named()[0]).toContain(0);
-  expect((await f.prune()).truncated).toBe(false);
+  expect(f.named()).toEqual(four(all(6)));
+  for (const signal of [AbortSignal.abort(), AbortSignal.timeout(400), undefined]) {
+    expect(await forgetVanishedConversations(f.home, signal, 30)).toMatchObject({ more: true });
+    // What went, went from every table: a file that comes back is indexed anew, without a hole.
+    const [left] = f.named();
+    expect(left).toContain(0);
+    expect(f.named()).toEqual(four(left));
+  }
+  await expect.poll(async () => (await f.tidy()).more, { timeout: 60_000 }).toBe(false);
   expect(f.named()).toEqual(four([0]));
+  expect(f.db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
 });
 
-it("waits for another pass while the index is being written", async () => {
-  const f = fixture(6, []);
+it("waits for another pass while the index is being written, and never claims what was added", async () => {
+  const f = fixture(6, [dated(9)]);
   f.db.exec("BEGIN IMMEDIATE");
-  expect(await f.prune()).toMatchObject({ freed_bytes: 0, errors: [], truncated: true });
+  expect(await f.tidy()).toEqual({ freedBytes: 0, more: true });
+  expect(f.named()).toEqual(four(all(6)));
+  const visit = f.tidy();
+  await pause(200);
+  f.index(9);
   f.db.exec("COMMIT");
-  expect(await f.prune()).toMatchObject({ errors: [], truncated: false });
-  expect(f.named()).toEqual(four([]));
+  expect((await visit).freedBytes).toBeGreaterThanOrEqual(0);
+  expect(f.named()[0]).toContain(9);
+  expect((await f.tidy()).more).toBe(false);
+  expect(f.named()).toEqual(four([9]));
+});
+
+it("stops cutting while a reader still needs the log", async () => {
+  const f = fixture(12, [dated(0)]);
+  const bytes = lstatSync(f.view).size;
+  const reader = new DatabaseSync(f.view);
+  open.push(reader);
+  reader.exec("BEGIN");
+  reader.prepare("SELECT count(*) FROM thread_items").get();
+  expect(await f.tidy()).toEqual({ freedBytes: 0, more: true });
+  expect(lstatSync(f.view).size).toBe(bytes);
+  reader.exec("COMMIT");
+  const { freedBytes, more } = await f.tidy();
+  expect(more).toBe(false);
+  expect(freedBytes).toBeGreaterThan(bytes / 2);
+  expect(lstatSync(f.view).size).toBeLessThan(bytes / 2);
 });
 
 it("frees the rows, not the file, where Codex made it without the shrinking mode", async () => {
   const f = fixture(6, [dated(0)], { vacuum: 0 });
-  expect(await f.prune()).toMatchObject({ freed_bytes: 0, errors: [], truncated: false });
+  expect(await f.tidy()).toEqual({ freedBytes: 0, more: false });
   expect(f.named()).toEqual(four([0]));
 });
 
 it("keeps an index it does not know whole, or whose folders it cannot read, and names it", async () => {
   const other = fixture(12, [], { without: "thread_turns" });
-  expect((await other.prune()).errors).toEqual([expect.stringContaining(other.view)]);
-  expect(other.named()[0]).toEqual(all(12));
+  await expect(other.tidy()).rejects.toThrow(other.view);
+  expect(other.named()).toEqual([all(12), all(12), all(12)]);
 
   const f = fixture(6, []);
   rmSync(join(f.home, "archived_sessions"), { recursive: true });
   writeFileSync(join(f.home, "archived_sessions"), "not a folder");
-  expect((await f.prune()).errors).toEqual([expect.stringContaining(f.view)]);
+  await expect(f.tidy()).rejects.toThrow(f.view);
   expect(f.named()).toEqual(four(all(6)));
-  expect(existsSync(f.view)).toBe(true);
 });

@@ -7401,15 +7401,18 @@ Credentials, configuration, SQLite state and logs, archived sessions, unknown
 filenames/layouts and symlinks remain untouched. One SQLite file is not a store of its
 own: `thread_history_1.sqlite` is Codex's index of its conversations for paging, computed
 from the rollout files, and Codex never removes a conversation from it, not even one whose
-files are gone. After the rollouts of a home the pass removes from it the rows of every
-conversation that has no file left in `sessions` or `archived_sessions`: the four deletes of
-Codex's own `thread/delete`, 64 rows to a transaction, then the freed pages, 2 MiB at a time.
-SQLite's locks carry this beside a running Codex, and what is alive keeps its rows. The work
-runs on a thread of its own, at most half a minute for a home in one pass; an index left
-unfinished marks the pass truncated and the next one goes on, so a large backlog takes hours
-or days. Its bytes count in `freed_bytes`; a preview does not estimate them. An index below
-1 MiB, one of another schema (another name) and one the pass cannot read stay, the last with
-an error. Codex's other SQLite files are **not pruned: no proven
+files are gone. Once every home is pruned, the pass (`tidy`) removes from it the rows of every
+conversation that has no file left in `sessions` or `archived_sessions`: one transaction to
+a conversation with the four deletes of Codex's own `thread/delete`, then the freed pages,
+2 MiB at a time. SQLite's locks carry this beside a running Codex, and what is alive keeps
+its rows. A conversation is removed whole or not at all: one whose file comes back from
+another account is indexed anew by Codex, without a hole. The work runs on a thread of its
+own that rests after each conversation as long as it worked, at most ten minutes for a home in
+one pass, and ends early while a reader still needs the write-ahead log; an index left unfinished marks the pass
+truncated and the next one goes on. A stop does not
+wait for that thread. `freed_bytes` takes what the files are shorter afterwards, never less
+than nothing; a preview does not estimate it. An index below 1 MiB, one of another schema
+(another name) and one the pass cannot read stay, the last with an error. Codex's other SQLite files are **not pruned: no proven
 independent row/file lifetime contract**. Claude is
 **not pruned: its CLI owns transcript expiry and the engine has no independent
 sidecar deletion proof**. Cursor, Agy and OpenCode are **not pruned: their native

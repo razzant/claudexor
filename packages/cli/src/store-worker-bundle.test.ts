@@ -82,7 +82,7 @@ const codex = new Worker(${JSON.stringify(bundle)}, { workerData: { role: "codex
 const [outcome] = await once(codex, "message");
 const left = view.prepare("SELECT count(*) AS n FROM thread_history_projection_state").get().n;
 view.close();
-process.stdout.write(JSON.stringify({ flusher: facts.flusher.state, barriers: facts.flusher.counters.barriers, integrity: integrity.ok, fact: facts.integrity, codex: { ...outcome, left } }) + "\\n");
+process.stdout.write(JSON.stringify({ flusher: facts.flusher.state, barriers: facts.flusher.counters.barriers, integrity: integrity.ok, fact: facts.integrity, codex: { more: outcome, left } }) + "\\n");
 await maintenance.stop();
 await store.close();
 `,
@@ -99,7 +99,7 @@ await store.close();
         barriers: expect.any(Number),
         integrity: true,
         fact: "ok",
-        codex: { freedBytes: 0, more: false, left: 0 },
+        codex: { more: false, left: 0 },
       });
       expect(facts.barriers).toBeGreaterThanOrEqual(1);
       // The worker threads loaded the whole daemon bundle and started nothing durable.

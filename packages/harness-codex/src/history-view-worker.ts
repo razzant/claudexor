@@ -11,23 +11,15 @@ export interface HistoryViewJob {
   budgetMs: number;
 }
 
-/** The bytes given back, and whether a later pass has more to do. */
-export interface HistoryViewOutcome {
-  freedBytes: number;
-  more: boolean;
-}
-
-/** The tables, and their order, of Codex's own `thread/delete`. The row that names the conversation
- * goes last, so one left half removed is found again. */
+/** The tables, in the order of Codex's own `thread/delete`. */
 const TABLES = [
   "thread_items",
   "thread_realtime_items",
   "thread_turns",
   "thread_history_projection_state",
 ];
-/** One call each: Codex waits five seconds for the lock, and a stop for the call it meets. Cutting
- * the file is the slow part: on a loaded disk a megabyte took half a second. */
-const ROWS = 64;
+/** Cut off in one call, 2 MiB. On a loaded disk a megabyte took half a second, and the end of the
+ * process waits for the call it meets. */
 const PAGES = 512;
 const SQLITE_BUSY = 5;
 const ROLLOUT_ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
@@ -46,49 +38,51 @@ function rolloutIds(home: string): Set<string> {
 }
 
 /** Remove the rows of conversations that have no rollout file any more, and hand their pages back.
- * SQLite's own locks make this safe beside a running Codex, at any moment of its life. */
-export async function forgetVanished(job: HistoryViewJob): Promise<HistoryViewOutcome> {
+ * SQLite's own locks make this safe beside a running Codex. True when a later visit has more to do. */
+export async function forgetVanished(job: HistoryViewJob): Promise<boolean> {
   const { DatabaseSync } = await import("node:sqlite");
   const view = new DatabaseSync(job.view, { timeout: 1000 });
-  const pragma = (name: string) =>
-    Number(Object.values(view.prepare(`PRAGMA ${name}`).get() ?? {})[0]);
+  const idle = new Int32Array(new SharedArrayBuffer(4));
   const end = performance.now() + job.budgetMs;
-  const late = () => performance.now() >= end;
-  let pages = 0;
-  const outcome = (more: boolean) => ({
-    freedBytes: (pages - pragma("page_count")) * pragma("page_size"),
-    more,
-  });
+  /** One transaction, then as long a rest: a running Codex waits for the same lock. */
+  const paced = (transaction: () => void) => {
+    const started = performance.now();
+    transaction();
+    Atomics.wait(idle, 0, 0, performance.now() - started);
+  };
+  const free = () => Number(view.prepare("PRAGMA freelist_count").get()?.["freelist_count"]);
   try {
     view.exec("PRAGMA synchronous=NORMAL");
-    pages = pragma("page_count");
+    // Asked for before the first row goes: an index of another layout is refused whole.
+    const deletes = TABLES.map((table) => view.prepare(`DELETE FROM ${table} WHERE thread_id = ?`));
     // Codex writes a rollout before its rows. So the index is read before the folders: whatever
     // begins in between has a file, or is not on the list.
     const indexed = view.prepare("SELECT thread_id FROM thread_history_projection_state").all();
     const kept = rolloutIds(job.home);
     for (const { thread_id: id } of indexed) {
       if (kept.has(String(id).toLowerCase())) continue;
-      for (const table of TABLES) {
-        const rows = view.prepare(
-          `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE thread_id = ? LIMIT ${ROWS})`,
-        );
-        do {
-          if (late()) return outcome(true);
-        } while (Number(rows.run(id!).changes) === ROWS);
-      }
+      if (performance.now() >= end) return true;
+      // Whole, as Codex does it: were the file to come back from another account, what is left of
+      // a half would pass for all of it.
+      paced(() => {
+        view.exec("BEGIN IMMEDIATE");
+        for (const rows of deletes) rows.run(id!);
+        view.exec("COMMIT");
+      });
     }
-    for (let free = pragma("freelist_count"); free > 0;) {
-      if (late()) return outcome(true);
-      view.exec(`PRAGMA incremental_vacuum(${PAGES}); PRAGMA wal_checkpoint(PASSIVE)`);
-      const left = pragma("freelist_count");
-      if (left >= free) break; // a file made without this mode keeps its pages for new rows
-      free = left;
+    for (let pages = free(); pages > 0;) {
+      if (performance.now() >= end) return true;
+      paced(() => view.exec(`PRAGMA incremental_vacuum(${PAGES})`));
+      const written = view.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+      // A reader still needs the log: the file is not cut, and more would only make the log longer.
+      if (written?.["log"] !== written?.["checkpointed"]) return true;
+      const left = free();
+      if (left >= pages) break; // a file made without this mode keeps its pages for new rows
+      pages = left;
     }
-    return outcome(false);
+    return false;
   } catch (error) {
-    // Codex holds the lock. What was done so far stays done, and is not counted.
-    if (((error as { errcode?: number }).errcode ?? 0) % 256 === SQLITE_BUSY)
-      return { freedBytes: 0, more: true };
+    if (((error as { errcode?: number }).errcode ?? 0) % 256 === SQLITE_BUSY) return true;
     throw error;
   } finally {
     view.close();
@@ -97,4 +91,4 @@ export async function forgetVanished(job: HistoryViewJob): Promise<HistoryViewOu
 
 const job = workerData as HistoryViewJob | null | undefined;
 if (!isMainThread && job?.role === HISTORY_VIEW_ROLE)
-  void forgetVanished(job).then((outcome) => parentPort?.postMessage(outcome));
+  void forgetVanished(job).then((more) => parentPort?.postMessage(more));
