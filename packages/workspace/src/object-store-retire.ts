@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { controlDir } from "./object-store-leases.js";
 
@@ -17,6 +17,16 @@ function olderThan(path: string, cutoff: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** A pack of the store by the name of its index, with all that Git put beside it (a fetched
+ * one's `.promisor` and `.rev`): a file left there would keep the store from ever being
+ * empty. The index goes first, for by it Git finds the pack. */
+export function removePack(packDir: string, index: string): void {
+  unlinkSync(join(packDir, index));
+  const stem = index.slice(0, -"idx".length);
+  for (const name of readdirSync(packDir))
+    if (name.startsWith(stem)) unlinkSync(join(packDir, name));
 }
 
 /** No loose object, no pack, no pending import, no root record, nothing recent. */

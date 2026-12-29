@@ -81,7 +81,7 @@ async function openOver(
     // On a volume of its own the store may lack the room the repository's has: refused
     // before a write that would fill the disk the engine itself lives on.
     if (takesState && !sameDevice(own.objectsDir, lease.store))
-      await preflightCaptureSpace(repo, lease.store, env);
+      await preflightCaptureSpace(repo, lease.store, env, signal);
     return { source: { ...own, env }, objectFormat, lease };
   } catch (error) {
     endPendingRoots(lease);
@@ -91,9 +91,9 @@ async function openOver(
 
 /**
  * Run `body` over the project store, for what reads a snapshot: it is in the store, or in
- * the repository itself (one an earlier release wrote, or one the store could not take).
- * A `body` that also writes the tree's state on the way (a revert) brings `otherwise`: what
- * runs instead, once, when the store cannot be opened or lacks the room for that state.
+ * the repository itself (one an earlier release wrote, or one made while the store could not
+ * be opened). A `body` that also writes the tree's state on the way (a revert) brings
+ * `otherwise`: what runs instead, once, when the store cannot be opened or lacks the room.
  */
 export async function overProjectStore<T>(
   repo: string,
@@ -115,7 +115,7 @@ export async function overProjectStore<T>(
   }
 }
 
-/** Such a snapshot. `stored`: in the project store; else the store could not take it and
+/** Such a snapshot. `stored`: in the project store; else that could not be opened for it and
  * the repository itself holds it. */
 export interface StoredSnapshot {
   commit: string;
@@ -129,10 +129,12 @@ export interface StoredSnapshot {
  * when this returns, so it outlives a `git gc --prune=now` in the repository and is read
  * for as long as an owner exists.
  *
- * A store that cannot take it (an unusable store, no room, a prune that does not end)
- * leaves the snapshot in the repository itself, a dangling commit as before: a run does
- * not fail for the store's sake. A stop, or a Git whose end was not proven, is not that
- * and starts no second Git.
+ * The place is chosen once, when the store is opened: one that cannot be (an unusable
+ * store, no room, a prune that does not end) leaves the snapshot in the repository itself,
+ * a dangling commit as before, so that a live turn does not fail for the store's sake.
+ * What fails from then on fails the snapshot, wherever it is written. A second reading of
+ * the tree elsewhere would put the whole state into the repository after all because one
+ * Git was slow, and could take in what the user changed since the first.
  */
 export async function storeSnapshot(
   repo: string,
@@ -144,15 +146,19 @@ export async function storeSnapshot(
   } = {},
 ): Promise<StoredSnapshot | null> {
   const { keep = [], without = [], signal } = options;
-  const held: { asked?: true; over?: StoreOver } = {};
-  const open = async (): Promise<Record<string, string>> => {
-    held.asked = true;
-    held.over = await openOver(repo, custody.projectRoot, true, signal);
+  const held: { over?: StoreOver } = {};
+  const place = async (): Promise<Record<string, string>> => {
+    try {
+      held.over = await openOver(repo, custody.projectRoot, true, signal);
+    } catch (error) {
+      if (error instanceof PreparationStopped || unconfirmedTerminationOf(error)) throw error;
+      return {};
+    }
     return held.over.source.env;
   };
   try {
-    const commit = await stashCreate(repo, open, [], keep, signal, without);
-    if (commit === null || !held.over) return null;
+    const commit = await stashCreate(repo, place, [], keep, signal, without);
+    if (commit === null || !held.over) return commit === null ? null : { commit, stored: false };
     const { source, objectFormat, lease } = held.over;
     const [owner, ...others] = custody.owners;
     await retainInLeasedStore(lease.store, {
@@ -165,11 +171,6 @@ export async function storeSnapshot(
     });
     for (const other of others) writeRootRecord(lease.store, other, [commit]);
     return { commit, stored: true };
-  } catch (error) {
-    if (!held.asked || error instanceof PreparationStopped || unconfirmedTerminationOf(error))
-      throw error;
-    const commit = await stashCreate(repo, {}, [], keep, signal, without);
-    return commit === null ? null : { commit, stored: false };
   } finally {
     endPendingRoots(held.over?.lease);
   }

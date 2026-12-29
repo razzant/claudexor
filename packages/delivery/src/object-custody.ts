@@ -228,7 +228,7 @@ async function revertOver(
     // Revert must include explicitly accepted ignored additions in its current
     // preimage; otherwise the pair sees the target without the delivered file
     // and cannot prove or remove the postimage on the next Apply/Revert cycle.
-    const snapshot = await stashCreate(repoRoot, objects, exact, exact);
+    const snapshot = await stashCreate(repoRoot, async () => objects, exact, exact);
     current = await treeOf(top, snapshot ?? "HEAD", objects);
   } catch (error) {
     return failedRevert(

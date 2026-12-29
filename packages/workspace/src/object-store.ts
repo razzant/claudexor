@@ -18,7 +18,7 @@ import { gitObserved, GitOperationError } from "./git-observed.js";
 import { throwIfCancelled } from "./git-run.js";
 import { repositoryObjectFormat, repositoryObjectFormatOrNull } from "./git-result.js";
 import { liveRootRecords, retainedPairOf, writeRootRecord } from "./object-store-roots.js";
-import { clearStoreSkeleton, retireEmptyObjectStore } from "./object-store-retire.js";
+import { clearStoreSkeleton, removePack, retireEmptyObjectStore } from "./object-store-retire.js";
 import {
   acquirePruneLock,
   beginPendingRoots,
@@ -560,8 +560,7 @@ export async function pruneObjectStore(input: {
       // The kept objects stream into a fresh pack before the old one goes.
       if (kept.length > 0) await repackKept(store, endpoint, kept, input.objectFormat);
       if (!hold.stillHeld()) return { freedBytes, yielded: true };
-      unlinkSync(idx);
-      unlinkSync(pack);
+      removePack(packDir, name);
       freedBytes += size;
     }
     if (input.retireEmpty && !input.dryRun && roots.length === 0 && hold.stillHeld())

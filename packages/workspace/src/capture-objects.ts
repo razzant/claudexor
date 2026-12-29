@@ -106,17 +106,19 @@ export async function preflightCaptureSpace(
   repo: string,
   scratchDir: string,
   env: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<number> {
   const status = await gitObserved(
     repo,
     ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
-    { env, label: "status (space preflight)", allowFailure: true },
+    { env, label: "status (space preflight)", allowFailure: true, signal },
   );
   if (status.code !== 0) return 0;
   const top = (
     await gitObserved(repo, ["rev-parse", "--show-toplevel"], {
       env,
       label: "rev-parse --show-toplevel",
+      signal,
     })
   ).stdout.trim();
   let bytes = 0;
@@ -135,7 +137,7 @@ export async function preflightCaptureSpace(
 
 /**
  * D2 for an isolated envelope: when its base is a Claudexor dirty snapshot that `repo`
- * itself holds (a thread branch's base, one the store could not take at first), retain
+ * itself holds (a thread branch's base, one made while the store could not be opened), retain
  * the snapshot's own closure beyond its parent in the project store before the clone
  * exists. Null when the store has the base already (`storeSnapshot`): `repo` is then not
  * asked about it, which in a partial clone would ask its remote. Returns the store's

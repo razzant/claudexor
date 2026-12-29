@@ -116,8 +116,8 @@ const userGc = (repo: string) => {
   git(repo, ["reflog", "expire", "--expire=now", "--all"]);
   git(repo, ["gc", "-q", "--prune=now"]);
 };
-const prune = (repo: string, graceMs = 0) =>
-  pruneObjectStore({ store: objectStorePath(repo), graceMs, objectFormat: "sha1" });
+const prune = (repo: string, graceMs = 0, retireEmpty = false) =>
+  pruneObjectStore({ store: objectStorePath(repo), graceMs, objectFormat: "sha1", retireEmpty });
 const leases = (repo: string) => readdirSync(controlDir(objectStorePath(repo), "pending"));
 const custody = (repo: string, owner = repo) => ({ projectRoot: repo, owners: [owner] as const });
 /** The commit of a dirty tree's snapshot. */
@@ -220,9 +220,40 @@ describe("a snapshot in the project store", () => {
     expect(inStore(repo, ["show", `${pair.post_tree}:tracked.txt`])).toBe("the turn's");
     expect(userObjects(repo)).toEqual(before);
   });
+
+  it("runs the project's filters and none of the user's hooks, as the turn's capture does", async () => {
+    const repo = dirtyRepository();
+    // A hook that keeps every index as a ref: over the store, or a capture's scratch, the
+    // user would be left with a ref to an object that the next prune takes.
+    const hooks = temporary("hooks");
+    const backup = join(hooks, "post-index-change");
+    const keep = 'KEPT=1 git update-ref refs/backup/index "$(KEPT=1 git write-tree)"';
+    writeFileSync(backup, `#!/bin/sh\n[ -n "$KEPT" ] || ${keep}\n`, { mode: 0o755 });
+    git(repo, ["config", "core.hooksPath", hooks]);
+    git(repo, ["config", "filter.loud.clean", "tr a-z A-Z"]);
+    put(repo, ".gitattributes", "*.txt filter=loud\n");
+    const refs = () => git(repo, ["for-each-ref", "--format=%(refname)"]);
+    const before = refs();
+    const runDir = temporary("run");
+    const manager = new WorkspaceManager(repo, { runtimeRoot: temporary("runtime"), runDir });
+
+    const envelope = await manager.create({ taskId: "t", attemptId: "a01", inPlace: true });
+    put(repo, "made.txt", "by the turn\n");
+    const captured = await manager.captureDiff(envelope, runDir);
+    const after = await manager.turnSnapshot();
+    await manager.dispose(envelope);
+
+    expect(captured.diff).toContain("+BY THE TURN");
+    expect(inStore(repo, ["show", `${envelope.base_sha}:untracked.txt`])).toBe("ONLY ON DISK");
+    expect(inStore(repo, ["show", `${after}:made.txt`])).toBe("BY THE TURN");
+    expect(refs()).toBe(before);
+    // The hook does work: Git's own write of the user's index runs it.
+    git(repo, ["add", "made.txt"]);
+    expect(refs()).toContain("refs/backup/index");
+  });
 });
 
-describe("a store that cannot take a snapshot", () => {
+describe("a store that cannot be opened for a snapshot", () => {
   it("leaves it in the repository, as before, and the envelope is still made", async () => {
     const repo = dirtyRepository();
     await storeSnapshot(repo, custody(repo));
@@ -280,6 +311,50 @@ describe("a store that cannot take a snapshot", () => {
 
       expect(ran).toBe(runs);
       expect(leases(repo)).toEqual([]);
+    },
+  );
+
+  it("is not what a stop during its room check is: nothing more runs", async () => {
+    const repo = dirtyRepository();
+    const before = userObjects(repo);
+    observed.otherVolume = true;
+    const controller = new AbortController();
+    observed.before = ({ label }) => {
+      if (label === "status (space preflight)") controller.abort("user_cancelled");
+    };
+
+    await expect(storeSnapshot(repo, custody(repo), { signal: controller.signal })).rejects.toThrow(
+      PreparationStopped,
+    );
+
+    expect(observed.steps.at(-1)!.label).toBe("status (space preflight)");
+    expect(leases(repo)).toEqual([]);
+    expect(userObjects(repo)).toEqual(before);
+  });
+
+  // A second reading would put the whole state into the repository after all, and could
+  // take in what the user changed since the first.
+  it.each(["a filter", "the retention"])(
+    "is not what %s that fails over an open store is: one reading, one answer",
+    async (what) => {
+      const repo = dirtyRepository();
+      if (what === "a filter") {
+        git(repo, ["config", "filter.broken.clean", "false"]);
+        git(repo, ["config", "filter.broken.required", "true"]);
+        put(repo, ".gitattributes", "untracked.txt filter=broken\n");
+      }
+      const before = userObjects(repo);
+      const unread = new GitOperationError("capture_failed", "the store could not be read");
+      observed.before = ({ label }) => {
+        if (what === "the retention" && label === "rev-list --objects") throw unread;
+      };
+
+      const failure = what === "a filter" ? /snapshot add -A failed: .*filter/s : unread;
+      await expect(storeSnapshot(repo, custody(repo))).rejects.toThrow(failure);
+
+      expect(observed.steps.filter((step) => step.label === "add -A (snapshot)")).toHaveLength(1);
+      expect(leases(repo)).toEqual([]);
+      expect(userObjects(repo)).toEqual(before);
     },
   );
 
@@ -437,6 +512,27 @@ describe("the store's prune", () => {
 
     expect([existsSync(old), existsSync(young)]).toEqual([false, true]);
     expect(kept(repo, snapshot)).toBe(true);
+  });
+
+  it("takes a pack with all that stands beside it, so an emptied store can go", async () => {
+    const repo = dirtyRepository();
+    const run = temporary("run");
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "core.bigFileThreshold");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", "4");
+    await snapshotOf(repo, custody(repo, run));
+    const packs = join(objectStorePath(repo), "objects", "pack");
+    const [index] = files(packs).filter((name) => name.endsWith(".idx"));
+    // As Git leaves a pack that a partial clone fetched.
+    for (const beside of ["promisor", "rev"])
+      writeFileSync(join(packs, index!.replace(/idx$/, beside)), "");
+    rmSync(run, { recursive: true });
+
+    await prune(repo);
+    expect(files(packs)).toEqual([]);
+    await prune(repo, 0, true);
+
+    expect(existsSync(objectStorePath(repo))).toBe(false);
   });
 
   it("hands Git its roots on stdin, so their number meets no command-line limit", async () => {

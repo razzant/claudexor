@@ -20,7 +20,7 @@ import { WorkspaceError } from "@claudexor/core";
 import { GIT_OBJECTS_V1, GitDeliveryPair } from "@claudexor/schema";
 import { storeBoundaryCommit, treeOf } from "./git-result.js";
 import { retainInLeasedStore } from "./object-store.js";
-import { overProjectStore } from "./object-store-snapshot.js";
+import { overProjectStore, type StoreOver } from "./object-store-snapshot.js";
 
 const ANCHOR_ID = /^sha256:[0-9a-f]{64}$/;
 
@@ -43,12 +43,14 @@ function pairPath(repo: string, id: string): string {
  * (retention prunes anchors by the runs that name them). `repo` is where Git
  * reads the pair, beside what the project store holds of it (a live turn's
  * snapshots); `projectRoot` is the project that keeps it, where retention
- * finds it (a delegated run's or an isolated thread's project).
+ * finds it (a delegated run's or an isolated thread's project). `opened`: that
+ * store, when the caller holds it already.
  */
 export async function createPairRevertAnchor(
   repo: string,
   pair: GitDeliveryPair,
   projectRoot = repo,
+  opened?: StoreOver,
 ): Promise<string> {
   const parsed = GitDeliveryPair.parse(pair);
   const text = `${JSON.stringify(parsed)}\n`;
@@ -58,19 +60,20 @@ export async function createPairRevertAnchor(
   // If retention removes it during the Git I/O below, it is published again after custody.
   const created = !touch(target);
   if (created) publishPair(target, text);
-  try {
-    await overProjectStore(repo, projectRoot, async ({ source, lease }) => {
-      const boundary = await storeBoundaryCommit(repo, parsed.pre_commit, source.env);
-      await retainInLeasedStore(lease.store, {
-        source,
-        roots: [parsed.post_tree, parsed.pre_commit],
-        boundary: boundary
-          ? { commit: boundary, tree: await treeOf(repo, boundary, source.env) }
-          : null,
-        objectFormat: parsed.object_format,
-        owner: target,
-      });
+  const retain = async ({ source, lease }: StoreOver) => {
+    const boundary = await storeBoundaryCommit(repo, parsed.pre_commit, source.env);
+    await retainInLeasedStore(lease.store, {
+      source,
+      roots: [parsed.post_tree, parsed.pre_commit],
+      boundary: boundary
+        ? { commit: boundary, tree: await treeOf(repo, boundary, source.env) }
+        : null,
+      objectFormat: parsed.object_format,
+      owner: target,
     });
+  };
+  try {
+    await (opened ? retain(opened) : overProjectStore(repo, projectRoot, retain));
   } catch (error) {
     // An anchor whose objects never entered the store is none: this call's own goes.
     if (created) rmSync(target, { force: true });
@@ -131,18 +134,16 @@ export async function createRevertAnchor(
   postTurnSha: string,
   projectRoot = repo,
 ): Promise<string> {
-  const pair = await overProjectStore<GitDeliveryPair>(
-    repo,
-    projectRoot,
-    async ({ source, objectFormat }) => ({
+  return overProjectStore(repo, projectRoot, async (over) => {
+    const pair: GitDeliveryPair = {
       schema: GIT_OBJECTS_V1,
-      object_format: objectFormat,
+      object_format: over.objectFormat,
       pre_commit: preTurnSha,
-      pre_tree: await treeOf(repo, preTurnSha, source.env),
-      post_tree: await treeOf(repo, postTurnSha, source.env),
-    }),
-  );
-  return createPairRevertAnchor(repo, pair, projectRoot);
+      pre_tree: await treeOf(repo, preTurnSha, over.source.env),
+      post_tree: await treeOf(repo, postTurnSha, over.source.env),
+    };
+    return createPairRevertAnchor(repo, pair, projectRoot, over);
+  });
 }
 
 /** Persist the exact canonical patch written by a protected delivery. */

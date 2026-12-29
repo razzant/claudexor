@@ -69,7 +69,7 @@ export class WorkspaceManager {
    * not the root Git runs in (a delegated run, an isolated thread). */
   private readonly projectRoot: string | undefined;
   /** The directory of the run this manager serves: while it exists, that object store
-   * keeps the run's snapshots (without a run, while the project does). */
+   * keeps the run's snapshots. */
   private readonly runDir: string | undefined;
   private readonly artifactOwnership: ArtifactOwnership;
 
@@ -124,9 +124,12 @@ export class WorkspaceManager {
    * after, like any file. The run keeps it: the first is taken before there is an envelope,
    * and both are read after the envelope is gone. */
   async turnSnapshot(signal?: AbortSignal): Promise<string> {
+    if (!this.runDir) throw new WorkspaceError("a turn's snapshot needs the run that keeps it");
     const own = await folderExcludes(this.repoRoot, [...this.liveArtifactPaths]);
-    const projectRoot = this.projectRoot ?? this.repoRoot;
-    const custody = { projectRoot, owners: [this.runDir ?? projectRoot] } as const;
+    const custody = {
+      projectRoot: this.projectRoot ?? this.repoRoot,
+      owners: [this.runDir],
+    } as const;
     return rawAwareSnapshot(this.repoRoot, custody, signal, own);
   }
 

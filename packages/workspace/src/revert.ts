@@ -7,7 +7,7 @@ import {
   runCaptureRaw,
   WorkspaceError,
 } from "@claudexor/core";
-import { diffTrees, git, statusPorcelain } from "./git.js";
+import { git, statusPorcelain } from "./git.js";
 
 /** Why a revert was refused, decided by the producer rather than by parsing a
  * human message downstream. */
@@ -46,17 +46,6 @@ async function gitEnv(
   });
   assertCaptureComplete(result);
   return result;
-}
-
-/** Restore the live tree to a pre-turn snapshot only while the exact recorded
- * postimage still matches. */
-export async function revertWorkingTreeTo(
-  repo: string,
-  preTurnSha: string,
-  expectedPostSha: string,
-): Promise<RevertResult> {
-  const patch = await diffTrees(repo, preTurnSha, expectedPostSha);
-  return revertWorkingTreePatch(repo, patch);
 }
 
 /** Reverse an immutable turn patch. Secret-refused callers isolate the object

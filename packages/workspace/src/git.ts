@@ -24,7 +24,6 @@ import {
   type EnsureGitRepositoryResult,
 } from "./git-initialization.js";
 import {
-  assertNoBinaryStubs,
   git,
   gitEnv,
   SCRATCH_INDEX_CONFIG,
@@ -94,18 +93,6 @@ export async function ensureGitRepository(
 }
 
 export { snapshotTree, stashCreate } from "./git-snapshot.js";
-
-/** Net diff between two tree-ish shas (used for in-place per-turn diffs).
- * `--binary`: binary changes carry an APPLYABLE payload instead of
- * degrading to a "Binary files differ" stub that silently loses the work. */
-export async function diffTrees(repo: string, baseSha: string, endSha: string): Promise<string> {
-  const r = await git(repo, ["diff", "--binary", baseSha, endSha]);
-  if (r.code !== 0) {
-    throw new WorkspaceError(`git diff ${baseSha} ${endSha} failed: ${r.stderr.trim()}`);
-  }
-  assertNoBinaryStubs(r.stdout, `git diff ${baseSha} ${endSha}`);
-  return r.stdout;
-}
 
 /**
  * Materialize a patch against an exact base in a scratch index and return the
