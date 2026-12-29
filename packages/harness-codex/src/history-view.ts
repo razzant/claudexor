@@ -24,6 +24,7 @@ export async function forgetVanishedConversations(
   signal?: AbortSignal,
   budgetMs = BUDGET_MS,
 ): Promise<{ freedBytes: number; more: boolean }> {
+  if (signal?.aborted) return { freedBytes: 0, more: true };
   const view = join(home, CODEX_HISTORY_VIEW);
   const stat = lstatSync(view, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink !== 1 || stat.size < SMALLEST_BYTES)
@@ -47,6 +48,8 @@ export async function forgetVanishedConversations(
     if (signal?.aborted) return outcome(true);
     throw new Error(`${view}: ${String(error)}`, { cause: error });
   } finally {
+    // A failure on the way out has nobody left to hear it, and would end the process.
+    worker.on("error", () => {});
     void worker.terminate();
   }
 }

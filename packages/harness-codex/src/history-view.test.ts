@@ -2,7 +2,8 @@ import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as pause } from "node:timers/promises";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { forgetVanished, HISTORY_VIEW_ROLE } from "./history-view-worker.js";
 import { forgetVanishedConversations } from "./history-view.js";
 import { createCodexAdapter } from "./index.js";
 
@@ -81,20 +82,38 @@ it("forgets the conversations without a file, beside an open connection, and shr
   expect(await f.tidy()).toEqual({ freedBytes: 0, more: false });
 });
 
-it("stops with its time or its signal between whole conversations, and goes on from there", async () => {
+it("stops between whole conversations when its time is up, and goes on from there", async () => {
   const f = fixture(6, [dated(0)]);
-  expect(await forgetVanishedConversations(f.home, undefined, 0)).toMatchObject({ more: true });
-  expect(f.named()).toEqual(four(all(6)));
-  for (const signal of [AbortSignal.abort(), AbortSignal.timeout(400), undefined]) {
-    expect(await forgetVanishedConversations(f.home, signal, 30)).toMatchObject({ more: true });
-    // What went, went from every table: a file that comes back is indexed anew, without a hole.
-    const [left] = f.named();
-    expect(left).toContain(0);
-    expect(f.named()).toEqual(four(left));
-  }
-  await expect.poll(async () => (await f.tidy()).more, { timeout: 60_000 }).toBe(false);
+  // A clock that moves with every look at it stops the visit at one place on every machine.
+  let now = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => (now += 1));
+  const job = { role: HISTORY_VIEW_ROLE, home: f.home, view: f.view, budgetMs: 8 } as const;
+  const more = await forgetVanished(job).finally(() => clock.mockRestore());
+  expect(more).toBe(true);
+  // What went, went from every table: a file that comes back is indexed anew, without a hole.
+  expect(f.named()).toEqual(four([0, 4, 5]));
+  expect((await f.tidy()).more).toBe(false);
   expect(f.named()).toEqual(four([0]));
   expect(f.db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+});
+
+it("ends at once when it is stopped, whatever its thread is doing", async () => {
+  const stopped = { freedBytes: 0, more: true };
+  const f = fixture(6, [dated(0)]);
+  expect(await forgetVanishedConversations(f.home, AbortSignal.abort())).toEqual(stopped);
+  f.db.exec("BEGIN IMMEDIATE"); // the thread waits for this lock
+  expect(await forgetVanishedConversations(f.home, AbortSignal.timeout(50))).toEqual(stopped);
+  expect(f.db.isTransaction).toBe(true);
+  f.db.exec("COMMIT");
+
+  // Here it has failed by the time of the stop, and only then can anybody hear of it.
+  const other = fixture(12, [], { without: "thread_turns" });
+  const stop = new AbortController();
+  const visit = forgetVanishedConversations(other.home, stop.signal);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+  stop.abort();
+  expect(await visit).toEqual(stopped);
+  await pause(50);
 });
 
 it("waits for another pass while the index is being written, and never claims what was added", async () => {
