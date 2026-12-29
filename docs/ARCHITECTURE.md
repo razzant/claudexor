@@ -8613,7 +8613,11 @@ from the server-owned setup job, never from the sheet or caller that happens to
 be observing it.
 CLI login follows the declared disclosure flow for each accepted daemon job.
 URL-only flows wait without requesting a code; URL-plus-input sends the pasted
-value to that exact job. A corrected URL replaces its earlier disclosure.
+value to that exact job. Before each atomic URL replacement the worker checks
+the exact bytes it last published. A missing or changed file stops corrections.
+On `EPERM`, `EACCES` or `EBUSY` during this check or rename, it removes the
+private copy before waiting to retry (75 ms total per login). Failed cleanup
+stops further copies. A refused rename preserves the old link.
 A read ending partway through a recognized terminal CSI sequence leaves the
 link open for the rest of the URL in the next read.
 `--json` returns one disclosure or terminal object: a disclosed active login is

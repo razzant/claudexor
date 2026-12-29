@@ -10,6 +10,7 @@
     "types": ["node", "vitest/globals"]
   },
   "include": [
+    "vitest.fork-setup.ts",
     "packages/*/src/**/*.test.ts",
     "benchmarks/runner/src/**/*.test.ts",
     "packages/schema/scripts/**/*.ts",

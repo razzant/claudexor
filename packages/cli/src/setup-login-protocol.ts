@@ -218,6 +218,73 @@ export function readRunnerLoginInput(
 }
 
 export function atomicPrivateJson(path: string, value: unknown): void {
+  writePrivateJson(path, value, (tmp, target) => {
+    renameSync(tmp, target);
+    return true;
+  });
+}
+
+/** One detached login worker shares these waits across all its URL corrections. */
+export function createRunnerOAuthUrlWriter(path: string): (value: SetupLoginDeviceCode) => void {
+  const delays = [5, 10, 20, 40];
+  let published: Buffer | undefined;
+  let stopped = false;
+
+  function stop(): void {
+    stopped = true;
+  }
+
+  function install(tmp: string, target: string, bytes: Buffer): boolean {
+    try {
+      // Cancel can remove the link even while the worker is still running.
+      if (published && !sameDisclosure(target, published)) {
+        stop();
+        return false;
+      }
+      renameSync(tmp, target);
+      published = bytes;
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (published && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) return false;
+      throw error;
+    }
+  }
+
+  return (value) => {
+    try {
+      while (!stopped) {
+        // A hard kill skips finally. Discard the private copy before waiting,
+        // and stop creating copies if cleanup itself fails.
+        if (writePrivateJson(path, value, install, stop) || stopped) return;
+        const delay = delays.shift();
+        if (delay === undefined) return;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+      }
+    } catch {
+      // Best effort. A later chunk can still extend the last successful write.
+    }
+  };
+}
+
+function sameDisclosure(path: string, published: Buffer): boolean {
+  try {
+    // Includes job, execution and timestamp. A partial URL may not parse yet.
+    return readPrivateBytes(path).equals(published);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return false;
+    // A refused read cannot establish that the disclosure was retired.
+    throw error;
+  }
+}
+
+function writePrivateJson(
+  path: string,
+  value: unknown,
+  install: (tmp: string, target: string, bytes: Buffer) => boolean,
+  onCleanupFailure?: () => void,
+): boolean {
   const absolute = resolve(path);
   const parent = dirname(absolute);
   const parentStat = lstatSync(parent);
@@ -242,15 +309,25 @@ export function atomicPrivateJson(path: string, value: unknown): void {
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
-    renameSync(tmp, absolute);
+    if (!install(tmp, absolute, bytes)) return false;
     fsyncDirectory(parent);
+    return true;
   } finally {
-    if (fd !== undefined) closeSync(fd);
-    rmSync(tmp, { force: true });
+    try {
+      if (fd !== undefined) closeSync(fd);
+      rmSync(tmp, { force: true });
+    } catch (error) {
+      onCleanupFailure?.();
+      throw error;
+    }
   }
 }
 
 function readPrivateJson(path: string): unknown {
+  return JSON.parse(readPrivateBytes(path).toString("utf8"));
+}
+
+function readPrivateBytes(path: string): Buffer {
   const absolute = resolve(path);
   const fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -267,7 +344,7 @@ function readPrivateJson(path: string): unknown {
     ) {
       throw new Error("setup-login sidecar changed during safe open");
     }
-    return JSON.parse(readFileSync(fd, "utf8"));
+    return readFileSync(fd);
   } finally {
     closeSync(fd);
   }

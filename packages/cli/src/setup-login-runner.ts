@@ -36,6 +36,7 @@ import {
 import {
   SETUP_LOGIN_PROTOCOL_VERSION,
   atomicPrivateJson,
+  createRunnerOAuthUrlWriter,
   readLoginManifest,
   verifyExecutableEvidence,
   type SetupLoginManifest,
@@ -195,27 +196,24 @@ export async function runSetupLoginWorker(
     manifest.harness === "codex" || manifest.deviceCodePath !== undefined || urlDisclosure;
   const tail = createTailBuffer();
   const urlDetector = createOAuthUrlDetector();
+  const writeUrl = manifest.deviceCodePath && createRunnerOAuthUrlWriter(manifest.deviceCodePath);
   const discloseOAuthUrl = (chunk: Buffer): void => {
-    if (!manifest.deviceCodePath) return;
+    if (!writeUrl) return;
     const url = urlDetector.push(chunk);
     if (!url) return;
-    try {
-      // Same transient-sidecar discipline as the device-code flow: the URL
-      // rides ONLY this read-time projection file, never the durable receipt.
-      // The with-input flow discloses as oauth_url_input so the card knows to
-      // render the one-shot paste field alongside the link.
-      atomicPrivateJson(manifest.deviceCodePath, {
-        version: SETUP_LOGIN_PROTOCOL_VERSION,
-        jobId: manifest.jobId,
-        executionId: manifest.executionId,
-        flow: withInput ? "oauth_url_input" : "oauth_url",
-        verificationUrl: url,
-        userCode: "",
-        disclosedAt: now().toISOString(),
-      });
-    } catch {
-      // The disclosure is best-effort context; it must never kill the login.
-    }
+    // Same transient-sidecar discipline as the device-code flow: the URL
+    // rides ONLY this read-time projection file, never the durable receipt.
+    // The with-input flow discloses as oauth_url_input so the card knows to
+    // render the one-shot paste field alongside the link.
+    writeUrl({
+      version: SETUP_LOGIN_PROTOCOL_VERSION,
+      jobId: manifest.jobId,
+      executionId: manifest.executionId,
+      flow: withInput ? "oauth_url_input" : "oauth_url",
+      verificationUrl: url,
+      userCode: "",
+      disclosedAt: now().toISOString(),
+    });
   };
   // A vendor that reads its code only from a terminal is wrapped here; the
   // wrapper is transport, so the evidence verified above still covers the

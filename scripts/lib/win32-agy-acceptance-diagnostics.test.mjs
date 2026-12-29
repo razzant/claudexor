@@ -8,7 +8,9 @@ import {
   loginSidecarPaths,
   openResultFile,
   readLoginSidecars,
+  signInUrlFacts,
 } from "./win32-agy-acceptance-diagnostics.mjs";
+import * as loginUrl from "../../packages/cli/src/setup-login-url.ts";
 
 const vocabulary = {
   errorCodes: ["spawn_failed", "terminal_transport_failed"],
@@ -150,6 +152,23 @@ describe("Win32 agy acceptance sidecar facts", () => {
       state: { exists: true, value: null },
       receipt: { exists: true, value: { exitCode: 1 } },
     });
+  });
+});
+
+describe("Win32 agy acceptance sign-in link facts", () => {
+  const start = oauthUrl.slice(0, oauthUrl.lastIndexOf("/") + 1);
+  const ending = oauthUrl.slice(start.length);
+  const colored = ending.slice(0, 5) + "\u001b[32m" + ending.slice(5);
+
+  it.each([
+    ["no link yet", "Sign in", false, null],
+    ["an ending that never came", start, false, "truncated"],
+    ["a line break inside the link", start + "\r\n" + ending, true, "truncated"],
+    ["a CSI inside the ending", start + colored, true, "complete"],
+    ["a colored ending after a line break", start + "\r\n" + colored, true, "truncated"],
+    ["the whole link", oauthUrl, true, "complete"],
+  ])("classifies %s on the outer pipe", (_case, stdout, urlEndingObserved, stdoutUrl) => {
+    expect(signInUrlFacts(stdout, loginUrl)).toEqual({ urlEndingObserved, stdoutUrl });
   });
 });
 

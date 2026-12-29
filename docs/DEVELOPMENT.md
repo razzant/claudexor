@@ -337,9 +337,19 @@ then converts. A Codex entry replaced during the wait stops the conversion and
 stays in place.
 `harness-program-command-win32.test.ts` runs a vendor PowerShell script beside a
 controlled wrong `tar`. Neither seeks or stops another process.
-The Windows step of CI lists its suites by name. It runs `win32-launch.test.ts`
+The Windows CI job lists its suites by name. It runs `win32-launch.test.ts`
 and `windows-scoped-env.test.ts` on both runners, and
 `harness-npm-conversion-win32.test.ts` separately on `windows-latest`.
+The platform and writer steps set
+`CLAUDEXOR_VITEST_FORK_DIAGNOSTICS=1` (#863). If a fork exits unexpectedly,
+`[vitest-fork-exit]` on stderr gives its PID, code (also hex on Windows) or
+signal, relative file, active tests and last tests started and finished.
+A gap marks missing or partial evidence. Vitest keeps its failure and counts.
+The report flags totals as `possibly_incomplete`. Remove the observer once
+Vitest gives equivalent exit and per-file details. Until then, adapt it if
+the `workers/forks.js` entry or its `stopped` IPC reply changes.
+Run `pnpm vitest run scripts/lib/vitest-fork-diagnostics.test.mjs` to check
+that only premature exits (even code 0) print a record.
 The other native Windows cases here and the folder state and data floor
 queries (#820, #821) are skipped in the full Linux suite. To qualify a change
 to them, run on native Windows after `pnpm build`, with no credentials;
@@ -615,9 +625,12 @@ Tests and local smokes must never touch real user state:
   timed-out run reports the worker's first failure, stored before cleanup and
   never rewritten, or says that none was stored or why the record is unusable.
   Typed facts follow: the last stage, the login runner's exit, allowlisted
-  sidecar facts, and every process not proven gone with its role. Once its worker
-  has ended, the console host reports the worker's exit, separately from its own,
-  and what is left in its Windows Job or the error that hid it. An unusable
+  sidecar facts, and every process not proven gone with its role. The test
+  reads the full synthetic link as the client would while awaiting input.
+  The outer stdout pipe can split output differently, so its observations
+  cannot establish which writes the login worker attempted. The console host
+  reports the acceptance worker's exit status and the remaining Windows Job
+  members (or the listing error), then stays alive for the check. An unusable
   record hides neither. No report quotes raw vendor or login output, OAuth URLs
   or one-shot input; of stderr it gives only the size and the kind of Node error.
   A process is its PID and birth: a free PID or another birth proves it gone, and
@@ -625,6 +638,10 @@ Tests and local smokes must never touch real user state:
   births. The test stops the host by handle; a deliberately surviving child must
   be visible before this stop and gone afterwards. A cleanup failure is appended
   to the run's own failure instead of replacing it.
+- `setup-login-runner-transport.test.ts` reports the rename with an open reader
+  (#375) and tests retries, cancellation and cleanup before each wait.
+  Its long-link PTY test skips locally without a helper.
+  Windows CI requires the built ConPTY helper.
 - Council regression fixtures exercise actual planner transports and final
   artifacts: retained unverified drafts, original failures, merge selection and
   terminal RunFacts must agree. Check solo/draft/merge prompt guidance through

@@ -1,13 +1,29 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Writable } from "node:stream";
+import { dirname, join } from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProcessGroupService, type ProcessIdentityReader } from "@claudexor/core";
 import { runSetupLoginWorker } from "./setup-login-runner.js";
-import { CONPTY_HELPER_PROTOCOL, type TerminalTransportResolution } from "./setup-login-pty.js";
+import {
+  CONPTY_HELPER_PROTOCOL,
+  resolvePtyWrappedCommand,
+  type TerminalTransportResolution,
+} from "./setup-login-pty.js";
 import { watchLoginInput } from "./setup-login-io.js";
+import { stripLoginControls } from "./setup-login-url.js";
 import {
   SETUP_LOGIN_PROTOCOL_VERSION,
   atomicPrivateJson,
@@ -19,13 +35,85 @@ import {
   sealLoginManifest,
 } from "./setup-login-protocol.js";
 
+// Inject only the requested refusals over the existing prefix. The held-reader
+// test lets the filesystem decide whether the first replacement succeeds.
+const sidecar = vi.hoisted(() => ({
+  writes: [] as Array<{ tmp: string; replacing: boolean; refused: string | null }>,
+  refuse: [] as string[],
+  refuseRead: false,
+  refuseCleanup: false,
+  reader: undefined as number | undefined,
+  onRefusal: undefined as (() => void) | undefined,
+}));
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  const openSync: typeof fs.openSync = (path, flags, mode) => {
+    if (sidecar.refuseRead && String(path).endsWith("runner-devicecode.json")) {
+      sidecar.refuseRead = false;
+      throw Object.assign(new Error("fixture: read refused"), { code: "EACCES" });
+    }
+    return fs.openSync(path, flags, mode);
+  };
+  const rmSync: typeof fs.rmSync = (path, options) => {
+    if (sidecar.refuseCleanup && String(path) === sidecar.writes.at(-1)?.tmp) {
+      sidecar.refuseCleanup = false;
+      throw Object.assign(new Error("fixture: cleanup refused"), { code: "EPERM" });
+    }
+    fs.rmSync(path, options);
+  };
+  const renameSync: typeof fs.renameSync = (from, to) => {
+    if (!String(to).endsWith("runner-devicecode.json")) return fs.renameSync(from, to);
+    const write = {
+      tmp: String(from),
+      replacing: fs.existsSync(to),
+      refused: null as string | null,
+    };
+    sidecar.writes.push(write);
+    try {
+      if (
+        sidecar.refuse.length &&
+        write.replacing &&
+        JSON.parse(fs.readFileSync(to, "utf8")).verificationUrl === LINK_START
+      ) {
+        sidecar.onRefusal?.();
+        const code = sidecar.refuse.shift();
+        throw Object.assign(new Error("fixture: replacement refused"), { code });
+      }
+      fs.renameSync(from, to);
+    } catch (error) {
+      write.refused = (error as NodeJS.ErrnoException).code ?? "unknown";
+      throw error;
+    } finally {
+      if (sidecar.reader !== undefined) {
+        releaseReader();
+        const answer = write.refused ?? "allowed";
+        process.stderr.write(`replacing a held link file on ${process.platform}: ${answer}\n`);
+      }
+    }
+  };
+  return { ...fs, openSync, renameSync, rmSync };
+});
+
 let root: string;
+
+function releaseReader(): void {
+  if (sidecar.reader === undefined) return;
+  closeSync(sidecar.reader);
+  sidecar.reader = undefined;
+}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "setup-conpty-runner-"));
+  sidecar.writes = [];
+  sidecar.refuse = [];
+  sidecar.refuseRead = false;
+  sidecar.refuseCleanup = false;
+  sidecar.onRefusal = undefined;
 });
 
 afterEach(() => {
+  releaseReader();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
@@ -288,35 +376,268 @@ describe("setup-login runner ConPTY integration", () => {
 
   it("keeps URL/input on transient streams and redacts the echoed code from failure evidence", async () => {
     const prepared = prepareManifest();
-    const worker = runWorker(prepared.manifestPath, async () => fakeInteractiveConpty());
-    const deadline = Date.now() + 8_000;
-    for (;;) {
-      const disclosure = readRunnerDeviceCode(prepared.deviceCodePath);
-      if (disclosure?.verificationUrl.includes("state=conpty-secret")) break;
-      if (Date.now() >= deadline) throw new Error("ConPTY URL disclosure timed out");
-      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
-    }
-    atomicPrivateJson(prepared.inputPath, {
-      version: SETUP_LOGIN_PROTOCOL_VERSION,
-      jobId: prepared.jobId,
-      executionId: prepared.executionId,
-      value: "one-shot-conpty-code-77",
-      submittedAt: new Date().toISOString(),
-    });
-    expect(await worker).toBe(1);
+    const vendor = fakeInteractiveConpty(prepared.deviceCodePath);
+    expect(await signIn(prepared, vendor, () => publishes(prepared, LINK))).toBe(1);
     const result = readRunnerResult(prepared.resultPath);
     expect(result).toMatchObject({ commandStarted: true, exitCode: 7, signal: null });
     expect(result).not.toHaveProperty("errorCode");
     expect(result?.outputTail).toContain("?[redacted]");
     expect(result?.outputTail).toContain("CODE:[redacted]");
     const durable = readFileSync(prepared.resultPath, "utf8");
-    expect(durable).not.toContain("one-shot-conpty-code-77");
+    expect(durable).not.toContain(CODE);
     expect(durable).not.toContain("state=conpty-secret");
     expect(durable).not.toContain("started");
   });
 });
 
-function prepareManifest(): {
+describe("setup-login link publication", () => {
+  it.each(["EBUSY", "EPERM", "EACCES", "ENOSPC"])(
+    "handles %s on replacement of a partial link without waiting for more output",
+    async (code) => {
+      sidecar.refuse = [code];
+      await replayLink((emit, path) => {
+        emit(LINK_START + "\u001b[3");
+        emit("2m" + LINK.slice(LINK_START.length) + "\u001b[0m\r\n");
+        const corrected = code !== "ENOSPC";
+        const writes = sidecar.writes.slice(1);
+        expect(writes.map((w) => w.refused)).toEqual(corrected ? [code, null] : [code]);
+        expect(writes.every((w) => w.replacing)).toBe(true);
+        expect(new Set(writes.map((w) => w.tmp)).size).toBe(writes.length);
+        const expected = corrected ? LINK : LINK_START;
+        expect(readRunnerDeviceCode(path)?.verificationUrl === expected).toBe(true);
+      });
+    },
+  );
+
+  it("keeps the prefix through persistent refusal and shares one wait budget with later chunks", async () => {
+    await replayLink((emit, path) => {
+      emit(LINK_START);
+      const prefix = readFileSync(path);
+      const rest = LINK.slice(LINK_START.length);
+      const copiesAtWait: number[] = [];
+      const wait = vi.spyOn(Atomics, "wait").mockImplementation(() => {
+        copiesAtWait.push(temporaryCopies(path).length);
+        return "timed-out";
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      sidecar.refuse = Array(6).fill("EBUSY");
+      emit(rest.slice(0, 1));
+      const writes = sidecar.writes.slice(1);
+      expect(writes.map((w) => w.refused)).toEqual(Array(5).fill("EBUSY"));
+      expect(new Set(writes.map((w) => w.tmp)).size).toBe(writes.length);
+      expect(readFileSync(path).equals(prefix)).toBe(true);
+      vi.advanceTimersByTime(60_000);
+      expect(sidecar.writes).toHaveLength(6);
+      emit(rest.slice(1, 2));
+      expect(readFileSync(path).equals(prefix)).toBe(true);
+      expect(wait.mock.calls.map((call) => call[3])).toEqual([5, 10, 20, 40]);
+      expect(copiesAtWait).toEqual([0, 0, 0, 0]);
+      emit(rest.slice(2) + "\n");
+      expect(readRunnerDeviceCode(path)?.verificationUrl === LINK).toBe(true);
+    });
+  });
+
+  it("stops without waiting or making another copy when cleanup fails", async () => {
+    await replayLink((emit, path) => {
+      emit(LINK_START);
+      const prefix = readFileSync(path);
+      const wait = vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
+      sidecar.refuse = ["EBUSY"];
+      sidecar.refuseCleanup = true;
+      emit("auth");
+      emit("?state=late\n");
+      expect(sidecar.refuseCleanup).toBe(false);
+      expect(wait).not.toHaveBeenCalled();
+      expect(sidecar.writes.map((w) => w.refused)).toEqual([null, "EBUSY"]);
+      expect(readFileSync(path).equals(prefix)).toBe(true);
+      expect(temporaryCopies(path)).toHaveLength(1);
+      rmSync(sidecar.writes.at(-1)!.tmp);
+    });
+  });
+
+  it("recovers from a transient refusal to read the prefix before replacement", async () => {
+    await replayLink((emit, path) => {
+      emit(LINK_START);
+      sidecar.refuseRead = true;
+      emit(LINK.slice(LINK_START.length) + "\n");
+      expect(sidecar.refuseRead).toBe(false);
+      expect(readRunnerDeviceCode(path)?.verificationUrl === LINK).toBe(true);
+    });
+  });
+
+  it("recognizes its own bytes even when the partial hostname cannot be parsed yet", async () => {
+    await replayLink((emit, path) => {
+      const start = "https://login.example%";
+      const rest = "2Einvalid/oauth";
+      emit(start);
+      expect(readRunnerDeviceCode(path) === null).toBe(true);
+      emit(rest + "\n");
+      expect(readRunnerDeviceCode(path)?.verificationUrl === start + rest).toBe(true);
+    });
+  });
+
+  it("stops disclosing after Cancel removes the prefix, even on later chunks", async () => {
+    await replayLink((emit, path) => {
+      emit(LINK_START);
+      const prefix = readFileSync(path);
+      rmSync(path);
+      emit("auth");
+      expect(existsSync(path)).toBe(false);
+      writeFileSync(path, prefix, { mode: 0o600 });
+      emit("?state=late\n");
+      expect(sidecar.writes).toHaveLength(1);
+    });
+  });
+
+  it.each(["removed", "jobId", "executionId", "verificationUrl", "disclosedAt"])(
+    "rechecks the prefix after a refusal (%s)",
+    async (change) => {
+      await replayLink((emit, path) => {
+        emit(LINK_START);
+        sidecar.refuse = ["EBUSY"];
+        let next = "another-id";
+        if (change === "verificationUrl") next = LINK_START + "another";
+        if (change === "disclosedAt") next = "2020-01-01T00:00:00.000Z";
+        sidecar.onRefusal = () => {
+          if (change === "removed") return rmSync(path);
+          const prior = readRunnerDeviceCode(path);
+          writeFileSync(path, JSON.stringify({ ...prior, [change]: next }, null, 2) + "\n");
+        };
+        emit(LINK.slice(LINK_START.length) + "\n");
+        expect(sidecar.writes.map((w) => w.refused)).toEqual([null, "EBUSY"]);
+        if (change === "removed") expect(existsSync(path)).toBe(false);
+        else expect(JSON.parse(readFileSync(path, "utf8"))[change] === next).toBe(true);
+      });
+    },
+  );
+
+  it("ends the link at a real line break", async () => {
+    await replayLink((emit, path) => {
+      emit(LINK_START + "\r\n");
+      emit(LINK.slice(LINK_START.length) + "\n");
+      expect(readRunnerDeviceCode(path)?.verificationUrl === LINK_START).toBe(true);
+    });
+  });
+
+  it("publishes the whole link after a reader holds the first replacement attempt", async () => {
+    const prepared = prepareManifest();
+    const gate = join(root, "reader-holds-the-file");
+    await signIn(prepared, fakeInteractiveConpty(gate), async () => {
+      await publishes(prepared, LINK_START);
+      sidecar.reader = openSync(prepared.deviceCodePath, "r");
+      writeFileSync(gate, "");
+      await publishes(prepared, LINK);
+      expect(sidecar.reader).toBeUndefined();
+    });
+  });
+
+  it("publishes a link wider than a console line through a real terminal", async (ctx) => {
+    const link = `${LINK_START}auth?state=${"0123456789abcdef".repeat(26)}&end=fixture`;
+    // No braces or backslashes: the macOS terminal helper refuses them in an argument.
+    const vendor = [
+      `process.stdout.write("Sign in at ${link.slice(0, 200)}");`,
+      `setTimeout(() => console.log("${link.slice(200)}"), 40);`,
+      `require("node:readline").createInterface(process.stdin).once("line", line => process.exit(line === "${CODE}" ? 0 : 9));`,
+      `setTimeout(() => process.exit(3), 20000);`,
+    ].join(" ");
+    const args = ["-e", vendor];
+    const terminal = await resolvePtyWrappedCommand(process.execPath, args);
+    if (terminal.status === "unavailable" && !(process.platform === "win32" && process.env.CI)) {
+      return ctx.skip("No local PTY helper installed (expect, util-linux script or ConPTY helper)");
+    }
+    expect(terminal.status).toBe("ready");
+    const prepared = prepareManifest(args);
+    expect(await signIn(prepared, terminal, (output) => publishes(prepared, link, output))).toBe(0);
+  });
+});
+
+function temporaryCopies(path: string): string[] {
+  return readdirSync(dirname(path)).filter((file) => file.endsWith(".tmp"));
+}
+
+/** Deliver exact chunks through the worker's actual stream listeners, with no vendor process. */
+async function replayLink(play: (emit: (text: string) => void, path: string) => void) {
+  const prepared = prepareManifest();
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
+  vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const worker = runWorker(prepared.manifestPath, async () => readyNodeCommand(""), {
+    spawnProcess: (() => {
+      started();
+      return child;
+    }) as unknown as typeof spawn,
+  });
+  await Promise.race([ready, worker]);
+  try {
+    child.stderr.write(`${CONPTY_HELPER_PROTOCOL}\tstarted\t4321\n`);
+    play((chunk) => child.stdout.write(chunk), prepared.deviceCodePath);
+    expect(temporaryCopies(prepared.deviceCodePath)).toEqual([]);
+  } finally {
+    child.emit("close", 0, null);
+    await worker;
+  }
+  expect(await worker).toBe(0);
+}
+
+/** What the fake vendor prints as its sign-in link, first half first, and the code it expects. */
+const LINK_START = "https://login.example.invalid/oauth2/";
+const LINK = `${LINK_START}auth?state=conpty-secret`;
+const CODE = "one-shot-conpty-code-77";
+
+/** One sign-in. `whileWaiting` looks at it before the code is pasted; the code then lets the
+ * vendor go even if that look failed. */
+async function signIn(
+  prepared: ReturnType<typeof prepareManifest>,
+  terminal: TerminalTransportResolution,
+  whileWaiting: (output: () => string) => Promise<void>,
+): Promise<number> {
+  // Keep even synthetic URLs and echoed input out of test output.
+  const output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  const worker = runWorker(prepared.manifestPath, async () => terminal);
+  try {
+    await whileWaiting(() => output.mock.calls.map(([chunk]) => String(chunk)).join(""));
+  } finally {
+    atomicPrivateJson(prepared.inputPath, {
+      version: SETUP_LOGIN_PROTOCOL_VERSION,
+      jobId: prepared.jobId,
+      executionId: prepared.executionId,
+      value: CODE,
+      submittedAt: new Date().toISOString(),
+    });
+    await worker;
+  }
+  return worker;
+}
+
+async function publishes(
+  { deviceCodePath, resultPath }: ReturnType<typeof prepareManifest>,
+  url: string,
+  output?: () => string,
+): Promise<void> {
+  await vi.waitFor(() => {
+    const actual = readRunnerDeviceCode(deviceCodePath)?.verificationUrl;
+    const plain = stripLoginControls(output?.() ?? "");
+    const start = plain.indexOf(LINK_START);
+    const facts = {
+      length: actual?.length,
+      expectedLength: url.length,
+      firstLineBreak: start < 0 ? undefined : plain.slice(start).indexOf("\n"),
+      endingObserved: output && plain.includes("&end=fixture"),
+      writes: sidecar.writes.length,
+      refusal: sidecar.writes.at(-1)?.refused,
+      exit: readRunnerResult(resultPath)?.exitCode,
+    };
+    expect(actual === url, JSON.stringify(facts)).toBe(true);
+  }, 8_000);
+}
+
+function prepareManifest(args = ["-e", "process.exit(0)"]): {
   manifestPath: string;
   resultPath: string;
   deviceCodePath: string;
@@ -329,7 +650,6 @@ function prepareManifest(): {
   mkdirSync(jobDir, { recursive: true });
   mkdirSync(profileDir, { recursive: true });
   const executable = captureExecutableEvidence(process.execPath);
-  const args = ["-e", "process.exit(0)"];
   const jobId = "setup-conpty";
   const executionId = "execution-conpty-1";
   const manifestPath = join(jobDir, "runner-manifest.json");
@@ -371,7 +691,7 @@ function prepareManifest(): {
 
 async function runWorker(
   manifestPath: string,
-  resolvePtyCommand: () => Promise<TerminalTransportResolution>,
+  resolvePtyCommand: typeof resolvePtyWrappedCommand,
   options: { spawnProcess?: typeof spawn } = {},
 ): Promise<number> {
   const previous = process.env.CLAUDEXOR_CONFIG_DIR;
@@ -417,11 +737,16 @@ function fakeConpty(control: string, exitCode: number): TerminalTransportResolut
   return readyNodeCommand(source);
 }
 
-function fakeInteractiveConpty(): TerminalTransportResolution {
+/** Prints the first half of its link, the rest once `gate` exists, and then only waits. */
+function fakeInteractiveConpty(gate: string): TerminalTransportResolution {
   const source = [
     `process.stderr.write(${JSON.stringify(`${CONPTY_HELPER_PROTOCOL}\tstarted\t4321\n`)});`,
-    `process.stdout.write("Sign in at https://accounts.google.com/o/oauth2/");`,
-    `setTimeout(() => process.stdout.write("auth?state=conpty-secret\\r\\n"), 20);`,
+    `process.stdout.write("Sign in at ${LINK_START}");`,
+    `const rest = setInterval(() => {`,
+    `  if (!require("node:fs").existsSync(${JSON.stringify(gate)})) return;`,
+    `  clearInterval(rest);`,
+    `  process.stdout.write("${LINK.slice(LINK_START.length)}\\r\\n");`,
+    `}, 10);`,
     `let input = "";`,
     `process.stdin.setEncoding("utf8");`,
     `process.stdin.on("data", chunk => {`,
@@ -432,7 +757,7 @@ function fakeInteractiveConpty(): TerminalTransportResolution {
     `    .map(match => String.fromCharCode(Number(match[1])))`,
     `    .join("");`,
     `  process.stdout.write("\\u001b[31mCODE:" + code + "\\u001b[0m\\r\\n");`,
-    `  setTimeout(() => process.exit(code === "one-shot-conpty-code-77" ? 7 : 9),10);`,
+    `  setTimeout(() => process.exit(code === "${CODE}" ? 7 : 9),10);`,
     `});`,
     `setTimeout(() => process.exit(3), 5000);`,
   ].join("\n");

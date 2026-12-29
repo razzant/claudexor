@@ -75,6 +75,8 @@ interface LoginDiagnostics {
   stdoutBytes?: number;
   stderrBytes?: number;
   codeEchoObserved?: boolean;
+  urlEndingObserved?: boolean;
+  stdoutUrl?: LoginSidecarFacts["disclosure"]["url"];
   sidecars?: LoginSidecarFacts;
 }
 

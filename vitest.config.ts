@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
@@ -16,6 +17,10 @@ export default defineConfig({
     // perf gate — keep it generous.
     testTimeout: 30_000,
     // Hermeticity: no test may touch the operator's real ~/.claudexor.
-    setupFiles: ["./vitest.setup.ts"],
+    setupFiles: [fileURLToPath(new URL("./vitest.setup.ts", import.meta.url))],
+    ...(process.env.CLAUDEXOR_VITEST_FORK_DIAGNOSTICS === "1" && {
+      globalSetup: fileURLToPath(new URL("./vitest.fork-setup.ts", import.meta.url)),
+      runner: fileURLToPath(new URL("./scripts/lib/vitest-fork-runner.mjs", import.meta.url)),
+    }),
   },
 });

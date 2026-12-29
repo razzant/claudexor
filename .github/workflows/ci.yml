@@ -318,6 +318,8 @@ jobs:
       # here because only Windows libuv aborts a forced exit after fetch(). The
       # release smoke's daemon stop loop runs under this runner's pwsh.
       - name: Test (platform auth, agy print, ConPTY, setup transport, SQL recovery, CLI exit)
+        env:
+          CLAUDEXOR_VITEST_FORK_DIAGNOSTICS: "1"
         run: >
           pnpm vitest run packages/schema/src/schema.test.ts
           packages/schema/src/platform-auth-policy.test.ts
@@ -387,6 +389,8 @@ jobs:
           packages/daemon/src/command-retention.test.ts
           packages/control-api/src/model-routes.test.ts
           scripts/lib/release-windows-stop.test.mjs
+          scripts/lib/vitest-fork-diagnostics.test.mjs
+          scripts/lib/win32-agy-acceptance-diagnostics.test.mjs
 
       # Preparation ownership: home tests collect without a PATH sh. Native
       # cases exercise healthy checkout, scratch-index cancellation, a real
@@ -436,6 +440,8 @@ jobs:
       # apart from the parallel step above so its timing line reads this lane's
       # own PowerShell and stop latency. That line is an observation, not a gate.
       - name: Writer birth identity and built daemon lifecycle (credential-free native processes)
+        env:
+          CLAUDEXOR_VITEST_FORK_DIAGNOSTICS: "1"
         run: >
           pnpm vitest run packages/daemon/src/writer-lease-pid-reuse.test.ts
           packages/cli/src/claudexord-writer-birth.test.ts
