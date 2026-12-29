@@ -268,10 +268,8 @@ describe("crash GC honors continuation custody", () => {
     const runDir = temp("run");
     const env = await editedEnvelope(repo, runDir, "task-stopped");
     const holder = { runId: "run-task-stopped", runDir };
-    await releaseRetainedEnvelope(
-      retainForContinuation(env, holder, "cancelled"),
-      AbortSignal.abort(),
-    );
+    const custody = retainForContinuation(env, holder, "cancelled");
+    await releaseRetainedEnvelope(custody, { byAge: true, signal: AbortSignal.abort() });
     expect(retainedEnvelopeOfRun(runDir, "run-task-stopped")).toBeNull();
     expect(existsSync(env.worktree_path)).toBe(true);
     ownerDied(envelopeBaseOf(env));

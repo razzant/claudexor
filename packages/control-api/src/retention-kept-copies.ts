@@ -89,7 +89,8 @@ export async function releaseUntouchedCopies(input: {
         // Nothing awaits from this check to the end of custody, the release's first step: a
         // successor accepted before it is named above, one accepted later finds no copy.
         if (due(base)?.retained_at !== custody.retained_at) continue;
-        if (!input.dryRun) await releaseRetainedEnvelope(custody, input.signal);
+        if (!input.dryRun)
+          await releaseRetainedEnvelope(custody, { byAge: true, signal: input.signal });
         // The release is done either way: files that would not go, or that a stop left, are an
         // orphan for the sweep of the next start.
         const left = !input.dryRun && existsSync(base);

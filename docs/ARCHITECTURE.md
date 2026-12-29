@@ -7555,14 +7555,15 @@ session kept in it included. A copy that holds work, one Git cannot judge in eit
 one kept for inspection, and one whose run is live or named by a retained command or
 thread stay. The receipt lists each release in `released_copies` and counts the others
 past the window that nothing names in `kept_copies`, by reason; a copy with work may
-wait for long, so these counts are informational, not holds. The release is the last
-step of a pass, so the run of a released copy follows the ordinary window from the next
+wait for long, so these counts are informational, not holds. The release comes after the
+runs are judged, so the run of a released copy follows the ordinary window from the next
 pass on, and a preview names what the pass itself does. A stop ends the removal, and the
 sweep of the next start finishes it. Once the kept tree is released, a later accepted
 continuation starts from the project base. Command pruning also exempts retained holders
 and successor commands while their predecessor record remains in the kept set,
 preserving the continuation handle and its single-successor claim across retained-event
-pruning. After a predecessor is pruned, its successor becomes eligible on a later pass.
+pruning. A run whose copy went by age alone is exempt for as long as its directory is
+there: its `final/retained-envelope.json` stays and then names nothing. After a predecessor is pruned, its successor becomes eligible on a later pass.
 The crash sweep never treats a kept envelope as an orphan (its auth is
 stripped again, and a missing holder pointer is rebuilt from authoritative
 custody); an envelope whose holder died mid-attempt with a changed tree or a

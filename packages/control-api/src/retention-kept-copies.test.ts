@@ -23,8 +23,10 @@ import {
   envelopeBaseOf,
   envelopeTreeChanged,
   readEnvelopeCustody,
+  releaseRetainedEnvelope,
   retainForContinuation,
   retainForInspection,
+  retainedEnvelopeBase,
   retainedEnvelopeOfRun,
   writeEnvelopeCustody,
 } from "@claudexor/workspace";
@@ -147,6 +149,8 @@ describe("a working copy kept for a stopped run", () => {
     expect(retainedEnvelopeOfRun(old.runDir, "run-old")).toBeNull();
     // The run itself is under the ordinary rule: here among the newest that are kept.
     expect(readFileSync(join(old.runDir, "final", "summary.md"), "utf8")).toBe("# stopped\n");
+    // Its copy's address stays with it: command pruning reads that as "can still be continued".
+    expect(retainedEnvelopeBase(old.runDir)).toBe(old.base);
     expect(retainedEnvelopeOfRun(young.runDir, "run-young")?.state).toBe("retained");
     expect((await f.pass()).released_copies).toEqual([]);
   });
@@ -328,20 +332,26 @@ describe("a working copy kept for a stopped run", () => {
     "releases a copy whose record spells its place through a link",
     async () => {
       const f = sandbox();
-      const { base, runDir } = await f.keep("run-linked");
       const runtime = dirname(f.runsDir);
       const link = join(f.root, "runtime");
-      symlinkSync(runtime, link);
       const linked = (path: string) => join(link, relative(runtime, path));
-      const custody = readEnvelopeCustody(base)!;
-      const { home_dir, worktree_path } = custody.envelope;
-      const places = { home_dir: linked(home_dir), worktree_path: linked(worktree_path) };
-      writeEnvelopeCustody(base, { ...custody, envelope: { ...custody.envelope, ...places } });
+      const keepLinked = async (runId: string) => {
+        const { base, runDir } = await f.keep(runId);
+        if (!existsSync(link)) symlinkSync(runtime, link);
+        const custody = readEnvelopeCustody(base)!;
+        const { home_dir, worktree_path } = custody.envelope;
+        const places = { home_dir: linked(home_dir), worktree_path: linked(worktree_path) };
+        writeEnvelopeCustody(base, { ...custody, envelope: { ...custody.envelope, ...places } });
+        return { base, runDir };
+      };
+      const discarded = await keepLinked("run-discarded");
+      await releaseRetainedEnvelope(readEnvelopeCustody(discarded.base)!);
+      expect(retainedEnvelopeBase(discarded.runDir)).toBeNull();
+      const { base } = await keepLinked("run-linked");
       const receipt = await f.pass();
       expect(receipt.errors).toEqual([]);
       expect(receipt.released_copies.map((copy) => copy.run_id)).toEqual(["run-linked"]);
-      expect(existsSync(base)).toBe(false);
-      expect(existsSync(join(runDir, "final", "retained-envelope.json"))).toBe(false);
+      expect([discarded.base, base].filter((path) => existsSync(path))).toEqual([]);
     },
   );
 });

@@ -253,13 +253,15 @@ function dropPointer(custody: EnvelopeCustody): void {
     rmSync(pointerPath(custody.holder_run_dir), { force: true });
 }
 
-/** Explicit disposition of a retained envelope (discard, apply): custody and
- * pointer end first, so the run stops reporting it; disk cleanup follows. */
+/** The end of a retained envelope (discard, apply, its age): custody and pointer end
+ * first, so the run stops reporting it; disk cleanup follows. Age alone leaves the run's
+ * pointer: it names nothing any more, but says that the run was kept to be continued, so
+ * command pruning keeps its command for as long as the run is there. */
 export async function releaseRetainedEnvelope(
   custody: EnvelopeCustody,
-  signal?: AbortSignal,
+  { byAge, signal }: { byAge?: boolean; signal?: AbortSignal | undefined } = {},
 ): Promise<void> {
-  dropPointer(custody);
+  if (!byAge) dropPointer(custody);
   if (custody.continuation_eligible === false)
     rmSync(pointerPath(custody.holder_run_dir, custody.envelope.attempt_id), { force: true });
   releaseEnvelopeCustody(envelopeBaseOf(custody.envelope));
