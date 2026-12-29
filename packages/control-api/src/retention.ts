@@ -265,11 +265,11 @@ export async function runRetentionPass(
     return listed.get(projects[index]!)!;
   };
 
-  const releasedCopies = await releaseUntouchedCopies({
+  const copies = await releaseUntouchedCopies({
     ...{ projects, records: recordsById, referenced, cutoff: runCutoff, dryRun, errors },
     ...{ signal: deps.signal, deferred, refreshProof, proofCurrent },
   });
-  for (const copy of releasedCopies) freedBytes += copy.freed_bytes;
+  for (const copy of copies.released_copies) freedBytes += copy.freed_bytes;
 
   runProjects: for (const [index, project] of projects.entries()) {
     if (deps.signal?.aborted) break;
@@ -553,7 +553,7 @@ export async function runRetentionPass(
     holds,
     truncated: truncated || invalidated || deps.signal?.aborted === true,
     deleted_reviews: deletedReviews,
-    released_copies: releasedCopies,
+    ...copies,
     freed_bytes: freedBytes,
     ...(effectsUnknown ? { effects: "unknown" } : {}),
     errors,

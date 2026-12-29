@@ -210,7 +210,39 @@
             "$ref": "#/definitions/ControlGcReceipt/properties/deleted_runs/items"
           },
           "default": [],
-          "description": "Working copies of stopped runs released (or would-be under dry_run): past the run window and proven to hold nothing beyond their checkout. The run named here follows the ordinary run rules from now on."
+          "description": "Working copies of stopped runs released (or would-be under dry_run), each with its scoped home: past the run window and proven to hold nothing beyond their checkout. The run named here follows the ordinary run rules from now on."
+        },
+        "kept_copies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "work",
+                  "unproven"
+                ],
+                "description": "work: a change, a new file or a Git object of its own, or kept because its changes could not be captured; unproven: Git could not tell, or its record names another place."
+              },
+              "count": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "example": {
+                "type": "string",
+                "description": "One of them: its run and its directory."
+              }
+            },
+            "required": [
+              "reason",
+              "count",
+              "example"
+            ],
+            "additionalProperties": false
+          },
+          "default": [],
+          "description": "Working copies of stopped runs that are past the run window and stay though no live run, thread or retained command names them, by reason. Informational, never a hold: such a copy waits to be continued, applied or discarded and holds nothing else back."
         },
         "freed_bytes": {
           "type": "integer",

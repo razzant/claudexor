@@ -258,23 +258,31 @@ export async function envelopeTreeChanged(env: WorkspaceEnvelope): Promise<boole
   return head.code === 0 ? head.stdout.trim() !== env.base_sha : null;
 }
 
-/** Whether a kept copy is proven to hold no work, so that its removal loses none. The clone borrows
- * its objects, and an edit that was staged, stashed or committed wrote one of its own, whatever the
- * tree shows now. Where Git cannot compare the tree with its base, because the project folder it
- * borrows from is gone, the copy answers for itself: no changed and no new file. Files the ignore
- * rules hide do not count, as in the decision to keep the copy. Anything unanswered is a no. */
-export async function envelopeUntouched(env: WorkspaceEnvelope): Promise<boolean> {
+/** Whether a kept copy is proven to hold no work, so that its removal loses none: false when it
+ * holds some, null when nobody can tell. The clone borrows its objects, and an edit that was staged,
+ * stashed or committed wrote one of its own, whatever the tree shows now. Where Git cannot compare
+ * the tree with its base, because the project folder it borrows from is gone, the copy answers for
+ * itself: no changed and no new file (a staged deletion does not show there). Files the ignore rules
+ * hide do not count, as in the decision to keep the copy. */
+export async function envelopeUntouched(env: WorkspaceEnvelope): Promise<boolean | null> {
   const changed = await envelopeTreeChanged(env);
   if (changed) return false;
   const objects = join(env.worktree_path, ".git", "objects");
   try {
+    // A shallow project is cloned with a pack, and the clone writes its alternates after it: a
+    // later pack is the copy's own, as `git gc` leaves one. Reuse of an object renews the date of
+    // its pack, never of the pack's index.
+    const cloned = (await lstat(join(objects, "info", "alternates"))).mtimeMs;
     for (const name of await readdir(objects)) {
-      // A pack came with the clone itself; it tells nothing only while Git can compare the tree.
-      if (name === "info" || (name === "pack" && changed === false)) continue;
-      if ((await readdir(join(objects, name))).length > 0) return false;
+      if (name === "info") continue;
+      for (const entry of await readdir(join(objects, name))) {
+        if (name !== "pack") return false;
+        if (!entry.endsWith(".idx")) continue;
+        if ((await lstat(join(objects, name, entry))).mtimeMs > cloned) return false;
+      }
     }
   } catch {
-    return false;
+    return null;
   }
   if (changed === false) return true;
   for (const query of [
@@ -282,7 +290,8 @@ export async function envelopeUntouched(env: WorkspaceEnvelope): Promise<boolean
     ["ls-files", "--others", "--exclude-standard"],
   ]) {
     const listed = await git(env.worktree_path, query);
-    if (listed.code !== 0 || listed.stdout.trim()) return false;
+    if (listed.code !== 0) return null;
+    if (listed.stdout.trim()) return false;
   }
   return true;
 }

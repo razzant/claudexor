@@ -7215,7 +7215,7 @@ unknown entries remain untouched and counted in `kept_unknown`. `held.native_hom
 counts vetoed homes only. Absence is `last: null`. An unreadable stored summary
 also returns `last: null` with a diagnostic shown by `gc --last`; it cannot prevent
 the next pass from replacing the record. Engines predating this read surface have no GET operation. New POST
-hold/truncation fields and `deleted_lanes` require `retention_report`, requested by a lockstep CLI;
+hold/truncation fields, `deleted_lanes`, `released_copies` and `kept_copies` require `retention_report`, requested by a lockstep CLI;
 GET omits `last_completed_at` and `failed_or_held_streak` unless its query includes
 `retention_report=true`, which `gc --last` sends only when CLI and daemon versions match.
 Older receipts parse with zero/empty defaults. It deletes ONLY terminal, unreferenced, non-actionable trees past
@@ -7459,13 +7459,18 @@ spawn. A kept envelope ends when a successor adopts it (custody moves, the tree 
 never deleted), when the run's result is applied, or with the `discard` decision;
 disk retention keeps a run tree that holds one. Once it has been kept for
 `runs_max_age_days`, the retention pass also releases one proven to hold nothing
-beyond its checkout: unchanged against its base by the check that decided to keep it
-or, where the project folder whose Git objects it borrows is gone, with no changed
-file, no new file and no Git object of its own. A tree with changes, one Git cannot
-judge, one kept for inspection, and one whose run is live or named by a retained
-command or thread stay. The receipt lists each release in `released_copies`, and the
-run follows the ordinary window from then on. Once the kept tree is released, a
-later accepted continuation starts from the project base. Command pruning also exempts retained holders and successor commands
+beyond its checkout: no Git object of its own, loose or packed after the clone, and a
+tree unchanged against its base by the check that decided to keep it. Where the
+project folder whose Git objects it borrows is gone, Git cannot make that comparison,
+and a tree with no changed and no new file is enough. The scoped home goes with the
+tree unexamined, a vendor session kept in it included. A copy that holds work, one Git
+cannot judge in either way, one kept for inspection, and one whose run is live or named
+by a retained command or thread stay. The receipt lists each release in
+`released_copies` and counts the others past the window that nothing names in
+`kept_copies`, by reason; a copy with work may wait for long, so these counts are
+informational, not holds. The run of a released copy follows the ordinary window from
+then on. Once the kept tree is released, a later accepted continuation starts from
+the project base. Command pruning also exempts retained holders and successor commands
 while their predecessor record remains in the kept set, preserving the
 continuation handle and its single-successor claim across retained-event pruning.
 After a predecessor is pruned, its successor becomes eligible on a later pass.
