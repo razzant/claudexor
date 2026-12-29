@@ -7,21 +7,19 @@ import type {
 } from "@claudexor/core";
 import { canonicalIsolationLocator } from "@claudexor/core";
 import { codexContinuity, codexStoreHome } from "./continuity.js";
-import { dropOutgrownHistoryView } from "./history-view.js";
+import { forgetVanishedConversations } from "./history-view.js";
 import { CODEX_SESSION_ID, RolloutInventory, rolloutPathDisappeared } from "./rollout-lineage.js";
 
 /** Conversations first, then Codex's index of them, which never forgets one by itself. */
-async function prune(input: NativeHomeRetentionInput) {
-  const inventory = new RolloutInventory();
-  const result = await pruneRollouts(input, inventory);
-  if (input.signal?.aborted || result.holdReason || result.truncated) return result;
+async function prune(input: NativeHomeRetentionInput): Promise<NativeHomeRetentionResult> {
+  const result = await pruneRollouts(input);
+  // A preview leaves the index out: what a visit gives back is known only afterwards.
+  if (input.dryRun || input.signal?.aborted) return result;
   try {
     if (!input.canPrune()) return result;
-    const view = await dropOutgrownHistoryView(input.home, inventory.knownIds, input.dryRun);
-    if (view) {
-      result.deleted_files.push(view.path);
-      result.freed_bytes += view.bytes;
-    }
+    const index = await forgetVanishedConversations(input.home, input.signal);
+    result.freed_bytes += index.freedBytes;
+    result.truncated ||= index.more;
   } catch (error) {
     result.errors.push(error instanceof Error ? error.message : String(error));
   }
@@ -30,7 +28,7 @@ async function prune(input: NativeHomeRetentionInput) {
 
 /** Retire cold dated rollout files only after the inventory has accounted for
  * every part that can supply a history base or affect the group's age. */
-async function pruneRollouts(input: NativeHomeRetentionInput, inventory: RolloutInventory) {
+async function pruneRollouts(input: NativeHomeRetentionInput) {
   const result: NativeHomeRetentionResult = {
     deleted_files: [],
     errors: [],
@@ -54,6 +52,7 @@ async function pruneRollouts(input: NativeHomeRetentionInput, inventory: Rollout
     return true;
   };
   if (cancelled()) return result;
+  const inventory = new RolloutInventory();
   // The scan fills this map. A retained group leaves it as soon as it is counted.
   const pending = inventory.groups;
   const keepReferenced = (id: string) => {
@@ -215,7 +214,7 @@ async function pruneRollouts(input: NativeHomeRetentionInput, inventory: Rollout
 const codexNativeHomeLifetime: NativeHomeLifetime = {
   status: "managed",
   preserves:
-    "Credentials, configuration, SQLite state and logs, archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass. The history view, which Codex rebuilds from its rollouts, goes once most conversations in it are gone.",
+    "Credentials, configuration, SQLite logs/indexes, archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass. In its history index only the rows of conversations without a file go.",
   home: (env) => canonicalIsolationLocator(codexStoreHome(env), "Codex retention home"),
   prune,
 };

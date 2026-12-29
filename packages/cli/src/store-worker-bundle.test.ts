@@ -25,9 +25,9 @@ afterEach(() => {
  * (CJS, `import.meta.url` defined to the bundle's own URL) and drives the
  * built store with that bundle as the worker entry.
  */
-describe("store workers inside the single-file daemon bundle", () => {
+describe("SQLite workers inside the single-file daemon bundle", () => {
   it.skipIf(process.platform === "win32" || !sqliteAvailable)(
-    "flusher and maintenance workers run from the bundle without starting a daemon",
+    "flusher, maintenance and Codex index workers run from the bundle without starting a daemon",
     async () => {
       const daemonEntry = join(repoRoot, "packages", "cli", "dist", "claudexord.js");
       const storeDist = join(repoRoot, "packages", "daemon", "dist", "store");
@@ -59,6 +59,10 @@ describe("store workers inside the single-file daemon bundle", () => {
       writeFileSync(
         driver,
         `
+import { once } from "node:events";
+import { mkdirSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { EngineStore } from ${JSON.stringify(pathToFileURL(join(storeDist, "store.js")).href)};
 import { MaintenanceController } from ${JSON.stringify(pathToFileURL(join(storeDist, "maintenance.js")).href)};
 const store = await EngineStore.open({ daemonDir: ${JSON.stringify(daemonDir)}, workerEntry: ${JSON.stringify(bundle)} });
@@ -69,7 +73,16 @@ await store.flushed();
 const maintenance = new MaintenanceController(store, { workerEntry: ${JSON.stringify(bundle)} });
 const integrity = await maintenance.integrityCheck();
 const facts = store.facts();
-process.stdout.write(JSON.stringify({ flusher: facts.flusher.state, barriers: facts.flusher.counters.barriers, integrity: integrity.ok, fact: facts.integrity }) + "\\n");
+const home = ${JSON.stringify(join(root, "codex"))};
+mkdirSync(home);
+const view = new DatabaseSync(home + "/view.sqlite");
+for (const table of ["thread_items", "thread_realtime_items", "thread_turns", "thread_history_projection_state"])
+  view.exec(\`CREATE TABLE \${table}(thread_id TEXT); INSERT INTO \${table} VALUES('vanished')\`);
+const codex = new Worker(${JSON.stringify(bundle)}, { workerData: { role: "codex-history-view", home, view: home + "/view.sqlite", budgetMs: 30_000 } });
+const [outcome] = await once(codex, "message");
+const left = view.prepare("SELECT count(*) AS n FROM thread_history_projection_state").get().n;
+view.close();
+process.stdout.write(JSON.stringify({ flusher: facts.flusher.state, barriers: facts.flusher.counters.barriers, integrity: integrity.ok, fact: facts.integrity, codex: { ...outcome, left } }) + "\\n");
 await maintenance.stop();
 await store.close();
 `,
@@ -86,11 +99,17 @@ await store.close();
         barriers: expect.any(Number),
         integrity: true,
         fact: "ok",
+        codex: { freedBytes: 0, more: false, left: 0 },
       });
       expect(facts.barriers).toBeGreaterThanOrEqual(1);
       // The worker threads loaded the whole daemon bundle and started nothing durable.
       expect(existsSync(configDir)).toBe(false);
-      expect(readdirSync(root).sort()).toEqual(["claudexord.bundle.cjs", "daemon", "driver.mjs"]);
+      expect(readdirSync(root).sort()).toEqual([
+        "claudexord.bundle.cjs",
+        "codex",
+        "daemon",
+        "driver.mjs",
+      ]);
     },
   );
 });

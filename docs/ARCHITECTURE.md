@@ -7401,15 +7401,15 @@ Credentials, configuration, SQLite state and logs, archived sessions, unknown
 filenames/layouts and symlinks remain untouched. One SQLite file is not a store of its
 own: `thread_history_1.sqlite` is Codex's index of its conversations for paging, computed
 from the rollout files, and Codex never removes a conversation from it, not even one whose
-files are gone. After the rollouts of a home the pass removes that file, never a row in it,
-when it is at least 16 MiB and most conversations it names have no rollout file left. It
-does so only while no process has the file open, which SQLite itself proves by leaving the
-write-ahead log; a file in another journal mode, one in use, one it cannot read, and one of
-another schema (another name) stay. Nothing is lost: `thread/resume` writes the missing
-rows back from the rollout, so the first resume of a conversation after it reads that
-file whole, and the model's context comes from the rollout in any case. Until then the
-paged history of a conversation is empty in a Codex up to 0.180 that somebody opens in
-that home by hand; the engine never reads it. Codex's other SQLite files are **not pruned: no proven
+files are gone. After the rollouts of a home the pass removes from it the rows of every
+conversation that has no file left in `sessions` or `archived_sessions`: the four deletes of
+Codex's own `thread/delete`, 64 rows to a transaction, then the freed pages, 2 MiB at a time.
+SQLite's locks carry this beside a running Codex, and what is alive keeps its rows. The work
+runs on a thread of its own, at most half a minute for a home in one pass; an index left
+unfinished marks the pass truncated and the next one goes on, so a large backlog takes hours
+or days. Its bytes count in `freed_bytes`; a preview does not estimate them. An index below
+1 MiB, one of another schema (another name) and one the pass cannot read stay, the last with
+an error. Codex's other SQLite files are **not pruned: no proven
 independent row/file lifetime contract**. Claude is
 **not pruned: its CLI owns transcript expiry and the engine has no independent
 sidecar deletion proof**. Cursor, Agy and OpenCode are **not pruned: their native
@@ -8315,8 +8315,8 @@ Typed refusals of the core: `engine_runtime_unsupported`,
 `store_schema_unsupported`, `store_flush_unavailable`, `store_full` (ENOSPC
 or SQLITE_FULL), `store_corrupt`, `store_busy` (the busy timeout is a fuse;
 hitting it is the `busy_waits` fact). The store workers travel inside the
-single-file daemon bundle: the bundle is their worker entry and the embedded
-worker modules self-start on `workerData`, while the daemon's direct-entry
+single-file daemon bundle, as the bulk worker and the Codex index worker do: the bundle is
+their worker entry and the embedded worker modules self-start on `workerData`, while the daemon's direct-entry
 check ignores worker threads.
 
 #### Legacy import and recovery
