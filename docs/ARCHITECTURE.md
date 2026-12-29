@@ -6529,6 +6529,10 @@ An acceptance is streamed as `command.accepted`: its record without the request,
 exact request for its run, Exact Retry and every addressed read, and leaves together with
 this copy, so the store keeps each request once; a started run states it in
 `context/task.yaml`. `run.created` and the live-message receipts name their text the same way.
+A stream-only reader therefore no longer sees the request. An acceptance stored by an earlier
+engine can still carry the whole `record.params` and neither field, and one cursor can return
+the shorter form after an upgrade, so a reader takes both forms. The digest identifies the
+request and fetches nothing: a client that needs its own record of what it sent keeps one.
 
 Each connection replays and tails its partition in bounded keyset pages owned by
 the store: at most 256 rows and 1 MiB of stored payload per page, sized from the
@@ -8011,9 +8015,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   as the owning transaction. Where the bytes are known at an asynchronous
   boundary before that synchronous owner (an enqueued command, a returned run
   result and its updated event, a thread turn prompt, a deferred draft after its
-  capture, and a promoted draft's successor command after validation, under the
-  job id and creation time the promotion then uses), the file is first written off the request
-  thread: the same `O_DSYNC` temp on the libuv pool, hard-linked into place only
+  capture, and a promoted draft's successor command after validation), the file
+  is first written off the request thread: the same `O_DSYNC` temp on the libuv
+  pool, hard-linked into place only
   while absent, the file itself not registered. Staged writes create no
   directory; before the first one the store creates its body directory on the
   request thread and registers each new level with the flusher, as a
@@ -8246,8 +8250,9 @@ kept only for cold import and an independent frozen copy kept for tests.
   have the digest the command holds, and the command's body reads back whole. The main
   thread then replaces the row in place, same sequence and time, and the released file goes
   by the rule above. A copy that is unreadable, differs, or has no command stays whole. A
-  replaced copy leaves the walked index, so an interrupted walk resumes at the next start
-  and a finished one costs a page or two; one log line states what was freed and kept.
+  replaced copy leaves the walked index, so a walk that a stop interrupts resumes at the next
+  start, and after a finished one a start reads only the events still stored outside their
+  row; one log line states what was freed and kept.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop
   operations. Slot and group deletions name the partial indexes `event_slot`
   and `event_group`, so each is an addressed `(pid, key)` lookup whose cost

@@ -9,7 +9,11 @@ import { builtWorker } from "./resource-fixture.js";
  * maintenance worker run from the daemon's built dist, as do workspace-package
  * imports. `builtWorker` checks existence, not freshness: rebuild the daemon
  * after changing a worker or its protocol. */
-export async function sourceSqlFixture(root: string, now?: () => Date) {
+export async function sourceSqlFixture(
+  root: string,
+  now?: () => Date,
+  log?: (line: string) => void,
+) {
   const maintenance = { workerEntry: builtWorker("maintenance-worker.js") };
   const store = await EngineStore.open({
     daemonDir: join(root, "daemon"),
@@ -18,7 +22,11 @@ export async function sourceSqlFixture(root: string, now?: () => Date) {
   });
   if (!currentGeneration(store, "global"))
     store.transaction(() => setGlobalGenerationInTx(store, createPartition(store, "global").pid));
-  const graph = createSqlDaemonServices(store, { purgeFiles: async () => [root], maintenance });
+  const graph = createSqlDaemonServices(store, {
+    purgeFiles: async () => [root],
+    maintenance,
+    ...(log ? { log } : {}),
+  });
   let closing: Promise<void> | undefined;
   return {
     store,

@@ -40,7 +40,8 @@ export interface RepeatedRequestPage {
   next: StoredEventCursor | null;
 }
 
-const REPEATED_REQUEST_ROWS = 100;
+/** Bounds what a page reads before its first look at the clock, and one write transaction. */
+const REPEATED_REQUEST_ROWS = 25;
 export const STORED_EVENTS_SQL = `SELECT payload_sha, pid, seq, type FROM event INDEXED BY event_payload
   WHERE payload_sha IS NOT NULL AND (payload_sha, pid, seq) > (?, ?, ?)
   ORDER BY payload_sha, pid, seq LIMIT ${REPEATED_REQUEST_ROWS}`;
@@ -105,7 +106,7 @@ function repeatedRequest(
  * Replace every stored whole acceptance that repeats its command's request. A copy keeps
  * its place in the stream; the released file goes by the shared owner rule, one at a time.
  * Nothing marks progress: a replaced copy leaves the walked index, so an interrupted walk
- * resumes at the next start and a finished one costs that start a page or two.
+ * resumes at the next start, and after a finished one a start reads only what is left there.
  */
 export async function dropRepeatedRequests(
   store: EngineStore,
@@ -115,8 +116,9 @@ export async function dropRepeatedRequests(
 ): Promise<{ dropped: number; freedBytes: number; kept: number }> {
   const total = { dropped: 0, freedBytes: 0, kept: 0 };
   let after: StoredEventCursor | null = FIRST_STORED_EVENT;
-  while (after && !signal.aborted) {
+  while (after) {
     const page: RepeatedRequestPage = await read(after);
+    if (signal.aborted) break; // the daemon is stopping: the next start proves this page again
     after = page.next;
     total.kept += page.kept;
     if (page.repeated.length === 0) continue;

@@ -1,11 +1,12 @@
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   dropRepeatedRequests,
+  readRepeatedRequests,
   STORED_EVENTS_SQL,
-  type RepeatedRequestPage,
+  type StoredEventCursor,
 } from "./accepted-copies.js";
 import { readJournalEvents } from "./cursors.js";
 import { sourceSqlFixture } from "./test-support/source-sql-fixture.js";
@@ -29,7 +30,8 @@ const never = () => new AbortController().signal;
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cx-accepted-copies-")));
   removals.push(() => rmSync(root, { recursive: true, force: true }));
-  const f = await sourceSqlFixture(root);
+  const logs: string[] = [];
+  const f = await sourceSqlFixture(root, undefined, (line) => logs.push(line));
   cleanup.push(() => f.close());
   const { store, graph } = f;
   const commands = graph.commands.current();
@@ -74,7 +76,7 @@ async function fixture() {
   const files = () => readdirSync(store.paths.blobs).length;
   const reclaim = (signal = never()) =>
     dropRepeatedRequests(store, graph.blobs, graph.maintenance.repeatedRequests, signal);
-  return { ...f, commands, accept, event, stored, paramsFile, storeWhole, files, reclaim };
+  return { ...f, logs, commands, accept, event, stored, paramsFile, storeWhole, files, reclaim };
 }
 
 describe("an accepted request is stored once", () => {
@@ -121,9 +123,26 @@ describe("an accepted request is stored once", () => {
     expect(await f.reclaim()).toEqual({ dropped: 0, freedBytes: 0, kept: 0 });
   });
 
+  it("frees a replaced copy only behind the barrier of its own replacement", async () => {
+    const f = await fixture();
+    f.accept("job-1");
+    const copy = f.storeWhole("job-1");
+    // An owner change of the same file, durable before the walk. Were it the one awaited,
+    // a power cut could bring back the row that names the file after the file is gone.
+    const earlier = f.graph.blobs.noteOwnerChange(basename(copy));
+    await f.store.synced(earlier);
+    const awaited = vi.spyOn(f.store, "synced");
+
+    expect(await f.reclaim()).toMatchObject({ dropped: 1 });
+
+    expect(existsSync(copy)).toBe(false);
+    expect(awaited).toHaveBeenCalled();
+    for (const [generation] of awaited.mock.calls) expect(generation).toBeGreaterThan(earlier);
+  });
+
   it("keeps a whole copy that is the last good one or not the command's request", async () => {
     const f = await fixture();
-    for (const id of ["lost", "torn", "other", "orphan"]) f.accept(id);
+    for (const id of ["lost", "torn", "other", "orphan", "moved"]) f.accept(id);
     const lost = f.storeWhole("lost");
     rmSync(f.paramsFile("lost"));
     const torn = f.storeWhole("torn");
@@ -131,43 +150,71 @@ describe("an accepted request is stored once", () => {
     const other = f.storeWhole("other", (params) => ({ ...params, prompt: prompt("changed") }));
     const orphan = f.storeWhole("orphan");
     f.store.prepare("DELETE FROM command WHERE id='orphan'").run();
+    // A command of another partition does not leave together with this copy.
+    const moved = f.storeWhole("moved");
+    f.store.prepare("UPDATE command SET pid=pid+1 WHERE id='moved'").run();
 
-    expect(await f.reclaim()).toEqual({ dropped: 0, freedBytes: 0, kept: 4 });
+    expect(await f.reclaim()).toEqual({ dropped: 0, freedBytes: 0, kept: 5 });
 
-    for (const file of [lost, torn, other, orphan]) expect(existsSync(file)).toBe(true);
+    for (const file of [lost, torn, other, orphan, moved]) expect(existsSync(file)).toBe(true);
     const whole = readJournalEvents(f.store, "global", undefined, f.graph.blobs);
     expect(whole.map((event) => (event.payload as any).record.params.prompt.length)).toEqual([
-      80_000, 80_000, 80_000, 80_000,
+      80_000, 80_000, 80_000, 80_000, 80_000,
     ]);
   });
 
-  it("leaves a row pruned after its page was read, and resumes an interrupted walk", async () => {
+  it("leaves a row that was pruned or replaced after its page was read", async () => {
+    const f = await fixture();
+    for (const id of ["job-a", "job-b"]) f.accept(id);
+    const replaced = f.stored("job-b");
+    f.storeWhole("job-a");
+    f.storeWhole("job-b");
+    const read = async (after: StoredEventCursor) => {
+      const page = await f.graph.maintenance.repeatedRequests(after);
+      expect(page.repeated).toHaveLength(2);
+      // While the page travels, one command is pruned and another walk takes the other copy.
+      f.commands.prune(["job-a"]);
+      expect(await f.reclaim()).toMatchObject({ dropped: 1 });
+      return page;
+    };
+    const report = await dropRepeatedRequests(f.store, f.graph.blobs, read, never());
+    expect(report).toEqual({ dropped: 0, freedBytes: 0, kept: 0 });
+    expect(f.event("job-a")).toBeUndefined();
+    expect(f.stored("job-b")).toEqual(replaced);
+  });
+
+  it("writes nothing once its start is stopping, and the next start does the work", async () => {
     const f = await fixture();
     const ids = ["job-a", "job-b", "job-c"];
     for (const id of ids) f.accept(id);
-    const copies = new Map(ids.map((id) => [id, f.storeWhole(id)]));
+    const copies = ids.map((id) => f.storeWhole(id));
     const stop = new AbortController();
-    const read = vi.fn(async (...args: Parameters<typeof f.graph.maintenance.repeatedRequests>) => {
-      const page: RepeatedRequestPage = await f.graph.maintenance.repeatedRequests(...args);
-      expect(page.repeated).toHaveLength(3);
-      // While the page travels: one command is pruned, and the start is stopped.
-      f.commands.prune(["job-a"]);
+    const read = vi.fn(async (after: StoredEventCursor) => {
+      const page = await f.graph.maintenance.repeatedRequests(after);
       stop.abort();
-      return {
-        ...page,
-        repeated: page.repeated.filter((copy) => copy.seq !== f.event("job-c").seq),
-      };
+      return page;
     });
+    const stopped = await dropRepeatedRequests(f.store, f.graph.blobs, read, stop.signal);
+    expect(stopped).toEqual({ dropped: 0, freedBytes: 0, kept: 0 });
+    expect(copies.every(existsSync)).toBe(true);
+    expect(await f.reclaim()).toMatchObject({ dropped: 3, kept: 0 });
+    expect(copies.some(existsSync)).toBe(false);
+  });
 
-    const report = await dropRepeatedRequests(f.store, f.graph.blobs, read, stop.signal);
-
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(report).toMatchObject({ dropped: 1, kept: 0 });
-    expect(f.event("job-a")).toBeUndefined();
-    expect(existsSync(copies.get("job-b")!)).toBe(false);
-    expect(existsSync(copies.get("job-c")!)).toBe(true);
-    expect(await f.reclaim()).toMatchObject({ dropped: 1, kept: 0 });
-    expect(existsSync(copies.get("job-c")!)).toBe(false);
+  it("hands a page over when its time is up, and the next one goes on from there", async () => {
+    const f = await fixture();
+    const ids = ["job-a", "job-b", "job-c"];
+    for (const id of ids) f.accept(id);
+    for (const id of ids) f.storeWhole(id);
+    const seen: number[] = [];
+    let after: StoredEventCursor | null = ["", 0, 0];
+    while (after) {
+      const page = readRepeatedRequests(f.store, f.store.paths.blobs, after, 0);
+      expect(page.repeated).toHaveLength(1);
+      seen.push(...page.repeated.map((copy) => copy.seq));
+      after = page.next;
+    }
+    expect(seen.sort()).toEqual(ids.map((id) => f.event(id).seq).sort());
   });
 
   it("walks only events stored outside their row, past other types and full pages", async () => {
@@ -186,7 +233,7 @@ describe("an accepted request is stored once", () => {
       const insert = f.store.prepare(
         "INSERT INTO event(pid,seq,time,type,payload,payload_sha) VALUES(?,?,'t','run.event',x'6e756c6c',?)",
       );
-      for (let i = 0; i < 250; i += 1)
+      for (let i = 0; i < 60; i += 1)
         insert.run(ledger.generation.pid, 1_000 + i, i.toString(16).padStart(64, "0"));
     });
     const read = vi.fn(f.graph.maintenance.repeatedRequests);
@@ -201,8 +248,12 @@ describe("an accepted request is stored once", () => {
     f.accept("job-1");
     const copy = f.storeWhole("job-1");
     const sweep = vi.spyOn(f.graph.maintenance, "sweepOrphans");
+    const walk = vi.spyOn(f.graph.maintenance, "repeatedRequests");
     await f.graph.reclaimAfterStartup(never());
-    expect(sweep).toHaveBeenCalledTimes(1);
+    expect(sweep.mock.invocationCallOrder[0]).toBeLessThan(walk.mock.invocationCallOrder[0]!);
+    expect(f.logs).toEqual([
+      expect.stringMatching(/1 accepted requests now stored once \(\d{5,} bytes freed\); 0 kept/),
+    ]);
     expect(existsSync(copy)).toBe(false);
     expect(f.commands.get("job-1")?.params).toMatchObject({ prompt: prompt("job-1") });
   });
