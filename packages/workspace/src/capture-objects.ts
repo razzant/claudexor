@@ -2,6 +2,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { readdir, stat as fileStat } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { measureWork } from "@claudexor/util";
 import { gitObserved } from "./git-observed.js";
 import { repositoryObjectFormat, storeBoundaryCommit, treeOf } from "./git-result.js";
 import { throwIfCancelled } from "./git-run.js";
@@ -126,12 +127,23 @@ export async function preflightCaptureSpace(
       signal,
     })
   ).stdout.trim();
+  const entries = status.stdout.split("\0");
   let bytes = 0;
-  for (const [index, entry] of status.stdout.split("\0").entries()) {
-    if (index % SIZED_PER_TURN === SIZED_PER_TURN - 1) {
+  for (let start = 0; start < entries.length; start += SIZED_PER_TURN) {
+    if (start > 0) {
       await nextTurn();
       throwIfCancelled(signal);
     }
+    const portion = entries.slice(start, start + SIZED_PER_TURN);
+    bytes += measureWork("file.walk", () => changedFileBytes(top, portion));
+  }
+  assertSpaceFor(scratchDir, bytes, "capture");
+  return bytes;
+}
+
+function changedFileBytes(top: string, entries: readonly string[]): number {
+  let bytes = 0;
+  for (const entry of entries) {
     if (entry.length < 4 || entry[1] === "D" || entry[0] === "D") continue;
     try {
       const stat = lstatSync(join(top, entry.slice(3)));
@@ -140,7 +152,6 @@ export async function preflightCaptureSpace(
       // Vanished meanwhile: it adds nothing to write.
     }
   }
-  assertSpaceFor(scratchDir, bytes, "capture");
   return bytes;
 }
 

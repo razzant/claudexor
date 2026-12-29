@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import type { HarnessProgram, SelectedHarnessProgram } from "@claudexor/schema";
-import { redactSecrets } from "@claudexor/util";
+import { measureWork, redactSecrets } from "@claudexor/util";
 import { envPath } from "./launch-refusal.js";
 import { interpretedCommand } from "./npm-launch.js";
 import {
@@ -192,15 +192,17 @@ export function resolveSelectedProgram(
         question.env,
         command.interpreter,
       );
-      const result = (options.spawn ?? spawnSync)(invocation.binary, invocation.args, {
-        env: invocation.env,
-        cwd: options.cwd,
-        encoding: "utf8",
-        timeout: VERSION_TIMEOUT_MS,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const result = measureWork({ operation: "process.sync", site: "version" }, () =>
+        (options.spawn ?? spawnSync)(invocation.binary, invocation.args, {
+          env: invocation.env,
+          cwd: options.cwd,
+          encoding: "utf8",
+          timeout: VERSION_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        }),
+      );
       if (result.status === 0 && !result.error)
         return withVersion(observed, String(result.stdout ?? ""));
       reason = endReason({ error: result.error, signal: result.signal, code: result.status });

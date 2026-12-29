@@ -2,7 +2,6 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
-  fsyncSync,
   linkSync,
   lstatSync,
   openSync,
@@ -14,7 +13,7 @@ import {
 import { copyFile, link, lstat, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import { dirname, join, resolve } from "node:path";
-import { ensureDir, fsyncDirectory, sha256 } from "./index.js";
+import { ensureDir, fsyncDirectory, measureWork, syncFileDescriptor, sha256 } from "./index.js";
 import { withPoolWriteSlot } from "./libuv-pool.js";
 import { ensureDirAsync } from "./write-async.js";
 
@@ -33,7 +32,7 @@ function publishLink(source: string, target: string, durable: boolean): void {
       if (durable) {
         const fd = openSync(temp, "r+");
         try {
-          fsyncSync(fd);
+          syncFileDescriptor(fd, "patchCopy");
         } finally {
           closeSync(fd);
         }
@@ -85,7 +84,7 @@ export function writePatchObject(
   if (durable) {
     const fd = openSync(object, "r+");
     try {
-      fsyncSync(fd);
+      syncFileDescriptor(fd, "patch");
     } finally {
       closeSync(fd);
     }
@@ -216,7 +215,7 @@ export async function prunePatchObjects(
     if (stat.nlink !== 1 + (dryRun ? (plannedUnlinks.get(`${stat.dev}:${stat.ino}`) ?? 0) : 0))
       continue;
     bytes += stat.size;
-    if (!dryRun) unlinkSync(path);
+    if (!dryRun) measureWork({ operation: "store.unlink", site: "patch" }, () => unlinkSync(path));
   }
   return bytes;
 }

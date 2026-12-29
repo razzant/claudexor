@@ -2,7 +2,7 @@ import { CONTINUITY_PROFILE_LOCATOR_ENV, type AdapterRegistry } from "@claudexor
 import { loadConfig } from "@claudexor/config";
 import type { DiskRetentionReferences, ProjectThreadPort } from "@claudexor/daemon";
 import { type CredentialProfile, type GcHold, type GcNativeHomeReport } from "@claudexor/schema";
-import { measureSection, noProjectRepoRoot } from "@claudexor/util";
+import { measureSection, measureWork, noProjectRepoRoot } from "@claudexor/util";
 import { buildRegistry } from "./registry.js";
 import { collectNativeRunSessions, retainedNativeSessions } from "@claudexor/control-api";
 
@@ -71,14 +71,18 @@ export function createNativeHomeRetention(deps: {
           if (!current) return false;
           const uncertainty = snapshot.nativeReferenceError?.();
           if (uncertainty) throw new Error(uncertainty);
-          for (const run of snapshot.nativeWatchRunDirs ?? [])
-            collectNativeRunSessions(
-              run,
-              references,
-              seenRunDirs,
-              request.ignoredRunIds,
-              request.signal,
-            );
+          const watched = snapshot.nativeWatchRunDirs;
+          if (watched?.size)
+            measureWork("file.walk", () => {
+              for (const run of watched)
+                collectNativeRunSessions(
+                  run,
+                  references,
+                  seenRunDirs,
+                  request.ignoredRunIds,
+                  request.signal,
+                );
+            });
           return true;
         };
         await snapshot.refresh?.();
@@ -200,6 +204,23 @@ export function createNativeHomeRetention(deps: {
               `native home ${harness}/${profile?.profile_id ?? "default"}: ${report.reason}`,
             );
           }
+        }
+      }
+      // Last, because it may take minutes and the proofs above would age meanwhile.
+      for (const report of request.dryRun ? [] : result.reports) {
+        const lifetime = registry.get(report.harness_id)?.nativeHomeLifetime;
+        if (report.status !== "checked" || lifetime?.status !== "managed") continue;
+        if (request.signal?.aborted) break;
+        try {
+          const tidied = await lifetime.tidy?.(report.home!, request.signal);
+          if (!tidied) continue;
+          report.freed_bytes += tidied.freedBytes;
+          result.freedBytes += tidied.freedBytes;
+          report.truncated ||= tidied.more;
+          result.truncated ||= tidied.more;
+        } catch (error) {
+          report.errors.push(String(error));
+          result.errors.push(`native home ${report.harness_id}: ${String(error)}`);
         }
       }
       if (request.signal?.aborted) {

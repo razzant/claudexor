@@ -2,6 +2,7 @@ import { closeSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { measureWork, processTiming } from "@claudexor/util";
 import { StoreBusyError, StoreCorruptError, StoreFullError } from "./errors.js";
 import { EngineStore, type EngineStoreOptions } from "./store.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
@@ -51,6 +52,62 @@ function damageTable(store: EngineStore, table: string) {
 }
 
 describeStore("native statement execution observation", () => {
+  it("times cached reads, lazy steps and execution separately from COMMIT", async () => {
+    const store = await open();
+    const read = store.prepare("SELECT 'private' UNION ALL SELECT 'second'");
+    const write = store.prepare("CREATE TABLE private_table(id)");
+    processTiming.roll(1, new Date(0).toISOString());
+    read.get();
+    read.all();
+    const rows = read.iterate();
+    rows.next();
+    rows.return!();
+    store.transaction(() => write.run());
+    processTiming.roll(10_000, new Date(10_000).toISOString());
+    const { work, ioWork } = processTiming.windowSections();
+    expect(ioWork["store.sqlite_read"]?.count).toBe(5); // get, all, iterate, next, return
+    expect(ioWork["store.sqlite_exec"]?.count).toBe(2); // BEGIN, run
+    expect(work["store.commit"]?.count).toBe(1);
+    expect(JSON.stringify(processTiming.facts())).not.toContain("private");
+  });
+
+  it("times each iterator step in its window, excluding work between steps", async () => {
+    const store = await open();
+    let now = 0;
+    store.db.function("charge", (cost) => (now += Number(cost)));
+    const read = store.prepare(
+      "SELECT charge(3) AS n UNION ALL SELECT charge(7) UNION ALL SELECT charge(4)",
+    );
+    const roll = () => processTiming.roll(10_000, new Date(now).toISOString());
+    roll();
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const rows = read.iterate();
+      expect(rows.next().value).toEqual({ n: 3 });
+      now += 100;
+      expect(rows.next().value).toEqual({ n: 110 });
+      roll();
+      expect(processTiming.windowSections().ioWork["store.sqlite_read"]).toEqual({
+        count: 3, // iterate and two next calls
+        totalMs: 10,
+        maxMs: 7,
+      });
+      measureWork("control.handler", () => {
+        now += 5;
+        expect(rows.next().value).toEqual({ n: 119 });
+        now += 200;
+        rows.return?.();
+      });
+      roll();
+      expect(processTiming.windowSections()).toMatchObject({
+        work: { "control.handler": { count: 1, totalMs: 209, maxMs: 209 } },
+        ioWork: { "store.sqlite_read": { count: 2, totalMs: 4, maxMs: 4 } },
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it.each(["get", "all", "run", "iterate"] as const)(
     "maps real corruption after prepare through %s, before caller catch",
     async (method) => {

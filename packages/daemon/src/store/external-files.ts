@@ -1,4 +1,4 @@
-import { processTiming, withPoolWriteSlot } from "@claudexor/util";
+import { measureWork, processTiming, withPoolWriteSlot } from "@claudexor/util";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -88,15 +88,15 @@ export function writeExternalFile(
       fd = null;
       closed = performance.now();
       if (input.keepExisting && existsSync(target)) {
-        unlinkSync(temp);
+        measureWork({ operation: "store.unlink", site: "duplicate" }, () => unlinkSync(temp));
         return { path: target, generation: registry.registerExternal(input.dir), written: false };
       }
-      renameSync(temp, target);
+      measureWork({ operation: "store.rename", site: "external" }, () => renameSync(temp, target));
       written = true;
     } catch (error) {
       if (fd !== null) closeSync(fd);
       try {
-        unlinkSync(temp);
+        measureWork({ operation: "store.unlink", site: "writeFailed" }, () => unlinkSync(temp));
       } catch {
         /* best effort; the orphan sweep removes stale .tmp files */
       }
@@ -152,13 +152,15 @@ export function publishStagedFile(
   const target = join(input.dir, input.name);
   let written = false;
   try {
-    renameSync(input.temp, target);
+    measureWork({ operation: "store.rename", site: "staged" }, () =>
+      renameSync(input.temp, target),
+    );
     written = true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EXDEV" && code !== "ENOENT") throw mapStoreError(error, `publishing ${target}`);
     try {
-      unlinkSync(input.temp);
+      measureWork({ operation: "store.unlink", site: "stageFailed" }, () => unlinkSync(input.temp));
     } catch {
       /* best effort; the orphan sweep removes stale .tmp files */
     }

@@ -2,7 +2,7 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { RunTelemetry, validateRunFactsInvariants, type RunEvent } from "@claudexor/schema";
-import { appendLine, hashJson } from "@claudexor/util";
+import { measureWork, appendLine, hashJson } from "@claudexor/util";
 import { parse as parseYaml } from "yaml";
 import type { JobRecord } from "../job-record.js";
 import {
@@ -255,7 +255,7 @@ export class SqlTerminalFiles {
     this.staged.delete(runId);
     for (const { temp } of entries?.values() ?? []) {
       try {
-        unlinkSync(temp);
+        measureWork({ operation: "store.unlink", site: "terminal" }, () => unlinkSync(temp));
       } catch {
         /* the orphan sweep reclaims it after the next start */
       }

@@ -23,6 +23,8 @@ import type { ChildProcess } from "node:child_process";
  * descendants the daemon recorded while the run was live.
  */
 import { spawnSync } from "node:child_process";
+import { measureWork } from "@claudexor/util";
+import { readTimedIdentity } from "./timed-identity.js";
 import {
   ProcessGroupService,
   defaultProcessGroupService,
@@ -123,7 +125,9 @@ export function killWindowsProcessTree(
   const taskkill = `${systemRoot}\\System32\\taskkill.exe`;
   let out: { status: number | null; stdout: string; stderr: string };
   try {
-    out = run(taskkill, ["/PID", String(pid), "/T", "/F"]);
+    out = measureWork({ operation: "process.sync", site: "taskkill" }, () =>
+      run(taskkill, ["/PID", String(pid), "/T", "/F"]),
+    );
   } catch (error) {
     return {
       status: "failed",
@@ -168,7 +172,9 @@ export function readProcessTable(
 ): ProcessTreeNode[] {
   let out: { status: number | null; stdout: string };
   try {
-    out = run("ps", ["-A", "-o", "pid=,ppid=,pgid="]);
+    out = measureWork({ operation: "process.sync", site: "processTable" }, () =>
+      run("ps", ["-A", "-o", "pid=,ppid=,pgid="]),
+    );
   } catch {
     return [];
   }
@@ -425,7 +431,8 @@ const loopTurn = (): Promise<void> => new Promise((resolve) => setImmediate(reso
 export async function reapProcessTree(
   opts: ReapProcessTreeOptions,
 ): Promise<ProcessTreeTerminationOutcome> {
-  if (resolveKillTreeStrategy(opts.platform ?? process.platform) === "windows_taskkill") {
+  const platform = opts.platform ?? process.platform;
+  if (resolveKillTreeStrategy(platform) === "windows_taskkill") {
     // No `ps`, no pgids, no group ESRCH probe on win32 — the POSIX ladder
     // below would capture nothing and falsely report `confirmed`. The kill is
     // issued synchronously before the first await, like the POSIX capture.
@@ -463,7 +470,8 @@ export async function reapProcessTree(
   // usable identity source). With no `rootIdentity` supplied this is always true.
   const rootStillReapable = (): boolean => {
     if (!opts.rootIdentity) return true;
-    const comparison = compareProcessIdentity(opts.rootIdentity, identity.read(opts.rootPid));
+    const observed = readTimedIdentity(identity, opts.rootPid, platform);
+    const comparison = compareProcessIdentity(opts.rootIdentity, observed);
     return comparison !== "different" && comparison !== "missing";
   };
 

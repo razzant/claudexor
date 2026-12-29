@@ -6,7 +6,9 @@ import type {
   NativeHomeRetentionResult,
 } from "@claudexor/core";
 import { canonicalIsolationLocator } from "@claudexor/core";
+import { measureWork } from "@claudexor/util";
 import { codexContinuity, codexStoreHome } from "./continuity.js";
+import { forgetVanishedConversations } from "./history-view.js";
 import { CODEX_SESSION_ID, RolloutInventory, rolloutPathDisappeared } from "./rollout-lineage.js";
 
 /** Retire cold dated rollout files only after the inventory has accounted for
@@ -136,7 +138,7 @@ async function prune(input: NativeHomeRetentionInput) {
         return hold(`native retention proof unreadable (${String(error)}): ${home}`);
       }
       try {
-        const directoryChanged = inventory.checkDirectories();
+        const directoryChanged = measureWork("file.walk", () => inventory.checkDirectories());
         if (directoryChanged) return hold(directoryChanged, true);
         // Every surviving member still participates in the age proof.
         let freedBytes = 0;
@@ -158,7 +160,9 @@ async function prune(input: NativeHomeRetentionInput) {
         }
         if (!input.dryRun) {
           try {
-            unlinkSync(part.path);
+            measureWork({ operation: "store.unlink", site: "rollout" }, () =>
+              unlinkSync(part.path),
+            );
           } catch (error) {
             if (rolloutPathDisappeared(error)) return hold(`rollout changed: ${part.path}`, true);
             if (unreadable) return hold(`unlink failed for ${part.path}: ${String(error)}`);
@@ -197,9 +201,10 @@ async function prune(input: NativeHomeRetentionInput) {
 const codexNativeHomeLifetime: NativeHomeLifetime = {
   status: "managed",
   preserves:
-    "Credentials, configuration, SQLite logs/indexes, archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass.",
+    "Credentials, configuration, SQLite logs/indexes (of the history index all but the rows of conversations without a file), archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass.",
   home: (env) => canonicalIsolationLocator(codexStoreHome(env), "Codex retention home"),
   prune,
+  tidy: forgetVanishedConversations,
 };
 
 export const codexPersistence = {
