@@ -249,6 +249,12 @@ export const ControlGcReceipt = z
       .nonnegative()
       .default(0)
       .describe("Number of orphan lane directories removed during this pass."),
+    released_copies: z
+      .array(GcRunDeletion)
+      .default([])
+      .describe(
+        "Working copies of stopped runs released (or would-be under dry_run): past the run window and proven to hold nothing beyond their checkout. The run named here follows the ordinary run rules from now on.",
+      ),
     freed_bytes: z
       .number()
       .int()

@@ -204,6 +204,14 @@
           "default": 0,
           "description": "Number of orphan lane directories removed during this pass."
         },
+        "released_copies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ControlGcReceipt/properties/deleted_runs/items"
+          },
+          "default": [],
+          "description": "Working copies of stopped runs released (or would-be under dry_run): past the run window and proven to hold nothing beyond their checkout. The run named here follows the ordinary run rules from now on."
+        },
         "freed_bytes": {
           "type": "integer",
           "minimum": 0,

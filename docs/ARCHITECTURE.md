@@ -7455,11 +7455,17 @@ appear there.
 Route-scoped auth that Claudexor
 itself seeds in that home (the Codex API-key `auth.json`, the Claude Keychain
 bridge link) is removed when it is kept; the adapters re-create it on the next
-spawn. Nothing removes a kept envelope automatically: a successor adopting it
-(custody moves, the tree is never deleted), applying the run's result, or the
-`discard` decision releases it, and disk retention keeps a run tree that holds
-one. Discard releases the kept tree; a later accepted continuation starts from
-the project base. Command pruning also exempts retained holders and successor commands
+spawn. A kept envelope ends when a successor adopts it (custody moves, the tree is
+never deleted), when the run's result is applied, or with the `discard` decision;
+disk retention keeps a run tree that holds one. Once it has been kept for
+`runs_max_age_days`, the retention pass also releases one proven to hold nothing
+beyond its checkout: unchanged against its base by the check that decided to keep it
+or, where the project folder whose Git objects it borrows is gone, with no changed
+file, no new file and no Git object of its own. A tree with changes, one Git cannot
+judge, one kept for inspection, and one whose run is live or named by a retained
+command or thread stay. The receipt lists each release in `released_copies`, and the
+run follows the ordinary window from then on. Once the kept tree is released, a
+later accepted continuation starts from the project base. Command pruning also exempts retained holders and successor commands
 while their predecessor record remains in the kept set, preserving the
 continuation handle and its single-successor claim across retained-event pruning.
 After a predecessor is pruned, its successor becomes eligible on a later pass.

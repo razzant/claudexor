@@ -31,6 +31,7 @@ import { treeReclaimableBytes } from "./retention-bytes.js";
 import { ageStampOf, recordKeepReason, runKeepReason } from "./retention-candidates.js";
 import { retentionDeferral } from "./retention-anchors.js";
 import { readRuns } from "./retention-run-files.js";
+import { releaseUntouchedCopies } from "./retention-kept-copies.js";
 import { sweepProjectRuntimeArtifacts } from "./retention-runtime-cleanup.js";
 import { scanDataRootUnrecognized, type DataRootMode } from "./retention-data-root.js";
 import {
@@ -263,6 +264,12 @@ export async function runRetentionPass(
       if (facts) listed.get(run.project)!.push({ runId: run.runId, root: run.dir, facts });
     return listed.get(projects[index]!)!;
   };
+
+  const releasedCopies = await releaseUntouchedCopies({
+    ...{ projects, records: recordsById, referenced, cutoff: runCutoff, dryRun, errors },
+    ...{ signal: deps.signal, deferred, refreshProof, proofCurrent },
+  });
+  for (const copy of releasedCopies) freedBytes += copy.freed_bytes;
 
   runProjects: for (const [index, project] of projects.entries()) {
     if (deps.signal?.aborted) break;
@@ -546,6 +553,7 @@ export async function runRetentionPass(
     holds,
     truncated: truncated || invalidated || deps.signal?.aborted === true,
     deleted_reviews: deletedReviews,
+    released_copies: releasedCopies,
     freed_bytes: freedBytes,
     ...(effectsUnknown ? { effects: "unknown" } : {}),
     errors,

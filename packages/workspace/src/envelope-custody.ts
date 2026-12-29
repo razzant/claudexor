@@ -5,9 +5,10 @@
  * attempt uses it (written at creation, so a crash leaves the envelope
  * attributable to its run), `retained` once the holder stopped with unfinished
  * work. A retained envelope (tree + scoped home, route-scoped auth removed)
- * survives `dispose()` and the crash sweeper until an explicit disposition:
- * adoption by a `continueFrom` successor, or the run's discard decision.
- * Nothing removes it automatically; its disk use is reported with the run.
+ * survives `dispose()` and the crash sweeper until adoption by a `continueFrom`
+ * successor or the run's discard decision; past the run retention window the
+ * retention pass releases one that holds nothing of its own. Its disk use is
+ * reported with the run.
  * The in-memory `retainEnvelope` set of the manager is a separate, process-
  * local reason (exact patch bytes) and is not custody.
  */
@@ -255,6 +256,35 @@ export async function envelopeTreeChanged(env: WorkspaceEnvelope): Promise<boole
   if (!env.base_sha) return false;
   const head = await git(env.worktree_path, ["rev-parse", "HEAD"]);
   return head.code === 0 ? head.stdout.trim() !== env.base_sha : null;
+}
+
+/** Whether a kept copy is proven to hold no work, so that its removal loses none. The clone borrows
+ * its objects, and an edit that was staged, stashed or committed wrote one of its own, whatever the
+ * tree shows now. Where Git cannot compare the tree with its base, because the project folder it
+ * borrows from is gone, the copy answers for itself: no changed and no new file. Files the ignore
+ * rules hide do not count, as in the decision to keep the copy. Anything unanswered is a no. */
+export async function envelopeUntouched(env: WorkspaceEnvelope): Promise<boolean> {
+  const changed = await envelopeTreeChanged(env);
+  if (changed) return false;
+  const objects = join(env.worktree_path, ".git", "objects");
+  try {
+    for (const name of await readdir(objects)) {
+      // A pack came with the clone itself; it tells nothing only while Git can compare the tree.
+      if (name === "info" || (name === "pack" && changed === false)) continue;
+      if ((await readdir(join(objects, name))).length > 0) return false;
+    }
+  } catch {
+    return false;
+  }
+  if (changed === false) return true;
+  for (const query of [
+    ["diff-files", "--name-only"],
+    ["ls-files", "--others", "--exclude-standard"],
+  ]) {
+    const listed = await git(env.worktree_path, query);
+    if (listed.code !== 0 || listed.stdout.trim()) return false;
+  }
+  return true;
 }
 
 /** `envelopeDiskBytes` awaited one directory listing or entry at a time, so the
