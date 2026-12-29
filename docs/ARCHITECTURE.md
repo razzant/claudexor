@@ -5520,8 +5520,10 @@ not retry automatically.
   `No conversation found with session ID: <id>`. The same words cover a
   conversation stored twice or out of reach for now. So the adapter reports
   `resume_session_missing` only when a fully read exit refused exactly the
-  requested id and no project folder of that account's store holds its
-  transcript. Any other refusal fails the try and keeps the binding. A moved
+  requested id, that account's `projects` folder is there without a link in
+  it, and no project folder holds the transcript. Any other refusal fails the
+  try as before: this recovery leaves the binding alone, though in Ask a
+  fallback model, where one is set, may still answer in a new session. A moved
   project needs none of this: Claude Code finds the only transcript of an id in
   any project of the store.
   The [recovery](#codex-missing-chat) is the same but for one thing. Claude Code
