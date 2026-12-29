@@ -1,0 +1,209 @@
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  dropRepeatedRequests,
+  STORED_EVENTS_SQL,
+  type RepeatedRequestPage,
+} from "./accepted-copies.js";
+import { readJournalEvents } from "./cursors.js";
+import { sourceSqlFixture } from "./test-support/source-sql-fixture.js";
+import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
+
+const cleanup: Array<() => void | Promise<void>> = [];
+const removals: Array<() => void> = [];
+afterEachClosed(async () => {
+  // This test's removals, taken before its closes: a later test never runs them.
+  const ownedRemovals = removals.splice(0).reverse();
+  vi.restoreAllMocks();
+  for (const fn of cleanup.splice(0).reverse()) await fn();
+  return () => {
+    for (const remove of ownedRemovals) remove();
+  };
+});
+
+const prompt = (id: string) => `${id} «всё целиком» \u2028`.padEnd(80_000, "p");
+const never = () => new AbortController().signal;
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cx-accepted-copies-")));
+  removals.push(() => rmSync(root, { recursive: true, force: true }));
+  const f = await sourceSqlFixture(root);
+  cleanup.push(() => f.close());
+  const { store, graph } = f;
+  const commands = graph.commands.current();
+  const accept = (id: string, params: unknown = { mode: "ask", prompt: prompt(id) }) =>
+    commands.accept({ id, params, clientId: "test", idempotencyKey: id }).record;
+  const event = (id: string) =>
+    store
+      .prepare("SELECT pid,seq,payload,payload_sha FROM event WHERE group_key=?")
+      .get(`c:${id}:a`) as {
+      pid: number;
+      seq: number;
+      payload: Uint8Array;
+      payload_sha: string | null;
+    };
+  const stored = (id: string) => JSON.parse(Buffer.from(event(id).payload).toString("utf8"));
+  const paramsFile = (id: string) =>
+    join(
+      store.paths.blobs,
+      (
+        store.prepare("SELECT params_sha FROM command WHERE id=?").get(id) as {
+          params_sha: string;
+        }
+      ).params_sha,
+    );
+  /** The row an engine before this change left: the whole request again beside the command. */
+  const storeWhole = (id: string, change: (params: object) => object = (params) => params) => {
+    const { pid, seq } = event(id);
+    const { record, paramsSha256: _sha, paramsBytes: _bytes, ...binding } = stored(id);
+    const { id: job, state, createdAt } = record;
+    const params = change(commands.get(id)!.params as object);
+    const body = graph.blobs.prepareBody(
+      Buffer.from(JSON.stringify({ record: { id: job, state, params, createdAt }, ...binding })),
+    );
+    store.transaction(() => {
+      graph.blobs.insertRow(body);
+      store
+        .prepare("UPDATE event SET payload=?, payload_sha=? WHERE pid=? AND seq=?")
+        .run(Buffer.from("null"), body.sha256, pid, seq);
+    });
+    return body.file!;
+  };
+  const files = () => readdirSync(store.paths.blobs).length;
+  const reclaim = (signal = never()) =>
+    dropRepeatedRequests(store, graph.blobs, graph.maintenance.repeatedRequests, signal);
+  return { ...f, commands, accept, event, stored, paramsFile, storeWhole, files, reclaim };
+}
+
+describe("an accepted request is stored once", () => {
+  it("keeps the exact request with the command and names it by digest and size in the stream", async () => {
+    const f = await fixture();
+    const params = { mode: "ask", prompt: prompt("job-1") };
+    f.accept("job-1", params);
+    expect(f.files()).toBe(1);
+    expect(f.commands.get("job-1")?.params).toEqual(params);
+    const [accepted] = readJournalEvents(f.store, "global", undefined, f.graph.blobs);
+    expect(accepted).toMatchObject({
+      type: "command.accepted",
+      payload: {
+        record: { id: "job-1", state: "queued" },
+        requestDigest: expect.any(String),
+        paramsSha256: f.paramsFile("job-1").slice(-64),
+        paramsBytes: Buffer.byteLength(JSON.stringify(params)),
+      },
+    });
+    expect(JSON.stringify(accepted)).not.toContain("prompt");
+  });
+
+  it("replaces whole copies left by an earlier engine and frees their files, in place", async () => {
+    const f = await fixture();
+    const ids = Array.from({ length: 4 }, (_, i) => `job-${i}`);
+    for (const id of ids) f.accept(id);
+    const written = ids.map(f.stored);
+    const before = readJournalEvents(f.store, "global", undefined, f.graph.blobs);
+    const copies = ids.map((id) => f.storeWhole(id));
+    expect(f.files()).toBe(8);
+    const sizes = copies.length * 80_000;
+
+    const report = await f.reclaim();
+
+    expect(report).toMatchObject({ dropped: 4, kept: 0 });
+    expect(report.freedBytes).toBeGreaterThan(sizes);
+    expect(copies.some(existsSync)).toBe(false);
+    expect(f.files()).toBe(4);
+    // The same rows a new acceptance writes, at the same places in the stream.
+    expect(ids.map(f.stored)).toEqual(written);
+    expect(readJournalEvents(f.store, "global", undefined, f.graph.blobs)).toEqual(before);
+    for (const id of ids)
+      expect(f.commands.get(id)?.params).toEqual({ mode: "ask", prompt: prompt(id) });
+    expect(await f.reclaim()).toEqual({ dropped: 0, freedBytes: 0, kept: 0 });
+  });
+
+  it("keeps a whole copy that is the last good one or not the command's request", async () => {
+    const f = await fixture();
+    for (const id of ["lost", "torn", "other", "orphan"]) f.accept(id);
+    const lost = f.storeWhole("lost");
+    rmSync(f.paramsFile("lost"));
+    const torn = f.storeWhole("torn");
+    writeFileSync(f.paramsFile("torn"), "torn");
+    const other = f.storeWhole("other", (params) => ({ ...params, prompt: prompt("changed") }));
+    const orphan = f.storeWhole("orphan");
+    f.store.prepare("DELETE FROM command WHERE id='orphan'").run();
+
+    expect(await f.reclaim()).toEqual({ dropped: 0, freedBytes: 0, kept: 4 });
+
+    for (const file of [lost, torn, other, orphan]) expect(existsSync(file)).toBe(true);
+    const whole = readJournalEvents(f.store, "global", undefined, f.graph.blobs);
+    expect(whole.map((event) => (event.payload as any).record.params.prompt.length)).toEqual([
+      80_000, 80_000, 80_000, 80_000,
+    ]);
+  });
+
+  it("leaves a row pruned after its page was read, and resumes an interrupted walk", async () => {
+    const f = await fixture();
+    const ids = ["job-a", "job-b", "job-c"];
+    for (const id of ids) f.accept(id);
+    const copies = new Map(ids.map((id) => [id, f.storeWhole(id)]));
+    const stop = new AbortController();
+    const read = vi.fn(async (...args: Parameters<typeof f.graph.maintenance.repeatedRequests>) => {
+      const page: RepeatedRequestPage = await f.graph.maintenance.repeatedRequests(...args);
+      expect(page.repeated).toHaveLength(3);
+      // While the page travels: one command is pruned, and the start is stopped.
+      f.commands.prune(["job-a"]);
+      stop.abort();
+      return {
+        ...page,
+        repeated: page.repeated.filter((copy) => copy.seq !== f.event("job-c").seq),
+      };
+    });
+
+    const report = await dropRepeatedRequests(f.store, f.graph.blobs, read, stop.signal);
+
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(report).toMatchObject({ dropped: 1, kept: 0 });
+    expect(f.event("job-a")).toBeUndefined();
+    expect(existsSync(copies.get("job-b")!)).toBe(false);
+    expect(existsSync(copies.get("job-c")!)).toBe(true);
+    expect(await f.reclaim()).toMatchObject({ dropped: 1, kept: 0 });
+    expect(existsSync(copies.get("job-c")!)).toBe(false);
+  });
+
+  it("walks only events stored outside their row, past other types and full pages", async () => {
+    const f = await fixture();
+    const plan = f.store.prepare(`EXPLAIN QUERY PLAN ${STORED_EVENTS_SQL}`).all("", 0, 0) as Array<{
+      detail: string;
+    }>;
+    expect(plan.map((row) => row.detail).join("\n")).toMatch(
+      /SEARCH event USING INDEX event_payload/,
+    );
+    expect(plan.map((row) => row.detail).join("\n")).not.toContain("TEMP B-TREE");
+    f.accept("job-1");
+    const copy = f.storeWhole("job-1");
+    const ledger = f.graph.globalEvents;
+    f.store.transaction(() => {
+      const insert = f.store.prepare(
+        "INSERT INTO event(pid,seq,time,type,payload,payload_sha) VALUES(?,?,'t','run.event',x'6e756c6c',?)",
+      );
+      for (let i = 0; i < 250; i += 1)
+        insert.run(ledger.generation.pid, 1_000 + i, i.toString(16).padStart(64, "0"));
+    });
+    const read = vi.fn(f.graph.maintenance.repeatedRequests);
+    const report = await dropRepeatedRequests(f.store, f.graph.blobs, read, never());
+    expect(report).toMatchObject({ dropped: 1, kept: 0 });
+    expect(read.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  it("runs after the orphan sweep of a start and says what it freed", async () => {
+    const f = await fixture();
+    f.accept("job-1");
+    const copy = f.storeWhole("job-1");
+    const sweep = vi.spyOn(f.graph.maintenance, "sweepOrphans");
+    await f.graph.reclaimAfterStartup(never());
+    expect(sweep).toHaveBeenCalledTimes(1);
+    expect(existsSync(copy)).toBe(false);
+    expect(f.commands.get("job-1")?.params).toMatchObject({ prompt: prompt("job-1") });
+  });
+});

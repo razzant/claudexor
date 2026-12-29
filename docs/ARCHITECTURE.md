@@ -6524,6 +6524,12 @@ receipts remain retained; model event copies leave with their settled command
 receipts 24 hours after post-settlement completion (after the 30-day pickup
 window if unacknowledged).
 
+An acceptance is streamed as `command.accepted`: its record without the request, plus
+`paramsSha256` and `paramsBytes`. The command accepted in the same transaction holds the
+exact request for its run, Exact Retry and every addressed read, and leaves together with
+this copy, so the store keeps each request once; a started run states it in
+`context/task.yaml`. `run.created` and the live-message receipts name their text the same way.
+
 Each connection replays and tails its partition in bounded keyset pages owned by
 the store: at most 256 rows and 1 MiB of stored payload per page, sized from the
 inline row length or a referenced body's recorded size before any body is read.
@@ -8003,11 +8009,10 @@ kept only for cold import and an independent frozen copy kept for tests.
   Bodies up to 64 KiB live inline in the `blob` table; larger bodies are
   content-addressed files under the resource store, present in the same tick
   as the owning transaction. Where the bytes are known at an asynchronous
-  boundary before that synchronous owner (an enqueued command and its accepted
-  event, a returned run result and its updated event, a thread turn prompt, a
-  deferred draft after its capture, and a promoted draft's successor command and
-  its accepted event after validation, under the job id and creation time the
-  promotion then uses), the file is first written off the request
+  boundary before that synchronous owner (an enqueued command, a returned run
+  result and its updated event, a thread turn prompt, a deferred draft after its
+  capture, and a promoted draft's successor command after validation, under the
+  job id and creation time the promotion then uses), the file is first written off the request
   thread: the same `O_DSYNC` temp on the libuv pool, hard-linked into place only
   while absent, the file itself not registered. Staged writes create no
   directory; before the first one the store creates its body directory on the
@@ -8223,7 +8228,8 @@ kept only for cold import and an independent frozen copy kept for tests.
   read-only connection, never the flusher's thread — runs the integrity check
   after admission and on request, exports a consistent snapshot copy, serves
   thread-closure snapshots, bounded `retention_inventory_step` retention
-  inventory slices and bounded `run_files_step` pages of kept runs' files, and
+  inventory slices, bounded `run_files_step` pages of kept runs' files and bounded
+  `repeated_requests_step` pages of whole requests stored twice, and
   enumerates orphan candidates (blob files, temp files and upload parts older
   than the process start that no row in its snapshot owns); every removal is
   decided on the request thread by one rule: the main thread records the
@@ -8233,6 +8239,15 @@ kept only for cold import and an independent frozen copy kept for tests.
   upload part, whose name nobody can take again, on the pool).
   `EngineStore` owns this generation map; blob helpers, obligation completion
   and maintenance share it automatically, including when constructed separately.
+- Earlier engines and a legacy import wrote the whole request into the stream copy of
+  its acceptance as well. After the integrity check and the orphan sweep of a start, the
+  worker walks the events stored outside their row (`event_payload`) and proves, one page
+  at a time, that such a copy repeats the request: the copy's own params, encoded again,
+  have the digest the command holds, and the command's body reads back whole. The main
+  thread then replaces the row in place, same sequence and time, and the released file goes
+  by the rule above. A copy that is unreadable, differs, or has no command stays whole. A
+  replaced copy leaves the walked index, so an interrupted walk resumes at the next start
+  and a finished one costs a page or two; one log line states what was freed and kept.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop
   operations. Slot and group deletions name the partial indexes `event_slot`
   and `event_group`, so each is an addressed `(pid, key)` lookup whose cost
