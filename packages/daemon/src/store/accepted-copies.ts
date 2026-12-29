@@ -1,5 +1,12 @@
+import { setTimeout as rest } from "node:timers/promises";
 import type { JobRecord } from "../job-record.js";
-import { readBody, sha256Hex, type BlobFiles, type BodyRef } from "./blob-files.js";
+import {
+  deleteUnownedFileRowInTx,
+  readBody,
+  sha256Hex,
+  type BlobFiles,
+  type BodyRef,
+} from "./blob-files.js";
 import { sqlitePrimaryCode } from "./errors.js";
 import { runMutation } from "./mutation.js";
 import type { EngineStore } from "./store.js";
@@ -42,6 +49,9 @@ export interface RepeatedRequestPage {
 
 /** Bounds what a page reads before its first look at the clock, and one write transaction. */
 const REPEATED_REQUEST_ROWS = 25;
+/** A page costs the request thread one write and an unlink per file, and on a busy disk each of them
+ * waits. The rest between pages leaves that thread to its requests, however long the walk is. */
+const PAGE_REST_MS = 2_000;
 export const STORED_EVENTS_SQL = `SELECT payload_sha, pid, seq, type FROM event INDEXED BY event_payload
   WHERE payload_sha IS NOT NULL AND (payload_sha, pid, seq) > (?, ?, ?)
   ORDER BY payload_sha, pid, seq LIMIT ${REPEATED_REQUEST_ROWS}`;
@@ -104,7 +114,7 @@ function repeatedRequest(
 
 /**
  * Replace every stored whole acceptance that repeats its command's request. A copy keeps
- * its place in the stream; the released file goes by the shared owner rule, one at a time.
+ * its place in the stream; the released files go by the shared owner rule, one at a time.
  * Nothing marks progress: a replaced copy leaves the walked index, so an interrupted walk
  * resumes at the next start, and after a finished one a start reads only what is left there.
  */
@@ -122,22 +132,30 @@ export async function dropRepeatedRequests(
     after = page.next;
     total.kept += page.kept;
     if (page.repeated.length === 0) continue;
-    const replaced = runMutation(store, (tx) =>
-      page.repeated.filter(({ pid, seq, sha256, payload }) => {
+    // By digest: an old journal may hold one acceptance twice, over one file.
+    const released = new Map<string, number>();
+    runMutation(store, (tx) => {
+      for (const { pid, seq, sha256, bytes, payload } of page.repeated) {
         const row = tx
           .prepare(
             "UPDATE event SET payload = ?, payload_sha = NULL WHERE pid = ? AND seq = ? AND payload_sha = ?",
           )
           .run(Buffer.from(payload), pid, seq, sha256);
         // Pruned with its command since the page was read.
-        if (Number(row.changes) !== 1) return false;
+        if (Number(row.changes) !== 1) continue;
         tx.changes.blobChanged(sha256);
-        return true;
-      }),
-    );
-    for (const { sha256, bytes } of replaced) {
-      total.dropped += 1;
+        released.set(sha256, bytes);
+        total.dropped += 1;
+      }
+      for (const sha256 of released.keys()) deleteUnownedFileRowInTx(tx, sha256);
+    });
+    for (const [sha256, bytes] of released)
       if ((await blobs.gc(sha256)) === "removed") total.freedBytes += bytes;
+    if (!after || released.size === 0) continue;
+    try {
+      await rest(PAGE_REST_MS, undefined, { signal, ref: false });
+    } catch {
+      break; // stopped while resting
     }
   }
   return total;

@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -199,6 +207,59 @@ describe("an accepted request is stored once", () => {
     expect(copies.every(existsSync)).toBe(true);
     expect(await f.reclaim()).toMatchObject({ dropped: 3, kept: 0 });
     expect(copies.some(existsSync)).toBe(false);
+  });
+
+  it("lets the file rows of a page go in its one write, and a file taken again stay", async () => {
+    const f = await fixture();
+    const ids = ["job-a", "job-b", "job-c"];
+    for (const id of ids) f.accept(id);
+    const copies = ids.map((id) => f.storeWhole(id));
+    const rows = f.store.prepare("SELECT count(*) AS n FROM blob WHERE inline IS NULL");
+    const gc = vi.spyOn(f.graph.blobs, "gc").mockResolvedValue("owned");
+    expect(await f.reclaim()).toMatchObject({ dropped: 3, freedBytes: 0 });
+    // Before any file went: the rows left are the commands' own.
+    expect(rows.get()).toEqual({ n: 3 });
+    expect(copies.every(existsSync)).toBe(true);
+    gc.mockRestore();
+
+    // The same bytes get an owner again before the collector comes.
+    const again = f.storeWhole("job-a");
+    expect(again).toBe(copies[0]);
+    expect(await f.graph.blobs.gc(basename(again))).toBe("owned");
+    expect(existsSync(again)).toBe(true);
+    expect(await f.graph.blobs.gc(basename(copies[1]!))).toBe("removed");
+  });
+
+  it("counts a file that two copies share once", async () => {
+    const f = await fixture();
+    f.accept("job-1");
+    const copy = f.storeWhole("job-1");
+    const { size } = statSync(copy);
+    f.store
+      .prepare(
+        "INSERT INTO event(pid,seq,time,type,payload,payload_sha) SELECT pid,seq+1000,time,type,payload,payload_sha FROM event WHERE payload_sha=?",
+      )
+      .run(basename(copy));
+    expect(await f.reclaim()).toEqual({ dropped: 2, freedBytes: size, kept: 0 });
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  it("rests between pages, and a stop ends the rest at once", async () => {
+    const f = await fixture();
+    f.accept("job-1");
+    f.storeWhole("job-1");
+    const stop = new AbortController();
+    const read = vi.fn(async (after: StoredEventCursor) => ({
+      ...(await f.graph.maintenance.repeatedRequests(after)),
+      next: ["f".repeat(64), 0, 0] as const,
+    }));
+    const walk = dropRepeatedRequests(f.store, f.graph.blobs, read, stop.signal);
+    await vi.waitFor(() => expect(f.event("job-1").payload_sha).toBeNull());
+    await f.store.flushed();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    stop.abort();
+    expect(await walk).toMatchObject({ dropped: 1 });
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it("hands a page over when its time is up, and the next one goes on from there", async () => {

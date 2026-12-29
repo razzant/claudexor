@@ -8248,11 +8248,14 @@ kept only for cold import and an independent frozen copy kept for tests.
   worker walks the events stored outside their row (`event_payload`) and proves, one page
   at a time, that such a copy repeats the request: the copy's own params, encoded again,
   have the digest the command holds, and the command's body reads back whole. The main
-  thread then replaces the row in place, same sequence and time, and the released file goes
-  by the rule above. A copy that is unreadable, differs, or has no command stays whole. A
+  thread then replaces the rows of a page in one write, same sequences and times, and the
+  released files go by the rule above; two seconds of rest between pages leave that thread to
+  its requests. A copy that is unreadable, differs, or has no command stays whole. A
   replaced copy leaves the walked index, so a walk that a stop interrupts resumes at the next
   start, and after a finished one a start reads only the events still stored outside their
-  row; one log line states what was freed and kept.
+  row; one log line states what was freed and kept. A recovery export that meets the walk can
+  miss a body its snapshot still names and answers a retryable refusal, as it does beside a
+  prune.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop
   operations. Slot and group deletions name the partial indexes `event_slot`
   and `event_group`, so each is an addressed `(pid, key)` lookup whose cost

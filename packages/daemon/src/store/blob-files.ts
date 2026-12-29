@@ -48,6 +48,17 @@ export function deleteUnownedInlineInTx(sql: SqlWriteContext, sha256: string): v
     .run(sha256);
 }
 
+/** The row of a file-backed body goes with its final reference too. The file waits for `gc`, which
+ * then finds no row left and so writes nothing: one commit serves a whole batch of files. */
+export function deleteUnownedFileRowInTx(sql: SqlWriteContext, sha256: string): void {
+  requireTransaction(sql);
+  sql
+    .prepare(
+      `DELETE FROM blob WHERE sha256 = ?1 AND inline IS NULL AND NOT (${BLOB_OWNER_PREDICATE})`,
+    )
+    .run(sha256);
+}
+
 export function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
