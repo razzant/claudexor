@@ -12,7 +12,7 @@ type TurnRow = Body & { thread_id: string };
  * Protection only grows during a pass; release is recognized by the next pass. */
 export class RetentionReferenceReader {
   readonly runs = new Set<string>();
-  /** Those of `runs` that more than a finished run names. */
+  /** Named by more than a finished run, and what is linked to those. */
   readonly openRuns = new Set<string>();
   readonly sessions = new Map<string, Set<string>>();
   readonly roots = new Set<string>();

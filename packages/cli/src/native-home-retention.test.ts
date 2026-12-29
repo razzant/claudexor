@@ -658,8 +658,8 @@ function command(
 }
 it("lets a finished run past the window go without its conversation, unless a chat or a later run has it", async () => {
   const past = { finishedAt: "2020-01-02T00:00:00.000Z" };
-  const rollouts = [1, 2, 3, 4, 5, 6, 7].map((n) => seed(n));
-  for (const n of [1, 2, 3, 4, 5, 6, 7]) capsule(n);
+  const rollouts = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => seed(n));
+  for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9]) capsule(n);
   command(1, "succeeded", {}, past); // nothing else names it
   command(2, "succeeded"); // inside the window
   command(3, "cancelled", {}, past); // the next one went on from it
@@ -667,6 +667,8 @@ it("lets a finished run past the window go without its conversation, unless a ch
   command(5, "succeeded", {}, past); // a turn of a chat
   command(6, "failed", {}, past); // a chain that ended as a whole
   command(7, "succeeded", { continueFrom: "run-6" }, past);
+  command(8, "succeeded", { delegatedFromRunId: "run-5" }, past); // the chat's own child
+  command(9, "succeeded", { continueFrom: "run-8" }, past); // and what went on from it
   const thread = sql.graph.threads.createThread({ title: "Open", workspace: "in_place" });
   const created_at = "2020-01-02T00:00:00.000Z";
   const turn = { id: "t", thread_id: thread.id, ordinal: 1, run_id: "run-5", created_at };
@@ -679,7 +681,8 @@ it("lets a finished run past the window go without its conversation, unless a ch
   );
   const result = await native()(request());
   expect(result.errors).toEqual([]);
-  expect(rollouts.map(existsSync)).toEqual([false, true, true, true, true, false, false]);
+  const kept = [false, true, true, true, true, false, false, true, true];
+  expect(rollouts.map(existsSync)).toEqual(kept);
 });
 
 it("keeps a finished run's conversation for a vendor whose adapter cannot tell that it is gone", async () => {

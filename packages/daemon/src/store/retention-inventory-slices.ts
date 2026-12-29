@@ -104,6 +104,7 @@ export interface RetentionInventorySliceResult {
   referencedRunIds: string[];
   /** Named only as what a finished run went on from. */
   endedReferences: string[];
+  links: Array<[string, string]>;
   nativeSessions: Array<[string, string[]]>;
   aliases: Array<[string, string]>;
   records: InventoryCommandRecord[];
@@ -122,6 +123,7 @@ function emptySliceResult(): RetentionInventorySliceResult {
     roots: [],
     referencedRunIds: [],
     endedReferences: [],
+    links: [],
     nativeSessions: [],
     aliases: [],
     records: [],
@@ -166,6 +168,9 @@ export function runRetentionInventorySlice(
   const sink: InventoryCommandSink = {
     addReference: (id, ended) => {
       if (id) (ended ? endedRefs : refs).add(id);
+    },
+    addLink: (id, source) => {
+      out.links.push([id, source]);
     },
     addAlias: (id, runId) => {
       out.aliases.push([id, runId]);

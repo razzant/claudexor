@@ -65,8 +65,8 @@ export interface DiskRetentionReferences {
   archivedProjectRoots?: Set<string>;
   protectedProjectRoots: Set<string>;
   referencedRunIds: Set<string>;
-  /** Those of `referencedRunIds` that a chat, a waiting question or unfinished work names. The
-   * others are only what a finished run went on from. */
+  /** Runs that a chat, a waiting question or unfinished work names, with all that is linked to
+   * them by continuation or delegation. */
   openRunIds?: ReadonlySet<string>;
   nativeSessions: Map<string, Set<string>>;
   records: Array<{ runId: string; state: string; finishedAt?: string }>;

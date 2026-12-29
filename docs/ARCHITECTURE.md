@@ -7347,7 +7347,8 @@ SQL thread sessions across retained generations protect their native session IDs
 across all homes of that harness, and so do the typed session capsules and resumable
 record of every run that is unfinished, ended inside the window, or is named by a chat, a
 waiting question or unfinished work (`openRunIds`), with those of the runs it went on
-from. A finished run past the window that nothing like that names is a record: its answer,
+from. A chat also keeps all that is linked to its runs by continuation or delegation, in
+both directions, because its export follows the same links. A finished run past the window that nothing like that names is a record: its answer,
 result and journal stay as long as the run does, its conversation does not, and who
 continues it gets a new session told from that record. Where the adapter has no
 `continuity` (Antigravity) it could not tell that a conversation is gone, so there every
