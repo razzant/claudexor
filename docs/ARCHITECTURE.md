@@ -12421,9 +12421,10 @@ code touching one of these areas must honor it or change it explicitly here.
   clones list the store as a second alternate, and a dirty isolated base is in the
   store before the clone, so it resolves whatever the user prunes. Git writes no
   object it finds in an alternate, so a commit made in such a clone can name a file
-  that only another run keeps (one it made or saw); the clone's own result is
-  complete, but that commit loses the file if the other run is retired while the
-  clone lives. A clone whose
+  that the store holds for something else: another run that made or saw it, or a
+  revert's reading of the tree, which nothing owns. The clone's own result is
+  complete, but that commit loses the file if the store lets it go (that run is
+  retired, the revert's hour is over) while the clone lives (#910). A clone whose
   checkout leaves files absent because none of its object directories holds their
   content is refused, never used: an envelope before its run, a verify before any
   write. Git's transport copy of a shallow source must read everything HEAD, the

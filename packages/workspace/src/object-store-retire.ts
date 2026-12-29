@@ -21,10 +21,12 @@ function olderThan(path: string, cutoff: number): boolean {
 
 /** A pack of the store by the name of its index, with all that Git put beside it (a fetched
  * one's `.promisor` and `.rev`): a file left there would keep the store from ever being
- * empty. The index goes first, for by it Git finds the pack. */
+ * empty. The pack goes first: one that something still holds open fails here with nothing
+ * gone, and the next prune finds it again by its index; without that nobody would. An
+ * index alone (Git writes it after its pack) is what a removal cut off here left. */
 export function removePack(packDir: string, index: string): void {
-  unlinkSync(join(packDir, index));
   const stem = index.slice(0, -"idx".length);
+  rmSync(join(packDir, `${stem}pack`), { force: true });
   for (const name of readdirSync(packDir))
     if (name.startsWith(stem)) unlinkSync(join(packDir, name));
 }

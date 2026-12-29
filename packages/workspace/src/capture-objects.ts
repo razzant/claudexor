@@ -1,8 +1,10 @@
 import { existsSync, lstatSync } from "node:fs";
 import { readdir, stat as fileStat } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { gitObserved } from "./git-observed.js";
 import { repositoryObjectFormat, storeBoundaryCommit, treeOf } from "./git-result.js";
+import { throwIfCancelled } from "./git-run.js";
 import {
   assertProjectObjectFormat,
   objectStorePath,
@@ -96,6 +98,9 @@ export function objectDirectoryProgress(objectsDir: string): () => Promise<numbe
   };
 }
 
+/** Reading sizes gives the event loop a turn, and a stop its chance, this often. */
+const SIZED_PER_TURN = 256;
+
 /**
  * Free-space preflight BEFORE a capture writes anything (owner decision
  * 29.10 17:10): the scratch object directory will hold at most the bytes of the
@@ -122,7 +127,11 @@ export async function preflightCaptureSpace(
     })
   ).stdout.trim();
   let bytes = 0;
-  for (const entry of status.stdout.split("\0")) {
+  for (const [index, entry] of status.stdout.split("\0").entries()) {
+    if (index % SIZED_PER_TURN === SIZED_PER_TURN - 1) {
+      await nextTurn();
+      throwIfCancelled(signal);
+    }
     if (entry.length < 4 || entry[1] === "D" || entry[0] === "D") continue;
     try {
       const stat = lstatSync(join(top, entry.slice(3)));

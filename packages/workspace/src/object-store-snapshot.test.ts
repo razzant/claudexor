@@ -46,12 +46,22 @@ vi.mock("./object-transfer.js", async (original) => {
   };
 });
 let freeBlocks: number | null = null;
+let onSize: ((path: string) => void) | null = null;
+let onRemove: ((path: string) => void) | null = null;
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
     ...fs,
     statfsSync: (...args: Parameters<typeof fs.statfsSync>) =>
       freeBlocks === null ? fs.statfsSync(...args) : { bavail: freeBlocks, bsize: 1 },
+    lstatSync: (...args: Parameters<typeof fs.lstatSync>) => {
+      onSize?.(String(args[0]));
+      return fs.lstatSync(...args);
+    },
+    rmSync: (...args: Parameters<typeof fs.rmSync>) => {
+      onRemove?.(String(args[0]));
+      return fs.rmSync(...args);
+    },
   };
 });
 
@@ -72,7 +82,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   Object.assign(observed, { steps: [], before: null, otherVolume: false });
-  freeBlocks = null;
+  freeBlocks = onSize = onRemove = null;
   vi.unstubAllEnvs();
   process.env["CLAUDEXOR_CONFIG_DIR"] = configDir;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -332,6 +342,26 @@ describe("a store that cannot be opened for a snapshot", () => {
     expect(userObjects(repo)).toEqual(before);
   });
 
+  it("nor is a stop while the sizes are read: it does not wait for the last file", async () => {
+    const repo = dirtyRepository();
+    for (let at = 0; at < 600; at++) put(repo, `many/${at}.txt`, "x");
+    observed.otherVolume = true;
+    const controller = new AbortController();
+    let sized = 0;
+    onSize = (path) => {
+      if (!path.includes(join("many", ""))) return;
+      sized += 1;
+      controller.abort("user_cancelled");
+    };
+
+    await expect(storeSnapshot(repo, custody(repo), { signal: controller.signal })).rejects.toThrow(
+      PreparationStopped,
+    );
+
+    expect(sized).toBeLessThan(600);
+    expect(leases(repo)).toEqual([]);
+  });
+
   // A second reading would put the whole state into the repository after all, and could
   // take in what the user changed since the first.
   it.each(["a filter", "the retention"])(
@@ -527,9 +557,20 @@ describe("the store's prune", () => {
     for (const beside of ["promisor", "rev"])
       writeFileSync(join(packs, index!.replace(/idx$/, beside)), "");
     rmSync(run, { recursive: true });
+    const whole = files(packs);
+    // Something holds the pack open, as a virus scanner may on Windows: nothing is lost sight of.
+    onRemove = (path) => {
+      if (path.endsWith(".pack")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    };
+    await expect(prune(repo)).rejects.toThrow("busy");
+    expect(files(packs)).toEqual(whole);
+    onRemove = null;
 
     await prune(repo);
     expect(files(packs)).toEqual([]);
+    // What a removal cut off after the pack leaves.
+    writeFileSync(join(packs, index!), "");
+    await prune(repo);
     await prune(repo, 0, true);
 
     expect(existsSync(objectStorePath(repo))).toBe(false);

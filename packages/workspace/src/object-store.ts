@@ -548,6 +548,7 @@ export async function pruneObjectStore(input: {
       if (!name.endsWith(".idx")) continue;
       const idx = join(packDir, name);
       const pack = idx.slice(0, -4) + ".pack";
+      if (!existsSync(pack) && !input.dryRun) removePack(packDir, name);
       if (!existsSync(pack) || containerAge(pack) >= cutoff) continue;
       const members = packIndexObjectIds(idx, HASH_LENGTH[input.objectFormat]);
       const kept = members.filter((oid) => live.has(oid));
