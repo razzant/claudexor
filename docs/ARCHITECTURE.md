@@ -7476,11 +7476,10 @@ beside it, in every working folder's directory that holds the id, and is as youn
 last write to any of them. After a fresh reference proof every file of it is looked at once
 more and its transcripts are unlinked in one synchronous step; the folders follow. A session
 with an unsettled or unreadable record of a move between accounts stays. Memory, plugins,
-settings and names of any other form stay. The CLI's own daily sweep
-(`cleanupPeriodDays`, 30 days unless the account's `settings.json` says otherwise) runs
-beside it; it takes the small files kept by session id elsewhere, and because it sees idle
-time only it can also remove a session that a thread still names. The engine never passes it
-a shorter period.
+settings and names of any other form stay. The CLI's own daily sweep (30 days unless the
+account's own settings say otherwise) runs beside it; it takes the small files kept by
+session id elsewhere, and because it sees idle time only it can also remove a session that a
+thread still names. The engine never passes it a shorter period.
 
 In both, a link or anything but a plain directory on the way from the home to the store holds
 that home: it could lead to the person's own conversations. What cannot be read stays and is

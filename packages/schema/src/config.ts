@@ -286,7 +286,7 @@ export const GlobalConfig = z
           .positive()
           .default(30)
           .describe(
-            "Delete terminal, unreferenced run trees older than this many days, and with them the conversations of Codex, Claude Code and Antigravity that nothing names any more.",
+            "Delete terminal, unreferenced run trees older than this many days. A run that is kept past that age still loses its working copy if nothing was changed in it, and its Codex or Claude Code conversation, unless a chat or unfinished work needs them; an Antigravity conversation stays as long as its run.",
           ),
         reviews_max_age_days: z
           .number()
