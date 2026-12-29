@@ -32,6 +32,7 @@ import { open } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { measureWork } from "@claudexor/util";
 import { createZstdDecompress } from "node:zlib";
 
 const DEFAULT_LIMITS = { chunkBytes: 1 << 20, maxLineBytes: 8 << 20 };
@@ -64,7 +65,7 @@ export interface CodexRolloutPart {
  * detected session is not reported missing, but nothing below a link is plain.
  */
 export function codexRolloutParts(home: string, threadId: string): CodexRolloutPart[] {
-  return [...rolloutParts(home, threadId)];
+  return measureWork("file.walk", () => [...rolloutParts(home, threadId)]);
 }
 
 /** `X.jsonl` and `X.jsonl.zst` are representations of ONE logical part, named by its plain path. */
@@ -81,6 +82,10 @@ export function rolloutLogicalPart(path: string): string {
  * a matching part, visits no older days and remembers nothing between calls.
  */
 export function findCodexRollout(home: string, threadId: string): string | null {
+  return measureWork("file.walk", () => newestRollout(home, threadId));
+}
+
+function newestRollout(home: string, threadId: string): string | null {
   let newest: string | undefined;
   for (const part of rolloutParts(home, threadId, true)) {
     const logical = rolloutLogicalPart(part.path);

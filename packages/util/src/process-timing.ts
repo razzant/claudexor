@@ -48,6 +48,50 @@ export type SyncOperation =
   | "retention.inventory"
   | "retention.candidate"
   | "prune.terminal";
+/** I/O overlaps work. A disk call carries a fixed site label, never its arguments. */
+export const IO_WORK_CLASSES = [
+  "store.sqlite_read",
+  "store.sqlite_exec",
+  "store.unlink",
+  "store.rename",
+  "process.sync",
+  "file.fsync",
+  "file.walk",
+] as const;
+type IoWorkClass = (typeof IO_WORK_CLASSES)[number];
+export type FsyncSite = "directory" | "patch" | "patchCopy" | "claim";
+type DiskCall =
+  | {
+      operation: "store.unlink";
+      site:
+        | "anchor"
+        | "unowned"
+        | "maintenance"
+        | "terminal"
+        | "duplicate"
+        | "writeFailed"
+        | "stageFailed"
+        | "rollout"
+        | "patch"
+        | "deadline";
+    }
+  | { operation: "store.rename"; site: "external" | "staged" }
+  | { operation: "file.fsync"; site: FsyncSite };
+type ProcessCall = {
+  operation: "process.sync";
+  site: "identity" | "processTable" | "taskkill" | "startTime" | "version" | "keychain";
+};
+type IoTotals = WorkTotals & { site?: ProcessCall["site"] };
+const emptySections = () => ({
+  longest: [] as (SyncSample & PruneDetail)[],
+  disk: [] as (Pick<DiskCall, "operation" | "site"> & { durationMs: number; at: string })[],
+  io: new Map<IoWorkClass, IoTotals>(),
+});
+type PruneDetail = {
+  phase?: "uploads";
+  phasesMs?: Readonly<Record<"product" | "receipts" | "uploads" | "events" | "claims", number>>;
+};
+
 /** Classes of main-thread work the daemon attributes (`timing.work`). */
 export type WorkClass =
   | "control.handler"
@@ -61,6 +105,11 @@ export type WorkClass =
   | "prune.terminal";
 type WorkTotals = { count: number; totalMs: number; maxMs: number };
 const noWork = (): WorkTotals => ({ count: 0, totalMs: 0, maxMs: 0 });
+function addWork(totals: WorkTotals, ms: number): void {
+  totals.count++;
+  totals.totalMs += ms;
+  totals.maxMs = Math.max(totals.maxMs, ms);
+}
 const roundedWork = (totals: WorkTotals): WorkTotals => ({
   count: totals.count,
   totalMs: roundedMs(totals.totalMs),
@@ -73,7 +122,11 @@ export type RequestOutcome =
 const empty = (): LatencyFacts => ({ count: 0, p50Ms: null, p99Ms: null, maxMs: null });
 
 /** Insert by duration, the later sample first on a tie; false when `limit` longer ones stand. */
-function keepLongest(list: SyncSample[], sample: SyncSample, limit: number): boolean {
+function keepLongest<T extends { durationMs: number }>(
+  list: T[],
+  sample: T,
+  limit: number,
+): boolean {
   if (list.length === limit && sample.durationMs < list[limit - 1]!.durationMs) return false;
   const index = list.findIndex((kept) => kept.durationMs <= sample.durationMs);
   list.splice(index < 0 ? list.length : index, 0, sample);
@@ -100,8 +153,8 @@ export class ProcessTiming {
   private readonly worst: SyncSample[] = [];
   /** The same samples for the open and the last completed window: after the first busy
    * hour the lifetime list no longer takes an ordinary one-second section. */
-  private currentLongest: SyncSample[] = [];
-  private windowLongest: SyncSample[] = [];
+  private current = emptySections();
+  private window = emptySections();
   private readonly bulk = new Map<
     string,
     { queue: LatencyHistogram; projection: LatencyHistogram }
@@ -133,11 +186,29 @@ export class ProcessTiming {
       entry = { kind, harness, lifetime: noWork(), current: noWork(), window };
       this.work.set(key, entry);
     }
-    for (const totals of [entry.lifetime, entry.current]) {
-      totals.count += 1;
-      totals.totalMs += durationMs;
-      totals.maxMs = Math.max(totals.maxMs, durationMs);
+    addWork(entry.lifetime, durationMs);
+    addWork(entry.current, durationMs);
+  }
+
+  recordIo(call: IoWorkClass | DiskCall | ProcessCall, durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs < 0) return;
+    const kind = typeof call === "string" ? call : call.operation;
+    let totals = this.current.io.get(kind);
+    if (!totals) this.current.io.set(kind, (totals = noWork()));
+    addWork(totals, durationMs);
+    if (typeof call === "string") return;
+    if (call.operation === "process.sync") {
+      if (durationMs === totals.maxMs) totals.site = call.site;
+      return;
     }
+    const ms = roundedMs(durationMs);
+    const disk = this.current.disk;
+    if (disk.length === 3 && ms < disk[2]!.durationMs) return;
+    keepLongest(
+      disk,
+      { operation: call.operation, site: call.site, durationMs: ms, at: new Date().toISOString() },
+      3,
+    );
   }
 
   recordRequest(method: string, route: string, durationMs: number, outcome?: RequestOutcome): void {
@@ -194,45 +265,67 @@ export class ProcessTiming {
   }
 
   /** True when the sample is now one of the 32 worst sections (`worstSync`). */
-  recordSync(operation: SyncOperation, durationMs: number): boolean {
+  recordSync(operation: SyncOperation, durationMs: number, detail?: PruneDetail): boolean {
     if (!Number.isFinite(durationMs) || durationMs < 0) return false;
     const sample = {
       operation,
       durationMs: roundedMs(durationMs),
       at: new Date().toISOString(),
     };
-    keepLongest(this.currentLongest, sample, 3);
+    const windowSample: SyncSample & PruneDetail = detail ? { ...sample } : sample;
+    if (detail?.phase === "uploads") windowSample.phase = "uploads";
+    if (detail?.phasesMs) {
+      const { product, receipts, uploads, events, claims } = detail.phasesMs;
+      windowSample.phasesMs = Object.freeze({
+        product: roundedMs(product),
+        receipts: roundedMs(receipts),
+        uploads: roundedMs(uploads),
+        events: roundedMs(events),
+        claims: roundedMs(claims),
+      });
+    }
+    keepLongest(this.current.longest, windowSample, 3);
     return keepLongest(this.worst, sample, 32);
   }
 
-  roll(windowMs: number, windowEndedAt: string): void {
+  /** With no completed window, discard startup activity but keep lifetime counters. */
+  roll(windowMs: number | null, windowEndedAt: string | null): void {
     for (const entry of this.routes.values()) {
-      entry.window = entry.current.facts();
+      entry.window = windowMs === null ? null : entry.current.facts();
       entry.current.reset();
       for (const split of entry.outcomes.values()) {
-        split.window = split.current.facts();
+        split.window = windowMs === null ? null : split.current.facts();
         split.current.reset();
       }
     }
     for (const entry of this.work.values()) {
-      entry.window = entry.current;
+      entry.window = windowMs === null ? null : entry.current;
       entry.current = noWork();
     }
-    this.windowLongest = this.currentLongest;
-    this.currentLongest = [];
+    this.window = windowMs === null ? emptySections() : this.current;
+    this.current = emptySections();
     this.windowMs = windowMs;
     this.windowEndedAt = windowEndedAt;
   }
 
-  /** What the last completed window measured: its three longest labeled sections and the
-   * time of its eight largest classes of work. No histogram is read. */
-  windowSections(): { longest: SyncSample[]; work: Record<string, WorkTotals> } {
+  /** The last completed window. Only the log omits classes below one millisecond. */
+  windowSections(minTotalMs = 0) {
     const work = [...this.work.values()].flatMap(({ kind, harness, window }) =>
-      window?.count ? [{ key: harness === null ? kind : `${kind}:${harness}`, window }] : [],
+      window?.count && window.totalMs >= minTotalMs
+        ? [{ key: harness === null ? kind : `${kind}:${harness}`, window }]
+        : [],
     );
     work.sort((a, b) => b.window.totalMs - a.window.totalMs);
+    const ioWork: Record<string, IoTotals> = {};
+    for (const [kind, totals] of this.window.io)
+      if (totals.totalMs >= minTotalMs)
+        ioWork[kind] = totals.site
+          ? { ...roundedWork(totals), site: totals.site }
+          : roundedWork(totals);
     return {
-      longest: this.windowLongest.map((sample) => ({ ...sample })),
+      ioWork,
+      longestDisk: this.window.disk.filter((s) => ioWork[s.operation]).map((s) => ({ ...s })),
+      longest: this.window.longest.map((sample) => ({ ...sample })),
       work: Object.fromEntries(work.slice(0, 8).map((row) => [row.key, roundedWork(row.window)])),
     };
   }
@@ -278,6 +371,9 @@ export class ProcessTiming {
 
 export const processTiming = new ProcessTiming();
 
+const isIoWork = (kind: WorkClass | IoWorkClass): kind is IoWorkClass =>
+  (IO_WORK_CLASSES as readonly string[]).includes(kind);
+
 /** Open work sections, innermost last: each excludes the sections nested in it. */
 const openWork: Array<{ nestedMs: number }> = [];
 
@@ -290,9 +386,21 @@ export function recordWorkSection(kind: WorkClass, durationMs: number, harness?:
 }
 
 /** Time a synchronous section as main-thread work of `kind`, net of nested
- * sections, so the classes add up without double counting. Never wrap an await:
+ * work sections. I/O overlaps that time and is counted separately. Never wrap an await:
  * a returned promise ends the section (its continuations are not counted). */
-export function measureWork<T>(kind: WorkClass, body: () => T, harness?: string | null): T {
+export function measureWork<T>(
+  kind: WorkClass | IoWorkClass | DiskCall | ProcessCall,
+  body: () => T,
+  harness?: string | null,
+): T {
+  if (typeof kind !== "string" || isIoWork(kind)) {
+    const start = performance.now();
+    try {
+      return body();
+    } finally {
+      processTiming.recordIo(kind, performance.now() - start);
+    }
+  }
   const frame = { nestedMs: 0 };
   openWork.push(frame);
   const started = performance.now();
@@ -313,11 +421,11 @@ export function measureSection<T>(kind: WorkClass & SyncOperation, body: () => T
 }
 
 /** Only wrap synchronous work: including an await would mislabel wall time. */
-export function measureSync<T>(operation: SyncOperation, body: () => T): T {
+export function measureSync<T>(operation: SyncOperation, body: () => T, detail?: PruneDetail): T {
   const started = performance.now();
   try {
     return body();
   } finally {
-    processTiming.recordSync(operation, performance.now() - started);
+    processTiming.recordSync(operation, performance.now() - started, detail);
   }
 }

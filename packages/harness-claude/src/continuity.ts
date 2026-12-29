@@ -24,6 +24,7 @@ import {
   type HarnessContinuityCapability,
   type NativeSessionFormatEvidence,
 } from "@claudexor/core";
+import { measureWork } from "@claudexor/util";
 import { claudeNativeEnv, claudeOAuthConfigDir } from "./native-home.js";
 import { canonicalProfileConfigDir } from "./profile.js";
 import {
@@ -92,7 +93,7 @@ export class AmbiguousClaudeTranscript extends Error {}
 
 function locateTranscript(sid: string, cwd: string, store: string, strict = false) {
   if (!/^[A-Za-z0-9_-]+$/.test(sid)) return null;
-  const candidates = transcriptCandidates(store, sid, cwd);
+  const candidates = measureWork("file.walk", () => transcriptCandidates(store, sid, cwd));
   if (strict && candidates.length > 1)
     throw new AmbiguousClaudeTranscript(`Ambiguous Claude transcript for ${sid}`);
   // An ordinary resume can write in the project dir of a different cwd. Keep

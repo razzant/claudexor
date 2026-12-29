@@ -4884,22 +4884,26 @@ An admitted continuation whose predecessor record or run directory disappears
 before execution fails with `continuation_predecessor_unavailable` (404, not
 retryable), before orchestrator or harness startup. It never becomes a fresh run.
 
-The authenticated read-only `GET /v2/daemon/status` exposes daemon health and
-current memory facts (heap used/limit, RSS, external bytes, effective heap args),
-plus the first normal-admission snapshot. It is also available in recovery-only
-mode, where admission memory is null until normal admission has opened. Sampling
-does not force GC or materialize retained commands; total job count comes from
-SQL and active/queued counts come from the existing live runner lifecycle.
-`claudexor daemon status` shows the last completed `loop` window (initially
-null) with p50/p99/max delay (`monitorEventLoopDelay`, 10 ms sampling, idle
-p50 near 10 ms), `eventLoopUtilization` busy share and GC pauses (count, total,
-longest). A late timer extends the ten-second `windowMs`. A blocked timer leaves
-it stale. Maximum delay or late close ≥1 s records `loop_stall` with current
-RSS and heap used in bytes. `worstSyncInWindow` names the three longest labeled
-sections of that same window (the lifetime top 32 of `worstSync` stops taking
-one-second sections after the first bad hour) and `work` the time of its eight
-largest classes of work. The two overlap and neither is complete, so the rest of the
-busy share is not a measured remainder. Timing alone cannot identify a cause.
+Authenticated `GET /v2/daemon/status` reports current heap usage and limit, RSS,
+external bytes, heap arguments and the first normal-admission memory snapshot
+(null until admission opens). It works in recovery-only mode. Sampling forces
+no GC and loads no retained commands. SQL supplies the job count, the scheduler
+the live counts. The last completed ten-second `loop` window (initially null)
+reports delay p50/p99/max (10 ms sampling, idle p50 near 10 ms), busy share
+and GC pauses (count, total and maximum). A blocked timer leaves it stale and
+extends `windowMs`. The first window starts when the daemon arms the timer.
+
+A maximum delay or late close ≥1 s logs `loop_stall` with these facts, RSS,
+heap used and main-thread user plus system CPU (`threadCpuMs`, null if
+unavailable). Low CPU can reflect infrequent scheduling, paging or a wait
+in an unmeasured call.
+The log names the window's three longest labeled spans (`worstSyncInWindow`)
+and its three longest measured removal, rename or fsync calls (`longestDisk`,
+fixed site, completion time and duration). The write counts toward the next
+window. The log keeps the eight largest `work` totals and separate `ioWork`
+totals. It omits classes below 1 ms, including their disk samples.
+The lists overlap, so adding them double counts time. Unattributed busy
+time cannot be inferred by subtraction.
 
 The root owner writes JSON stages and `[time] message` lines to `claudexord.log`
 (16 KiB per record, 256 KiB per generation). Opens check parent privacy, owner,
@@ -4937,29 +4941,35 @@ so clients can parse status from engines that report those synchronous spans.
 `retention.candidate` and `prune.terminal` name the synchronous
 work that stays on the main thread by design ([Main thread and disk waits](#main-thread-and-disk-waits)).
 Detail and summary report worker queue/projection wall time in `bulk`.
-The `work` array in `timing` records count, total milliseconds and the longest
-section for each class, over the process lifetime and the last completed window.
-`control.handler` includes request entry, synchronous body decoding and parsing,
-handler value loads and response sends. `run.stream` records vendor frame parsing
-and translation by harness, including ACP updates and raw API completion handling.
-`journal.append` covers synchronous event appends through the regular, landed
-and aside interfaces. A queued append counts a second section when the durable write
-lands and its persistence and live-reader callbacks run. `store.commit` measures store commits, `catalog.read`
-measures catalog parsing, `process.launch` measures child launch and identity
-capture (plus parsing the output of a Codex login probe), and `retention.inventory`,
-`retention.candidate`, and `prune.terminal` measure main-thread retention
-reconciliation (with the lane and empty-directory sweeps, anchor objects and the
-recheck before a native session file goes), candidate checks, and command pruning. Each section subtracts
-the time spent in nested sections. Work resuming after an `await` counts only
-when another measured section starts. Work outside the sections is unattributed.
-The counters live in memory.
+For each instrumented class, `timing.work` reports lifetime and last-window
+counts, sums (`totalMs`) and longest sections (`maxMs`). Each section keeps
+its I/O time but excludes nested work, including separately reported COMMIT.
+After an await, only a new section counts. Classes cover control handlers,
+vendor frames and raw completions by harness, journal appends and landing
+callbacks, catalog parsing, child launch (lookup and identity capture),
+Codex login output parsing, inventory, candidates and pruning.
+In `worstSyncInWindow`, several spans can describe the same pause. Command
+pruning splits full elapsed time (including SQL and COMMIT) into `phasesMs`.
+Upload binding steps carry only the `uploads` phase label.
+
+The log's `ioWork` covers selected sites. `totalMs` sums calls and `maxMs`
+times one call or step. The SQLite method determines the class.
+`store.sqlite_read` counts get, all and each iterator step (iterate, next,
+return) separately. `store.sqlite_exec` covers prepare misses, exec, rollback
+and `run` even with `RETURNING`. `store.unlink`, `store.rename`
+and `file.fsync` time removal attempts, renames and flushes. `process.sync`
+names the longest synchronous probe or child call by `site`, including group
+identity reads on Darwin and Windows. `file.walk` includes metadata checks,
+reads and hashing within measured scans. Disk waits can occur without fsync.
+`store.external_write` appears only among longest spans.
+
 Scope persistence measures synchronous serialization, not its asynchronous file writes. These
 samples may overlap and do not identify the cause of a delay. A `store.external_write`
-sample that enters the list is also written to the daemon log with its purpose
-(`blob_body`, `terminal_receipt`, `terminal_log`, `import`), byte count and its
-split between metadata calls before the write, the `O_DSYNC` open/write/close,
-and the publishing rename; the status schema is unchanged. `store.commit`
-also exposes lifetime `p50_ms`/`p99_ms` using the same histogram precision.
+sample gets a separate log line only when it enters the lifetime `worstSync`
+list of 32 spans. The line reports purpose (`blob_body`, `terminal_receipt`,
+`terminal_log`, `import`), byte count and the available timings for metadata,
+`O_DSYNC` open/write/close and publication. The status schema is unchanged.
+`store.commit` also exposes lifetime `p50_ms`/`p99_ms` using the same histogram precision.
 Older engines omit the new optional fields. The catalog still points to the
 same `ControlDaemonStatus` response schema.
 No memory, loop, timing or store measurements impose automatic admission thresholds.
@@ -6828,27 +6838,22 @@ bounded writer, which rotates with synchronous calls) and, for the parts of a
 retention pass whose check and removal are one step (lanes, empty directories, anchor
 objects, the final recheck of a run), `retention.inventory` and `retention.candidate`.
 
-**Not covered yet.** These synchronous sites run on paths whose count grows with
-work and are not converted or labeled: resolving and inspecting each spawned
-child's program on `PATH` (about 22 synchronous calls per child, in
-`core/src/runtime-env.ts`, `npm-launch.ts` and `executable-inspection.ts`; a cache is
-a follow-up); making a read-only lane's scoped home (`readOnlyHomeEnv`: a temporary
-directory and the harness home's directories; its callers include synchronous
-factories); `isolatedCloneAdd`'s alternates append and shallow-clone copy at lane
-start; the removal of an in-place envelope's artifact directory on dispose
-(`removeDirectory` of `ArtifactOwnership`); the listing of an envelope's Browser folder
-and its marker, rewritten when an attempt starts and when its files are saved
-(`openOwnedFolder`, `closeOwnedFolder`); produced files copied after an attempt's
-capture (`persistCandidateOutputs`) and linked at the run root
-(`publishWinnerOutputs`); a reviewer's `metadata.json` rewritten per usage event,
-whose totals change each time (labeled `file.write_text`); the run's directory stubs
-(`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty files
-(`createReviewerArtifactContext`, its writes labeled `file.write_text`); and
-retention of a source whose capture was refused (`preserveCaptureSource`) or that
-holds an unsaved file (`unsavedOutputHold`), which measures its disk use; the unlink of a
-content-named blob, which stays in its owner check's section; and the first finalize of
-an upload after a restart, which reads the whole part to hash it. Also, on
-any harness, the engine reads the last 64 KiB for a terminal's `asked_user`
+**Measured scans.** `file.walk` includes PATH search, explicit program paths,
+launcher checks, session discovery, context inventory, the Browser output folder
+(`openOwnedFolder`, `closeOwnedFolder`), capture size estimates and Codex
+retention checks. Child lookup and inspection cost about 22 synchronous
+calls per child. Caching is deferred.
+
+**Not covered yet.** Other synchronous sites scale with the work and mostly
+lack labels. They include a read-only lane's temporary home (`readOnlyHomeEnv`),
+the alternates append and shallow-clone copy in `isolatedCloneAdd`, in-place
+artifact removal (`removeDirectory` of `ArtifactOwnership`),
+Browser marker updates, output copies and links (`persistCandidateOutputs`,
+`publishWinnerOutputs`), run and reviewer directory creation (`createRun` of `ArtifactStore`,
+`createReviewerArtifactContext`), per-usage rewrites of reviewer `metadata.json`
+(text writes carry `file.write_text`), measuring disk use after capture refusal
+or an unsaved output, and hashing a whole upload part at first finalize after
+restart. On any harness, the engine reads the last 64 KiB for a terminal's `asked_user`
 and `unaccepted_move` flags. When the respective flag is false and no marker
 contradicts it, the engine skips the full scan. Otherwise `threadReversalCorrections`
 reads the log synchronously for a reversal. Question lookup uses `eventRowsWith`,

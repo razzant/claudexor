@@ -7,6 +7,7 @@
  * there so a socket-RPC stop gets the same bounded termination.
  */
 import { join } from "node:path";
+import { measureSync } from "@claudexor/util";
 import { isDelayedLoopWindow, LOOP_FACTS_WINDOW_MS, startLoopFacts } from "@claudexor/daemon";
 import { reclaimClaudeModelScratch } from "@claudexor/harness-claude";
 import { loopStallMessage } from "./daemon-rare-history.js";
@@ -51,7 +52,9 @@ function lifecycleDiagnostic(
 ): void {
   if (deps.diagnostics) {
     try {
-      void deps.diagnostics.record(record);
+      const write = () => deps.diagnostics!.record(record);
+      if (record.stage === "loop_stall") measureSync("daemon.log_line", write);
+      else write();
     } catch {
       /* lifecycle safety must not depend on diagnostic I/O */
     }
@@ -176,9 +179,9 @@ export function armDaemonLifecycle(deps: LifecycleDeps): {
   const onSigint = () => onShutdownSignal("SIGINT");
   signals.on("SIGTERM", onSigterm);
   signals.on("SIGINT", onSigint);
-  const stopLoopFacts = startLoopFacts(LOOP_FACTS_WINDOW_MS, (facts) => {
+  const stopLoopFacts = startLoopFacts(LOOP_FACTS_WINDOW_MS, (facts, threadCpuMs) => {
     if (!isDelayedLoopWindow(facts, LOOP_FACTS_WINDOW_MS)) return;
-    const message = loopStallMessage(facts, LOOP_FACTS_WINDOW_MS);
+    const message = loopStallMessage(facts, LOOP_FACTS_WINDOW_MS, threadCpuMs);
     lifecycleDiagnostic(deps, { stage: "loop_stall", message });
   });
 

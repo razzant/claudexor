@@ -10,7 +10,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { processTiming } from "@claudexor/util";
+import { measureWork, processTiming } from "@claudexor/util";
+import { armDaemonLifecycle } from "./daemon-lifecycle.js";
 import {
   openStartupDiagnostics,
   type StartupDiagnosticsHandle,
@@ -302,6 +303,51 @@ describe("daemon log writer and rare history (#688, #707)", () => {
     expect(readDaemonRareHistory({ path: rareHistoryPath(target) })).toBeNull();
   });
 
+  it("starts after startup fsync and charges writing a stall to the next window", async () => {
+    const path = logFile();
+    const handle = open(path);
+    let now = 0;
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const flush = (ms: number) =>
+      measureWork({ operation: "file.fsync", site: "directory" }, () => (now += ms));
+    flush(5000);
+    processTiming.recordSync("scope.persist", 5000);
+    const lifecycle = armDaemonLifecycle({
+      daemonDir: join(path, ".."),
+      beginShutdown: async () => {},
+      diagnostics: {
+        record: (record) => {
+          now += 1500;
+          return handle.port.record(record);
+        },
+      },
+    });
+    try {
+      flush(2);
+      now += 11000;
+      vi.advanceTimersByTime(10000);
+      const row = JSON.parse(text(rareHistoryPath(path)));
+      expect(row.stage).toBe("loop_stall");
+      expect(JSON.parse(row.message.slice("loop window delayed ".length))).toMatchObject({
+        ioWork: { "file.fsync": { count: 1, totalMs: 2, maxMs: 2 } },
+        longestDisk: [{ site: "directory", durationMs: 2 }],
+        worstSyncInWindow: [],
+      });
+      expect(processTiming.worstSync()).toContainEqual(
+        expect.objectContaining({ operation: "scope.persist", durationMs: 5000 }),
+      );
+      vi.advanceTimersByTime(10000);
+      expect(processTiming.windowSections().longest).toMatchObject([
+        { operation: "daemon.log_line", durationMs: 1500 },
+      ]);
+    } finally {
+      await lifecycle.finalize();
+      clock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("describes a delayed window with measured facts only, keeping missing ones unknown", () => {
     const allFacts = vi.spyOn(processTiming, "facts");
     const memory = vi.spyOn(process, "memoryUsage").mockReturnValue({
@@ -311,10 +357,16 @@ describe("daemon log writer and rare history (#688, #707)", () => {
       external: 0,
       arrayBuffers: 0,
     });
-    const sample = { operation: "daemon.log_line", durationMs: 4_321 } as const;
-    const longest = [{ ...sample, at: "2026-08-13T12:34:55.000Z" }];
-    const work = { "retention.inventory": { count: 9, totalMs: 5_000, maxMs: 4_321 } };
-    vi.spyOn(processTiming, "windowSections").mockReturnValue({ longest, work });
+    processTiming.roll(null, null);
+    processTiming.recordSync("prune.terminal", 5, { phase: "uploads" });
+    processTiming.recordWork("retention.inventory", 1);
+    processTiming.recordWork("catalog.read", 0.9999);
+    processTiming.recordIo("file.walk", 0.3);
+    const slow = { operation: "store.unlink", site: "unowned", path: "private" } as const;
+    processTiming.recordIo(slow, 3_999);
+    for (let i = 0; i < 100; i++)
+      processTiming.recordIo({ operation: "store.unlink", site: "maintenance" }, 0.5);
+    processTiming.roll(12_000, "2026-08-13T12:34:56.000Z");
     const message = loopStallMessage(
       {
         windowMs: 12_000,
@@ -324,6 +376,7 @@ describe("daemon log writer and rare history (#688, #707)", () => {
         gc: { count: 1, totalMs: 3, maxMs: 3 },
       },
       10_000,
+      327.125,
     );
     expect(allFacts).not.toHaveBeenCalled();
     expect(message.startsWith("loop window delayed {")).toBe(true);
@@ -335,11 +388,24 @@ describe("daemon log writer and rare history (#688, #707)", () => {
     expect(facts).toMatchObject({
       expectedMs: 10_000,
       lateMs: 2_000,
+      threadCpuMs: 327.125,
       delay: null,
       memory: { rssBytes: 456_789, heapUsedBytes: 123_456 },
     });
     expect(facts.utilization).toBeNull();
-    expect(facts.worstSyncInWindow).toEqual(longest);
-    expect(facts.work).toEqual(work);
+    expect(facts.worstSyncInWindow).toMatchObject([
+      { operation: "prune.terminal", phase: "uploads" },
+    ]);
+    expect(facts.work).toEqual({ "retention.inventory": { count: 1, totalMs: 1, maxMs: 1 } });
+    expect(facts.ioWork).toEqual({ "store.unlink": { count: 101, totalMs: 4049, maxMs: 3999 } });
+    expect(facts.longestDisk).toEqual([
+      { operation: "store.unlink", site: "unowned", durationMs: 3999, at: expect.any(String) },
+      ...Array(2).fill({
+        operation: "store.unlink",
+        site: "maintenance",
+        durationMs: 0.5,
+        at: expect.any(String),
+      }),
+    ]);
   });
 });

@@ -320,13 +320,15 @@ export class UploadBindings {
     const window = input.window ?? RETENTION_ROW_WINDOW;
     const batch = input.batch ?? UPLOAD_BINDING_PRUNE_BATCH;
     const cutoff = new Date(now - UPLOAD_BINDING_RETENTION_MS).toISOString();
-    const windowEnd = this.store.prepare(UPLOAD_BINDING_WINDOW_END_SQL);
-    const candidates = this.store.prepare(UPLOAD_BINDING_WINDOW_SQL);
+    let windowEnd: ReturnType<EngineStore["prepare"]>;
+    let candidates: ReturnType<EngineStore["prepare"]>;
     // Targets SQL selected that no transaction has settled yet.
     const pending = new Set<string>();
     let removed = 0;
     const measureStep = <T>(body: () => T): T =>
-      measureWork("prune.terminal", () => measureSync("prune.terminal", body));
+      measureWork("prune.terminal", () =>
+        measureSync("prune.terminal", body, { phase: "uploads" }),
+      );
     const settle = () =>
       measureStep(() => {
         const targets = [...pending].slice(0, batch);
@@ -340,6 +342,8 @@ export class UploadBindings {
     let cursor = "";
     while (!interrupted()) {
       const end = measureStep(() => {
+        windowEnd ??= this.store.prepare(UPLOAD_BINDING_WINDOW_END_SQL);
+        candidates ??= this.store.prepare(UPLOAD_BINDING_WINDOW_SQL);
         const nextEnd = (windowEnd.get(cursor, window) as { k: string | null }).k;
         if (nextEnd !== null) {
           for (const row of candidates.all(cursor, nextEnd, cutoff) as Array<{

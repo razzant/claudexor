@@ -1,4 +1,4 @@
-import { LatencyHistogram, processTiming, recordWorkSection } from "@claudexor/util";
+import { LatencyHistogram, measureWork, processTiming, recordWorkSection } from "@claudexor/util";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -174,9 +174,8 @@ export class EngineStore {
     const cached = this.statements.get(sql);
     if (cached) return cached;
     try {
-      const statement = observeStatement(this.connection.prepare(sql), (error, context) =>
-        this.failure(error, context),
-      );
+      const native = measureWork("store.sqlite_exec", () => this.connection.prepare(sql));
+      const statement = observeStatement(native, (error, context) => this.failure(error, context));
       this.statements.set(sql, statement);
       return statement;
     } catch (error) {
@@ -187,7 +186,7 @@ export class EngineStore {
   exec(sql: string): void {
     this.assertOpen();
     try {
-      this.connection.exec(sql);
+      measureWork("store.sqlite_exec", () => this.connection.exec(sql));
     } catch (error) {
       throw this.failure(error, "executing a statement");
     }
@@ -247,7 +246,7 @@ export class EngineStore {
     } finally {
       if (!committed) {
         try {
-          this.connection.exec("ROLLBACK");
+          measureWork("store.sqlite_exec", () => this.connection.exec("ROLLBACK"));
         } catch {
           /* the body's failure is the report; a failed ROLLBACK leaves no transaction open */
         }
