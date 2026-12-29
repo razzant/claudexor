@@ -7397,9 +7397,20 @@ header. In-place header rewrites, changes with indistinguishable directory metad
 published between their directory check and unlink can escape detection. The
 same race applies while recording the parent directory's metadata after unlink.
 Each pass removes at most 500 native files and promptly continues when capped.
-Credentials, configuration, SQLite logs/indexes, archived sessions, unknown
-filenames/layouts and symlinks remain untouched. Codex SQLite reclamation
-is **not pruned: no proven independent row/file lifetime contract**. Claude is
+Credentials, configuration, SQLite state and logs, archived sessions, unknown
+filenames/layouts and symlinks remain untouched. One SQLite file is not a store of its
+own: `thread_history_1.sqlite` is Codex's index of its conversations for paging, computed
+from the rollout files, and Codex never removes a conversation from it, not even one whose
+files are gone. After the rollouts of a home the pass removes that file, never a row in it,
+when it is at least 16 MiB and most conversations it names have no rollout file left. It
+does so only while no process has the file open, which SQLite itself proves by leaving the
+write-ahead log; a file in another journal mode, one in use, one it cannot read, and one of
+another schema (another name) stay. Nothing is lost: `thread/resume` writes the missing
+rows back from the rollout, so the first resume of a conversation after it reads that
+file whole, and the model's context comes from the rollout in any case. Until then the
+paged history of a conversation is empty in a Codex up to 0.180 that somebody opens in
+that home by hand; the engine never reads it. Codex's other SQLite files are **not pruned: no proven
+independent row/file lifetime contract**. Claude is
 **not pruned: its CLI owns transcript expiry and the engine has no independent
 sidecar deletion proof**. Cursor, Agy and OpenCode are **not pruned: their native
 session/index relationships have no proven independent pruning contract**. ACP is
