@@ -7461,19 +7461,23 @@ disk retention keeps a run tree that holds one. Once it has been kept for
 `runs_max_age_days`, the retention pass also releases one proven to hold nothing
 beyond its checkout: no Git object of its own, loose or packed after the clone, and a
 tree unchanged against its base by the check that decided to keep it. Where the
-project folder whose Git objects it borrows is gone, Git cannot make that comparison,
-and a tree with no changed and no new file is enough. The scoped home goes with the
-tree unexamined, a vendor session kept in it included. A copy that holds work, one Git
-cannot judge in either way, one kept for inspection, and one whose run is live or named
-by a retained command or thread stay. The receipt lists each release in
-`released_copies` and counts the others past the window that nothing names in
-`kept_copies`, by reason; a copy with work may wait for long, so these counts are
-informational, not holds. The run of a released copy follows the ordinary window from
-then on. Once the kept tree is released, a later accepted continuation starts from
-the project base. Command pruning also exempts retained holders and successor commands
-while their predecessor record remains in the kept set, preserving the
-continuation handle and its single-successor claim across retained-event pruning.
-After a predecessor is pruned, its successor becomes eligible on a later pass.
+project's Git objects it borrows are gone, with the folder or without it, Git cannot
+make that comparison, and a tree still at its base commit, with no changed and no new
+file, is enough; a staged rename, copy or deletion does not show there, and it holds no
+content of its own. The `CLAUDE.md` bridge the engine wrote (INV-113) is no work while
+it has the engine's bytes. The scoped home goes with the tree unexamined, a vendor
+session kept in it included. A copy that holds work, one Git cannot judge in either way,
+one kept for inspection, and one whose run is live or named by a retained command or
+thread stay. The receipt lists each release in `released_copies` and counts the others
+past the window that nothing names in `kept_copies`, by reason; a copy with work may
+wait for long, so these counts are informational, not holds. The release is the last
+step of a pass, so the run of a released copy follows the ordinary window from the next
+pass on, and a preview names what the pass itself does. A stop ends the removal, and the
+sweep of the next start finishes it. Once the kept tree is released, a later accepted
+continuation starts from the project base. Command pruning also exempts retained holders
+and successor commands while their predecessor record remains in the kept set,
+preserving the continuation handle and its single-successor claim across retained-event
+pruning. After a predecessor is pruned, its successor becomes eligible on a later pass.
 The crash sweep never treats a kept envelope as an orphan (its auth is
 stripped again, and a missing holder pointer is rebuilt from authoritative
 custody); an envelope whose holder died mid-attempt with a changed tree or a

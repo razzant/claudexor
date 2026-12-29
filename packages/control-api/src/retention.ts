@@ -265,12 +265,6 @@ export async function runRetentionPass(
     return listed.get(projects[index]!)!;
   };
 
-  const copies = await releaseUntouchedCopies({
-    ...{ projects, records: recordsById, referenced, cutoff: runCutoff, dryRun, errors },
-    ...{ signal: deps.signal, deferred, refreshProof, proofCurrent },
-  });
-  for (const copy of copies.released_copies) freedBytes += copy.freed_bytes;
-
   runProjects: for (const [index, project] of projects.entries()) {
     if (deps.signal?.aborted) break;
     await refreshProof();
@@ -491,6 +485,14 @@ export async function runRetentionPass(
   });
   freedBytes += runtimeCleanup.freedBytes;
   effectsUnknown ||= runtimeCleanup.effectsUnknown;
+
+  // Last: nothing above may see a copy gone that a preview still sees. Its run is judged without
+  // it by the next pass.
+  const copies = await releaseUntouchedCopies({
+    ...{ projects, records: recordsById, referenced, cutoff: runCutoff, dryRun, errors },
+    ...{ signal: deps.signal, deferred, refreshProof, proofCurrent },
+  });
+  for (const copy of copies.released_copies) freedBytes += copy.freed_bytes;
 
   if (truncated) {
     deps.onTruncated?.();

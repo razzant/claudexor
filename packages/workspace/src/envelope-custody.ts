@@ -25,6 +25,11 @@ import { lstat, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { EnvelopeCustody, type ResumableCause, type WorkspaceEnvelope } from "@claudexor/schema";
 import { nowIso, withPoolWriteSlot } from "@claudexor/util";
+import {
+  CLAUDE_BRIDGE_BASENAME,
+  bridgeCreatedMarkerGeneration,
+  isGeneratedClaudeBridge,
+} from "./claude-bridge.js";
 import { reachableFile } from "./fs-presence.js";
 import { git } from "./git.js";
 import { rawIgnoredAcceptedPaths } from "./raw-patch.js";
@@ -234,13 +239,25 @@ export async function retainEnvelopeCustodyAsync(
   return custody;
 }
 
+/** Everything in the tree but the engine's own CLAUDE.md, unless somebody edited it (INV-113). */
+function withoutBridge(env: WorkspaceEnvelope): string[] {
+  const generation = bridgeCreatedMarkerGeneration(envelopeBaseOf(env), env.id);
+  return generation !== null && isGeneratedClaudeBridge(env.worktree_path, generation)
+    ? ["--", ".", `:(exclude,top)${CLAUDE_BRIDGE_BASENAME}`]
+    : [];
+}
+
 /** Whether the envelope's tree differs from its base (uncommitted or
  * untracked changes, a file an accepted raw patch wrote that the ignore rules hide
  * from status, or commits past the base); null when Git cannot tell. A raw patch
  * record that cannot be read counts as a change: it may name files status cannot see. */
-export async function envelopeTreeChanged(env: WorkspaceEnvelope): Promise<boolean | null> {
+export async function envelopeTreeChanged(
+  env: WorkspaceEnvelope,
+  signal?: AbortSignal,
+): Promise<boolean | null> {
   if (!existsSync(env.worktree_path)) return null;
-  const status = await git(env.worktree_path, ["status", "--porcelain", "--untracked-files=all"]);
+  const listing = ["status", "--porcelain", "--untracked-files=all", ...withoutBridge(env)];
+  const status = await git(env.worktree_path, listing, undefined, signal);
   if (status.code !== 0) return null;
   if (status.stdout.trim().length > 0) return true;
   try {
@@ -254,25 +271,31 @@ export async function envelopeTreeChanged(env: WorkspaceEnvelope): Promise<boole
     return true;
   }
   if (!env.base_sha) return false;
-  const head = await git(env.worktree_path, ["rev-parse", "HEAD"]);
+  const head = await git(env.worktree_path, ["rev-parse", "HEAD"], undefined, signal);
   return head.code === 0 ? head.stdout.trim() !== env.base_sha : null;
 }
 
 /** Whether a kept copy is proven to hold no work, so that its removal loses none: false when it
  * holds some, null when nobody can tell. The clone borrows its objects, and an edit that was staged,
  * stashed or committed wrote one of its own, whatever the tree shows now. Where Git cannot compare
- * the tree with its base, because the project folder it borrows from is gone, the copy answers for
- * itself: no changed and no new file (a staged deletion does not show there). Files the ignore rules
- * hide do not count, as in the decision to keep the copy. */
-export async function envelopeUntouched(env: WorkspaceEnvelope): Promise<boolean | null> {
-  const changed = await envelopeTreeChanged(env);
+ * the tree with its base, because the repository it borrows from is gone, the copy answers for
+ * itself: at its base commit, with no changed and no new file. A staged rename, copy or deletion
+ * does not show there. Files the ignore rules hide do not count, as in the decision to keep the copy. */
+export async function envelopeUntouched(
+  env: WorkspaceEnvelope,
+  signal?: AbortSignal,
+): Promise<boolean | null> {
+  const changed = await envelopeTreeChanged(env, signal);
   if (changed) return false;
-  const objects = join(env.worktree_path, ".git", "objects");
+  const gitDir = join(env.worktree_path, ".git");
+  const objects = join(gitDir, "objects");
   try {
-    // A shallow project is cloned with a pack, and the clone writes its alternates after it: a
-    // later pack is the copy's own, as `git gc` leaves one. Reuse of an object renews the date of
-    // its pack, never of the pack's index.
-    const cloned = (await lstat(join(objects, "info", "alternates"))).mtimeMs;
+    // Only a shallow project is cloned with a pack: in any other copy a pack is its own, as `git gc`
+    // leaves one. There the clone writes its alternates after the pack, so a later one is. Reuse of
+    // an object renews the date of its pack, never of the pack's index.
+    const cloned = existsSync(join(gitDir, "shallow"))
+      ? (await lstat(join(objects, "info", "alternates"))).mtimeMs
+      : -Infinity;
     for (const name of await readdir(objects)) {
       if (name === "info") continue;
       for (const entry of await readdir(join(objects, name))) {
@@ -285,13 +308,15 @@ export async function envelopeUntouched(env: WorkspaceEnvelope): Promise<boolean
     return null;
   }
   if (changed === false) return true;
-  for (const query of [
-    ["diff-files", "--name-only"],
-    ["ls-files", "--others", "--exclude-standard"],
-  ]) {
-    const listed = await git(env.worktree_path, query);
-    if (listed.code !== 0) return null;
-    if (listed.stdout.trim()) return false;
+  // What HEAD names is read without the objects that are gone.
+  for (const [query, expected] of [
+    [["rev-parse", "HEAD"], env.base_sha],
+    [["diff-files", "--name-only"], ""],
+    [["ls-files", "--others", "--exclude-standard", ...withoutBridge(env)], ""],
+  ] as const) {
+    const answer = await git(env.worktree_path, [...query], undefined, signal);
+    if (answer.code !== 0) return null;
+    if (answer.stdout.trim() !== expected) return false;
   }
   return true;
 }

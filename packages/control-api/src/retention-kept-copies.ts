@@ -21,6 +21,8 @@ import {
 import type { RetentionProject, RetentionRunRecord } from "./retention.js";
 import { recordKeepReason } from "./retention-candidates.js";
 
+type CopiesReceipt = Pick<ControlGcReceipt, "released_copies" | "kept_copies" | "effects">;
+
 export async function releaseUntouchedCopies(input: {
   projects: readonly RetentionProject[];
   records: ReadonlyMap<string, RetentionRunRecord>;
@@ -33,10 +35,10 @@ export async function releaseUntouchedCopies(input: {
   refreshProof: () => Promise<void>;
   proofCurrent: () => boolean;
   errors: string[];
-}): Promise<Pick<ControlGcReceipt, "released_copies" | "kept_copies">> {
+}): Promise<CopiesReceipt> {
   const released: ControlGcReceipt["released_copies"] = [];
   const kept: GcKeptCopies[] = [];
-  const outcome = { released_copies: released, kept_copies: kept };
+  const outcome: CopiesReceipt = { released_copies: released, kept_copies: kept };
   /** The holder is live, or a thread, a queued successor or another retained command names it. */
   const named = (runId: string): boolean => {
     const reason = recordKeepReason(runId, input.records.get(runId), input.referenced, 0);
@@ -60,7 +62,7 @@ export async function releaseUntouchedCopies(input: {
     if (!samePlace(envelopeBaseOf(custody.envelope), base)) return "unproven";
     // Kept because its capture was refused: it holds work by definition.
     if (custody.continuation_eligible === false) return "work";
-    const untouched = await envelopeUntouched(custody.envelope);
+    const untouched = await envelopeUntouched(custody.envelope, input.signal);
     return untouched ? null : untouched === null ? "unproven" : "work";
   };
   await input.refreshProof();
@@ -87,16 +89,21 @@ export async function releaseUntouchedCopies(input: {
         // Nothing awaits from this check to the end of custody, the release's first step: a
         // successor accepted before it is named above, one accepted later finds no copy.
         if (due(base)?.retained_at !== custody.retained_at) continue;
-        if (!input.dryRun) await releaseRetainedEnvelope(custody);
-        // The release is done either way; files that would not go are left to the crash sweep.
+        if (!input.dryRun) await releaseRetainedEnvelope(custody, input.signal);
+        // The release is done either way: files that would not go, or that a stop left, are an
+        // orphan for the sweep of the next start.
         const left = !input.dryRun && existsSync(base);
-        if (left) input.errors.push(`kept copy ${base}: released, but its files are still there`);
+        if (left) {
+          outcome.effects = "unknown";
+          input.errors.push(`kept copy ${base}: released, but some of its files are still there`);
+        }
         released.push({
           run_id: custody.holder_run_id,
           project_root: project.root,
           freed_bytes: left ? 0 : bytes,
         });
       } catch (error) {
+        if (input.signal?.aborted) return outcome;
         input.errors.push(`kept copy ${base}: ${String(error)}`);
       }
       await yieldToAdmission();

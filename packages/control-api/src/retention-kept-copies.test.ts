@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
@@ -9,10 +10,12 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { projectRuntimeDir } from "@claudexor/util";
 import {
@@ -55,23 +58,35 @@ const thenPacked =
     work(tree);
     git(tree, "gc", "-q");
   };
+const dateBackPacks: Work = (tree) => {
+  const packs = join(tree, ".git", "objects", "pack");
+  for (const name of readdirSync(packs)) utimesSync(join(packs, name), 0, 0);
+};
 
 /** A project with stopped runs, each holding the working copy it was given. */
-function sandbox({ shallow = false } = {}) {
+function sandbox({ shallow = false, agents = false } = {}) {
   let root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-kept-copies-")));
   roots.push(root);
   git(root, "init", "-q");
   writeFileSync(join(root, "a.txt"), "a\n");
+  if (agents) writeFileSync(join(root, "AGENTS.md"), "rules\n");
   git(root, "add", "-A");
   git(root, "commit", "-qm", "init");
+  git(root, "commit", "-qm", "second", "--allow-empty");
   if (shallow) {
-    git(root, "commit", "-qm", "second", "--allow-empty");
     git(root, "clone", "-q", "--depth", "1", pathToFileURL(root).href, join(root, "shallow"));
     root = join(root, "shallow");
   }
   const runsDir = join(projectRuntimeDir(root), "runs");
   const manager = new WorkspaceManager(root);
   const records: Array<{ runId: string; state: string; finishedAt: string }> = [];
+  const finish = (runId: string, days: number) => {
+    const runDir = join(runsDir, runId);
+    mkdirSync(join(runDir, "final"), { recursive: true });
+    writeFileSync(join(runDir, "final", "summary.md"), "# stopped\n");
+    records.push({ runId, state: "cancelled", finishedAt: daysAgo(days) });
+    return runDir;
+  };
   const keep = async (
     runId: string,
     options: {
@@ -80,9 +95,8 @@ function sandbox({ shallow = false } = {}) {
       retain?: typeof retainForInspection;
     } = {},
   ) => {
-    const runDir = join(runsDir, runId);
-    mkdirSync(join(runDir, "final"), { recursive: true });
-    writeFileSync(join(runDir, "final", "summary.md"), "# stopped\n");
+    const { days = 60 } = options;
+    const runDir = finish(runId, days);
     const holder = { runId, runDir };
     const env = await manager.create({
       taskId: `task-${runId}`,
@@ -95,9 +109,7 @@ function sandbox({ shallow = false } = {}) {
     if (options.retain) options.retain(env, holder);
     else retainForContinuation(env, holder, "cancelled");
     const base = envelopeBaseOf(env);
-    const at = daysAgo(options.days ?? 60);
-    writeEnvelopeCustody(base, { ...readEnvelopeCustody(base)!, retained_at: at });
-    records.push({ runId, state: "cancelled", finishedAt: at });
+    writeEnvelopeCustody(base, { ...readEnvelopeCustody(base)!, retained_at: daysAgo(days) });
     return { base, runDir, tree: env.worktree_path };
   };
   const pass = (overrides: Partial<RetentionDeps> = {}, dryRun = false) =>
@@ -112,7 +124,7 @@ function sandbox({ shallow = false } = {}) {
         ...overrides,
       },
     );
-  return { root, runsDir, keep, pass };
+  return { root, runsDir, finish, keep, pass };
 }
 
 describe("a working copy kept for a stopped run", () => {
@@ -149,10 +161,17 @@ describe("a working copy kept for a stopped run", () => {
         git(tree, "commit", "-qam", "work");
       },
     ],
+    ["an older commit checked out", (tree: string) => git(tree, "reset", "-q", "--hard", "HEAD~1")],
     ["a commit on another branch", sideCommit],
     ["a stashed edit", stashedEdit],
     ["a commit on another branch that Git has packed", thenPacked(sideCommit)],
-    ["a stashed edit that Git has packed", thenPacked(stashedEdit)],
+    [
+      "a stashed edit in a pack with an old date",
+      (tree: string) => {
+        thenPacked(stashedEdit)(tree);
+        dateBackPacks(tree);
+      },
+    ],
   ])("stays with %s, whether or not its project folder still exists", async (_name, work) => {
     const f = sandbox();
     const copy = await f.keep("run-work", { work });
@@ -161,6 +180,48 @@ describe("a working copy kept for a stopped run", () => {
     expect((await f.pass()).released_copies).toEqual([]);
     expect(retainedEnvelopeOfRun(copy.runDir, "run-work")?.state).toBe("retained");
     expect(existsSync(copy.tree)).toBe(true);
+  });
+
+  it("leaves the run of a released copy to the next pass, as a preview says", async () => {
+    const f = sandbox();
+    await f.keep("run-old");
+    // Five newer ones, past the window too: the run with the copy is the sixth.
+    for (const days of [55, 56, 57, 58, 59]) f.finish(`run-${days}`, days);
+    const [preview, first, second] = [await f.pass({}, true), await f.pass(), await f.pass()];
+    expect(first.released_copies.map((copy) => copy.run_id)).toEqual(["run-old"]);
+    expect(first.deleted_runs).toEqual([]);
+    for (const fact of ["released_copies", "deleted_runs", "kept", "freed_bytes"] as const)
+      expect(preview[fact]).toEqual(first[fact]);
+    expect(second.deleted_runs.map((run) => run.run_id)).toEqual(["run-old"]);
+  });
+
+  it.each([true, false])(
+    "does not take the engine's own CLAUDE.md for work, only an edit of it (project there: %s)",
+    async (there) => {
+      const f = sandbox({ agents: true });
+      const { tree } = await f.keep("run-untouched");
+      expect(existsSync(join(tree, "CLAUDE.md"))).toBe(true);
+      const work: Work = (edited) => appendFileSync(join(edited, "CLAUDE.md"), "mine\n");
+      await f.keep("run-edited", { work });
+      if (!there) rmSync(f.root, { recursive: true, force: true });
+      const receipt = await f.pass();
+      expect(receipt.released_copies.map((copy) => copy.run_id)).toEqual(["run-untouched"]);
+      expect(receipt.kept_copies).toMatchObject([{ reason: "work", count: 1 }]);
+    },
+  );
+
+  it("ends its removal with a stop, and says that some of the copy is still there", async () => {
+    const f = sandbox();
+    const { base } = await f.keep("run-old");
+    const stop = new AbortController();
+    const pass = f.pass({ signal: stop.signal });
+    while (existsSync(join(base, "continuation-custody.json"))) await nextTurn();
+    stop.abort();
+    const receipt = await pass;
+    expect(receipt.released_copies).toMatchObject([{ run_id: "run-old", freed_bytes: 0 }]);
+    expect(receipt.effects).toBe("unknown");
+    // What the sweep of the next start recognizes the rest by.
+    expect(existsSync(join(base, "owner.json"))).toBe(true);
   });
 
   it("ends for a run that started from unsaved edits, whose base is on no branch", async () => {
@@ -263,7 +324,7 @@ describe("a working copy kept for a stopped run", () => {
     "releases a copy whose record spells its place through a link",
     async () => {
       const f = sandbox();
-      const { base } = await f.keep("run-linked");
+      const { base, runDir } = await f.keep("run-linked");
       const runtime = dirname(f.runsDir);
       const link = join(f.root, "runtime");
       symlinkSync(runtime, link);
@@ -276,6 +337,7 @@ describe("a working copy kept for a stopped run", () => {
       expect(receipt.errors).toEqual([]);
       expect(receipt.released_copies.map((copy) => copy.run_id)).toEqual(["run-linked"]);
       expect(existsSync(base)).toBe(false);
+      expect(existsSync(join(runDir, "final", "retained-envelope.json"))).toBe(false);
     },
   );
 });
