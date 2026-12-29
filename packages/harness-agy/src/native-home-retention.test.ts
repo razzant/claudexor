@@ -219,6 +219,28 @@ it("removes no folder after a call that did not finish, and counts what is gone"
   }
 });
 
+it("leaves a folder that was written to, or led elsewhere, while the vendor cleaned", async () => {
+  const written = fixture();
+  written.seed(1);
+  written.duringClean(() => writeFileSync(join(written.brain(1), "today.md"), "new"));
+  const result = await written.prune({});
+  expect(result).toMatchObject({ deleted_files: [written.database(1)], freed_bytes: 1000 });
+  expect(result.errors).toEqual([expect.stringContaining("written to meanwhile")]);
+  expect(existsSync(join(written.brain(1), "today.md"))).toBe(true);
+
+  const [outside, moved] = [fixture(), fixture()];
+  for (const home of [outside, moved]) home.seed(1);
+  const brains = [moved, outside].map((f) => join(f.home, ".gemini/antigravity-cli/brain"));
+  moved.duringClean(() => {
+    rmSync(brains[0]!, { recursive: true });
+    symlinkSync(brains[1]!, brains[0]!, "junction");
+  });
+  expect((await moved.prune({})).errors).toEqual([
+    expect.stringContaining("is not a plain directory"),
+  ]);
+  expect(existsSync(outside.brain(1))).toBe(true);
+});
+
 it("holds a home whose store is reached through a link, and deletes nothing behind it", async () => {
   for (const link of [".gemini", ".gemini/antigravity-cli/brain"]) {
     const outside = fixture();

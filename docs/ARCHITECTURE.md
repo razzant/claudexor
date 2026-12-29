@@ -7348,7 +7348,9 @@ across all homes of that harness, and so do the typed session capsules and resum
 record of every run that is unfinished, ended inside the window, or is named by a chat, a
 waiting question or unfinished work (`openRunIds`), with those of the runs it went on
 from. A chat also keeps all that is linked to its runs by continuation or delegation, in
-both directions, because its export follows the same links. A finished run past the window that nothing like that names is a record: its answer,
+both directions, because its export follows the same links. A run past the window that is
+continued while the pass is under way may still lose its conversation and then starts from
+its record, and so does work that waits longer for its limit than the window lasts. A finished run past the window that nothing like that names is a record: its answer,
 result and journal stay as long as the run does, its conversation does not, and who
 continues it gets a new session told from that record. Where the adapter has no
 `continuity` (Antigravity) it could not tell that a conversation is gone, so there every

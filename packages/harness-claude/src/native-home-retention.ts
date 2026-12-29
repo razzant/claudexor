@@ -151,7 +151,7 @@ async function prune(input: NativeHomeRetentionInput): Promise<NativeHomeRetenti
 const nativeHomeLifetime: NativeHomeLifetime = {
   status: "managed",
   preserves:
-    "Login, settings, memory, plugins, prompt history, and every session that a retained run or thread names or that was written inside the window. The CLI's own expiry of idle sessions (30 days unless the account's settings say otherwise) runs beside it.",
+    "Login, settings, memory, plugins, prompt history, and every session that a chat, unfinished work or a run inside the window names or that was written inside it. The CLI's own expiry of idle sessions (30 days unless the account's settings say otherwise) runs beside it.",
   home: (env) => canonicalProfileConfigDir(claudeStoreDir(env)),
   prune,
 };

@@ -182,7 +182,13 @@ async function prune(
           left.push(id);
           continue;
         }
-        if (!input.dryRun) await rm(folder, { recursive: true, force: true });
+        if (!input.dryRun) {
+          // Judged again: the call took its time, and this removal is the engine's own.
+          storeFolder(input.home, "brain");
+          if ((await look(conversations, brain, id)).lastWrite >= input.olderThan)
+            throw new Error(`${folder} was written to meanwhile and stays`);
+          await rm(folder, { recursive: true, force: true });
+        }
         result.freed_bytes += bytes.folder;
       } catch (error) {
         result.errors.push(`Antigravity conversation ${id}: ${String(error)}`);
@@ -201,7 +207,7 @@ export function agyNativeHomeLifetime(vendor: AgyConversationCleaner): NativeHom
   return {
     status: "managed",
     preserves:
-      "Login, settings, vendor logs, and every conversation that a retained run or thread names, that was written inside the window or that a process has open.",
+      "Login, settings, vendor logs, and every conversation that a retained run or thread names, that was written inside the window or that a process has open. A conversation takes its sub-agents with it.",
     // Without a profile the CLI runs in the person's own HOME, and those conversations are theirs.
     home: (env) => {
       const locator = env[CONTINUITY_PROFILE_LOCATOR_ENV];
