@@ -18,8 +18,9 @@ import {
 } from "@claudexor/util";
 import { WorkspaceError } from "@claudexor/core";
 import { GIT_OBJECTS_V1, GitDeliveryPair } from "@claudexor/schema";
-import { repositoryObjectFormat, storeBoundaryCommit, treeOf } from "./git-result.js";
-import { repositoryEndpoint, retainInObjectStore } from "./object-store.js";
+import { storeBoundaryCommit, treeOf } from "./git-result.js";
+import { retainInLeasedStore } from "./object-store.js";
+import { overProjectStore } from "./object-store-snapshot.js";
 
 const ANCHOR_ID = /^sha256:[0-9a-f]{64}$/;
 
@@ -40,7 +41,8 @@ function pairPath(repo: string, id: string): string {
  * Anchor the actual pair (T, M) for revert. Its objects enter the project store
  * owned by the anchor file itself, so they live exactly as long as the anchor
  * (retention prunes anchors by the runs that name them). `repo` is where Git
- * reads the pair; `projectRoot` is the project that keeps it, where retention
+ * reads the pair, beside what the project store holds of it (a live turn's
+ * snapshots); `projectRoot` is the project that keeps it, where retention
  * finds it (a delegated run's or an isolated thread's project).
  */
 export async function createPairRevertAnchor(
@@ -57,14 +59,17 @@ export async function createPairRevertAnchor(
   const created = !touch(target);
   if (created) publishPair(target, text);
   try {
-    const boundary = await storeBoundaryCommit(repo, parsed.pre_commit);
-    await retainInObjectStore({
-      projectRoot,
-      source: await repositoryEndpoint(repo),
-      roots: [parsed.post_tree, parsed.pre_commit],
-      boundary: boundary ? { commit: boundary, tree: await treeOf(repo, boundary) } : null,
-      objectFormat: parsed.object_format,
-      owner: target,
+    await overProjectStore(repo, projectRoot, async ({ source, lease }) => {
+      const boundary = await storeBoundaryCommit(repo, parsed.pre_commit, source.env);
+      await retainInLeasedStore(lease.store, {
+        source,
+        roots: [parsed.post_tree, parsed.pre_commit],
+        boundary: boundary
+          ? { commit: boundary, tree: await treeOf(repo, boundary, source.env) }
+          : null,
+        objectFormat: parsed.object_format,
+        owner: target,
+      });
     });
   } catch (error) {
     // An anchor whose objects never entered the store is none: this call's own goes.
@@ -126,17 +131,18 @@ export async function createRevertAnchor(
   postTurnSha: string,
   projectRoot = repo,
 ): Promise<string> {
-  return createPairRevertAnchor(
+  const pair = await overProjectStore<GitDeliveryPair>(
     repo,
-    {
-      schema: GIT_OBJECTS_V1,
-      object_format: await repositoryObjectFormat(repo),
-      pre_commit: preTurnSha,
-      pre_tree: await treeOf(repo, preTurnSha),
-      post_tree: await treeOf(repo, postTurnSha),
-    },
     projectRoot,
+    async ({ source, objectFormat }) => ({
+      schema: GIT_OBJECTS_V1,
+      object_format: objectFormat,
+      pre_commit: preTurnSha,
+      pre_tree: await treeOf(repo, preTurnSha, source.env),
+      post_tree: await treeOf(repo, postTurnSha, source.env),
+    }),
   );
+  return createPairRevertAnchor(repo, pair, projectRoot);
 }
 
 /** Persist the exact canonical patch written by a protected delivery. */

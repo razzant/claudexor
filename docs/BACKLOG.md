@@ -606,9 +606,6 @@ authoritative for each exact disposition.
   when another lane has the dominant startup-failed cause.
 - Cancel discarded eager macOS detail requests.
 - Consume the server-owned remediation copy in the macOS Delegate projection.
-- Make disposable private candidate clones self-contained, or pin their source
-  snapshot for the run lifetime, so a concurrent explicit aggressive GC of the
-  source repository cannot remove an unreachable dirty-snapshot base.
 - Return typed MCP `isError:true` for malformed/manual unscoped belt status and
   result reads, matching run-producing policy refusals.
 - Generate a distinct review-packet change-to-decision/invariant registry and

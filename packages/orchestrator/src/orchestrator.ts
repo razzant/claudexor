@@ -415,7 +415,6 @@ import { RawAdoption, RawPatchLane, correctableRefusal, endsConvergence } from "
 import { runRuntimeRoot } from "./run-runtime-root.js";
 import {
   WorkspaceManager,
-  rawAwareSnapshot,
   throwIfCancelled,
   type EnsureGitRepositoryResult,
 } from "@claudexor/workspace";
@@ -2900,7 +2899,11 @@ export class Orchestrator {
     // git boundary both resolve against it; config/artifacts/contract stay anchored to repoRoot.
     const execRoot = this.execRootOf(input);
     const projectRoot = input.repoRoot;
-    const wsm = new WorkspaceManager(execRoot, { projectRoot, runtimeRoot: runRuntimeRoot(input) });
+    const wsm = new WorkspaceManager(execRoot, {
+      projectRoot,
+      runtimeRoot: runRuntimeRoot(input),
+      runDir: paths.root,
+    });
     const anchors = secretDiff.revertAnchors(execRoot, projectRoot);
 
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
@@ -2941,7 +2944,7 @@ export class Orchestrator {
     // run — revert is simply unavailable then.
     let preTurnSha: string | null = null;
     if (mutatingRun && input.inPlace === true && input.workspaceKind !== "directory") {
-      preTurnSha = await preTurnSnapshot(execRoot, prepSignal(input));
+      preTurnSha = await preTurnSnapshot(wsm, prepSignal(input));
     }
 
     // ContextPack is LAZY: agent/race candidates explore the live tree
@@ -4110,7 +4113,7 @@ export class Orchestrator {
                 winner: winnerRun.attemptId,
                 ...(await rawAdoption.publish(winnerRun.attemptId)),
               });
-              postTurnSha = await rawAwareSnapshot(execRoot).catch(() => null);
+              postTurnSha = await wsm.turnSnapshot().catch(() => null);
               revertAnchorId = await anchors.after(winnerRun, applied);
             } else {
               // A write that could not be taken back stays live and revertable (INV-114).
@@ -4498,6 +4501,7 @@ export class Orchestrator {
     const wsm = new WorkspaceManager(execRoot, {
       projectRoot: input.repoRoot,
       runtimeRoot: runRuntimeRoot(input),
+      runDir: paths.root,
     });
     const anchors = secretDiff.revertAnchors(execRoot, input.repoRoot);
     const readiness = new ReadinessLedger();
@@ -4722,7 +4726,7 @@ export class Orchestrator {
       // access level the envelope did not actually run with.
       const convergenceAccess = contract.access.effective_profile;
       if (input.inPlace === true && input.workspaceKind !== "directory") {
-        preTurnSha = await preTurnSnapshot(execRoot, prepSignal(input));
+        preTurnSha = await preTurnSnapshot(wsm, prepSignal(input));
       }
       envelope = await wsm.create({
         taskId,

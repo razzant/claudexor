@@ -29,7 +29,8 @@ import { revertWorkingTreePatch, revertWorkingTreeTo } from "./revert.js";
 import { statusPorcelainMeaningful } from "./artifact-paths.js";
 import { createRevertAnchor, readRevertPair } from "./anchor-store.js";
 import { treeOf } from "./git-result.js";
-import { importIntoRepository } from "./object-store.js";
+import { gitEnv } from "./git-run.js";
+import { importIntoRepository, objectStorePath } from "./object-store.js";
 import { holdsObject } from "../test-support/git.js";
 import { branchExists, expectRegistered, registrations } from "../test-support/worktree-state.js";
 import { revertDeliveryPair } from "./object-revert.js";
@@ -63,6 +64,11 @@ function applyToFreshClone(repo: string, diff: string) {
   execFileSync("git", ["apply", "-"], { cwd: clone, input: diff });
   return clone;
 }
+
+/** Reads a repository together with its project store, where a live turn's snapshots are. */
+const overStore = (project: string) => ({
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: join(objectStorePath(project), "objects"),
+});
 
 describe("revertWorkingTreeTo", () => {
   it("restores tracked bytes, reports turn additions including quoted names, and refuses later edits", async () => {
@@ -573,7 +579,10 @@ describe("WorkspaceManager", () => {
       const own = mgr.ownedArtifactRelativeDirectory(env)!;
       put(own, "report.pdf");
       put(own, ".gitignore");
-      expect(await treeOf(repo, await mgr.turnSnapshot())).toBe(await treeOf(repo, before));
+      const store = overStore(project);
+      expect(await treeOf(repo, await mgr.turnSnapshot(), store)).toBe(
+        await treeOf(repo, before, store),
+      );
       expect(await mgr.diff(env)).toBe("");
 
       // Another run's folder, and the same path below another folder, belong to the project.
@@ -582,7 +591,7 @@ describe("WorkspaceManager", () => {
       const added = [`${earlier}/added.txt`, `nested/${own}/added.txt`];
       const changed = added.map((path) => posix.join(at, path));
       const turn = await mgr.turnSnapshot();
-      const listed = await git(repo, ["diff", "--name-only", before, turn]);
+      const listed = await gitEnv(repo, ["diff", "--name-only", before, turn], store);
       expect(listed.stdout.trim().split("\n")).toEqual(changed);
       expect(summarizeDiffPaths(await mgr.diff(env)).paths).toEqual(changed);
       await mgr.dispose(env);
@@ -607,7 +616,8 @@ describe("WorkspaceManager", () => {
       expect(summarizeDiffPaths(await mgr.diff(env)).paths).toEqual(["work.txt"]);
       if (inPlace) {
         const turn = await mgr.turnSnapshot();
-        const listed = await git(repo, ["diff", "--name-only", env.base_sha!, turn]);
+        const range = ["diff", "--name-only", env.base_sha!, turn];
+        const listed = await gitEnv(repo, range, overStore(repo));
         expect(listed.stdout).toBe("work.txt\n");
       }
       await mgr.dispose(env);

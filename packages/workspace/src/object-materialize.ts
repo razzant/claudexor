@@ -34,9 +34,10 @@ export interface MaterializeInput {
   from: string;
   /** Tree to write (the delivery's M, a revert's R). */
   to: string;
-  /** `temporary`: the user's index stays untouched (apply-only, revert);
-   * `real`: index and worktree move together (commit-class delivery). */
+  /** `temporary`: the user's index stays untouched (apply-only, revert), so `objects` can say
+   * where Git finds the trees; `real`: index and worktree move together (commit-class). */
   index: "temporary" | "real";
+  objects?: Record<string, string>;
 }
 
 export type MaterializeResult =
@@ -221,7 +222,7 @@ export function materializeTree(input: MaterializeInput): Promise<MaterializeRes
 }
 
 async function writeTree(input: MaterializeInput, held: HeldScratch): Promise<MaterializeResult> {
-  const env: Record<string, string> = { GIT_OPTIONAL_LOCKS: "0" };
+  const env = { ...(input.index === "temporary" && input.objects), GIT_OPTIONAL_LOCKS: "0" };
   // A checkout writes files without stdout: disk activity is its progress.
   const progress = diskProgress(input.worktree);
   // The real index keeps the user's form, but no stat shortcut decides for it either.

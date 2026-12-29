@@ -17,7 +17,7 @@ import { Orchestrator, type RunInput } from "./orchestrator.js";
 // has no use for it: no anchor, no post_turn_sha, revert refuses. A changed or
 // never-captured turn keeps P; a refused capture keeps its existing skip.
 //
-// Every Git snapshot goes through the workspace's one `snapshotTree`; every
+// Every per-turn snapshot goes through the workspace's one `stashCreate`; every
 // in-place capture through its one transient capture. Both are observed at
 // their own module (the orchestrator's and the envelope's calls alike), with
 // the real implementation underneath.
@@ -32,9 +32,9 @@ vi.mock(import("../../workspace/dist/git-snapshot.js"), async (original) => {
   const real = await original();
   return {
     ...real,
-    snapshotTree: async (...args: Parameters<typeof real.snapshotTree>) => {
+    stashCreate: async (...args: Parameters<typeof real.stashCreate>) => {
       observed.snapshots.push(args[0]);
-      return real.snapshotTree(...args);
+      return real.stashCreate(...args);
     },
   };
 });
@@ -263,14 +263,15 @@ describe("the post-turn fence of a live single-candidate turn (#502)", () => {
 
     expect(run.result.lifecycle).toBe("succeeded");
     expect(run.snapshots).toBe(3);
-    const postTree = git(run.execution, "rev-parse", `${run.meta?.post_turn_sha}^{tree}`);
-    const { candidate_tree: candidate } = GitObjectResult.parse(run.meta?.git_result);
     const store = objectStorePath(run.project);
-    expect(gitWithEnv(store, ["ls-tree", candidate, "other.txt"], storeEnv(store))).toBe(
+    const inStore = (...args: string[]) => gitWithEnv(store, args, storeEnv(store));
+    const postTree = inStore("rev-parse", `${run.meta?.post_turn_sha}^{tree}`);
+    const { candidate_tree: candidate } = GitObjectResult.parse(run.meta?.git_result);
+    expect(inStore("ls-tree", candidate, "other.txt")).toBe(
       git(run.execution, "ls-tree", "HEAD", "other.txt"),
     );
     expect(postTree).not.toBe(candidate);
-    expect(git(run.execution, "show", `${postTree}:other.txt`)).toBe("caller edit");
+    expect(inStore("show", `${postTree}:other.txt`)).toBe("caller edit");
     expect(read(run.execution, "other.txt")).toBe("caller edit\n");
     expect(run.meta).toMatchObject({ adopted: true, apply_state: "applied" });
     expect(run.meta?.revert_anchor_id).toEqual(expect.stringMatching(/^sha256:/));

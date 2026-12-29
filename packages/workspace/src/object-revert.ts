@@ -32,12 +32,22 @@ export type PairRevertResult =
       diverged: boolean;
     };
 
+/** Environment saying where Git finds and writes objects when that is not the worktree's
+ * own repository alone. */
+type GitObjects = Record<string, string>;
+
 /** `path` holds exactly what checkout writes for blob `oid`: the same filters render it. */
-async function holdsCheckoutOf(worktree: string, path: string, oid: string): Promise<boolean> {
+async function holdsCheckoutOf(
+  worktree: string,
+  path: string,
+  oid: string,
+  objects: GitObjects,
+): Promise<boolean> {
   const file = join(worktree, path);
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
   const rendered = createHash("sha256");
   await gitObserved(worktree, ["cat-file", "--filters", `--path=${path}`, oid], {
+    env: objects,
     label: "cat-file --filters",
     stdout: {
       write: (chunk) => void rendered.update(chunk),
@@ -61,6 +71,7 @@ async function asWrittenTree(
   postTree: string,
   currentTree: string,
   unproven: readonly string[],
+  objects: GitObjects,
 ): Promise<string> {
   const wanted = new Set(unproven);
   const records = parseRawRecords(
@@ -68,7 +79,7 @@ async function asWrittenTree(
       await gitObserved(
         worktree,
         ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", postTree, currentTree],
-        { label: "diff-tree --raw (as written)" },
+        { env: objects, label: "diff-tree --raw (as written)" },
       )
     ).stdout,
   );
@@ -76,13 +87,13 @@ async function asWrittenTree(
   for (const record of records) {
     if (!wanted.has(record.src) || record.status === "A" || record.status === "D") continue;
     if (record.newMode !== record.oldMode) continue; // a chmod since the write is the user's
-    if (await holdsCheckoutOf(worktree, record.src, record.oldOid))
+    if (await holdsCheckoutOf(worktree, record.src, record.oldOid, objects))
       info += `${record.newMode} ${record.newOid}\t${record.src}\0`;
   }
   if (!info) return postTree;
   const scratch = mkdtempSync(join(tmpdir(), "claudexor-as-written-"));
   try {
-    const env = { GIT_INDEX_FILE: join(scratch, "index"), GIT_OPTIONAL_LOCKS: "0" };
+    const env = { ...objects, GIT_INDEX_FILE: join(scratch, "index"), GIT_OPTIONAL_LOCKS: "0" };
     await gitObserved(worktree, [...SCRATCH_INDEX_CONFIG, "read-tree", postTree], {
       env,
       label: "read-tree (as written)",
@@ -121,6 +132,7 @@ function reachableAddition(worktree: string, path: string): boolean {
 async function deliveredRecords(
   worktree: string,
   pair: Pick<GitDeliveryPair, "pre_tree" | "post_tree">,
+  objects: GitObjects,
 ): Promise<RawRecord[]> {
   return parseRawRecords(
     (
@@ -136,7 +148,7 @@ async function deliveredRecords(
           pair.pre_tree,
           pair.post_tree,
         ],
-        { label: "diff-tree --raw (delivered pair)" },
+        { env: objects, label: "diff-tree --raw (delivered pair)" },
       )
     ).stdout,
   );
@@ -148,7 +160,7 @@ export async function pairPaths(
   worktree: string,
   from: string,
   to: string,
-  env: Record<string, string> = {},
+  env: GitObjects = {},
 ): Promise<string[]> {
   return parseRawRecords(
     (
@@ -162,13 +174,18 @@ export async function pairPaths(
 }
 
 /** Which of `paths` `tree` holds, read through the same literal pathspec batches. */
-export async function heldBy(worktree: string, tree: string, paths: readonly string[]) {
+export async function heldBy(
+  worktree: string,
+  tree: string,
+  paths: readonly string[],
+  env: GitObjects = {},
+) {
   const held = new Set<string>();
   for (const batch of pathspecBatches(paths)) {
     const listed = await gitObserved(
       worktree,
       ["ls-tree", "-r", "-z", "--name-only", tree, "--", ...batch],
-      { label: "ls-tree (delivered additions)" },
+      { env, label: "ls-tree (delivered additions)" },
     );
     for (const path of listed.stdout.split("\0")) if (path) held.add(path);
   }
@@ -192,18 +209,19 @@ async function withDeliveredAdditions(
   worktree: string,
   delivered: readonly RawRecord[],
   currentTree: string,
+  objects: GitObjects,
 ): Promise<{ ok: true; tree: string } | { ok: false; refusal: GitResultRefusal }> {
   const added = delivered
     .filter((record) => record.oldMode === "000000" && record.newMode !== "160000")
     .map((record) => record.src)
     .filter((path) => reachableAddition(worktree, path));
   if (added.length === 0) return { ok: true, tree: currentTree };
-  const inS = await heldBy(worktree, currentTree, added);
+  const inS = await heldBy(worktree, currentTree, added, objects);
   const hidden = added.filter((path) => !inS.has(path));
   if (hidden.length === 0) return { ok: true, tree: currentTree };
   const scratch = mkdtempSync(join(tmpdir(), "claudexor-revert-snapshot-"));
   try {
-    const env = { GIT_INDEX_FILE: join(scratch, "index"), GIT_OPTIONAL_LOCKS: "0" };
+    const env = { ...objects, GIT_INDEX_FILE: join(scratch, "index"), GIT_OPTIONAL_LOCKS: "0" };
     const progress = diskProgress(worktree);
     const git = (
       args: string[],
@@ -217,7 +235,7 @@ async function withDeliveredAdditions(
     for (const batch of pathspecBatches(hidden))
       await git(["add", "-f", "--", ...batch], "add -f (delivered additions)");
     let tree = await writeTree();
-    const forced = await heldBy(worktree, tree, hidden);
+    const forced = await heldBy(worktree, tree, hidden, objects);
     const skipped = hidden.filter((path) => !forced.has(path));
     if (skipped.length === 0) return { ok: true, tree };
     const staged = await git(
@@ -226,7 +244,7 @@ async function withDeliveredAdditions(
       { allowFailure: true, input: skipped.map((path) => `${path}\0`).join("") },
     );
     tree = await writeTree();
-    const held = await heldBy(worktree, tree, skipped);
+    const held = await heldBy(worktree, tree, skipped, objects);
     const missing = skipped.filter((path) => !held.has(path)).sort();
     if (missing.length === 0) return { ok: true, tree };
     return {
@@ -265,7 +283,11 @@ export async function revertDeliveryPair(input: {
   currentTree: string;
   /** Taking back a failed write: the paths whose content proof did not hold. */
   unproven?: readonly string[];
+  /** Where the trees are and what is composed on the way goes (default: the worktree's
+   * repository). The restored files are the only thing written there either way. */
+  objects?: GitObjects;
 }): Promise<PairRevertResult> {
+  const { objects = {} } = input;
   const refused = (refusal: GitResultRefusal): PairRevertResult => ({
     ok: false,
     reverted: false,
@@ -274,23 +296,30 @@ export async function revertDeliveryPair(input: {
     refusal,
     diverged: false,
   });
-  const delivered = await deliveredRecords(input.worktree, input.pair);
+  const delivered = await deliveredRecords(input.worktree, input.pair, objects);
   const outside = await sparseCheckoutRefusal(
     input.worktree,
     delivered.map((record) => record.src),
     "revert",
+    objects,
   );
   if (outside) return refused(outside);
-  const additions = await withDeliveredAdditions(input.worktree, delivered, input.currentTree);
+  const additions = await withDeliveredAdditions(
+    input.worktree,
+    delivered,
+    input.currentTree,
+    objects,
+  );
   if (!additions.ok) return refused(additions.refusal);
   const current = additions.tree;
   const composed = await composeOnTarget({
     repo: input.worktree,
     base: input.unproven?.length
-      ? await asWrittenTree(input.worktree, input.pair.post_tree, current, input.unproven)
+      ? await asWrittenTree(input.worktree, input.pair.post_tree, current, input.unproven, objects)
       : input.pair.post_tree,
     target: current,
     candidate: input.pair.pre_tree,
+    env: objects,
   });
   if (!composed.ok) {
     // A name that cannot be addressed keeps its own code; anything else is a conflict.
@@ -313,6 +342,7 @@ export async function revertDeliveryPair(input: {
     from: current,
     to: composed.tree,
     index: "temporary",
+    objects,
   });
   if (!written.ok) {
     const changed = written.refusal.code === "delivery_target_changed";

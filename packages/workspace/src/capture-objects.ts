@@ -134,15 +134,17 @@ export async function preflightCaptureSpace(
 }
 
 /**
- * D2 for an isolated envelope: when its base is a Claudexor dirty snapshot (no
- * user ref keeps it), retain the snapshot's own closure beyond its parent in
- * the project store before the clone exists. Returns the store's object
- * directory for the clone's second alternate.
+ * D2 for an isolated envelope: when its base is a Claudexor dirty snapshot that `repo`
+ * itself holds (a thread branch's base, one the store could not take at first), retain
+ * the snapshot's own closure beyond its parent in the project store before the clone
+ * exists. Null when the store has the base already (`storeSnapshot`): `repo` is then not
+ * asked about it, which in a partial clone would ask its remote. Returns the store's
+ * object directory for the clone's second alternate.
  */
 export async function isolatedBaseCustody(
   repo: string,
   projectRoot: string,
-  baseSha: string,
+  baseSha: string | null,
   owners: [string, ...string[]],
   signal?: AbortSignal,
 ): Promise<string | undefined> {
@@ -150,7 +152,7 @@ export async function isolatedBaseCustody(
   // One project keeps one object format: its store never becomes a foreign clone's alternate.
   if (projectRoot !== repo) await assertProjectObjectFormat(projectRoot, await format(), signal);
   const boundary = await storeBoundaryCommit(repo, baseSha, undefined, signal);
-  if (boundary && boundary !== baseSha) {
+  if (baseSha && boundary && boundary !== baseSha) {
     const retained = await retainInObjectStore({
       projectRoot,
       source: await repositoryEndpoint(repo, signal),

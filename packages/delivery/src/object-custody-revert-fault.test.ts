@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +16,7 @@ import {
   captureWorkingTreeTransient,
   createPairRevertAnchor,
   isolatedCloneAdd,
+  objectStorePath,
 } from "@claudexor/workspace";
 import { revertInPlaceFromAnchor, verifyAndDeliver } from "./index.js";
 
@@ -27,9 +36,9 @@ vi.mock("@claudexor/workspace", async (original) => {
       if (afterRevert) throw afterRevert;
       return reverted;
     },
-    snapshotTree: async (...args: Parameters<typeof actual.snapshotTree>) => {
+    stashCreate: async (...args: Parameters<typeof actual.stashCreate>) => {
       if (beforeSnapshot) throw beforeSnapshot;
-      return actual.snapshotTree(...args);
+      return actual.stashCreate(...args);
     },
   };
 });
@@ -83,6 +92,44 @@ async function applied() {
   expect(delivered.applied).toBe(true);
   return { repo, anchor: await createPairRevertAnchor(repo, delivered.deliveryPair!, repo) };
 }
+
+// The state a revert reads (untracked files included) is written into the project store,
+// where the next prune takes it, never into the user's repository, where nothing would.
+describe("where a revert works", () => {
+  const objects = (repo: string) =>
+    readdirSync(join(repo, ".git", "objects"), { recursive: true }).sort();
+
+  it("writes nothing but the restored files on the user's side", async () => {
+    const f = await applied();
+    writeFileSync(join(f.repo, "untracked.txt"), "the user's, and in no commit\n");
+    const before = objects(f.repo);
+
+    expect(await revertInPlaceFromAnchor(f.repo, f.anchor, f.repo)).toMatchObject({
+      reverted: true,
+    });
+
+    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
+    expect(existsSync(join(f.repo, "untracked.txt"))).toBe(true);
+    expect(objects(f.repo)).toEqual(before);
+  });
+
+  it("works in the repository itself when the store cannot be used", async () => {
+    const f = await applied();
+    writeFileSync(join(f.repo, "untracked.txt"), "the user's, and in no commit\n");
+    const before = objects(f.repo);
+    // A store that lists alternates is refused before use; the applied pair is also here.
+    const info = join(objectStorePath(f.repo), "objects", "info");
+    mkdirSync(info, { recursive: true });
+    writeFileSync(join(info, "alternates"), "/nowhere\n");
+
+    expect(await revertInPlaceFromAnchor(f.repo, f.anchor, f.repo)).toMatchObject({
+      reverted: true,
+    });
+
+    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
+    expect(objects(f.repo).length).toBeGreaterThan(before.length);
+  });
+});
 
 describe("a revert that throws claims only what it knows", () => {
   it("a fault thrown from inside the revert's write never says nothing was restored", async () => {
