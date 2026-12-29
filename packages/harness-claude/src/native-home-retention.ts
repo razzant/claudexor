@@ -1,4 +1,4 @@
-import { lstatSync, unlinkSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
@@ -9,16 +9,31 @@ import type {
 } from "@claudexor/core";
 import { claudeSessionPersistence, claudeStoreDir } from "./continuity.js";
 import { canonicalProfileConfigDir } from "./profile.js";
+import { readMove } from "./session-move-record.js";
+import { sessionPathInStore } from "./session-store-path.js";
 
 const SESSION = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(\.jsonl)?$/;
+const DEEP = { recursive: true, withFileTypes: true } as const;
 
 /** One session of the CLI: its transcript, and the folder of the same name beside it (tool results,
  * sub-agents). A resume from another folder may have left a second pair in that folder's directory. */
 interface Session {
-  transcripts: Array<{ path: string; mtimeMs: number; size: number }>;
+  transcripts: string[];
   folders: string[];
-  bytes: number;
-  lastWrite: number;
+}
+
+const filesIn = (entries: readonly Dirent[]) =>
+  entries.filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name));
+
+/** The bytes and the last write of some files as they are now. */
+function extent(files: readonly string[]) {
+  const now = { bytes: 0, lastWrite: 0 };
+  for (const file of files) {
+    const { size, mtimeMs } = lstatSync(file);
+    now.bytes += size;
+    now.lastWrite = Math.max(now.lastWrite, mtimeMs);
+  }
+  return now;
 }
 
 /** Old sessions that nothing names go, transcript first. What else the CLI keeps by session id
@@ -39,7 +54,6 @@ async function prune(input: NativeHomeRetentionInput): Promise<NativeHomeRetenti
     return result;
   };
   const cancelled = () => (result.truncated ||= input.signal?.aborted === true);
-  const projects = join(input.home, "projects");
   const list = async (dir: string) => {
     try {
       return await readdir(dir, { withFileTypes: true });
@@ -48,77 +62,88 @@ async function prune(input: NativeHomeRetentionInput): Promise<NativeHomeRetenti
       throw error;
     }
   };
+  /** The same path, refused where a link leads out of the account: to the person's own sessions. */
+  const own = (path: string) => sessionPathInStore(input.home, path);
   const sessions = new Map<string, Session>();
-  for (const folder of await list(projects)) {
-    if (cancelled()) return result;
-    if (!folder.isDirectory()) {
-      result.kept_unknown += 1; // a link is not followed
-      continue;
-    }
-    for (const entry of await list(join(projects, folder.name))) {
-      const [, id, transcript] = SESSION.exec(entry.name) ?? [];
-      const path = join(projects, folder.name, entry.name);
-      if (!id || !(transcript ? entry.isFile() : entry.isDirectory())) continue;
-      const session = sessions.get(id) ?? {
-        ...{ transcripts: [], folders: [], bytes: 0, lastWrite: 0 },
-      };
-      sessions.set(id, session);
-      if (!transcript) {
-        session.folders.push(path);
+  try {
+    const projects = own(join(input.home, "projects"));
+    for (const folder of await list(projects)) {
+      if (cancelled()) return result;
+      if (!folder.isDirectory()) {
+        result.kept_unknown += 1; // a link is not followed
         continue;
       }
-      const { mtimeMs, size } = await lstat(path);
-      session.transcripts.push({ path, mtimeMs, size });
-      session.bytes += size;
-      session.lastWrite = Math.max(session.lastWrite, mtimeMs);
+      for (const entry of await list(join(projects, folder.name))) {
+        const [, id, transcript] = SESSION.exec(entry.name) ?? [];
+        if (!id || !(transcript ? entry.isFile() : entry.isDirectory())) continue;
+        const session = sessions.get(id) ?? { transcripts: [], folders: [] };
+        sessions.set(id, session);
+        const path = join(projects, folder.name, entry.name);
+        (transcript ? session.transcripts : session.folders).push(path);
+      }
     }
+  } catch (error) {
+    return hold(`Claude sessions kept in ${input.home}: ${String(error)}`);
   }
-  for (const [id, session] of sessions) {
+  for (const [id, { transcripts, folders }] of sessions) {
     if (cancelled()) return result;
     // A folder without its transcript is the CLI's own business.
-    if (session.transcripts.length === 0) continue;
-    if (input.protectedSessionIds.has(id)) {
-      result.kept_referenced += 1;
-      continue;
-    }
-    for (const folder of session.lastWrite < input.olderThan ? session.folders : [])
-      for (const entry of await readdir(folder, { recursive: true, withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        const { mtimeMs, size } = await lstat(join(entry.parentPath, entry.name));
-        session.lastWrite = Math.max(session.lastWrite, mtimeMs);
-        session.bytes += size;
-      }
-    if (session.lastWrite >= input.olderThan) {
-      result.kept_recent += 1;
-      continue;
-    }
-    if (result.deleted_files.length + session.transcripts.length > input.maxDeletions) {
-      result.truncated = true;
-      result.budgetExhausted = true;
-      return result;
-    }
-    await yieldToAdmission();
-    // Nothing is awaited from this proof to the last transcript.
-    if (!input.canPrune()) return hold(`native references or setup state changed: ${input.home}`);
+    if (transcripts.length === 0) continue;
     if (input.protectedSessionIds.has(id)) {
       result.kept_referenced += 1;
       continue;
     }
     try {
-      for (const { path, mtimeMs, size } of session.transcripts) {
-        const now = lstatSync(path);
-        if (now.mtimeMs !== mtimeMs || now.size !== size)
-          return hold(`Claude session changed during the pass: ${path}`);
+      // The pool looks first: most sessions end here, and the last look below waits for no disk.
+      let files = transcripts;
+      for (const folder of folders) files = files.concat(filesIn(await readdir(folder, DEEP)));
+      const stats = await Promise.all(files.map((file) => lstat(file)));
+      if (stats.some(({ mtimeMs }) => mtimeMs >= input.olderThan)) {
+        result.kept_recent += 1;
+        continue;
       }
-      if (!input.dryRun) for (const { path } of session.transcripts) unlinkSync(path);
+      if (result.deleted_files.length + transcripts.length > input.maxDeletions) {
+        result.truncated = true;
+        result.budgetExhausted = true;
+        return result;
+      }
+      await yieldToAdmission();
+      // Nothing is awaited from this proof to the last transcript.
+      try {
+        if (!input.canPrune())
+          return hold(`native references or setup state changed: ${input.home}`);
+      } catch (error) {
+        return hold(`native retention proof unreadable (${String(error)}): ${input.home}`);
+      }
+      // A move between accounts that is not settled still needs the file it recorded.
+      const move = readMove(id);
+      if (input.protectedSessionIds.has(id) || (move && move.state !== "settled")) {
+        result.kept_referenced += 1;
+        continue;
+      }
+      const main = transcripts.map((path) => ({ path, ...extent([own(path)]) }));
+      const beside = folders.map((path) => ({
+        path,
+        ...extent(filesIn(readdirSync(own(path), DEEP))),
+      }));
+      if ([...main, ...beside].some(({ lastWrite }) => lastWrite >= input.olderThan)) {
+        result.kept_recent += 1; // taken up during the pass
+        continue;
+      }
+      for (const { path, bytes } of main) {
+        if (!input.dryRun) unlinkSync(path);
+        result.deleted_files.push(path);
+        result.freed_bytes += bytes;
+      }
+      for (const { path, bytes } of beside) {
+        if (!input.dryRun) await rm(path, { recursive: true, force: true });
+        result.freed_bytes += bytes;
+      }
     } catch (error) {
+      // What went before it is counted; what the error names stays.
+      result.kept_unknown += 1;
       result.errors.push(`Claude session ${id}: ${String(error)}`);
-      continue;
     }
-    result.deleted_files.push(...session.transcripts.map(({ path }) => path));
-    result.freed_bytes += session.bytes;
-    if (!input.dryRun)
-      for (const folder of session.folders) await rm(folder, { recursive: true, force: true });
   }
   return result;
 }

@@ -7366,7 +7366,9 @@ have supplied its header under another name. The next pass takes the ID as an
 initial reference. Each unlink synchronously rechecks setup, references and file
 identity. An unreadable owner keeps the remaining files and the receipt includes
 completed deletions. A retained run can retain its session even after it no longer
-needs resume.
+needs resume. Capsules, resumables and thread rows name the latest try of an attempt:
+the session of an earlier try or of a reviewer, which only a run journal names, goes
+after the window for every vendor, and a later export of its thread names the gap.
 
 Codex can unlink only one-ID `sessions/YYYY/MM/DD/rollout-…-<uuid>.jsonl`
 files and their `.zst` forms. For group age and the pre-unlink file check,
@@ -7406,22 +7408,31 @@ Antigravity conversations in a named profile HOME follow the same window and the
 reference inventory, through the vendor's own `agy conversations clean --yes <id…>` (CLI
 1.5.19 or newer; an older one keeps the home and says so). A conversation is as young as
 the last write to its database, its log or anything in its `brain/<id>` folder. Up to 50
-ids go in one call, after a fresh reference proof with no await in between. The vendor
-removes the database with its index entry, passes over a conversation that a process has
-open, and leaves `brain/<id>`; the engine removes that folder only for a conversation whose
-database it saw disappear. Without a named profile the CLI runs in the person's own HOME,
-which the engine never prunes.
+ids go in one call; each is looked at just before it, and a fresh reference proof follows
+with no await before the call. The vendor passes over a conversation that a process has
+open; one that is written and closed again during the call itself is not seen. It removes
+the database with its index entry, and those of the conversation's sub-agents, and leaves
+`brain/<id>`; the engine removes that folder only after a call that finished and only where
+the database is gone. After a call that failed or was stopped those folders are left and
+the receipt names them; no pass collects them later. Without a named profile the CLI runs
+in the person's own HOME, which the engine never prunes.
 
 Claude sessions in the owned default home and every config-dir profile follow the same
 window and inventory. A session is `projects/<folder>/<id>.jsonl` with the `<id>/` folder
 beside it, in every working folder's directory that holds the id, and is as young as the
-last write to any of them. After a fresh reference proof its transcripts are checked against
-the inventory and unlinked in one synchronous step, and the folders follow. Memory, plugins,
-settings, names of any other form and links stay. The CLI's own daily sweep
+last write to any of them. After a fresh reference proof every file of it is looked at once
+more and its transcripts are unlinked in one synchronous step; the folders follow. A session
+with an unsettled or unreadable record of a move between accounts stays. Memory, plugins,
+settings and names of any other form stay. The CLI's own daily sweep
 (`cleanupPeriodDays`, 30 days unless the account's `settings.json` says otherwise) runs
 beside it; it takes the small files kept by session id elsewhere, and because it sees idle
 time only it can also remove a session that a thread still names. The engine never passes it
-a shorter period. Cursor and OpenCode are **not pruned: their native session/index
+a shorter period.
+
+In both, a link or anything but a plain directory on the way from the home to the store holds
+that home: it could lead to the person's own conversations. What cannot be read stays and is
+an error of the receipt, which counts every removal as it happens. Cursor and OpenCode are
+**not pruned: their native session/index
 relationships have no proven independent pruning contract**. ACP is
 **not pruned: the protocol supplies no vendor-independent native storage contract**.
 The adapter is the owner of those declarations; the engine never guesses a format.

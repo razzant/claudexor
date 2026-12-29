@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -14,9 +23,22 @@ afterEach(() => {
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const old = new Date("2020-01-01");
 
+const completed = (code: number): AgyPrintCommandResult => ({
+  ...{ kind: "completed", code, signal: null, stdout: "", stderr: "" },
+});
+
 /** A profile HOME with old conversations, and a stand-in for `agy conversations clean`: like the
- * vendor it takes the database, leaves `brain/<id>` and passes over a conversation that is open. */
-function fixture(options: { version?: string | null; open?: number[]; code?: number } = {}) {
+ * vendor it takes the database and the ones of its sub-agents, leaves `brain/<id>`, passes over a
+ * conversation that is open and refuses the whole call for an id it does not find. `fails` ends a
+ * call after its first database. */
+function fixture(
+  options: {
+    version?: string | null;
+    open?: number[];
+    fails?: AgyPrintCommandResult;
+    subagents?: Record<number, number>;
+  } = {},
+) {
   const path = join(process.env.CLAUDEXOR_CONFIG_DIR!, "profiles", `agy-${roots.length}`);
   const store = join(path, ".gemini", "antigravity-cli");
   mkdirSync(join(store, "conversations"), { recursive: true });
@@ -33,23 +55,27 @@ function fixture(options: { version?: string | null; open?: number[]; code?: num
     }
   };
   const calls: string[][] = [];
+  let onVersion = () => {};
   let onClean = () => {};
   const lifetime = agyNativeHomeLifetime({
-    version: async () => (options.version === undefined ? "1.6.4" : options.version),
-    clean: async (cleaned, ids): Promise<AgyPrintCommandResult> => {
+    version: async () => {
+      onVersion();
+      return options.version === undefined ? "1.6.4" : options.version;
+    },
+    clean: async (cleaned, ids) => {
       expect(cleaned).toBe(home);
       calls.push([...ids]);
       onClean();
-      for (const one of ids)
-        if (!options.open?.some((n) => id(n) === one))
-          rmSync(join(home, ".gemini/antigravity-cli/conversations", `${one}.db`));
-      return {
-        kind: "completed",
-        code: options.code ?? 0,
-        signal: null,
-        stdout: "",
-        stderr: "",
-      };
+      const databases = ids.map((one) =>
+        join(home, ".gemini/antigravity-cli/conversations", `${one}.db`),
+      );
+      if (!databases.every(existsSync)) return completed(1);
+      if (options.fails) databases.length = 1;
+      for (const [parent, child] of Object.entries(options.subagents ?? {}))
+        if (databases.includes(database(Number(parent)))) databases.push(database(child));
+      for (const file of databases)
+        if (!options.open?.some((n) => database(n) === file)) rmSync(file, { force: true });
+      return options.fails ?? completed(0);
     },
   });
   if (lifetime.status !== "managed") throw new Error("missing native owner");
@@ -64,6 +90,7 @@ function fixture(options: { version?: string | null; open?: number[]; code?: num
     });
   return {
     ...{ home, lifetime, database, brain, seed, calls, prune },
+    beforeClean: (hook: () => void) => (onVersion = hook),
     duringClean: (hook: () => void) => (onClean = hook),
   };
 }
@@ -142,14 +169,97 @@ it("stops at a changed proof and at the pass budget, and takes a late reference 
   expect([late.database(51), late.brain(51)].every(existsSync)).toBe(true);
 });
 
-it("reports a vendor failure and counts only what went", async () => {
-  const f = fixture({ code: 1, open: [2] });
-  for (const n of [1, 2]) f.seed(n);
+it("leaves out what was taken up, or went away, between the listing and the call", async () => {
+  const f = fixture();
+  for (const n of [1, 2, 3]) f.seed(n);
+  f.beforeClean(() => {
+    writeFileSync(join(f.brain(1), "today.md"), "");
+    rmSync(f.database(2)); // the vendor refuses a call that names a missing one
+  });
   const result = await f.prune({});
-  expect(result.deleted_files).toEqual([f.database(1)]);
-  expect(result.holdReason).toContain("did not finish cleaning");
-  expect(existsSync(f.brain(2))).toBe(true);
+  expect(f.calls).toEqual([[id(3)]]);
+  expect(result).toMatchObject({ deleted_files: [f.database(3)], kept_recent: 1, errors: [] });
+  expect([f.database(1), f.brain(1), f.brain(2)].every(existsSync)).toBe(true);
 });
+
+it("takes the folder of a sub-agent whose database went with an earlier call", async () => {
+  const f = fixture({ subagents: { 1: 51 } });
+  for (let n = 1; n <= 51; n += 1) f.seed(n);
+  const result = await f.prune({});
+  expect(f.calls.map((ids) => ids.length)).toEqual([50]);
+  expect(result.errors).toEqual([]);
+  expect(result.deleted_files).toHaveLength(51);
+  expect(existsSync(f.brain(51))).toBe(false);
+});
+
+it("removes no folder after a call that did not finish, and counts what is gone", async () => {
+  for (const fails of [
+    completed(7),
+    { ...completed(0), code: null, signal: "SIGKILL" } as const,
+    {
+      kind: "failed",
+      reason: "aborted",
+      detail: "it was aborted",
+      stdout: "",
+      stderr: "",
+    } as const,
+  ]) {
+    const f = fixture({ fails });
+    for (const n of [1, 2]) f.seed(n);
+    const log = `${f.database(1)}-wal`;
+    writeFileSync(log, "x".repeat(500));
+    utimesSync(log, old, old);
+    const result = await f.prune({});
+    // One database went: its log and its folder are still there and are not counted.
+    expect(result).toMatchObject({ deleted_files: [f.database(1)], freed_bytes: 1000 });
+    expect(result.kept_recent).toBe(0);
+    expect(result.holdReason).toMatch(/did not finish cleaning .*(exit 7|SIGKILL|aborted)/);
+    expect(result.holdReason).toMatch(new RegExp(`folders left in .*brain: ${id(1)}$`));
+    expect([log, f.brain(1), f.database(2), f.brain(2)].every(existsSync)).toBe(true);
+  }
+});
+
+it("holds a home whose store is reached through a link, and deletes nothing behind it", async () => {
+  for (const link of [".gemini", ".gemini/antigravity-cli/brain"]) {
+    const outside = fixture();
+    const f = fixture();
+    for (const home of [outside, f]) home.seed(1);
+    rmSync(join(f.home, link), { recursive: true });
+    symlinkSync(join(outside.home, link), join(f.home, link), "junction");
+    const result = await f.prune({});
+    expect(result.holdReason).toContain("is not a plain directory");
+    expect(result.deleted_files).toEqual([]);
+    expect(f.calls).toEqual([]);
+    expect([outside.database(1), outside.brain(1)].every(existsSync), link).toBe(true);
+  }
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "keeps what it cannot read, names a folder it cannot remove and goes on with the rest",
+  async () => {
+    const f = fixture();
+    for (const n of [1, 2, 3]) f.seed(n);
+    chmodSync(f.brain(1), 0o000);
+    chmodSync(f.brain(2), 0o500);
+    try {
+      const result = await f.prune({});
+      expect(f.calls).toEqual([[id(2), id(3)]]);
+      expect(result).toMatchObject({
+        deleted_files: [f.database(2), f.database(3)],
+        freed_bytes: 3000,
+        kept_unknown: 1,
+      });
+      expect(result.holdReason).toBeUndefined();
+      expect(result.errors).toEqual([
+        expect.stringMatching(`${id(1)} kept: .*EACCES`),
+        expect.stringMatching(`${id(2)}: .*EACCES.*brain`),
+      ]);
+      expect([f.database(1), f.brain(1), f.brain(2)].every(existsSync)).toBe(true);
+    } finally {
+      for (const n of [1, 2]) chmodSync(f.brain(n), 0o700);
+    }
+  },
+);
 
 it("never owns the person's own Antigravity home", () => {
   const { lifetime, home } = fixture();

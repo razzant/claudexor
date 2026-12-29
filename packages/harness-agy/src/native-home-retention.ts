@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
@@ -24,27 +24,56 @@ export interface AgyConversationCleaner {
   clean(home: string, ids: readonly string[], signal?: AbortSignal): Promise<AgyPrintCommandResult>;
 }
 
-/** The last write and the bytes of a conversation: its database, the log beside it, and the
- * working folder the vendor keeps for it. What is absent counts for nothing. */
-async function measure(store: string, id: string): Promise<{ bytes: number; lastWrite: number }> {
-  const total = { bytes: 0, lastWrite: 0 };
-  const add = async (path: string) => {
-    const stat = await lstat(path).catch(() => null);
-    if (!stat?.isFile()) return;
-    total.bytes += stat.size;
-    total.lastWrite = Math.max(total.lastWrite, stat.mtimeMs);
+/** Null only for what is not there: a path that cannot be read is an error, not an absence. */
+async function present<T>(read: Promise<T>): Promise<T | null> {
+  try {
+    return await read;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+const gone = (path: string) => lstatSync(path, { throwIfNoEntry: false }) === undefined;
+
+/** A folder of the vendor's store, or null where the home has none. A link on the way to it is
+ * refused: it can lead to the person's own conversations. */
+function storeFolder(home: string, name: string): string | null {
+  let path = home;
+  for (const part of [".gemini", "antigravity-cli", name]) {
+    path = join(path, part);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (!entry) return null;
+    if (!entry.isDirectory()) throw new Error(`${path} is not a plain directory`);
+  }
+  return path;
+}
+
+/** A conversation as it is now: the bytes of its database (null once that is gone), of the log
+ * beside it and of the working folder the vendor keeps for it, and the last write in any of them. */
+async function look(conversations: string, brain: string | null, id: string) {
+  let lastWrite = 0;
+  const size = async (path: string) => {
+    const stat = await present(lstat(path));
+    if (!stat) return null;
+    if (!stat.isFile()) throw new Error(`${path} is not a plain file`);
+    lastWrite = Math.max(lastWrite, stat.mtimeMs);
+    return stat.size;
   };
-  const database = join(store, "conversations", `${id}.db`);
-  const folder = join(store, "brain", id);
-  await add(database);
-  await add(`${database}-wal`);
-  const entries = await readdir(folder, { recursive: true, withFileTypes: true }).catch(() => []);
-  for (const entry of entries) await add(join(entry.parentPath, entry.name));
-  return total;
+  const database = await size(join(conversations, `${id}.db`));
+  const log = (await size(join(conversations, `${id}.db-wal`))) ?? 0;
+  const working = brain ? join(brain, id) : null;
+  const stat = working ? await present(lstat(working)) : null;
+  if (stat && !stat.isDirectory()) throw new Error(`${working} is not a plain directory`);
+  let folder = 0;
+  if (working && stat)
+    for (const entry of await readdir(working, { recursive: true, withFileTypes: true }))
+      if (entry.isFile()) folder += (await size(join(entry.parentPath, entry.name))) ?? 0;
+  return { id, database, log, folder, lastWrite };
 }
 
 /** Old conversations that nothing names go through the vendor's own command. The engine then takes
- * the working folder the command leaves behind, only for a conversation it saw disappear. */
+ * the working folder the command leaves behind, only after a call that finished and only for a
+ * conversation it saw disappear. */
 async function prune(
   input: NativeHomeRetentionInput,
   vendor: AgyConversationCleaner,
@@ -64,10 +93,17 @@ async function prune(
     return result;
   };
   const cancelled = () => (result.truncated ||= input.signal?.aborted === true);
-  const store = join(input.home, ".gemini", "antigravity-cli");
-  const conversations = join(store, "conversations");
-  const due: Array<{ id: string; bytes: number }> = [];
-  for (const name of existsSync(conversations) ? await readdir(conversations) : []) {
+  let conversations: string | null;
+  let brain: string | null;
+  try {
+    conversations = storeFolder(input.home, "conversations");
+    brain = storeFolder(input.home, "brain");
+  } catch (error) {
+    return hold(`Antigravity home kept: ${String(error)}`);
+  }
+  if (!conversations) return result;
+  const old: string[] = [];
+  for (const name of await readdir(conversations)) {
     if (cancelled()) return result;
     const id = CONVERSATION.exec(name)?.[1];
     if (!id) {
@@ -78,17 +114,20 @@ async function prune(
       result.kept_referenced += 1;
       continue;
     }
-    const { bytes, lastWrite } = await measure(store, id);
-    if (lastWrite >= input.olderThan) result.kept_recent += 1;
-    else due.push({ id, bytes });
+    const stat = await present(lstat(join(conversations, name)));
+    if (!stat) continue;
+    if (!stat.isFile()) result.kept_unknown += 1;
+    else if (stat.mtimeMs >= input.olderThan) result.kept_recent += 1;
+    else old.push(id);
   }
-  if (due.length === 0) return result;
+  if (old.length === 0) return result;
   const installed = extractAgySemver(await vendor.version());
   if (isAgyVersionAtLeast(installed, AGY_CLEAN_MIN_CLI_VERSION) !== true)
     return hold(
-      `${due.length} old Antigravity conversations kept in ${input.home}: CLI ${installed ?? "of unknown version"} cannot delete one by id, ${AGY_CLEAN_MIN_CLI_VERSION} can`,
+      `${old.length} old Antigravity conversations kept in ${input.home}: CLI ${installed ?? "of unknown version"} cannot delete one by id, ${AGY_CLEAN_MIN_CLI_VERSION} can`,
     );
-  while (due.length > 0) {
+  let cleaned = false;
+  while (old.length > 0) {
     await yieldToAdmission();
     if (cancelled()) return result;
     const room = input.maxDeletions - result.deleted_files.length;
@@ -97,33 +136,63 @@ async function prune(
       result.budgetExhausted = true;
       return result;
     }
+    // Looked at just before the call: one taken up since the listing stays. One whose database is
+    // gone went with an earlier call, which takes the sub-agents of a conversation too.
+    const batch = [];
+    for (const id of old.splice(0, Math.min(IDS_PER_CALL, room)))
+      try {
+        const now = await look(conversations, brain, id);
+        if (now.database === null && !cleaned) continue;
+        if (now.lastWrite >= input.olderThan) result.kept_recent += 1;
+        else batch.push(now);
+      } catch (error) {
+        result.kept_unknown += 1;
+        result.errors.push(`Antigravity conversation ${id} kept: ${String(error)}`);
+      }
+    if (cancelled()) return result;
     // Nothing is awaited between this proof, the last look at the references and the call.
-    if (!input.canPrune()) return hold(`native references or setup state changed: ${input.home}`);
-    const batch = due.splice(0, Math.min(IDS_PER_CALL, room)).filter(({ id }) => {
-      const late = input.protectedSessionIds.has(id);
-      if (late) result.kept_referenced += 1;
-      return !late;
-    });
-    const ids = batch.map(({ id }) => id);
+    try {
+      if (!input.canPrune()) return hold(`native references or setup state changed: ${input.home}`);
+    } catch (error) {
+      return hold(`native retention proof unreadable (${String(error)}): ${input.home}`);
+    }
+    const due = batch.filter(({ id }) => !input.protectedSessionIds.has(id));
+    result.kept_referenced += batch.length - due.length;
+    // The vendor refuses a whole call that names a conversation it does not find.
+    const ids = due.filter(({ database }) => database !== null).map(({ id }) => id);
     const ran =
       input.dryRun || ids.length === 0 ? null : await vendor.clean(input.home, ids, input.signal);
-    for (const { id, bytes } of batch) {
+    const finished = !ran || (ran.kind === "completed" && ran.code === 0);
+    cleaned ||= ran !== null && finished;
+    const left: string[] = [];
+    for (const { id, ...bytes } of due) {
       const database = join(conversations, `${id}.db`);
-      if (!input.dryRun) {
-        // The vendor passes over a conversation that some process has open: it stays whole.
-        if (existsSync(database)) {
-          result.kept_recent += 1;
+      const folder = brain ? join(brain, id) : null;
+      try {
+        if (!input.dryRun && !gone(database)) {
+          // The vendor passes over a conversation that some process has open: it stays whole.
+          if (finished) result.kept_recent += 1;
           continue;
         }
-        await rm(join(store, "brain", id), { recursive: true, force: true });
+        result.deleted_files.push(database);
+        result.freed_bytes += bytes.database ?? 0;
+        if (input.dryRun || gone(`${database}-wal`)) result.freed_bytes += bytes.log;
+        if (!folder || gone(folder)) continue;
+        if (!finished) {
+          left.push(id);
+          continue;
+        }
+        if (!input.dryRun) await rm(folder, { recursive: true, force: true });
+        result.freed_bytes += bytes.folder;
+      } catch (error) {
+        result.errors.push(`Antigravity conversation ${id}: ${String(error)}`);
       }
-      result.deleted_files.push(database);
-      result.freed_bytes += bytes;
     }
-    if (ran && (ran.kind === "failed" || ran.code !== 0))
-      return hold(
-        `Antigravity did not finish cleaning ${input.home}: ${ran.kind === "failed" ? ran.detail : `exit ${ran.code}`}`,
-      );
+    if (!finished) {
+      const why = ran.kind === "failed" ? ran.detail : `exit ${ran.code ?? ran.signal}`;
+      const folders = left.length > 0 ? `; folders left in ${brain}: ${left.join(", ")}` : "";
+      return hold(`Antigravity did not finish cleaning ${input.home}: ${why}${folders}`);
+    }
   }
   return result;
 }
