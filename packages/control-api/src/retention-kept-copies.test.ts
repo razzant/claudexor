@@ -21,6 +21,7 @@ import { projectRuntimeDir } from "@claudexor/util";
 import {
   WorkspaceManager,
   envelopeBaseOf,
+  envelopeTreeChanged,
   readEnvelopeCustody,
   retainForContinuation,
   retainForInspection,
@@ -199,11 +200,14 @@ describe("a working copy kept for a stopped run", () => {
     "does not take the engine's own CLAUDE.md for work, only an edit of it (project there: %s)",
     async (there) => {
       const f = sandbox({ agents: true });
-      const { tree } = await f.keep("run-untouched");
+      const { base, tree } = await f.keep("run-untouched");
       expect(existsSync(join(tree, "CLAUDE.md"))).toBe(true);
       const work: Work = (edited) => appendFileSync(join(edited, "CLAUDE.md"), "mine\n");
       await f.keep("run-edited", { work });
       if (!there) rmSync(f.root, { recursive: true, force: true });
+      // The end of a run asks more widely: there the file alone keeps a copy with stashed work.
+      const { envelope } = readEnvelopeCustody(base)!;
+      expect(await envelopeTreeChanged(envelope)).toBe(there || null);
       const receipt = await f.pass();
       expect(receipt.released_copies.map((copy) => copy.run_id)).toEqual(["run-untouched"]);
       expect(receipt.kept_copies).toMatchObject([{ reason: "work", count: 1 }]);

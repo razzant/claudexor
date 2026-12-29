@@ -239,7 +239,9 @@ export async function retainEnvelopeCustodyAsync(
   return custody;
 }
 
-/** Everything in the tree but the engine's own CLAUDE.md, unless somebody edited it (INV-113). */
+/** Everything in the tree but the engine's own CLAUDE.md, unless somebody edited it (INV-113).
+ * Only for a copy past its window. At the end of a run that file still counts: it keeps a copy
+ * whose work is in a stash or on another branch, which status does not show. */
 function withoutBridge(env: WorkspaceEnvelope): string[] {
   const generation = bridgeCreatedMarkerGeneration(envelopeBaseOf(env), env.id);
   return generation !== null && isGeneratedClaudeBridge(env.worktree_path, generation)
@@ -254,9 +256,10 @@ function withoutBridge(env: WorkspaceEnvelope): string[] {
 export async function envelopeTreeChanged(
   env: WorkspaceEnvelope,
   signal?: AbortSignal,
+  pathspec: readonly string[] = [],
 ): Promise<boolean | null> {
   if (!existsSync(env.worktree_path)) return null;
-  const listing = ["status", "--porcelain", "--untracked-files=all", ...withoutBridge(env)];
+  const listing = ["status", "--porcelain", "--untracked-files=all", ...pathspec];
   const status = await git(env.worktree_path, listing, undefined, signal);
   if (status.code !== 0) return null;
   if (status.stdout.trim().length > 0) return true;
@@ -285,7 +288,8 @@ export async function envelopeUntouched(
   env: WorkspaceEnvelope,
   signal?: AbortSignal,
 ): Promise<boolean | null> {
-  const changed = await envelopeTreeChanged(env, signal);
+  const pathspec = withoutBridge(env);
+  const changed = await envelopeTreeChanged(env, signal, pathspec);
   if (changed) return false;
   const gitDir = join(env.worktree_path, ".git");
   const objects = join(gitDir, "objects");
@@ -312,7 +316,7 @@ export async function envelopeUntouched(
   for (const [query, expected] of [
     [["rev-parse", "HEAD"], env.base_sha],
     [["diff-files", "--name-only"], ""],
-    [["ls-files", "--others", "--exclude-standard", ...withoutBridge(env)], ""],
+    [["ls-files", "--others", "--exclude-standard", ...pathspec], ""],
   ] as const) {
     const answer = await git(env.worktree_path, [...query], undefined, signal);
     if (answer.code !== 0) return null;
