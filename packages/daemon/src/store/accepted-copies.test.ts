@@ -209,6 +209,33 @@ describe("an accepted request is stored once", () => {
     expect(copies.some(existsSync)).toBe(false);
   });
 
+  it("starts no read and frees no further file once its start is stopping", async () => {
+    const f = await fixture();
+    const ids = ["job-a", "job-b", "job-c"];
+    for (const id of ids) f.accept(id);
+    const copies = ids.map((id) => f.storeWhole(id));
+    const early = vi.fn(f.graph.maintenance.repeatedRequests);
+    const stopped = AbortSignal.abort();
+    expect(await dropRepeatedRequests(f.store, f.graph.blobs, early, stopped)).toEqual({
+      dropped: 0,
+      freedBytes: 0,
+      kept: 0,
+    });
+    expect(early).not.toHaveBeenCalled();
+
+    const stop = new AbortController();
+    const collect = f.graph.blobs.gc.bind(f.graph.blobs);
+    const gc = vi.spyOn(f.graph.blobs, "gc").mockImplementation((sha256) => {
+      stop.abort();
+      return collect(sha256);
+    });
+    expect(await f.reclaim(stop.signal)).toMatchObject({ dropped: 3, kept: 0 });
+    expect(gc).toHaveBeenCalledTimes(1);
+    // Unowned files without a row, as after a crash: what the sweep of a start is for.
+    expect(copies.filter(existsSync)).toHaveLength(2);
+    for (const id of ids) expect(f.commands.get(id)?.params).toMatchObject({ prompt: prompt(id) });
+  });
+
   it("lets the file rows of a page go in its one write, and a file taken again stay", async () => {
     const f = await fixture();
     const ids = ["job-a", "job-b", "job-c"];

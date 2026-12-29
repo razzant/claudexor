@@ -126,7 +126,7 @@ export async function dropRepeatedRequests(
 ): Promise<{ dropped: number; freedBytes: number; kept: number }> {
   const total = { dropped: 0, freedBytes: 0, kept: 0 };
   let after: StoredEventCursor | null = FIRST_STORED_EVENT;
-  while (after) {
+  while (after && !signal.aborted) {
     const page: RepeatedRequestPage = await read(after);
     if (signal.aborted) break; // the daemon is stopping: the next start proves this page again
     after = page.next;
@@ -149,8 +149,10 @@ export async function dropRepeatedRequests(
       }
       for (const sha256 of released.keys()) deleteUnownedFileRowInTx(tx, sha256);
     });
-    for (const [sha256, bytes] of released)
+    for (const [sha256, bytes] of released) {
+      if (signal.aborted) return total; // the orphan sweep of the next start takes the rest
       if ((await blobs.gc(sha256)) === "removed") total.freedBytes += bytes;
+    }
     if (!after || released.size === 0) continue;
     try {
       await rest(PAGE_REST_MS, undefined, { signal, ref: false });
