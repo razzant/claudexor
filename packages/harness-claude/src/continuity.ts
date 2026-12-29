@@ -128,7 +128,9 @@ export function claudeResumeFile(sid: string, cwd: string, store: string, moved:
  * Type the exit of a login's resume whose conversation is gone (`RESUME_SESSION_MISSING`).
  * Claude Code looks a conversation up before it sends anything, so its refusal of this exact id
  * says that no message went out. The same words also cover a conversation stored twice or out
- * of reach for now, so no project folder of the store this process ran on may hold it either.
+ * of reach for now, so no project folder of the store this process ran on may hold it either,
+ * and they must all be there to be looked into: neither a store that is away nor a linked
+ * folder in it proves anything.
  */
 export function typeMissingClaudeSession(
   ev: HarnessEvent,
@@ -136,13 +138,18 @@ export function typeMissingClaudeSession(
   store: string | undefined,
 ): HarnessEvent {
   if (ev.type !== "completed" || ev.aborted || !ev.payload || !sid || !store) return ev;
-  const { exit_code, stderr_tail, output_drain, termination_unconfirmed } = ev.payload;
+  const { exit_code, stderr_tail, output_drain, dropped_unparsed_lines, termination_unconfirmed } =
+    ev.payload;
   const stderr = typeof stderr_tail === "string" ? stderr_tail.split(/\r?\n/) : [];
   const refused = stderr.some(
     (line) => line.trim() === `No conversation found with session ID: ${sid}`,
   );
-  if (!refused || !exit_code || output_drain || termination_unconfirmed) return ev;
+  const unread = output_drain || dropped_unparsed_lines || termination_unconfirmed;
+  if (!refused || !exit_code || unread) return ev;
   try {
+    const projects = join(canonicalProfileConfigDir(store), "projects");
+    if (readdirSync(projects, { withFileTypes: true }).some((entry) => entry.isSymbolicLink()))
+      return ev;
     if (claudeResumeFile(sid, cwd, store, false)) return ev;
   } catch {
     return ev; // A store that cannot be read proves no absence.

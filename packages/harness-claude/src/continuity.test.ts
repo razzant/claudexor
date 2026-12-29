@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -272,6 +273,7 @@ describe("the exit of a resume whose conversation is gone", () => {
     ["a kill", { exit_code: undefined, exit_signal: "SIGKILL" }],
     ["a Stop", { aborted: true }],
     ["output cut short", { output_drain: "truncated" }],
+    ["output that was not all understood", { dropped_unparsed_lines: 2 }],
     ["an unconfirmed process tree", { termination_unconfirmed: { survivors: [], unresolved: [] } }],
   ])("is not typed from %s", (_, payload) => {
     expect(typed(empty(), payload)).toBe(false);
@@ -289,6 +291,19 @@ describe("the exit of a resume whose conversation is gone", () => {
     const dir = empty();
     for (const cwd of folders) seed(dir, cwd, sid, false);
     expect(typed(dir)).toBe(false);
+  });
+
+  it("is not typed while the store, or a linked folder in it, may only be out of reach", () => {
+    const away = empty();
+    renameSync(join(away, "projects"), join(away, "elsewhere"));
+    expect(typed(away)).toBe(false);
+    writeFileSync(join(away, "projects"), "not a folder");
+    expect(typed(away)).toBe(false);
+    rmSync(join(away, "projects"));
+    renameSync(join(away, "elsewhere"), join(away, "projects"));
+    expect(typed(away)).toBe(true);
+    symlinkSync(join(away, "nowhere"), join(away, "projects", "-former"), "junction");
+    expect(typed(away)).toBe(false);
   });
 
   it("is not typed when the store cannot be read whole", () => {
