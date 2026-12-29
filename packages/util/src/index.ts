@@ -14,7 +14,7 @@ export * from "./libuv-pool.js";
 export * from "./ordered-append.js";
 export * from "./worker-entry.js";
 import { sensitiveResourcePolicy } from "./sensitive-resource.js";
-import { measureSync } from "./process-timing.js";
+import { type FsyncSite, measureSync, measureWork } from "./process-timing.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -144,6 +144,11 @@ export function ensureCanonicalPrivateDirectory(
   return absolute;
 }
 
+/** Count just the synchronous flush, including failed attempts. */
+export function syncFileDescriptor(fd: number, site: FsyncSite): void {
+  measureWork({ operation: "file.fsync", site }, () => fsyncSync(fd));
+}
+
 /**
  * Flush the directory entry so a create/rename/unlink inside it survives a
  * crash. Every atomic-replace writer in the monorepo lands here: the win32
@@ -187,7 +192,7 @@ export async function fsyncDirectoryAsync(
  */
 function fsyncDirectoryHandle(fd: number, platform: NodeJS.Platform = process.platform): void {
   try {
-    fsyncSync(fd);
+    syncFileDescriptor(fd, "directory");
   } catch (error) {
     if (platform !== "win32") throw error;
   }

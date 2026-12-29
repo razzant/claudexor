@@ -1,5 +1,11 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { LatencyHistogram, ProcessTiming, measureSync, processTiming } from "./process-timing.js";
+import {
+  IO_WORK_CLASSES,
+  LatencyHistogram,
+  ProcessTiming,
+  measureSync,
+  processTiming,
+} from "./process-timing.js";
 
 describe("bounded process timing", () => {
   it("records every worker kind without an attention kind in its input contract", () => {
@@ -122,7 +128,41 @@ describe("bounded process timing", () => {
     expect(named).not.toContain("control.handler");
     // A quiet window names nothing: an old hold never sticks to a later one.
     timing.roll(10_000, "2026-12-23T00:00:30.000Z");
-    expect(timing.windowSections()).toEqual({ longest: [], work: {} });
+    expect(timing.windowSections()).toEqual({ longest: [], longestDisk: [], work: {}, ioWork: {} });
+  });
+
+  it("keeps later disk ties and copies only named prune facts", () => {
+    const timing = new ProcessTiming();
+    const path = "private";
+    const phasesMs = { product: 1, receipts: 2, uploads: 3, events: 4, claims: 5, path };
+    const detail = { phasesMs, path };
+    timing.recordSync("prune.terminal", 15, detail);
+    phasesMs.claims = 99;
+    for (const site of ["unowned", "rollout", "deadline", "patch"] as const)
+      timing.recordIo({ operation: "store.unlink", site }, 2);
+    timing.recordIo({ operation: "store.unlink", site: "terminal" }, 1);
+    timing.roll(24, new Date(0).toISOString());
+    const facts = timing.windowSections();
+    expect(facts.longestDisk.map((call) => call.site)).toEqual(["patch", "deadline", "rollout"]);
+    expect(facts.ioWork["store.unlink"]).toEqual({ count: 5, totalMs: 9, maxMs: 2 });
+    expect(facts.longest[0]?.phasesMs?.claims).toBe(5);
+    expect(JSON.stringify(facts)).not.toContain(path);
+  });
+
+  it("keeps all eight work slots and the harness limit independent of I/O", () => {
+    const withIo = new ProcessTiming();
+    const withoutIo = new ProcessTiming();
+    for (const kind of IO_WORK_CLASSES) withIo.recordIo(kind, 500);
+    for (const timing of [withIo, withoutIo]) {
+      timing.recordWork("control.handler", 10);
+      for (let i = 0; i < 53; i++) timing.recordWork("run.stream", 1, `lane-${i}`);
+      timing.roll(10_000, new Date(0).toISOString());
+    }
+    expect(withIo.facts()).toEqual(withoutIo.facts());
+    const { work, ioWork } = withIo.windowSections();
+    expect(work).toEqual(withoutIo.windowSections().work);
+    expect(Object.keys(work)).toHaveLength(8);
+    expect(Object.keys(ioWork)).toEqual([...IO_WORK_CLASSES]);
   });
 
   it("preserves return values and thrown errors, recording both synchronous outcomes", () => {

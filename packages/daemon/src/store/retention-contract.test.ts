@@ -8,6 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { processTiming } from "@claudexor/util";
 import { BlobFiles } from "./blob-files.js";
 import { applyCommandPruneInTx, SqlCommandPruner } from "./command-prune.js";
 import { applyCommandInTx, prepareCommandRow } from "./command-rows.js";
@@ -62,6 +63,49 @@ async function fixture() {
 }
 
 describe("SQL command retention contract", () => {
+  it("keeps SQL inside pruning and reports the five phases only in the window", async () => {
+    const { store, pruner } = await fixture();
+    store.exec(`INSERT INTO command(id,pid,operation,state,created_at,finished_at,summary,params_sha,kind,response_state)
+      VALUES('p',1,'run.create','succeeded','${OLD}','${OLD}',x'7b7d','sha','product',NULL),
+            ('m',1,'model.operation.create','succeeded','${OLD}','${OLD}',x'7b7d','sha','model','absent');
+      INSERT INTO event VALUES(1,1,'${OLD}','command.updated',x'7b7d',NULL,'c:gone:u',NULL);
+      INSERT INTO upload(id,state,received_bytes,body)
+        VALUES('u','published',1,CAST('{"resourceId":"gone","request":{"purpose":"model"}}' AS BLOB));
+      INSERT INTO start_claim(id,pid,key_digest,operation,request_digest,state,issued_at,updated_at)
+        VALUES('s',1,'key','run.create','digest','open','${OLD}','${OLD}')`);
+    let ms = 0;
+    store.db.function("charge", (cost) => (ms += Number(cost)));
+    for (const [table, cost] of Object.entries({
+      command: "CASE OLD.kind WHEN 'model' THEN 3 ELSE 2 END",
+      upload: 5,
+      event: 7,
+      start_claim: 11,
+    })) {
+      store.exec(
+        `CREATE TEMP TRIGGER bill_${table} AFTER DELETE ON ${table} BEGIN SELECT charge(${cost}); END`,
+      );
+    }
+    processTiming.roll(10000, OLD);
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => ms);
+    try {
+      expect(pruner.pruneHistory(0, MONTH, NOW)).toEqual(["p", "m"]);
+    } finally {
+      clock.mockRestore();
+    }
+    processTiming.roll(10000, new Date(NOW).toISOString());
+    expect(processTiming.windowSections().longest[0]).toMatchObject({
+      operation: "prune.terminal",
+      durationMs: 28,
+      phasesMs: { product: 2, receipts: 3, uploads: 5, events: 7, claims: 11 },
+    });
+    const { work, ioWork } = processTiming.windowSections();
+    expect(work["prune.terminal"]).toEqual({ count: 1, totalMs: 28, maxMs: 28 });
+    expect(JSON.stringify(processTiming.facts())).not.toContain("phasesMs");
+    expect((ioWork["store.sqlite_read"]?.totalMs ?? 0) + ioWork["store.sqlite_exec"]!.totalMs).toBe(
+      28,
+    );
+  });
+
   it("decodes NUL-delimited interaction IDs before pruning their event groups and bodies", async () => {
     const f = await fixture(),
       generation = f.generations[0]!,

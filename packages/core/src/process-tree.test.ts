@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { describe, expect, it, vi } from "vitest";
+import { measureWork, processTiming } from "@claudexor/util";
+import { ProcessIdentityService } from "./process-identity.js";
 import {
   descendantProcessGroupIds,
   killWindowsProcessTree,
@@ -115,6 +117,38 @@ describe("descendantProcessGroupIds", () => {
 });
 
 describe("readProcessTable", () => {
+  it("times the synchronous ps, identity and taskkill calls once, even on failure", () => {
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const run = () => {
+      now += 5;
+      throw new Error("private probe name");
+    };
+    const identity = new ProcessIdentityService({
+      platform: "darwin",
+      darwinHelperPath: "private-path",
+      runDarwinHelper: run,
+    });
+    try {
+      processTiming.roll(1, new Date(0).toISOString());
+      measureWork("process.launch", () => {
+        now += 2;
+        expect(
+          new ProcessGroupService({ platform: "darwin", identity }).captureLeader(123),
+        ).toMatchObject({ status: "unknown" });
+      });
+      expect(readProcessTable(run)).toEqual([]);
+      expect(killWindowsProcessTree(123, run, () => true).status).toBe("failed");
+      processTiming.roll(17, new Date(17).toISOString());
+      expect(processTiming.windowSections()).toMatchObject({
+        ioWork: { "process.sync": { count: 3, totalMs: 15, maxMs: 5, site: "taskkill" } },
+        work: { "process.launch": { count: 1, totalMs: 7, maxMs: 7 } },
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("parses pid/ppid/pgid triples and skips malformed lines", () => {
     const nodes = readProcessTable(() => ({
       status: 0,

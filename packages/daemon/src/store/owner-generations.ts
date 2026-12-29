@@ -1,3 +1,4 @@
+import { measureWork } from "@claudexor/util";
 import { unlinkSync } from "node:fs";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { unlinkExternalFile } from "./external-files.js";
@@ -73,7 +74,9 @@ export class OwnerGenerations {
       if (request.retired) await unlinkExternalFile(this.store, request.path);
       else
         try {
-          unlinkSync(request.path);
+          measureWork({ operation: "store.unlink", site: "unowned" }, () =>
+            unlinkSync(request.path),
+          );
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }

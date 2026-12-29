@@ -1,3 +1,4 @@
+import { processTiming } from "@claudexor/util";
 import type { StatementSync } from "node:sqlite";
 
 type Failure = (error: unknown, context: string) => unknown;
@@ -7,12 +8,20 @@ type Failure = (error: unknown, context: string) => unknown;
 export function observeStatement(statement: StatementSync, failure: Failure): StatementSync {
   for (const method of ["get", "all", "run", "iterate"] as const) {
     const native = statement[method];
+    // Classify by API, not SQL text: a RETURNING statement can also read rows.
+    const kind = method === "run" ? "store.sqlite_exec" : "store.sqlite_read";
     Object.defineProperty(statement, method, {
       configurable: true,
       writable: true,
       value: function (this: StatementSync, ...args: unknown[]) {
         try {
-          const value = Reflect.apply(native, this, args);
+          const start = performance.now();
+          let value;
+          try {
+            value = Reflect.apply(native, this, args);
+          } finally {
+            processTiming.recordIo(kind, performance.now() - start);
+          }
           return method === "iterate" ? observeIterator(value, failure) : value;
         } catch (error) {
           throw failure(error, `executing statement.${method}`);
@@ -34,7 +43,12 @@ function observeIterator<T extends Iterator<unknown>>(iterator: T, failure: Fail
       writable: true,
       value: function (this: T, ...args: unknown[]) {
         try {
-          return Reflect.apply(native, this, args);
+          const start = performance.now();
+          try {
+            return Reflect.apply(native, this, args);
+          } finally {
+            processTiming.recordIo("store.sqlite_read", performance.now() - start);
+          }
         } catch (error) {
           throw failure(error, `executing statement iterator.${method}`);
         }

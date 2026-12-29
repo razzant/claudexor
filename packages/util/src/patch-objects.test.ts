@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { prunePatchObjects, writePatchObject } from "./patch-objects.js";
-import { sha256 } from "./index.js";
+import { fsyncDirectory, measureWork, processTiming, sha256 } from "./index.js";
 
 vi.mock("node:fs", async (original) => {
   const actual = await original<typeof fs>();
@@ -23,6 +23,49 @@ afterEach(() => {
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
 describe("immutable patch publication", () => {
+  it("counts each file and directory fsync once, including a failed flush", () => {
+    const dir = root();
+    const stamp = new Date(0).toISOString();
+    processTiming.roll(1, stamp);
+    writePatchObject(dir, join(dir, "anchor.patch"), "bytes");
+    const sync = vi.mocked(fs.fsyncSync);
+    expect(sync.mock.calls.length).toBeGreaterThanOrEqual(2);
+    sync.mockImplementationOnce(() => {
+      throw new Error("flush failed");
+    });
+    expect(() => fsyncDirectory(dir, "linux")).toThrow("flush failed");
+    processTiming.roll(10_000, stamp);
+    expect(processTiming.windowSections().ioWork["file.fsync"]?.count).toBe(sync.mock.calls.length);
+  });
+
+  it("includes fsync time in the caller and names the individual flushes", () => {
+    const dir = root();
+    const stamp = new Date(0).toISOString();
+    processTiming.roll(1, stamp);
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      vi.mocked(fs.fsyncSync).mockImplementation(() => {
+        now += 7;
+      });
+      measureWork("control.handler", () => {
+        now += 3;
+        writePatchObject(dir, join(dir, "anchor.patch"), "bytes");
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    processTiming.roll(10_000, stamp);
+    const { work, ioWork, longestDisk } = processTiming.windowSections();
+    expect(work["control.handler"]?.totalMs).toBe(now);
+    expect(longestDisk[0]).toMatchObject({
+      operation: "file.fsync",
+      site: "directory",
+      durationMs: 7,
+    });
+    expect(ioWork["file.fsync"]?.totalMs).toBe(now - 3);
+  });
+
   it("shares identical attempt/final/anchor bytes and replaces only the changed path", async () => {
     const dir = root();
     const patch = "diff --git a/a b/a\n+" + "ordinary bytes\r\n".repeat(100_000);

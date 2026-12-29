@@ -1,3 +1,4 @@
+import { readTimedIdentity } from "./timed-identity.js";
 import {
   compareProcessIdentity,
   defaultProcessIdentityService,
@@ -128,7 +129,7 @@ export class ProcessGroupService {
   }
 
   captureLeader(pid: number): ProcessGroupCapture {
-    const identity = this.identity.read(pid);
+    const identity = readTimedIdentity(this.identity, pid, this.platform);
     if (identity.status === "missing") return { status: "missing", pid };
     if (identity.status === "unknown") return { status: "unknown", pid, reason: identity.reason };
     if (identity.pid !== pid) return { status: "unknown", pid, reason: "identity_pid_mismatch" };
@@ -136,7 +137,8 @@ export class ProcessGroupService {
   }
 
   compareLeader(handle: ProcessGroupHandle): ProcessIdentityComparison {
-    return compareProcessIdentity(handle.leader, this.identity.read(handle.leader.pid));
+    const observed = readTimedIdentity(this.identity, handle.leader.pid, this.platform);
+    return compareProcessIdentity(handle.leader, observed);
   }
 
   /**
