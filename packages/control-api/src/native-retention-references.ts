@@ -25,7 +25,8 @@ async function directories(path: string): Promise<string[]> {
   });
 }
 /** Every retained run can be a continuation source. A corrupt or unreadable
- * capsule/resumable record aborts the entire native pass BEFORE any unlink. */
+ * capsule/resumable record aborts the entire native pass BEFORE any unlink.
+ * A run that `past` names is read only as the source of another. */
 export async function retainedNativeSessions(
   sessions: Map<string, Set<string>>,
   ignoredRunIds: ReadonlySet<string> = new Set(),
@@ -33,6 +34,7 @@ export async function retainedNativeSessions(
   runDirs: ReadonlySet<string> = new Set(),
   seen = new Set<string>(),
   reader?: RunFilesReader,
+  past: (runId: string) => boolean = () => false,
 ): Promise<Map<string, Set<string>>> {
   const wanted = (dir: string) => !seen.has(dir) && !ignoredRunIds.has(basename(dir));
   let sources = new Set<string>();
@@ -55,12 +57,12 @@ export async function retainedNativeSessions(
       signal?.throwIfAborted();
       for (const id of await directories(runs)) {
         const dir = join(runs, id);
-        if (id !== RETIRING && wanted(dir)) yield { dir };
+        if (id !== RETIRING && !past(id) && wanted(dir)) yield { dir };
       }
     }
   }
   await read(stored());
-  for (const dir of runDirs) sources.add(dir);
+  for (const dir of runDirs) if (!past(basename(dir))) sources.add(dir);
   // Terminal ancestry is immutable: each ancestor is read once, wherever it is stored.
   while (sources.size > 0) {
     const next = [...sources].filter(wanted).map((dir) => ({ dir }));

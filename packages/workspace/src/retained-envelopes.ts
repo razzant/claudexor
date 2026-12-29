@@ -242,22 +242,33 @@ export function adoptRetainedEnvelope(
     }) + "\n",
   );
   writeEnvelopeCustody(base, liveEnvelopeCustody(env, successor));
-  if (retainedEnvelopeBase(custody.holder_run_dir) === envelopeBaseOf(custody.envelope))
-    rmSync(pointerPath(custody.holder_run_dir), { force: true });
+  dropPointer(custody);
   return env;
 }
 
-/** Explicit disposition of a retained envelope (discard, apply): custody and
- * pointer end first, so the run stops reporting it; disk cleanup follows. */
-export async function releaseRetainedEnvelope(custody: EnvelopeCustody): Promise<void> {
-  if (retainedEnvelopeBase(custody.holder_run_dir) === envelopeBaseOf(custody.envelope))
+/** The holder's pointer ends with its custody, unless it names another envelope by now. */
+function dropPointer(custody: EnvelopeCustody): void {
+  const named = retainedEnvelopeBase(custody.holder_run_dir);
+  if (named !== null && samePlace(named, envelopeBaseOf(custody.envelope)))
     rmSync(pointerPath(custody.holder_run_dir), { force: true });
+}
+
+/** The end of a retained envelope (discard, apply, its age): custody and pointer end
+ * first, so the run stops reporting it; disk cleanup follows. Age alone leaves the run's
+ * pointer: it names nothing any more, but says that the run was kept to be continued, so
+ * command pruning keeps its command for as long as the run is there. */
+export async function releaseRetainedEnvelope(
+  custody: EnvelopeCustody,
+  { byAge, signal }: { byAge?: boolean; signal?: AbortSignal | undefined } = {},
+): Promise<void> {
+  if (!byAge) dropPointer(custody);
   if (custody.continuation_eligible === false)
     rmSync(pointerPath(custody.holder_run_dir, custody.envelope.attempt_id), { force: true });
   releaseEnvelopeCustody(envelopeBaseOf(custody.envelope));
   // Dispose where the envelope physically is: its recorded base names the namespace (#503).
   const runtimeRoot = envelopeRuntimeRoot(envelopeBaseOf(custody.envelope)) ?? undefined;
-  await new WorkspaceManager(custody.envelope.repo_root, { runtimeRoot }).dispose(custody.envelope);
+  const manager = new WorkspaceManager(custody.envelope.repo_root, { runtimeRoot });
+  await manager.dispose(custody.envelope, undefined, signal);
 }
 
 /**

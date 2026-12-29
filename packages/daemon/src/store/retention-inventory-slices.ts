@@ -102,6 +102,9 @@ export interface RetentionInventorySliceResult {
   laneThreadIds: string[];
   roots: string[];
   referencedRunIds: string[];
+  /** Named only as what a finished run went on from. */
+  endedReferences: string[];
+  links: Array<[string, string]>;
   nativeSessions: Array<[string, string[]]>;
   aliases: Array<[string, string]>;
   records: InventoryCommandRecord[];
@@ -119,6 +122,8 @@ function emptySliceResult(): RetentionInventorySliceResult {
     laneThreadIds: [],
     roots: [],
     referencedRunIds: [],
+    endedReferences: [],
+    links: [],
     nativeSessions: [],
     aliases: [],
     records: [],
@@ -152,6 +157,7 @@ export function runRetentionInventorySlice(
   const ignoredThreads = new Set(input.ignoreThreadIds);
   const out = emptySliceResult();
   const refs = new Set<string>();
+  const endedRefs = new Set<string>();
   const lanes = new Set<string>();
   const roots = new Set<string>();
   const sessions = new Map<string, Set<string>>();
@@ -160,8 +166,11 @@ export function runRetentionInventorySlice(
   const watchDirs = new Set<string>();
 
   const sink: InventoryCommandSink = {
-    addReference: (id) => {
-      if (id) refs.add(id);
+    addReference: (id, ended) => {
+      if (id) (ended ? endedRefs : refs).add(id);
+    },
+    addLink: (id, source) => {
+      out.links.push([id, source]);
     },
     addAlias: (id, runId) => {
       out.aliases.push([id, runId]);
@@ -449,6 +458,7 @@ export function runRetentionInventorySlice(
   out.laneThreadIds = [...lanes];
   out.roots = [...roots];
   out.referencedRunIds = [...refs];
+  out.endedReferences = [...endedRefs];
   out.nativeSessions = [...sessions.entries()].map(([h, set]) => [h, [...set]]);
   out.activeCommandIds = [...active];
   out.nativeRunDirs = [...nativeDirs];

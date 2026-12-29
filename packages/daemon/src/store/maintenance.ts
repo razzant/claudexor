@@ -16,6 +16,7 @@ import type {
   RunFilesReader,
   RunFilesTarget,
 } from "@claudexor/workspace";
+import type { RepeatedRequestPage, StoredEventCursor } from "./accepted-copies.js";
 import { cleanupUploadPart } from "./uploads.js";
 // Static import: the worker module must be part of this module graph so the
 // single-file daemon bundle embeds it (its self-start is inert on the main thread).
@@ -60,7 +61,8 @@ export type MaintenanceRequest =
       kind: "retention_inventory_step";
       input: RetentionInventorySliceInput;
     }
-  | { id: number; kind: "run_files_step"; read: RunFilesRead; runs: readonly RunFilesTarget[] };
+  | { id: number; kind: "run_files_step"; read: RunFilesRead; runs: readonly RunFilesTarget[] }
+  | { id: number; kind: "repeated_requests_step"; blobsDir: string; after: StoredEventCursor };
 
 export interface IntegrityReport {
   ok: boolean;
@@ -108,6 +110,7 @@ export type MaintenanceResponse =
         | ThreadClosure
         | RetentionInventorySliceResult
         | Array<RunFileRows[RunFilesRead]>
+        | RepeatedRequestPage
         | null;
     }
   | { id: number; ok: false; error: string; code?: "store_corrupt" };
@@ -201,6 +204,10 @@ export class MaintenanceController {
   /** One bounded page of retained-run files: facts for a retention pass, which decides. */
   readonly runFiles: RunFilesReader = (read, runs, signal) =>
     this.run({ id: 0, kind: "run_files_step", read, runs }, signal);
+
+  /** One bounded page of stored acceptances that repeat a request their command still owns. */
+  readonly repeatedRequests = (after: StoredEventCursor): Promise<RepeatedRequestPage> =>
+    this.run({ id: 0, kind: "repeated_requests_step", blobsDir: this.store.paths.blobs, after });
 
   /** The worker's candidate list for files older than the process start (test seam). */
   sweepCandidates(): Promise<SweepCandidates> {

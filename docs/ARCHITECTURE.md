@@ -3658,7 +3658,9 @@ the operator's HOME and take from the lane only what lets Ask and Plan resume th
 session (`laneConfigEnv`): its `CLAUDE_CONFIG_DIR` for a Claude key or token, with or
 without a profile, and its chats for a Cursor account. An in-run account hop replaces
 that too. Missing Claude transcripts on those routes cause thread hydration instead
-of a dead `--resume`. Best-of and other disposable candidates keep their
+of a dead `--resume`. On a config-directory login Claude Code's own refusal decides
+(see [missing Claude chat](#claude-missing-chat)).
+Best-of and other disposable candidates keep their
 per-attempt envelope homes. Read-only Deep Scan scouts also use temporary homes
 and do not take a scoped key or token session from the lane. A missing profile
 ID by itself identifies neither the store nor the credential.
@@ -5517,11 +5519,29 @@ not retry automatically.
   account or Ask model. A lost send reply stops recovery for inspection.
   After disconnect, continuation or repair requires a confirmed start and
   that turn's own work. Ask cannot replay it on a fallback model.
-  Plan, single-try runs and Auto without a named account stop and retire
-  only that binding for the next turn. So does the Windows tree-proof
-  limitation alone, with no observed survivors and the warning intact.
+  Single-try runs and Auto without a named account stop and retire only
+  that binding for the next turn. So does Plan, and in a pool the next
+  planner then gets the request. The Windows tree-proof limitation alone,
+  with no observed survivors and the warning intact, stops them all.
   Solo Plan keeps the last planner's guidance even when an earlier planner
   missed required web evidence. Other cleanup uncertainty prevents recovery.
+- <a id="claude-missing-chat"></a>**Missing Claude chat.** Unless told otherwise,
+  Claude Code deletes a conversation that was idle for 30 days. On a
+  config-directory login its `--resume` then exits 1 before any request, with
+  `No conversation found with session ID: <id>`. The same words cover a
+  conversation stored twice or out of reach for now. So the adapter reports
+  `resume_session_missing` only when a fully read exit refused exactly the
+  requested id, that account's `projects` folder is there without a link in
+  it, and no project folder holds the transcript. Any other refusal fails the
+  try as before: this recovery leaves the binding alone, though in Ask a
+  fallback model, where one is set, may still answer in a new session. A moved
+  project needs none of this: Claude Code finds the only transcript of an id in
+  any project of the store.
+  The [recovery](#codex-missing-chat) is the same but for one thing. Claude Code
+  takes the message with its launch, so there is no separate send to watch: the
+  new session follows the ordinary rules of a first try. It can be retried, move
+  to another account or, in Ask, use the fallback model, each time with the
+  whole-thread packet. A PDF in the refused message was not sent either.
 - `POST /v2/threads/:id/trash` moves a thread into recoverable trash for 30 days
   (`trashedAt`, `purgeAfter`); a trashed thread refuses edits and new turns, and
   a turn already running finishes normally. `restore` returns it to its
@@ -6534,6 +6554,16 @@ receipts remain retained; model event copies leave with their settled command
 receipts 24 hours after post-settlement completion (after the 30-day pickup
 window if unacknowledged).
 
+An acceptance is streamed as `command.accepted`: its record without the request, plus
+`paramsSha256` and `paramsBytes`. The command accepted in the same transaction holds the
+exact request for its run, Exact Retry and every addressed read, and leaves together with
+this copy, so the store keeps each request once; a started run states it in
+`context/task.yaml`. `run.created` and the live-message receipts name their text the same way.
+A stream-only reader therefore no longer sees the request. An acceptance stored by an earlier
+engine can still carry the whole `record.params` and neither field, and one cursor can return
+the shorter form after an upgrade, so a reader takes both forms. The digest identifies the
+request and fetches nothing: a client that needs its own record of what it sent keeps one.
+
 Each connection replays and tails its partition in bounded keyset pages owned by
 the store: at most 256 rows and 1 MiB of stored payload per page, sized from the
 inline row length or a referenced body's recorded size before any body is read.
@@ -7220,7 +7250,7 @@ unknown entries remain untouched and counted in `kept_unknown`. `held.native_hom
 counts vetoed homes only. Absence is `last: null`. An unreadable stored summary
 also returns `last: null` with a diagnostic shown by `gc --last`; it cannot prevent
 the next pass from replacing the record. Engines predating this read surface have no GET operation. New POST
-hold/truncation fields and `deleted_lanes` require `retention_report`, requested by a lockstep CLI;
+hold/truncation fields, `deleted_lanes`, `released_copies` and `kept_copies` require `retention_report`, requested by a lockstep CLI;
 GET omits `last_completed_at` and `failed_or_held_streak` unless its query includes
 `retention_report=true`, which `gc --last` sends only when CLI and daemon versions match.
 Older receipts parse with zero/empty defaults. It deletes ONLY terminal, unreferenced, non-actionable trees past
@@ -7344,17 +7374,27 @@ finished (or would-be-finished) purges; like `data_root_unrecognized` both are
 opt-in (`trash_purge_report`, sent only by a lockstep CLI), the startup pass
 requests them for its log line, and `claudexor gc` prints them.
 NATIVE HOME RETENTION uses each adapter's `nativeHomeLifetime` contract. The
-same pass applies the run-age window (30 days by default) to Codex rollout files
-under its owned default home and every registered config-dir profile, including
+same pass applies the run-age window (30 days by default) to Codex rollout files,
+Claude sessions and Antigravity conversations under the engine's owned default home
+(Antigravity has none) and every registered config-dir profile, including
 disabled profiles. A full reference inventory precedes deletion: all non-purged
-SQL thread sessions across retained generations, every retained attempt's typed
-session capsule, and every retained run's typed resumable record protect their
-native session IDs across all homes of that harness. Archived threads and pinned
+SQL thread sessions across retained generations protect their native session IDs
+across all homes of that harness, and so do the typed session capsules and resumable
+record of every run that is unfinished, ended inside the window, or is named by a chat, a
+waiting question or unfinished work (`openRunIds`), with those of the runs it went on
+from. A chat also keeps all that is linked to its runs by continuation or delegation, in
+both directions, because its export follows the same links. A run past the window that is
+continued while the pass is under way may still lose its conversation and then starts from
+its record, and so does work that waits longer for its limit than the window lasts. A finished run past the window that nothing like that names is a record: its answer,
+result and journal stay as long as the run does, its conversation does not, and who
+continues it gets a new session told from that record. Where the adapter has no
+`continuity` (Antigravity) it could not tell that a conversation is gone, so there every
+retained run keeps its own. Archived threads and pinned
 account continuations retain that protection. Missing artifacts have no reference;
 malformed or unreadable references, linked artifact directories, unavailable
 project bindings, pending recovery, a command in an unrecognized state, or active/unconfirmed setup work prevent
 native pruning. Running work whose run directory is not bound yet holds nothing:
-its predecessors are referenced without a run directory, every retained run's
+its predecessors are referenced without a run directory, so their
 capsules and resumables are read, and a session younger than the age window is kept. SQL rows and filesystem inventory yield to admission. Active and
 queued product work protects its named sessions and continuation sources, without
 holding unrelated cold sessions. The pass rereads changed SQL owners and each active
@@ -7369,8 +7409,10 @@ identifies a new reference, the pass is truncated. An imported file may already
 have supplied its header under another name. The next pass takes the ID as an
 initial reference. Each unlink synchronously rechecks setup, references and file
 identity. An unreadable owner keeps the remaining files and the receipt includes
-completed deletions. A retained run can retain its session even after it no longer
-needs resume.
+completed deletions. A run inside the window can retain its session even after it no longer
+needs resume. Capsules, resumables and thread rows name the latest try of an attempt:
+the session of an earlier try or of a reviewer, which only a run journal names, goes
+after the window for every vendor, and a later export of its thread names the gap.
 
 Codex can unlink only one-ID `sessions/YYYY/MM/DD/rollout-…-<uuid>.jsonl`
 files and their `.zst` forms. For group age and the pre-unlink file check,
@@ -7418,10 +7460,37 @@ truncated and the next one goes on. A stop does not
 wait for that thread. `freed_bytes` takes what the files are shorter afterwards, never less
 than nothing; a preview does not estimate it. An index below 1 MiB, one of another schema
 (another name) and one the pass cannot read stay, the last with an error. Codex's other SQLite files are **not pruned: no proven
-independent row/file lifetime contract**. Claude is
-**not pruned: its CLI owns transcript expiry and the engine has no independent
-sidecar deletion proof**. Cursor, Agy and OpenCode are **not pruned: their native
-session/index relationships have no proven independent pruning contract**. ACP is
+independent row/file lifetime contract**.
+
+Antigravity conversations in a named profile HOME follow the same window and the same
+reference inventory, through the vendor's own `agy conversations clean --yes <id…>` (CLI
+1.5.19 or newer; an older one keeps the home and says so). A conversation is as young as
+the last write to its database, its log or anything in its `brain/<id>` folder. Up to 50
+ids go in one call; each is looked at just before it, and a fresh reference proof follows
+with no await before the call. The vendor passes over a conversation that a process has
+open; one that is written and closed again during the call itself is not seen. It removes
+the database with its index entry, and those of the conversation's sub-agents, and leaves
+`brain/<id>`; the engine removes that folder only after a call that finished and only where
+the database is gone. After a call that failed or was stopped those folders are left and
+the receipt names them; no pass collects them later. Without a named profile the CLI runs
+in the person's own HOME, which the engine never prunes.
+
+Claude sessions in the owned default home and every config-dir profile follow the same
+window and inventory. A session is `projects/<folder>/<id>.jsonl` with the `<id>/` folder
+beside it, in every working folder's directory that holds the id, and is as young as the
+last write to any of them. After a fresh reference proof every file of it is looked at once
+more and its transcripts are unlinked in one synchronous step; the folders follow. A session
+with an unsettled or unreadable record of a move between accounts stays. Memory, plugins,
+settings and names of any other form stay. The CLI's own daily sweep (30 days unless the
+account's own settings say otherwise) runs beside it; it takes the small files kept by
+session id elsewhere, and because it sees idle time only it can also remove a session that a
+thread still names. The engine never passes it a shorter period.
+
+In both, a link or anything but a plain directory on the way from the home to the store holds
+that home: it could lead to the person's own conversations. What cannot be read stays and is
+an error of the receipt, which counts every removal as it happens. Cursor and OpenCode are
+**not pruned: their native session/index
+relationships have no proven independent pruning contract**. ACP is
 **not pruned: the protocol supplies no vendor-independent native storage contract**.
 The adapter is the owner of those declarations; the engine never guesses a format.
 
@@ -7474,14 +7543,31 @@ appear there.
 Route-scoped auth that Claudexor
 itself seeds in that home (the Codex API-key `auth.json`, the Claude Keychain
 bridge link) is removed when it is kept; the adapters re-create it on the next
-spawn. Nothing removes a kept envelope automatically: a successor adopting it
-(custody moves, the tree is never deleted), applying the run's result, or the
-`discard` decision releases it, and disk retention keeps a run tree that holds
-one. Discard releases the kept tree; a later accepted continuation starts from
-the project base. Command pruning also exempts retained holders and successor commands
-while their predecessor record remains in the kept set, preserving the
-continuation handle and its single-successor claim across retained-event pruning.
-After a predecessor is pruned, its successor becomes eligible on a later pass.
+spawn. A kept envelope ends when a successor adopts it (custody moves, the tree is
+never deleted), when the run's result is applied, or with the `discard` decision;
+disk retention keeps a run tree that holds one. Once it has been kept for
+`runs_max_age_days`, the retention pass also releases one proven to hold nothing
+beyond its checkout: no Git object of its own, loose or packed after the clone, and a
+tree unchanged against its base by the check that decided to keep it. Where the
+project's Git objects it borrows are gone, with the folder or without it, Git cannot
+make that comparison, and a tree still at its base commit, with no changed and no new
+file, is enough; a staged rename, copy or deletion does not show there, and it holds no
+content of its own. The `CLAUDE.md` bridge the engine wrote (INV-113) is no work here while
+it has the engine's bytes; at the end of a run it still counts as a change, which also keeps
+a copy whose work is only in a stash. The scoped home goes with the tree unexamined, a vendor
+session kept in it included. A copy that holds work, one Git cannot judge in either way,
+one kept for inspection, and one whose run is live or named by a retained command or
+thread stay. The receipt lists each release in `released_copies` and counts the others
+past the window that nothing names in `kept_copies`, by reason; a copy with work may
+wait for long, so these counts are informational, not holds. The release comes after the
+runs are judged, so the run of a released copy follows the ordinary window from the next
+pass on, and a preview names what the pass itself does. A stop ends the removal, and the
+sweep of the next start finishes it. Once the kept tree is released, a later accepted
+continuation starts from the project base. Command pruning also exempts retained holders
+and successor commands while their predecessor record remains in the kept set,
+preserving the continuation handle and its single-successor claim across retained-event
+pruning. A run whose copy went by age alone is exempt for as long as its directory is
+there: its `final/retained-envelope.json` stays and then names nothing. After a predecessor is pruned, its successor becomes eligible on a later pass.
 The crash sweep never treats a kept envelope as an orphan (its auth is
 stripped again, and a missing holder pointer is rebuilt from authoritative
 custody); an envelope whose holder died mid-attempt with a changed tree or a
@@ -8022,12 +8108,11 @@ kept only for cold import and an independent frozen copy kept for tests.
   Bodies up to 64 KiB live inline in the `blob` table; larger bodies are
   content-addressed files under the resource store, present in the same tick
   as the owning transaction. Where the bytes are known at an asynchronous
-  boundary before that synchronous owner (an enqueued command and its accepted
-  event, a returned run result and its updated event, a thread turn prompt, a
-  deferred draft after its capture, and a promoted draft's successor command and
-  its accepted event after validation, under the job id and creation time the
-  promotion then uses), the file is first written off the request
-  thread: the same `O_DSYNC` temp on the libuv pool, hard-linked into place only
+  boundary before that synchronous owner (an enqueued command, a returned run
+  result and its updated event, a thread turn prompt, a deferred draft after its
+  capture, and a promoted draft's successor command after validation), the file
+  is first written off the request thread: the same `O_DSYNC` temp on the libuv
+  pool, hard-linked into place only
   while absent, the file itself not registered. Staged writes create no
   directory; before the first one the store creates its body directory on the
   request thread and registers each new level with the flusher, as a
@@ -8242,7 +8327,8 @@ kept only for cold import and an independent frozen copy kept for tests.
   read-only connection, never the flusher's thread — runs the integrity check
   after admission and on request, exports a consistent snapshot copy, serves
   thread-closure snapshots, bounded `retention_inventory_step` retention
-  inventory slices and bounded `run_files_step` pages of kept runs' files, and
+  inventory slices, bounded `run_files_step` pages of kept runs' files and bounded
+  `repeated_requests_step` pages of whole requests stored twice, and
   enumerates orphan candidates (blob files, temp files and upload parts older
   than the process start that no row in its snapshot owns); every removal is
   decided on the request thread by one rule: the main thread records the
@@ -8252,6 +8338,19 @@ kept only for cold import and an independent frozen copy kept for tests.
   upload part, whose name nobody can take again, on the pool).
   `EngineStore` owns this generation map; blob helpers, obligation completion
   and maintenance share it automatically, including when constructed separately.
+- Earlier engines and a legacy import wrote the whole request into the stream copy of
+  its acceptance as well. After the integrity check and the orphan sweep of a start, the
+  worker walks the events stored outside their row (`event_payload`) and proves, one page
+  at a time, that such a copy repeats the request: the copy's own params, encoded again,
+  have the digest the command holds, and the command's body reads back whole. The main
+  thread then replaces the rows of a page in one write, same sequences and times, and the
+  released files go by the rule above; two seconds of rest between pages leave that thread to
+  its requests. A copy that is unreadable, differs, or has no command stays whole. A
+  replaced copy leaves the walked index, so a walk that a stop interrupts resumes at the next
+  start, and after a finished one a start reads only the events still stored outside their
+  row; one log line states what was freed and kept. A recovery export that meets the walk can
+  miss a body its snapshot still names and answers a retryable refusal, as it does beside a
+  prune; the first walk of a large store takes hours, and an export may have to wait for its end.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop
   operations. Slot and group deletions name the partial indexes `event_slot`
   and `event_group`, so each is an addressed `(pid, key)` lookup whose cost

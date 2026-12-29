@@ -335,7 +335,12 @@ export class WorkspaceManager {
     }
   }
 
-  async dispose(env: WorkspaceEnvelope, onReleaseStarted?: () => void): Promise<void> {
+  /** `signal` ends the removal of the files; what stays is an ordinary orphan of the next start. */
+  async dispose(
+    env: WorkspaceEnvelope,
+    onReleaseStarted?: () => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
     // The release's own kept/no-op choice: an envelope kept past disposal (for
     // continuation or as the only copy of candidate bytes) is left on disk, its
     // release does nothing, and nothing is announced (#794).
@@ -372,10 +377,11 @@ export class WorkspaceManager {
     // under the external runtime workspaces root, so deriving from ids prevents
     // dispose() from ever deleting the live tree. Off the main thread, owner.json last (#688).
     try {
-      await removeTree(this.baseOf(env), { lastEntry: "owner.json" });
+      await removeTree(this.baseOf(env), { lastEntry: "owner.json", signal });
     } catch {
       /* best-effort */
     }
+    if (signal?.aborted) return;
     // Prune the now-empty per-task parent dir (envelopeBase = <task>/<attempt>),
     // guarded to stay strictly inside the workspaces dir. The kernel removes it
     // only while it is empty, so a sibling another `create` makes meanwhile

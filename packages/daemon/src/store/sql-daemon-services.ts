@@ -7,6 +7,7 @@ import type { QuotaPacerStateStore } from "../quota-poll-pacer.js";
 import type { QuotaRefresher, QuotaVendorRefresher } from "../quota-poll-lanes.js";
 import type { CodexCreditBindingsOptions } from "../codex-credit-bindings.js";
 import type { QuotaSubjectUniverse } from "../quota-registry.js";
+import { dropRepeatedRequests } from "./accepted-copies.js";
 import { BlobFiles } from "./blob-files.js";
 import { SqlCommandPruner } from "./command-prune.js";
 import type { SqlEventLedger } from "./event-store.js";
@@ -151,6 +152,21 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
       rebindGlobal();
       quota!.recoverAfterStartup();
       return effects;
+    },
+    /** Once a start has proved the store's integrity: crash residue, then the whole requests
+     * that earlier engines also kept in the stream copies of their acceptances. */
+    async reclaimAfterStartup(signal: AbortSignal) {
+      await maintenance.sweepOrphans();
+      const { dropped, freedBytes, kept } = await dropRepeatedRequests(
+        store,
+        blobs,
+        maintenance.repeatedRequests,
+        signal,
+      );
+      if (dropped || kept)
+        options.log?.(
+          `store maintenance: ${dropped} accepted requests now stored once (${freedBytes} bytes freed); ${kept} kept whole, unreadable or not what their command holds`,
+        );
     },
     /** Caller closes transports/runners first, then this graph, then its store. */
     async close() {

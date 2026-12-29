@@ -8,8 +8,7 @@ import { WorkspaceEnvelope } from "./workspace.js";
  * continues a terminal predecessor's work. These are the shapes the chain adds
  * beside the shared continuity contract in `run-continuity.ts`: the caller's
  * carrier preference, the durable custody record that keeps a stopped run's
- * isolated envelope until an explicit disposition, and its run-status
- * projection (disk use is visible).
+ * isolated envelope, and its run-status projection (disk use is visible).
  */
 
 /** The caller's carrier preference on `continueFrom`. */
@@ -25,8 +24,8 @@ export type ContinueCarrierPreference = z.infer<typeof ContinueCarrierPreference
  * holder run's attempt is using it (written at creation, so a crash leaves the
  * envelope attributable). `retained`: the holder run stopped with unfinished
  * work and the envelope (tree + scoped home, auth material removed) is kept
- * until its successor adopts it or the run is discarded. Nothing removes a
- * retained envelope automatically.
+ * until its successor adopts it or the run is discarded. Past the run retention
+ * window the engine releases one whose tree holds no work of its own.
  */
 export const EnvelopeCustody = z
   .object({
@@ -71,7 +70,7 @@ export const ControlRetainedEnvelope = z
   })
   .strict()
   .describe(
-    "An isolated envelope kept for continuation: continue it with continueFrom, or release it with the discard decision.",
+    "An isolated envelope kept for continuation: continue it with continueFrom, or release it with the discard decision. One without changes of its own is released after the run retention window.",
   );
 export type ControlRetainedEnvelope = z.infer<typeof ControlRetainedEnvelope>;
 

@@ -1,7 +1,12 @@
 import { CONTINUITY_PROFILE_LOCATOR_ENV, type AdapterRegistry } from "@claudexor/core";
 import { loadConfig } from "@claudexor/config";
 import type { DiskRetentionReferences, ProjectThreadPort } from "@claudexor/daemon";
-import { type CredentialProfile, type GcHold, type GcNativeHomeReport } from "@claudexor/schema";
+import {
+  isTerminalLifecycle,
+  type CredentialProfile,
+  type GcHold,
+  type GcNativeHomeReport,
+} from "@claudexor/schema";
 import { measureSection, measureWork, noProjectRepoRoot } from "@claudexor/util";
 import { buildRegistry } from "./registry.js";
 import { collectNativeRunSessions, retainedNativeSessions } from "@claudexor/control-api";
@@ -50,6 +55,8 @@ export function createNativeHomeRetention(deps: {
     let closeReferences = () => {};
     try {
       let references = new Map<string, Set<string>>();
+      /** Named only by runs past the window. */
+      const namedByPastRuns = new Map<string, Set<string>>();
       let blocked: string | null = null;
       let canPrune = () => false;
       try {
@@ -87,14 +94,29 @@ export function createNativeHomeRetention(deps: {
         };
         await snapshot.refresh?.();
         if (!canPrune()) throw new Error("native references or setup state changed; homes kept");
-        await retainedNativeSessions(
-          references,
-          request.ignoredRunIds,
-          request.signal,
-          snapshot.nativeRunDirs,
-          seenRunDirs,
-          snapshot.readRunFiles,
+        // A finished run past the window is a record: who goes on from it starts from that record.
+        // Its conversation stays for a chat that has the run and for a younger run that went on.
+        const ended = new Map(
+          snapshot.records.map((run) => [
+            run.runId,
+            isTerminalLifecycle(run.state) ? Date.parse(run.finishedAt ?? "") : Infinity,
+          ]),
         );
+        const open = snapshot.openRunIds;
+        const past = (runId: string) =>
+          open !== undefined && !open.has(runId) && (ended.get(runId) ?? 0) < request.olderThan;
+        const read = (into: Map<string, Set<string>>, skip?: (runId: string) => boolean) =>
+          retainedNativeSessions(
+            into,
+            request.ignoredRunIds,
+            request.signal,
+            snapshot.nativeRunDirs,
+            seenRunDirs,
+            snapshot.readRunFiles,
+            skip,
+          );
+        await read(references, past);
+        await read(namedByPastRuns);
         await snapshot.refresh?.();
         if (!canPrune()) throw new Error("native references or setup state changed; homes kept");
       } catch (error) {
@@ -145,6 +167,10 @@ export function createNativeHomeRetention(deps: {
                 ? { [CONTINUITY_PROFILE_LOCATOR_ENV]: profile.isolation_locator }
                 : {},
             );
+            if (report.home === null) {
+              report.reason = "this route uses the person's own vendor home, not one of the engine";
+              continue;
+            }
             if (seen.has(report.home)) {
               report.reason = "same native home already considered this pass";
               continue;
@@ -163,6 +189,9 @@ export function createNativeHomeRetention(deps: {
             // while the adapter walks its home.
             const ids = references.get(harness) ?? new Set<string>();
             references.set(harness, ids);
+            // An adapter that cannot look its conversation up would resume one that is gone.
+            if (!adapter.continuity)
+              for (const id of namedByPastRuns.get(harness) ?? []) ids.add(id);
             let vetoed = false;
             const pruned = await lifetime.prune({
               signal: request.signal,

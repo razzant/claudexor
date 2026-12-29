@@ -48,11 +48,58 @@ export function deleteUnownedInlineInTx(sql: SqlWriteContext, sha256: string): v
     .run(sha256);
 }
 
+/** The row of a file-backed body goes with its final reference too. The file waits for `gc`, which
+ * then finds no row left and so writes nothing: one commit serves a whole batch of files. */
+export function deleteUnownedFileRowInTx(sql: SqlWriteContext, sha256: string): void {
+  requireTransaction(sql);
+  sql
+    .prepare(
+      `DELETE FROM blob WHERE sha256 = ?1 AND inline IS NULL AND NOT (${BLOB_OWNER_PREDICATE})`,
+    )
+    .run(sha256);
+}
+
 export function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
 export type GcOutcome = UnlinkOutcome;
+
+function bodyPath(dir: string, sha256: string): string {
+  if (!/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new StoreError("blob_digest_mismatch", 409, false, "blob digest is not a hex sha256");
+  }
+  return join(dir, sha256);
+}
+
+/** The body bytes, verified against the digest; inline wins, else the file. Reads on any
+ * connection: the maintenance worker has no store, only its own read-only one. */
+export function readBody(sql: Pick<EngineStore, "prepare">, dir: string, sha256: string): Buffer {
+  const row = sql.prepare("SELECT size, inline FROM blob WHERE sha256 = ?").get(sha256) as
+    { size: number | bigint; inline: Uint8Array | null } | undefined;
+  if (!row) throw new StoreError("blob_not_found", 404, false, `no blob ${sha256}`);
+  const bytes = row.inline ? Buffer.from(row.inline) : readBodyFile(dir, sha256);
+  if (bytes.byteLength !== Number(row.size) || sha256Hex(bytes) !== sha256) {
+    throw new StoreError(
+      "blob_digest_mismatch",
+      409,
+      false,
+      `blob ${sha256} does not match its digest`,
+    );
+  }
+  return bytes;
+}
+
+function readBodyFile(dir: string, sha256: string): Buffer {
+  try {
+    return readFileSync(bodyPath(dir, sha256));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new StoreError("blob_unavailable", 409, false, `blob file ${sha256} is missing`);
+    }
+    throw error;
+  }
+}
 
 /**
  * Content-addressed bodies: `resource-store/blobs/<sha256>` for anything above
@@ -132,28 +179,12 @@ export class BlobFiles {
       .run(ref.sha256, ref.size, ref.inline);
   }
 
-  /** The body bytes, verified against the digest; inline wins, else the file. */
   read(sha256: string): Buffer {
-    const row = this.store.prepare("SELECT size, inline FROM blob WHERE sha256 = ?").get(sha256) as
-      { size: number | bigint; inline: Uint8Array | null } | undefined;
-    if (!row) throw new StoreError("blob_not_found", 404, false, `no blob ${sha256}`);
-    const bytes = row.inline ? Buffer.from(row.inline) : this.readFile(sha256);
-    if (bytes.byteLength !== Number(row.size) || sha256Hex(bytes) !== sha256) {
-      throw new StoreError(
-        "blob_digest_mismatch",
-        409,
-        false,
-        `blob ${sha256} does not match its digest`,
-      );
-    }
-    return bytes;
+    return readBody(this.store, this.dir, sha256);
   }
 
   filePath(sha256: string): string {
-    if (!/^[0-9a-f]{64}$/.test(sha256)) {
-      throw new StoreError("blob_digest_mismatch", 409, false, "blob digest is not a hex sha256");
-    }
-    return join(this.dir, sha256);
+    return bodyPath(this.dir, sha256);
   }
 
   /** Finalize publication (SYNTHESIS_R5 §6.4): hard-link the part into the blob store on the
@@ -207,17 +238,5 @@ export class BlobFiles {
         this.store.registerExternal(this.dir);
       },
     });
-  }
-
-  private readFile(sha256: string): Buffer {
-    const path = this.filePath(sha256);
-    try {
-      return readFileSync(path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        throw new StoreError("blob_unavailable", 409, false, `blob file ${sha256} is missing`);
-      }
-      throw error;
-    }
   }
 }

@@ -1,4 +1,8 @@
-import { CONTINUITY_IDENTITY_MISMATCH_CODE, readVerifiedAttachmentBytes } from "@claudexor/core";
+import {
+  CONTINUITY_IDENTITY_MISMATCH_CODE,
+  readVerifiedAttachmentBytes,
+  RESUME_SESSION_MISSING,
+} from "@claudexor/core";
 import type { HarnessEvent, HarnessRequestRefusal, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import {
@@ -180,7 +184,10 @@ async function* settleClaudePdfTurn(
         result?.finished && event.payload?.["exit_code"] === 0 && !failed && !aborted && !truncated;
       // Output that was cut short or not understood may have held a sign of the model's work.
       const whole = !truncated && !event.payload?.["dropped_unparsed_lines"];
-      const refused = refusedUnread(result?.httpStatus) && whole && !exposed();
+      // A resume refused because its conversation is gone sent nothing, the file included.
+      const unread =
+        refusedUnread(result?.httpStatus) || event.payload?.["code"] === RESUME_SESSION_MISSING;
+      const refused = unread && whole && !exposed();
       for (const final of finals) yield settled ? final : unsettledResult(final);
       if (!settled && !refused && attempted() && !typed) {
         const reason: UnknownDelivery["reason"] = aborted

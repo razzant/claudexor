@@ -20,11 +20,7 @@ import {
 } from "@claudexor/util";
 import { validateCommandKey } from "../command-store.js";
 import type { JobRecord } from "../job-record.js";
-import {
-  assertDeferredOperator,
-  type DeferredMessageOwner,
-  type PromotionStamp,
-} from "../deferred-message-owner.js";
+import { assertDeferredOperator, type DeferredMessageOwner } from "../deferred-message-owner.js";
 import type { AcceptCommand } from "../command-store.js";
 import { recoveredTerminalFacts } from "../terminal-authority.js";
 import type { BlobFiles } from "./blob-files.js";
@@ -274,12 +270,11 @@ export class SqlDeferredMessages implements DeferredMessageOwner {
   }
 
   /** Off the request thread, after preparation: write the successor's large
-   * parameter and acceptance bodies under the job id and creation time `promote`
-   * then uses. Promotion still rechecks and decides everything synchronously. */
-  async stagePromotion(id: string, expectedRevision: number): Promise<PromotionStamp> {
-    const jobId = newId("job");
-    const input = this.successorAcceptance(id, expectedRevision, this.request(id), jobId);
-    return { jobId, createdAt: await this.commands.stageAcceptance(input) };
+   * parameter body. Promotion still rechecks and decides everything synchronously. */
+  async stagePromotion(id: string, expectedRevision: number): Promise<void> {
+    await this.commands.stageAcceptance(
+      this.successorAcceptance(id, expectedRevision, this.request(id), newId("job")),
+    );
   }
 
   private successorAcceptance(
@@ -287,11 +282,9 @@ export class SqlDeferredMessages implements DeferredMessageOwner {
     expectedRevision: number,
     request: CapturedRunStart,
     jobId: string,
-    createdAt?: string,
   ): AcceptCommand {
     return {
       id: jobId,
-      ...(createdAt === undefined ? {} : { createdAt }),
       params: request,
       clientId: "deferred-message",
       operation: "run.create",
@@ -310,7 +303,7 @@ export class SqlDeferredMessages implements DeferredMessageOwner {
     preparedStart: CapturedRunStart,
     fence: () => DeferredMessageHold | null,
     admit: (request: CapturedRunStart, draftId: string) => void,
-    stamp?: PromotionStamp,
+    jobId?: string,
   ): { draft: DeferredMessageProjection; record: JobRecord | null; reused: boolean } {
     const row = this.requireRow(id);
     if (row.state === "dispatched") return this.dispatched(row);
@@ -324,13 +317,7 @@ export class SqlDeferredMessages implements DeferredMessageOwner {
         "prepared execution controls differ from the captured draft",
       );
     const acceptance = this.commands.prepareAcceptance(
-      this.successorAcceptance(
-        id,
-        expectedRevision,
-        request,
-        stamp?.jobId ?? newId("job"),
-        stamp?.createdAt,
-      ),
+      this.successorAcceptance(id, expectedRevision, request, jobId ?? newId("job")),
     );
     const event = this.events.prepare("deferred_message.changed", {
       draftId: id,

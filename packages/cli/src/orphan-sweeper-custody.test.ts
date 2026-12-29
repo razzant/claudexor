@@ -24,6 +24,7 @@ import {
   envelopeBaseOf,
   rawCandidateTree,
   readEnvelopeCustody,
+  releaseRetainedEnvelope,
   retainForContinuation,
   retainForInspection,
   retainedEnvelopeOfRun,
@@ -260,6 +261,23 @@ describe("crash GC honors continuation custody", () => {
     ]);
     expect(existsSync(base)).toBe(false);
     expect(retainedEnvelopeOfRun(runDir, "run-task-cut")).toBeNull();
+  });
+
+  it("finishes the release of a kept copy that a stop cut off", async () => {
+    const repo = initRepo();
+    const runDir = temp("run");
+    const env = await editedEnvelope(repo, runDir, "task-stopped");
+    const holder = { runId: "run-task-stopped", runDir };
+    const custody = retainForContinuation(env, holder, "cancelled");
+    await releaseRetainedEnvelope(custody, { byAge: true, signal: AbortSignal.abort() });
+    expect(retainedEnvelopeOfRun(runDir, "run-task-stopped")).toBeNull();
+    expect(existsSync(env.worktree_path)).toBe(true);
+    ownerDied(envelopeBaseOf(env));
+
+    expect(await sweepAndRemove()).toContainEqual(
+      expect.stringMatching(/^disposed orphan envelope task-stopped\/a01 /),
+    );
+    expect(existsSync(envelopeBaseOf(env))).toBe(false);
   });
 
   it.each(["moved", "copied"])(

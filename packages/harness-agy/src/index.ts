@@ -33,10 +33,13 @@ import { CLAUDEXOR_VERSION, nowIso, redactSecrets } from "@claudexor/util";
 import { runAgyWithPermissionContinuation } from "./permission-continuation.js";
 import { createAgyUsageStore, type AgyUsageStore } from "./permission-continuation-turn.js";
 import { isAgyProfileKeychainUnsafe, prepareAgyProfileKeychain } from "./keychain.js";
+import { agyNativeHomeLifetime } from "./native-home-retention.js";
+import { runAgyPrintCommand } from "./print-command.js";
 import {
   AGY_BIN,
   agyChildHome,
   agyProfileLoginIdentity,
+  agyProfileRunEnv,
   defaultAgyModelProbe,
   probeAgyCredentialProfile,
   resolveAgyProfileRoute,
@@ -182,10 +185,16 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
       }
     })();
   return {
-    nativeHomeLifetime: {
-      status: "not_pruned",
-      reason: "Agy native session storage has no proven independent pruning contract.",
-    },
+    nativeHomeLifetime: agyNativeHomeLifetime({
+      version: detectVersion,
+      clean: (home, ids, abortSignal) =>
+        runAgyPrintCommand(
+          AGY_BIN(),
+          ["conversations", "clean", "--yes", ...ids],
+          agyProfileRunEnv(home),
+          { timeoutMs: 120_000, ...(abortSignal ? { abortSignal } : {}) },
+        ),
+    }),
     id: "agy",
     program: AGY_PROGRAM,
     childHome: agyChildHome,

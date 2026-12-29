@@ -65,6 +65,9 @@ export interface DiskRetentionReferences {
   archivedProjectRoots?: Set<string>;
   protectedProjectRoots: Set<string>;
   referencedRunIds: Set<string>;
+  /** Runs that a chat, a waiting question or unfinished work names, with all that is linked to
+   * them by continuation or delegation. */
+  openRunIds?: ReadonlySet<string>;
   nativeSessions: Map<string, Set<string>>;
   records: Array<{ runId: string; state: string; finishedAt?: string }>;
 }
@@ -157,7 +160,12 @@ export async function diskRetentionReferences(
     const roots = new Set([...registeredProjectRoots, ...protectedProjectRoots]);
     const retained = generations.blocked ? () => false : generations.retained;
     const reader = new RetentionReferenceReader(store, ignoreThreadIds, retained);
-    const commands = createCommandReferenceAccumulator(store, retained, reader.runs);
+    const commands = createCommandReferenceAccumulator(
+      store,
+      retained,
+      reader.runs,
+      reader.openRuns,
+    );
     const recordedDeliveryHolds = new Set<string>();
     let deliveryBlocked: string | undefined;
 
@@ -332,6 +340,7 @@ export async function diskRetentionReferences(
       archivedProjectRoots,
       protectedProjectRoots,
       referencedRunIds: reader.runs,
+      openRunIds: reader.openRuns,
       records: commands.records,
       nativeSessions: reader.sessions,
     };
