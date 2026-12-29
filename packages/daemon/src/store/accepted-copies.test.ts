@@ -257,6 +257,21 @@ describe("an accepted request is stored once", () => {
     expect(await f.graph.blobs.gc(basename(copies[1]!))).toBe("removed");
   });
 
+  it("keeps the row and the file that an event outside the page still names", async () => {
+    const f = await fixture();
+    f.accept("job-1");
+    const copy = f.storeWhole("job-1");
+    f.store
+      .prepare(
+        "INSERT INTO event(pid,seq,time,type,payload,payload_sha) SELECT pid,seq+1000,time,'run.event',payload,payload_sha FROM event WHERE payload_sha=?",
+      )
+      .run(basename(copy));
+    expect(await f.reclaim()).toEqual({ dropped: 1, freedBytes: 0, kept: 0 });
+    expect(existsSync(copy)).toBe(true);
+    const row = f.store.prepare("SELECT count(*) AS n FROM blob WHERE sha256=?");
+    expect(row.get(basename(copy))).toEqual({ n: 1 });
+  });
+
   it("counts a file that two copies share once", async () => {
     const f = await fixture();
     f.accept("job-1");

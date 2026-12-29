@@ -8255,7 +8255,7 @@ kept only for cold import and an independent frozen copy kept for tests.
   start, and after a finished one a start reads only the events still stored outside their
   row; one log line states what was freed and kept. A recovery export that meets the walk can
   miss a body its snapshot still names and answers a retryable refusal, as it does beside a
-  prune.
+  prune; the first walk of a large store takes hours, and an export may have to wait for its end.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop
   operations. Slot and group deletions name the partial indexes `event_slot`
   and `event_group`, so each is an addressed `(pid, key)` lookup whose cost
