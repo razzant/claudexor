@@ -1,7 +1,7 @@
 import { ChildProcess } from "node:child_process";
 import { onChildProcessRegistered, type LiveChildProcess } from "./process-registry.js";
 import { publishedPid } from "./test-support/process-fixtures.js";
-import { ModelPreparationTiming } from "@claudexor/util";
+import { ModelPreparationTiming, processTiming } from "@claudexor/util";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
   type ChildStdin,
   type SpawnOptions,
 } from "./proc.js";
+import { observeRunOwnedLaunches } from "./run-spawn.js";
 import { ProcessGroupService } from "./process-group.js";
 import type { ProcessIdentity, ProcessIdentityReader } from "./process-identity.js";
 
@@ -854,7 +855,25 @@ describe("windows kill fallback (wave FIX_FIRST: failed taskkill must not strand
   });
 });
 
+it("propagates a synchronous refusal before spawn without counting a child launch", async () => {
+  const refused = new Error("launch refused");
+  const off = observeRunOwnedLaunches(() => {
+    throw refused;
+  });
+  const timing = new ModelPreparationTiming();
+  processTiming.roll(1, new Date(0).toISOString());
+  try {
+    await expect(spawnProcess(process.execPath, ["--version"]).next()).rejects.toBe(refused);
+  } finally {
+    off();
+  }
+  processTiming.roll(1, new Date(1).toISOString());
+  expect(processTiming.windowSections().work["process.launch"]).toBeUndefined();
+  expect(timing.finish().process.childLaunches).toBe(0);
+});
+
 it("counts child launch preparation including leader capture, without counting an idle interval", async () => {
+  processTiming.roll(1, new Date(0).toISOString());
   const idle = new ModelPreparationTiming();
   expect(idle.finish().process.childLaunches).toBe(0);
   const timing = new ModelPreparationTiming();
@@ -865,7 +884,8 @@ it("counts child launch preparation including leader capture, without counting a
   });
   try {
     await timing.run(async () => {
-      for await (const _event of spawnProcess(process.execPath, ["-e", "process.exit(0)"])) {
+      // The parent closes stdin after registration. Keep the leader alive until then.
+      for await (const _event of spawnProcess(process.execPath, ["-e", "process.stdin.resume()"])) {
         /* drain */
       }
     });
@@ -874,6 +894,8 @@ it("counts child launch preparation including leader capture, without counting a
   }
   if (process.platform !== "win32") expect(registered).toBe(0);
   const measured = timing.finish();
+  processTiming.roll(1, new Date(1).toISOString());
+  expect(processTiming.windowSections().work["process.launch"]?.count).toBe(1);
   expect(measured.process.childLaunches).toBe(1);
   expect(measured.process.childLaunchMs).toBeGreaterThan(0);
   expect(measured.process.childLaunchMs).toBeLessThanOrEqual(measured.totalMs);

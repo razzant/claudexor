@@ -57,7 +57,12 @@ import type {
   RunDeadlineSnapshot,
   RunDeadlineState,
 } from "@claudexor/schema";
-import { fsyncDirectory, fsyncDirectoryAsync } from "@claudexor/util";
+import {
+  fsyncDirectory,
+  fsyncDirectoryAsync,
+  measureWork,
+  syncFileDescriptor,
+} from "@claudexor/util";
 import type { RunScopeEntry } from "@claudexor/core";
 import type { HostClockKind } from "./run-deadline-clock.js";
 
@@ -216,7 +221,10 @@ export const fileRecordIo: RecordIo = {
   flush: (dir) => fsyncDirectoryAsync(dir),
   discard: (tmp) => rm(tmp, { force: true }).then(() => {}),
   claim: (path, claim) => claimEnforcement(path, claim),
-  remove: (path) => rmSync(path, { force: true }),
+  remove: (path) =>
+    measureWork({ operation: "store.unlink", site: "deadline" }, () =>
+      rmSync(path, { force: true }),
+    ),
 };
 
 /**
@@ -287,7 +295,7 @@ export function claimEnforcement(recordPath: string, claim: ClaimContent): boole
   }
   try {
     writeSync(fd, `${JSON.stringify({ ...claim, pid: process.pid })}\n`);
-    fsyncSync(fd);
+    syncFileDescriptor(fd, "claim");
   } finally {
     closeSync(fd);
   }

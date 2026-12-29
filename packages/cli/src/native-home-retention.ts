@@ -7,7 +7,7 @@ import {
   type GcHold,
   type GcNativeHomeReport,
 } from "@claudexor/schema";
-import { measureSection, noProjectRepoRoot } from "@claudexor/util";
+import { measureSection, measureWork, noProjectRepoRoot } from "@claudexor/util";
 import { buildRegistry } from "./registry.js";
 import { collectNativeRunSessions, retainedNativeSessions } from "@claudexor/control-api";
 
@@ -78,14 +78,18 @@ export function createNativeHomeRetention(deps: {
           if (!current) return false;
           const uncertainty = snapshot.nativeReferenceError?.();
           if (uncertainty) throw new Error(uncertainty);
-          for (const run of snapshot.nativeWatchRunDirs ?? [])
-            collectNativeRunSessions(
-              run,
-              references,
-              seenRunDirs,
-              request.ignoredRunIds,
-              request.signal,
-            );
+          const watched = snapshot.nativeWatchRunDirs;
+          if (watched?.size)
+            measureWork("file.walk", () => {
+              for (const run of watched)
+                collectNativeRunSessions(
+                  run,
+                  references,
+                  seenRunDirs,
+                  request.ignoredRunIds,
+                  request.signal,
+                );
+            });
           return true;
         };
         await snapshot.refresh?.();

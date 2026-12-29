@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { measureSync, measureWork } from "@claudexor/util";
+import { measureWork, processTiming } from "@claudexor/util";
 import {
   RETAINED_ENVELOPE_POINTER,
   holdsRetainedSources,
@@ -35,6 +35,28 @@ const MODEL_RECEIPT_MAX = 100;
 const MODEL_UPLOAD_SLICE = 50;
 const MODEL_UPLOAD_MAX = 200;
 const MODEL_SLICE_ROUNDS = 4;
+
+type Phase = "product" | "receipts" | "uploads" | "events" | "claims";
+
+/** Split the elapsed sample by phase, including SQL and accumulating repeated slices. */
+function measurePruneSync<T>(body: (enter: (phase: Phase) => void) => T): T {
+  const phases = { product: 0, receipts: 0, uploads: 0, events: 0, claims: 0 };
+  const start = performance.now();
+  let since = start;
+  let phase: Phase = "product";
+  const enter = (next: Phase) => {
+    const now = performance.now();
+    phases[phase] += now - since;
+    since = now;
+    phase = next;
+  };
+  try {
+    return body(enter);
+  } finally {
+    enter(phase);
+    processTiming.recordSync("prune.terminal", since - start, { phasesMs: phases });
+  }
+}
 
 type PruneRow = {
   id: string;
@@ -144,7 +166,7 @@ export class SqlCommandPruner {
 
   pruneHistory(cap: number, retentionMs: number, now: number): string[] {
     return measureWork("prune.terminal", () =>
-      measureSync("prune.terminal", () => {
+      measurePruneSync((enter) => {
         const nowPerf = this.options.nowPerf ?? (() => performance.now());
         const budgetMs = this.options.maxCallMs ?? PRUNE_HISTORY_BUDGET_MS;
         const callStartMs = nowPerf();
@@ -215,6 +237,7 @@ export class SqlCommandPruner {
         if (this.pendingEventsCheck && !this.cycleEventsDone && (!didSlice || !overBudget())) {
           this.pendingEventsCheck = false;
           ranEventsThisCall = true;
+          enter("events");
           const moreEvents = this.pruneReceiptEvents(now);
           if (!moreEvents) this.cycleEventsDone = true;
           if (moreEvents) didSlice = true;
@@ -231,6 +254,7 @@ export class SqlCommandPruner {
             hitBudget = true;
             return;
           }
+          enter("receipts");
           const step = modelReceiptCandidates(this.store, {
             now: new Date(now),
             cursor: this.modelCursor,
@@ -260,6 +284,7 @@ export class SqlCommandPruner {
             hitBudget = true;
             return;
           }
+          enter("uploads");
           const startedAtZero = isInitialModelUploadCursor(this.modelUploadCursor);
           const up = pruneModelUploads(this.store, this.blobs, {
             now,
@@ -302,12 +327,14 @@ export class SqlCommandPruner {
             hitBudget = true;
             this.pendingEventsCheck = true;
           } else {
+            enter("events");
             const moreEvents = this.pruneReceiptEvents(now);
             if (!moreEvents) this.cycleEventsDone = true;
           }
         }
 
         // Give claims one bounded page even if the model phases used their slice budget.
+        enter("claims");
         const claimsMorePending = this.claims.prune(now, retentionMs);
         this.moreBacklogPending =
           productMorePending ||

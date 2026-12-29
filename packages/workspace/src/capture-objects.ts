@@ -1,6 +1,7 @@
 import { existsSync, lstatSync } from "node:fs";
 import { readdir, stat as fileStat } from "node:fs/promises";
 import { join } from "node:path";
+import { measureWork } from "@claudexor/util";
 import { gitObserved } from "./git-observed.js";
 import { repositoryObjectFormat, storeBoundaryCommit, treeOf } from "./git-result.js";
 import {
@@ -119,8 +120,14 @@ export async function preflightCaptureSpace(
       label: "rev-parse --show-toplevel",
     })
   ).stdout.trim();
+  const bytes = measureWork("file.walk", () => changedFileBytes(top, status.stdout));
+  assertSpaceFor(scratchDir, bytes, "capture");
+  return bytes;
+}
+
+function changedFileBytes(top: string, status: string): number {
   let bytes = 0;
-  for (const entry of status.stdout.split("\0")) {
+  for (const entry of status.split("\0")) {
     if (entry.length < 4 || entry[1] === "D" || entry[0] === "D") continue;
     try {
       const stat = lstatSync(join(top, entry.slice(3)));
@@ -129,7 +136,6 @@ export async function preflightCaptureSpace(
       // Vanished meanwhile: it adds nothing to write.
     }
   }
-  assertSpaceFor(scratchDir, bytes, "capture");
   return bytes;
 }
 

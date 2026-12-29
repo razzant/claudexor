@@ -1,3 +1,4 @@
+import { measureWork } from "@claudexor/util";
 import { programLauncherDirs } from "./program-registry.js";
 import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -202,6 +203,19 @@ export function resolveHarnessCommandOnPath(
   source: NodeJS.ProcessEnv = process.env,
   cwd?: string,
   maskedPaths: readonly string[] = [],
+): HarnessCommandResolution {
+  return measureWork("file.walk", () =>
+    searchHarnessPath(bin, pathValue, platform, source, cwd, maskedPaths),
+  );
+}
+
+function searchHarnessPath(
+  bin: string,
+  pathValue: string,
+  platform: NodeJS.Platform,
+  source: NodeJS.ProcessEnv,
+  cwd: string | undefined,
+  maskedPaths: readonly string[],
 ): HarnessCommandResolution {
   const names = binaryNameCandidates(bin, platform);
   // Absolute and explicitly relative paths are exact choices, not PATH searches.

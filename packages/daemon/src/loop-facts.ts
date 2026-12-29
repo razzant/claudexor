@@ -20,6 +20,15 @@ const ms = (nanoseconds: number) => Math.round(nanoseconds / 1_000) / 1_000;
 const busyShare = (share: number) =>
   Number.isFinite(share) ? Math.min(1, Math.max(0, share)) : null;
 
+function threadCpuUs(): number | null {
+  try {
+    const usage = process.threadCpuUsage?.();
+    return usage ? usage.user + usage.system : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * One window of event-loop measurements: delay samples from
  * `monitorEventLoopDelay`, the `eventLoopUtilization` delta, and the GC pauses
@@ -39,6 +48,8 @@ export class LoopFactsWindow {
   });
   private startedAt = performance.now();
   private utilization: EventLoopUtilization = performance.eventLoopUtilization();
+  private cpuUs = threadCpuUs();
+  threadCpuMs: number | null = null;
 
   constructor() {
     this.delay.enable();
@@ -48,6 +59,7 @@ export class LoopFactsWindow {
   roll(): DaemonLoopFacts {
     const now = performance.now();
     const utilization = performance.eventLoopUtilization();
+    const cpuUs = threadCpuUs();
     const samples = this.delay.count;
     const facts: DaemonLoopFacts = {
       windowMs: Math.round((now - this.startedAt) * 1_000) / 1_000,
@@ -76,6 +88,11 @@ export class LoopFactsWindow {
     Object.assign(this.gc, { count: 0, totalMs: 0, maxMs: 0 });
     this.startedAt = now;
     this.utilization = utilization;
+    this.threadCpuMs =
+      cpuUs !== null && this.cpuUs !== null && cpuUs >= this.cpuUs
+        ? (cpuUs - this.cpuUs) / 1_000
+        : null;
+    this.cpuUs = cpuUs;
     return facts;
   }
 
@@ -111,9 +128,10 @@ export function isDelayedLoopWindow(
  */
 export function startLoopFacts(
   windowMs: number = LOOP_FACTS_WINDOW_MS,
-  onWindow?: (facts: DaemonLoopFacts) => void,
+  onWindow?: (facts: DaemonLoopFacts, threadCpuMs: number | null) => void,
 ): () => void {
   if (running) return () => {};
+  processTiming.roll(null, null); // Drop work done before the loop timer was armed.
   const window = new LoopFactsWindow();
   const state = {
     window,
@@ -122,7 +140,7 @@ export function startLoopFacts(
       state.last = window.roll();
       processTiming.roll(state.last.windowMs, state.last.windowEndedAt);
       try {
-        onWindow?.(state.last);
+        onWindow?.(state.last, window.threadCpuMs);
       } catch {
         /* an observer never owns the measurement */
       }

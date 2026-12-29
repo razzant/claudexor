@@ -2,7 +2,7 @@ import { performance } from "node:perf_hooks";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { DaemonLoopFacts } from "@claudexor/schema";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   isDelayedLoopWindow,
   LOOP_STALL_THRESHOLD_MS,
@@ -26,6 +26,40 @@ function blockLoop(ms: number): void {
 }
 
 describe("LoopFactsWindow", () => {
+  it("reports only this thread's user and system delta, and never bridges a missing sample", () => {
+    const read = vi
+      .spyOn(process, "threadCpuUsage")
+      .mockReturnValueOnce({ user: 100_000, system: 40_000 })
+      .mockReturnValueOnce({ user: 101_000, system: 40_234 })
+      .mockImplementationOnce(() => {
+        throw new Error("unavailable");
+      })
+      .mockReturnValue({ user: 110_000, system: 45_000 });
+    try {
+      const window = new LoopFactsWindow();
+      stops.push(() => window.close());
+      for (const expected of [1.234, null, null, 0]) {
+        expect(window.roll()).not.toHaveProperty("threadCpuMs");
+        expect(window.threadCpuMs).toBe(expected);
+      }
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it("reports null when the runtime has no thread CPU clock", () => {
+    const original = process.threadCpuUsage;
+    try {
+      Reflect.deleteProperty(process, "threadCpuUsage");
+      const window = new LoopFactsWindow();
+      stops.push(() => window.close());
+      window.roll();
+      expect(window.threadCpuMs).toBeNull();
+    } finally {
+      process.threadCpuUsage = original;
+    }
+  });
+
   it("reports a stall in the window it happened in, then starts the next window from zero", async () => {
     const window = new LoopFactsWindow();
     stops.push(() => window.close());

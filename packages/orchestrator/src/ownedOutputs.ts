@@ -7,6 +7,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, type Stats } from "node:fs";
 import { join, relative as pathRelative, resolve, sep } from "node:path";
 import { CLAUDEXOR_ARTIFACT_DIR, CLAUDEXOR_BROWSER_ARTIFACT_SUBDIR } from "@claudexor/core";
+import { measureWork } from "@claudexor/util";
 import type { WorkspaceEnvelope } from "@claudexor/schema";
 import type { ArtifactHandover, WorkspaceManager } from "@claudexor/workspace";
 import { fileState, type CollectedOutputs } from "./producedOmissions.js";
@@ -76,7 +77,7 @@ export function ownedFiles(root: string, artifactRelativeDir: string): Map<strin
     }
     for (const name of names) visit(join(status.path, name));
   };
-  visit(artifactRelativeDir);
+  measureWork("file.walk", () => visit(artifactRelativeDir));
   return files;
 }
 

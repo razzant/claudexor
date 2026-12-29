@@ -1,3 +1,4 @@
+import { measureWork } from "@claudexor/util";
 import { unlinkSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { BlobFiles } from "./blob-files.js";
@@ -368,7 +369,7 @@ export class MaintenanceController {
 
 function unlinkTolerant(path: string): void {
   try {
-    unlinkSync(path);
+    measureWork({ operation: "store.unlink", site: "maintenance" }, () => unlinkSync(path));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
