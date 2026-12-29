@@ -119,7 +119,10 @@ export function readsForTry(spec: HarnessRunSpec): AgyInputReads {
 export type AgyOwnInputWatch = {
   turn: () => (obj: unknown) => void;
   confirmConversation: (id: string) => void;
-  settle: (stream: AsyncIterable<HarnessEvent>) => AsyncGenerator<HarnessEvent>;
+  settle: (
+    stream: AsyncIterable<HarnessEvent>,
+    confirmed: () => boolean,
+  ) => AsyncGenerator<HarnessEvent>;
   missingPaths: () => string[];
 };
 
@@ -194,10 +197,10 @@ export function watchAgyOwnInput(
 
   // Native completion holds the answer until stderr has also been seen. Judge
   // a cut only on its own refusal, an answer on everything the call observed.
-  async function* settle(stream: AsyncIterable<HarnessEvent>) {
+  async function* settle(stream: AsyncIterable<HarnessEvent>, confirmed: () => boolean) {
     let note: HarnessEvent | undefined;
     for await (const event of stream) {
-      const refusal = event.permission_denial;
+      const refusal = confirmed() ? event.permission_denial : undefined;
       const refusedRead = refusal?.permission.split(",").some(isFileReadAction);
       if (refusedRead) reads.denial = refusal;
       // A vendor failure already ended this turn, so its refusal passes unjudged.
@@ -230,9 +233,7 @@ export function watchAgyOwnInput(
     const total = files.length;
     const directory = dirname(files[0]!.path);
     const profile = options.profileId ? ` (profile ${options.profileId})` : "";
-    const report = denial
-      ? "agy reported a file read refusal."
-      : "agy reported no file read refusal. Check what the run already did before restarting it.";
+    const report = `agy reported ${denial ? "a" : "no"} file read refusal.`;
     const help = remedy(options, directory);
     const advice = denial
       ? `Shorten the input to under 128 KiB, use another account or ask the administrator to allow reads only in each run's own context directory (${dirname(directory)}).`
@@ -244,6 +245,7 @@ export function watchAgyOwnInput(
       error: [
         `agy${profile} confirmed reading ${total - missing.length} of ${total} files that hold this run's task. No answer accepted. Unread files include ${missing.slice(0, 3).join(", ")}${missing.length > 3 ? "…" : ""}.`,
         report,
+        "Before restarting, check which commands ran and what changed.",
         help,
         advice,
       ]

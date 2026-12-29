@@ -36,17 +36,23 @@ describe("typed permission refusal across real attempt/continuity owner", () => 
     expect(outcome.result.lifecycle).toBe("failed");
   });
 
-  it("suggests checking prior actions before restarting when no read refusal was reported", () => {
-    const failure = classifyPermissionDenial({
-      type: "error",
-      session_id: "s",
-      ts: "",
-      payload: { own_input_unread: true },
-    });
-    expect(harnessFailureNextActions(failure.category, [failure])[0]).toContain(
-      "Check what the run already did before restarting it",
-    );
-  });
+  it.each([true, false])(
+    "suggests checking prior actions before restarting (read refusal reported: %s)",
+    (reported) => {
+      const failure = classifyPermissionDenial({
+        type: "error",
+        session_id: "s",
+        ts: "",
+        payload: { own_input_unread: true },
+        permission_denial: reported
+          ? { permission: "read_file", source: "agy_result_denied_actions" }
+          : undefined,
+      });
+      const advice = "Before restarting, check which commands ran and what changed";
+      expect(harnessFailureNextActions(failure.category, [failure])[0]).toBe(advice);
+      expect(harnessFailureNextActions(failure.category, [failure], true)).not.toContain(advice);
+    },
+  );
 
   it.each(["ask", "agent"] as const)(
     "does not replay or raise rights after %s permission denial, and retains partial output",

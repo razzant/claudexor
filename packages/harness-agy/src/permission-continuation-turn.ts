@@ -336,6 +336,7 @@ export async function* runAgyTurn(
   let rateLimited = false;
   // A later `init` cannot undo rejection for a mismatch, conflicting IDs or premature output.
   let identity: "pending" | "confirmed" | "rejected" = expected !== null ? "pending" : "confirmed";
+  const confirmed = () => identity === "confirmed";
   let mismatch: string | null = null;
   let reportedConversation: string | null = null;
   let seenFrameConversation: string | null = null;
@@ -370,7 +371,7 @@ export async function* runAgyTurn(
         }
       }
     }
-    if (identity === "confirmed") observeInput?.(obj);
+    if (confirmed()) observeInput?.(obj);
     if (identity !== "rejected") recordStepUsage(obj, stepUsagesByIndex, unindexedStepUsages);
     return parsed;
   };
@@ -387,7 +388,7 @@ export async function* runAgyTurn(
   });
 
   const settled = completion.wrap(stream);
-  for await (const ev of options.ownInput?.settle(settled) ?? settled) {
+  for await (const ev of options.ownInput?.settle(settled, confirmed) ?? settled) {
     if (ev.type === "completed") {
       completed = ev;
       continue;
@@ -545,8 +546,7 @@ export async function* runAgyTurn(
           yield { ...ev, usage };
         }
         if (unknownKeys.length > 0) {
-          // Resumed conversation with cumulative counter(s) lacking a confirmed baseline or
-          // reliable per-step total: never bill cumulative spend as new and never fabricate zero.
+          // Without a baseline or reliable step sum, never bill cumulative usage or assume zero.
           yield {
             type: "status",
             session_id: ev.session_id,

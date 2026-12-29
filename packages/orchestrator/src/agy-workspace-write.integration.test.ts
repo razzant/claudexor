@@ -810,6 +810,7 @@ describe("AGY on a subscription an organization manages: input and attachments",
       process.platform === "win32" ? "on Windows" : "update agy to 1.5.22",
     );
     const failure = readFileSync(join(out.result.runDir, "final", "failure.yaml"), "utf8");
+    expect(failure).toContain("Before restarting, check which commands ran and what changed");
     expect(failure).toContain("128 KiB");
     expect(failure).not.toContain("Retry with more attempts");
     // The edit it made without its task stays in the tree for the person to judge.

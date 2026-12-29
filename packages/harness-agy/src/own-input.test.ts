@@ -180,6 +180,9 @@ describe("agy input reads over a whole conversation dispatch", () => {
       "agy (profile sample) confirmed reading 0 of 3 files that hold this run's task.",
     );
     expect(errors[0]?.error).toContain(`(${join(directory, "..")})`);
+    expect(errors[0]?.error).toContain(
+      "a file read refusal. Before restarting, check which commands ran and what changed.",
+    );
     expect(events.filter((e) => e.payload?.non_success_result).map((e) => e.text)).toEqual([
       "Everything is done.",
       JSON.stringify(output),
@@ -268,7 +271,7 @@ describe("agy input reads over a whole conversation dispatch", () => {
     ]);
     expect(errors[0]?.permission_denial).toBeUndefined();
     expect(errors[0]?.error).toContain(
-      "no file read refusal. Check what the run already did before restarting it.",
+      "no file read refusal. Before restarting, check which commands ran and what changed.",
     );
   });
 

@@ -4455,10 +4455,10 @@ stays separate. If a continuation crashes after copying the session capsule
 but before startup and its first continuity receipt, the next native Continue
 may omit the original task. Check `context/work-order.md` before proceeding.
 The login and model remain available.
-Check the reported path and version. If agy reported no refusal, check for
-prior effects before restarting. Otherwise shorten the input to fit inline,
-choose another account or ask the administrator to allow reads only in
-each run's own `context/`.
+Check the reported path and version. Before restarting, check which commands
+ran and what changed. If agy refused a read, shorten the input to fit inline,
+choose another account or ask the administrator to allow reads only in each
+run's own `context/`.
 
 Before each permission continuation within a call, the adapter verifies that
 the profile's `settings.json` remains absent or is a regular file with identical

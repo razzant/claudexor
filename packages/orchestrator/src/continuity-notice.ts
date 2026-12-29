@@ -3,8 +3,10 @@
  *
  * A NATIVE carrier normally holds the original prompt and gets a notice
  * followed by the caller's text. After agy_own_input_unread it may hold only
- * a pointer outside the new run's read grant. Explicit Continue includes the
- * complete work order as uncertain input until a process starts with it.
+ * a pointer outside the new run's read grant. Explicit Continue carries the
+ * full work order as uncertain input. If a crash follows the capsule copy
+ * but precedes startup and the first continuity receipt, the next native
+ * Continue may omit the original task.
  * Every new fact travels in the prompt. Claude Code records the system prompt
  * on the first request and resends it on resume, so `instructions` cannot
  * carry a continuation.

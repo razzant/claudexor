@@ -142,7 +142,9 @@ if (scenario.kind === 'deny') {
     tool(1, 'ACTIVE', 'read_file', { Path });
     tool(1, 'ERROR', 'read_file', { Path }, { error: scenario.instruction ? 'permission denied' : 'read interrupted' });
     // The engine continues the started session after a missing or conflicting result.
-    if (scenario.conflict) result('Foreign answer.', { conversation_id: 'other' });
+    if (scenario.conflict) result('Foreign answer.', {
+      conversation_id: 'other', denied_actions: [{ action: 'read_file' }],
+    });
   } else if (scenario.instruction) {
     const listed = readListed();
     if (listed.task) openFiles(listed.task);
@@ -539,7 +541,8 @@ describe("AGY on a subscription an organization manages", () => {
       if (conflict) {
         const events = harnessEvents(out.events);
         expect(events.some((event) => event.final)).toBe(false);
-        expect(events.filter((event) => event.type === "error")).toMatchObject([
+        const errors = events.filter((event) => event.type === "error");
+        expect(errors).toMatchObject([
           {
             payload: {
               code: "agy_conversation_id_conflict",
@@ -551,9 +554,11 @@ describe("AGY on a subscription an organization manages", () => {
             payload: {
               code: "agy_own_input_unread",
               unread_files: expect.arrayContaining(["task-001.txt"]),
+              denied_actions: [],
             },
           },
         ]);
+        expect(errors[1]?.["permission_denial"]).toBeUndefined();
       }
       expect(out.journal).toContain('"code":"agy_own_input_unread"');
     },
