@@ -38,8 +38,9 @@ const gone = (path: string) => lstatSync(path, { throwIfNoEntry: false }) === un
 /** A folder of the vendor's store, or null where the home has none. A link on the way to it is
  * refused: it can lead to the person's own conversations. */
 function storeFolder(home: string, name: string): string | null {
+  if (canonicalAgyProfileHome(home) !== home) throw new Error(`${home} leads to another place`);
   let path = home;
-  for (const part of ["", ".gemini", "antigravity-cli", name]) {
+  for (const part of [".gemini", "antigravity-cli", name]) {
     path = join(path, part);
     const entry = lstatSync(path, { throwIfNoEntry: false });
     if (!entry) return null;
@@ -184,9 +185,9 @@ async function prune(
         }
         if (!input.dryRun) {
           // Judged again: the call took its time, and this removal is the engine's own.
-          storeFolder(input.home, "brain");
           if ((await look(conversations, brain, id)).lastWrite >= input.olderThan)
             throw new Error(`${folder} was written to meanwhile and stays`);
+          storeFolder(input.home, "brain");
           await rm(folder, { recursive: true, force: true });
         }
         result.freed_bytes += bytes.folder;

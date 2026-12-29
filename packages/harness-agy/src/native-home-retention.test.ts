@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
 import { agyNativeHomeLifetime } from "./native-home-retention.js";
@@ -236,20 +236,33 @@ it("leaves a folder that was written to, or led elsewhere, while the vendor clea
     rmSync(brains[0]!, { recursive: true });
     symlinkSync(brains[1]!, brains[0]!, "junction");
   });
-  // The whole profile, moved to another place with a link left behind.
-  const away = fixture();
-  away.seed(1);
-  const place = `${away.home}-moved`;
-  roots.push(place);
-  away.duringClean(() => {
-    renameSync(away.home, place);
-    symlinkSync(place, away.home, "junction");
-  });
-  for (const f of [moved, away])
-    expect((await f.prune({})).errors).toEqual([
-      expect.stringContaining("is not a plain directory"),
-    ]);
-  for (const f of [outside, away]) expect(existsSync(f.brain(1))).toBe(true);
+  expect((await moved.prune({})).errors).toEqual([
+    expect.stringContaining("is not a plain directory"),
+  ]);
+  expect(existsSync(outside.brain(1))).toBe(true);
+});
+
+it("leaves the folders of a profile that was moved away while the vendor cleaned", async () => {
+  // The profile itself, then the folder that houses all of them; a link stands in its place.
+  for (const which of ["profile", "profiles"]) {
+    const f = fixture();
+    f.seed(1);
+    const from = which === "profile" ? f.home : dirname(f.home);
+    const to = `${from}-moved`;
+    f.duringClean(() => {
+      renameSync(from, to);
+      symlinkSync(to, from, "junction");
+    });
+    try {
+      const { errors, freed_bytes } = await f.prune({});
+      expect(errors, which).toEqual([expect.stringContaining("leads to another place")]);
+      expect(freed_bytes, which).toBe(1000);
+      expect(existsSync(f.brain(1)), which).toBe(true);
+    } finally {
+      rmSync(from);
+      renameSync(to, from);
+    }
+  }
 });
 
 it("holds a home whose store is reached through a link, and deletes nothing behind it", async () => {
