@@ -539,6 +539,7 @@ export async function pruneObjectStore(input: {
       }
     }
     const packDir = join(objectsDir, "pack");
+    if (!hold.stillHeld()) return { freedBytes, yielded: true };
     for (const name of existsSync(packDir) ? readdirSync(packDir) : []) {
       if (name.startsWith("tmp_") && containerAge(join(packDir, name)) < cutoff) {
         // A pack Git was still streaming a big file into when it was stopped or killed.

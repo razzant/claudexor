@@ -308,8 +308,9 @@ async function prepareAt(
   let stored = false;
   if (dirty || keep.length > 0) {
     // snapshot: a stash-create commit becomes the base SHA without touching the live
-    // tree or its repository. (The include/stash aliases and the untested `copy`
-    // variant were retired in the v0.15 triage.)
+    // tree or its repository: the clone needs the store for it, so without the store
+    // the run ends here. (The include/stash aliases and the untested `copy` variant
+    // were retired in the v0.15 triage.)
     const snapshot = await storeSnapshot(repoRoot, { projectRoot, owners }, { keep, signal });
     if (snapshot) ({ commit: baseSha, stored } = snapshot);
   }

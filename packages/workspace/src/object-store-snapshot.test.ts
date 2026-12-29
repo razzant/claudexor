@@ -134,6 +134,8 @@ const prune = (repo: string, graceMs = 0, retireEmpty = false) =>
   pruneObjectStore({ store: objectStorePath(repo), graceMs, objectFormat: "sha1", retireEmpty });
 const leases = (repo: string) => readdirSync(controlDir(objectStorePath(repo), "pending"));
 const custody = (repo: string, owner = repo) => ({ projectRoot: repo, owners: [owner] as const });
+/** A live turn's: it goes into the repository when the store cannot be opened. */
+const turn = { orRepository: true };
 /** The commit of a dirty tree's snapshot. */
 const snapshotOf = async (...args: Parameters<typeof storeSnapshot>) =>
   (await storeSnapshot(...args))!.commit;
@@ -268,7 +270,7 @@ describe("a snapshot in the project store", () => {
 });
 
 describe("a store that cannot be opened for a snapshot", () => {
-  it("leaves it in the repository, as before, and the envelope is still made", async () => {
+  it("leaves a live turn's in the repository and writes nothing for an isolated run", async () => {
     const repo = dirtyRepository();
     await storeSnapshot(repo, custody(repo));
     // A store that lists alternates is refused before use.
@@ -281,6 +283,12 @@ describe("a store that cannot be opened for a snapshot", () => {
     const envelope = await manager.create({ taskId: "t", attemptId: "a01", inPlace: true });
 
     expect(git(repo, ["show", `${envelope.base_sha}:untracked.txt`])).toBe("later");
+    // An isolated copy cannot be made without the store: nothing is left for its sake.
+    put(repo, "untracked.txt", "later still\n");
+    const before = userObjects(repo);
+    const isolated = { taskId: "t", attemptId: "a02", dirtyPolicy: "snapshot" } as const;
+    await expect(manager.create(isolated)).rejects.toThrow("has alternates");
+    expect(userObjects(repo)).toEqual(before);
     expect(leases(repo)).toEqual([]);
   });
 
@@ -295,7 +303,7 @@ describe("a store that cannot be opened for a snapshot", () => {
       observed.otherVolume = true;
       freeBlocks = free;
 
-      const snapshot = (await storeSnapshot(repo, custody(repo)))!;
+      const snapshot = (await storeSnapshot(repo, custody(repo), turn))!;
 
       const adds = observed.steps.filter((step) => step.label === "add -A (snapshot)");
       expect(adds).toHaveLength(1); // refused before anything was written there
@@ -337,9 +345,9 @@ describe("a store that cannot be opened for a snapshot", () => {
       if (label === "status (space preflight)") controller.abort("user_cancelled");
     };
 
-    await expect(storeSnapshot(repo, custody(repo), { signal: controller.signal })).rejects.toThrow(
-      PreparationStopped,
-    );
+    await expect(
+      storeSnapshot(repo, custody(repo), { ...turn, signal: controller.signal }),
+    ).rejects.toThrow(PreparationStopped);
 
     expect(observed.steps.at(-1)!.label).toBe("status (space preflight)");
     expect(leases(repo)).toEqual([]);
@@ -358,9 +366,9 @@ describe("a store that cannot be opened for a snapshot", () => {
       controller.abort("user_cancelled");
     };
 
-    await expect(storeSnapshot(repo, custody(repo), { signal: controller.signal })).rejects.toThrow(
-      PreparationStopped,
-    );
+    await expect(
+      storeSnapshot(repo, custody(repo), { ...turn, signal: controller.signal }),
+    ).rejects.toThrow(PreparationStopped);
 
     expect(sized).toBeLessThan(600);
     expect(leases(repo)).toEqual([]);
@@ -384,7 +392,7 @@ describe("a store that cannot be opened for a snapshot", () => {
       };
 
       const failure = what === "a filter" ? /snapshot add -A failed: .*filter/s : unread;
-      await expect(storeSnapshot(repo, custody(repo))).rejects.toThrow(failure);
+      await expect(storeSnapshot(repo, custody(repo), turn)).rejects.toThrow(failure);
 
       expect(observed.steps.filter((step) => step.label === "add -A (snapshot)")).toHaveLength(1);
       expect(leases(repo)).toEqual([]);
@@ -420,7 +428,7 @@ describe("a store that cannot be opened for a snapshot", () => {
       };
 
       await expect(
-        storeSnapshot(repo, custody(repo), { signal: controller.signal }),
+        storeSnapshot(repo, custody(repo), { ...turn, signal: controller.signal }),
       ).rejects.toEqual(error);
 
       expect(observed.steps.filter((step) => step.label === "add -A (snapshot)")).toHaveLength(1);

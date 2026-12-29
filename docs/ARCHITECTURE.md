@@ -12568,22 +12568,22 @@ code touching one of these areas must honor it or change it explicitly here.
   them by the ordinary run retention. A run that starts during a prune waits for
   it, as every import does.
   Where a snapshot goes is decided once, when the store is opened for it. A store
-  that cannot be opened (an unusable one, a prune that does not end, another volume
-  without room for the whole dirty state, whatever of it the store holds already)
-  leaves the snapshot in the user's repository as a dangling commit, and a live turn
-  goes on; one that changed something still needs the store for its capture, whose
-  refusal names the cause, and an isolated run needs it for its dirty base, as
-  before. Once the store is open, a step that fails (Git's time limit, a filter, a
-  file that cannot be read) fails the snapshot: the tree is never read a second time
-  into the repository, where the whole state would stay after all, and where what
-  the user changed meanwhile would become part of the turn. What reads a
-  snapshot looks in both places, so the ids that older runs recorded there stay
-  readable. Four things of a run are still written into the user's repository, and
+  can be impossible to open: an unusable one, a prune that does not end, another
+  volume without room for the whole dirty state, whatever of it the store holds
+  already. A live turn then leaves its snapshot in the user's repository as a
+  dangling commit and goes on; if it changed something, it still needs the store for
+  its capture, whose refusal names the cause. An isolated run ends there with nothing
+  written, for its clone needs the store. Once the store is open, a step that fails
+  (Git's time limit, a filter, a file that cannot be read) fails the snapshot: the
+  tree is never read a second time into the repository, where the whole state would
+  stay after all, and where what the user changed meanwhile would become part of the
+  turn. What reads a snapshot looks in both places, so the ids that older runs
+  recorded there stay readable. Four things of a run are still written into the user's repository, and
   nothing removes them but the user's own Git: the base and the watermarks of a
   thread's worktree (the thread's branch names the newest); what a delivery reads and
   imports (apply, adoption, a thread's apply: the result with its base, and the state
   of a dirty target); the trees of an accepted raw patch, whether or not its result is
-  adopted; and the snapshots a store could not be opened for.
+  adopted; and a live turn's snapshots when the store could not be opened.
 - Isolated-thread worktrees are pinned by persistent `claudexor/thread-*`
   branches. The stored SHA is a checked cache; successful apply advances the
   branch, and explicit trash/restore/purge owns its retention lifecycle.

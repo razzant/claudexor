@@ -81,7 +81,7 @@ async function openOver(
     // On a volume of its own the store may lack the room the repository's has: refused
     // before a write that would fill the disk the engine itself lives on.
     if (takesState && !sameDevice(own.objectsDir, lease.store))
-      await preflightCaptureSpace(repo, lease.store, env, signal);
+      await preflightCaptureSpace(repo, lease.store, own.env, signal);
     return { source: { ...own, env }, objectFormat, lease };
   } catch (error) {
     endPendingRoots(lease);
@@ -129,12 +129,13 @@ export interface StoredSnapshot {
  * when this returns, so it outlives a `git gc --prune=now` in the repository and is read
  * for as long as an owner exists.
  *
- * The place is chosen once, when the store is opened: one that cannot be (an unusable
- * store, no room, a prune that does not end) leaves the snapshot in the repository itself,
- * a dangling commit as before, so that a live turn does not fail for the store's sake.
- * What fails from then on fails the snapshot, wherever it is written. A second reading of
- * the tree elsewhere would put the whole state into the repository after all because one
- * Git was slow, and could take in what the user changed since the first.
+ * The place is chosen once, when the store is opened. One that cannot be (an unusable
+ * store, no room, a prune that does not end) fails the snapshot with nothing written, or,
+ * with `orRepository`, leaves it in the repository itself, a dangling commit as before: a
+ * live turn does not fail for the store's sake. What fails from then on fails the snapshot,
+ * wherever it is written. A second reading of the tree elsewhere would put the whole state
+ * into the repository after all because one Git was slow, and could take in what the user
+ * changed since the first.
  */
 export async function storeSnapshot(
   repo: string,
@@ -143,16 +144,18 @@ export async function storeSnapshot(
     keep?: readonly string[];
     without?: readonly string[];
     signal?: AbortSignal;
+    orRepository?: boolean;
   } = {},
 ): Promise<StoredSnapshot | null> {
-  const { keep = [], without = [], signal } = options;
+  const { keep = [], without = [], signal, orRepository } = options;
   const held: { over?: StoreOver } = {};
   const place = async (): Promise<Record<string, string>> => {
     try {
       held.over = await openOver(repo, custody.projectRoot, true, signal);
     } catch (error) {
-      if (error instanceof PreparationStopped || unconfirmedTerminationOf(error)) throw error;
-      return {};
+      const ended = !(error instanceof PreparationStopped || unconfirmedTerminationOf(error));
+      if (orRepository && ended) return {};
+      throw error;
     }
     return held.over.source.env;
   };

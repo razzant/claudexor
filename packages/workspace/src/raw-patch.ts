@@ -343,7 +343,8 @@ export async function rawAwareSnapshot(
   without: readonly string[] = [],
 ): Promise<string> {
   const keep = await rawAcceptedPaths(worktreePath, "HEAD", signal);
-  const snapshot = await storeSnapshot(worktreePath, custody, { keep, without, signal });
+  const options = { keep, without, signal, orRepository: true };
+  const snapshot = await storeSnapshot(worktreePath, custody, options);
   return snapshot?.commit ?? revParse(worktreePath, "HEAD", signal);
 }
 
