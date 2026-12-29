@@ -16,6 +16,7 @@ import { HarnessRunSpec, type CredentialProfile, type HarnessEvent } from "@clau
 import type { CliRunLoopOptions, SpawnOptions } from "@claudexor/core";
 import { claudexorOwnedRoot } from "@claudexor/util";
 import { createAgyAdapter } from "./index.js";
+import { agyOwnInputRules } from "./own-input.js";
 import { agySettingsPath } from "./read-grant.js";
 import {
   AGY_WORKSPACE_WRITE_ASK_NOTE,
@@ -28,6 +29,7 @@ const observed = vi.hoisted(() => ({
   /** What the next observations answer, one each, before `version` again. */
   sequence: [] as Array<string | null>,
   options: [] as CliRunLoopOptions[],
+  frames: null as null | unknown[][],
   captures: [] as Array<SpawnOptions | undefined>,
   gates: [] as Array<
     { environment?: NodeJS.ProcessEnv; cwd?: string; windowsConsole?: string } | undefined
@@ -75,6 +77,13 @@ vi.mock("@claudexor/core", async (original) => {
     },
     runCliHarness: (options: CliRunLoopOptions) => {
       observed.options.push(options);
+      const frames = observed.frames?.shift();
+      if (frames)
+        return (async function* () {
+          const id = options.spec.session_id;
+          for (const frame of frames) yield* options.parseEvent(frame, id) ?? [];
+          yield { type: "completed" as const, session_id: id, ts: new Date().toISOString() };
+        })();
       return actual.runCliHarness({
         ...options,
         bin: process.execPath,
@@ -128,6 +137,7 @@ afterEach(() => {
   observed.captures.length = 0;
   observed.gates.length = 0;
   observed.models = null;
+  observed.frames = null;
   observed.onGate = null;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
@@ -371,7 +381,7 @@ describe("AGY native raw stdin selection", () => {
     });
     expect(existsSync(settingsFile)).toBe(false);
     expect(options.input).toMatch(
-      /^\[SYSTEM INSTRUCTIONS\]\ncaller instructions\n\nENGINE NOTE \(read-only Antigravity run\): Your file tools may read files and folders outside the workspace as well as inside it, except where the profile's own rules deny or ask about a read or its strict mode prompts for one\. Shell commands and file writes are denied in this run: such a call returns a permission error instead of running, .+\n\[END SYSTEM INSTRUCTIONS\]\n\nReview the attached screenshot\.$/,
+      /^\[SYSTEM INSTRUCTIONS\]\ncaller instructions\n\nENGINE NOTE \(read-only Antigravity run\): Your file tools may read files and folders outside the workspace as well as inside it, except where the profile's own rules deny or ask about a read, its strict mode prompts for one, or an organization that manages the subscription does not allow it: such a read is refused, so do not retry it\. Shell commands and file writes are denied in this run: such a call returns a permission error instead of running, .+\n\[END SYSTEM INSTRUCTIONS\]\n\nReview the attached screenshot\.$/,
     );
     const codes = events.map((event) => event.payload?.["code"]);
     expect(codes).toContain("agy_readonly_access_note");
@@ -439,7 +449,11 @@ describe("AGY native raw stdin selection", () => {
         const answer = answerOf(events);
         expect(answer.settings).toEqual({
           permissions: {
-            allow: ["command(git status)", "read_file(*)"],
+            allow: [
+              "command(git status)",
+              "read_file(*)",
+              ...agyOwnInputRules(join(run, "context")),
+            ],
             deny: ["read_file(/secret/**)", "command(*)", "write_file(*)"],
             ask: [],
           },
@@ -479,6 +493,70 @@ describe("AGY native raw stdin selection", () => {
     return join(run, "context");
   };
   const oversized = `${"plain ledger line\n".repeat(9_000)}TAIL-WORKSPACE-WRITE`;
+
+  it("keeps interrupted reads only within the original attempt, not another round in the same conversation", async () => {
+    const adapter = createAgyAdapter({ prepareProfileKeychain: () => undefined });
+    const base = spec(oversized, "Rules", "readonly", runDir());
+    const first = {},
+      other = {};
+    async function send(
+      agyInputAttempt: object,
+      prompt: string,
+      frames: unknown[],
+      fresh = false,
+      continued?: unknown[],
+    ) {
+      const init = { event: "init", conversation_id: "thread" };
+      observed.frames = [[init, ...frames], ...(continued ? [[init, ...continued]] : [])];
+      const events: HarnessEvent[] = [];
+      for await (const e of adapter.run({
+        ...base,
+        session_id: `s-${observed.options.length}`,
+        prompt,
+        extra: { agyInputAttempt },
+        resume_session_id: fresh ? null : "thread",
+      }))
+        events.push(e);
+      return events;
+    }
+    const read = (name: string, ok = false) => ({
+      event: "step_update",
+      step_update: {
+        step_type: "tool",
+        state: ok ? "DONE" : "ERROR",
+        tool_info: {
+          name: "read_file",
+          parameters: { Path: join(dir, name) },
+          ...(ok ? { output: "bytes" } : { error: "failed" }),
+        },
+      },
+    });
+    const done = { event: "result", result: { status: "SUCCESS", response: "done" } };
+    const firstInput = await send(first, oversized, [], true);
+    const dir = String(
+      firstInput.find((e) => e.payload?.code === "agy_input_file_delivery")!.payload!.directory,
+    );
+    await send(first, "Continue", [read("task-001.txt")]);
+    const second = await send(other, oversized, [read("task-001.txt", true), done]);
+    expect(second.some((e) => e.final)).toBe(true);
+    const interrupted = {};
+    await send(interrupted, oversized, [read("instructions-001.txt"), read("task-001.txt")]);
+    const resumed = await send(first, "Continue", [done]);
+    expect(codesOf(resumed)).toContain("agy_own_input_unread");
+    expect(observed.options.at(-1)!.input).toContain(dir);
+    expect(observed.options.at(-1)!.input).not.toContain("instructions-001.txt");
+    expect(codesOf(await send(other, "Continue", [done]))).not.toContain("agy_own_input_unread");
+    const cut = {
+      event: "result",
+      result: { status: "SUCCESS", response: "", denied_actions: [{ action: "read_file" }] },
+    };
+    const rest = readdirSync(dir)
+      .filter((name) => name.startsWith("task-"))
+      .map((name) => read(name, true));
+    const recovered = await send(interrupted, "Continue", [cut], false, [...rest, done]);
+    expect(recovered.some((e) => e.final)).toBe(true);
+    expect(observed.frames).toHaveLength(0);
+  });
 
   it("requests the terminal sandbox via --settings on agy 1.5.8 or newer, naming no permission list", async () => {
     observed.version = "1.5.14";

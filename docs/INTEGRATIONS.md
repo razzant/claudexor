@@ -1996,7 +1996,7 @@ explicit pool must admit every mandatory file on every selected lane.
 | OpenAI's official Chat Completions endpoint | Inline WAV/MP3 and PDF on that wire; custom compatible servers do not inherit this capability. The combined PDF limit is 50 MB. |
 | Codex app-server | Native WAV, MP3, M4A, WebM audio and Ogg from stable 0.145.0, with proof from the selected thread's model catalog. Up to 20 clips and 20 MiB combined audio; WAV is PCM16, up to 20 minutes. With audio, Auto authentication on the default login does not fall back to API-key billing for the run's own sends, including a long thread's summary and Deep Scan synthesis. Select the key explicitly to use it. Built-in review is a separate request without the recording: on Auto it may use the key when the login is unavailable, unless `paid_fallback` is `never` or the paid budget is $0. Images request original detail from 0.155.0. Legacy `exec` refuses audio. Codex document references give file access, not native PDF. |
 | Claude Code | Inline PDF documents and images in the same stream-JSON user prompt, with Claude Code 2.1.353 or newer for PDF. Up to 10 PDF files and 20 MiB total across attachments in a PDF turn. Once the model may have received the PDF, an attempt without a usable answer ends `delivery_unknown`, and so does a wrong resumed conversation. |
-| Antigravity CLI print | Gives the model paths to exact copies of PNG, MP4 and PDF for `read_file` on 1.6.1 or newer, with unchanged access rules. It records observed exact-path reads and reported outputs, not model ingestion. Once the model may have opened a copy, an attempt without a usable answer ends `delivery_unknown`: Claudexor does not send the file again on its own, and a Plan does not start its next harness. A wrong resumed conversation ends the same way, and the vendor's own not-retryable refusal stays inside it as `vendor_refusal`. Standalone audio is not declared on this route. |
+| Antigravity CLI print | On 1.6.1+, offers private PNG, MP4 and PDF copies in `context/` via `read_file` under the session policy below. The adapter counts reads of each copy's exact path and whether they returned output. Model ingestion is unknown. Missing output adds a warning to an answer. Possible access without a usable answer or a wrong resumed conversation ends in `delivery_unknown`, preserving any non-retryable `vendor_refusal`. No automatic resend or next Plan harness follows. Standalone audio is unsupported. |
 
 The CLI keeps local and uploaded attachments in flag order. When a local path
 contains a comma, an existing regular file wins over splitting it into a list.
@@ -4240,39 +4240,40 @@ Claudexor therefore passes the id only to a run in the creation folder and
 [starts a new conversation from the recorded work](ARCHITECTURE.md#7-control-api)
 anywhere else. agy keeps only the first 192,000 bytes of a larger piped prompt,
 counting a 15-byte wrapper (measured on 1.1.13 through 1.5.3; also all 24
-retained inputs of an 8 November 2026 triage). Input over Claudexor's conservative
-128 KiB limit is therefore never sent inline: the caller's instructions and
-task are saved unchanged, in parts of at most 32 KiB, under the run's own
-`context/` directory (`input_file_dir`, outside every worktree and retired
-with the run; a thread's summary pass uses its enclosing run's), and stdin
-carries a short engine bootstrap that names the directory once and each
-section's numbered range of parts, instructions first, so its size does not
-grow with the input; the engine notes stay inline. An
-`agy_input_file_delivery` status records sizes and digests, never that the
-model read them. Model-free probes on sampled versions from 1.1.13 through 1.5.3 returned
-32 KiB unbroken lines whole; a live run also read a 32,042-byte line and returned its end marker. Without a run-owned directory, or when no read
-grant reaches a non-full run, the input is refused before anything is sent,
-with the reason. So is input for a profile whose own settings declare an ask
-or denial of every read: `toolPermission: "strict"`, or `read_file(*)`
-itself among its ask or deny rules (only those, as written; under full access
-only the deny rule counts). Only those known declarations are checked: a
-delivery is no guarantee that agy reads every file. Input that fits inline
-still runs. Before a run the adapter ensures the profile's own
-`.gemini/antigravity-cli/settings.json` allows `read_file(*)`, which the vendor
-documents as matching all files on the system, keeping every other key and
-rule. The agent then reads any path in every access profile, as claude and
-codex agents do; without it a headless plan-mode run auto-denies any read
-outside its workspace folder. The vendor evaluates Deny > Ask > Allow, so a
-`read_file` deny rule in that file still wins, and `toolPermission: "strict"` prompts before every
-read even when an allow rule matches. A run reads that file once and takes
-every decision below, and the grant it saves, from that one snapshot. It
-saves the grant only while the file still holds what it read, compared just
-before the replacement; this narrows the window for a concurrent change but
-locks nothing. A run that finds the file changed writes nothing and stops
-before anything is sent (`agy_profile_settings_changed`): start it again.
-Settings the adapter cannot read or parse, and an `allow`, `deny` or `ask`
-list that is not a list of rules, are never rewritten; when the grant is not
-saved, a non-full run reports `agy_read_grant_unavailable`. In a headless run plan mode's ask for a command
+retained inputs of an 8 November 2026 triage). Above
+128 KiB the adapter saves the unchanged instructions and task as parts of
+at most 32 KiB in the run's `context/` (`input_file_dir`, outside worktrees,
+retired with the run, shared with its thread summary pass). Stdin keeps
+the engine notes and names the directory once with numbered ranges,
+instructions first. `agy_input_file_delivery` records sizes and digests.
+Model-free probes on 1.1.13 through 1.5.3 returned whole 32 KiB lines.
+A live run returned the end marker of a 32,042-byte line.
+File delivery requires a run directory and no blanket `read_file(*)` denial.
+Outside `full` it also requires a read grant, no blanket read ask and no
+`strict`. These preflight checks leave inline input alone.
+
+Headless plan mode denies outside reads without a grant. The adapter adds
+`read_file(*)` to `.gemini/antigravity-cli/settings.json`, keeping other rules.
+Managed subscriptions can drop wildcards. On macOS and Linux, readonly
+`--settings` also names the run's `context/` (`agy_own_input_read_rule`).
+From 1.5.22 `workspace_write` does so with readable profile rules for file
+input (including transport retries), attachment copies or prompt references
+there. Earlier sandboxes could fail on unsupported paths. Both use the given
+and resolved directory paths, skipping spellings with `*` or unbalanced
+parentheses. Windows omits the rule because drive-specific syntax is unverified.
+Neither `full` nor `inherit_native` adds it. Even under `full`, administrator
+review requirements block headless outside reads (1.5.2).
+The rule covers input parts, copies and the thread packet. Without the
+wildcard, council drafts, `events.jsonl` and `attempts/` stay closed unless
+separately allowed. Existing exact grants still apply.
+Deny > Ask > Allow holds from 1.6.2. Earlier versions could prefer saved
+allow over ask. `strict` prompts even for allowed reads.
+One snapshot determines policy and grant. An unlocked recheck before saving
+stops dispatch on conflict (`agy_profile_settings_changed`). Invalid settings
+or lists are never rewritten. Non-full runs report unsaved grants
+(`agy_read_grant_unavailable`).
+
+In a headless run plan mode's ask for a command
 cannot be answered and ends the whole turn, so a readonly run also passes
 session-only settings in a private file (`--settings`) that deny `command(*)`
 and `write_file(*)`, including commands the profile allows. A
@@ -4284,7 +4285,7 @@ workspace, temporary directories and common build caches writable, no network
 by default) and asks before any other command; where the sandbox cannot run,
 the setting asks like `request-review`. On agy `1.5.8` or newer the run's
 session-only `--settings` file requests that mode, naming those two settings
-and no permission list, when each of the two is unset in the profile or
+when each of the two is unset in the profile or
 already holds the requested value and its three permission lists are lists of
 rules. The request is
 disclosed (`agy_workspace_write_session_policy`) only once that file is in
@@ -4303,9 +4304,9 @@ in an engine note (`agy_workspace_write_access_note`): with the terminal request
 that a command leaving the sandbox (no network, 127.0.0.1 included, no writes
 outside the workspace and temporary folders) is refused and ends the turn;
 without it, that any call which asks is refused; either way the model finishes
-the rest and names what was not done. The sandbox mounts every path the profile lets agy read
+the rest and names what was not done. The sandbox mounts every path the effective rules let agy read
 (with the read grant above, files outside the workspace too) read-only, so
-build tools can see those files, including a run's input files and the object
+build tools can see those files, including a run's input files and, where allowed, the object
 store a run's shared Git clone borrows; it confines where commands write, not
 what they read, and is no isolation for running untrusted code. agy's release
 notes keep file edits asking under `strict` with accept-edits only from
@@ -4334,53 +4335,50 @@ meanwhile refuses the run before anything is sent
 (`agy_workspace_write_program_changed`), through the core's own file-identity
 and version memory, with no watcher. This stays a tool-policy
 route: the engine requests the vendor's sandbox but neither applies nor
-verifies an OS boundary. Unit tests pin the
-arguments, session files and statuses the adapter produces. An integration
-test drives Agent runs through the orchestrator against a scripted vendor that
-models the documented behavior (an edit and a sandboxed build in one turn, Git
-in the run's shared clone through the read grant, a saved `request-review`
-still asking, a saved allow rule still deciding, a `strict` profile refused on
-1.5.6, oversized input read through a grant only the session file carries).
+verifies an OS boundary.
+Unit tests cover arguments, session files and statuses. Scripted Agent tests
+cover edits, builds, shared Git, strict and saved rules, grants and attachments.
+On macOS with agy 1.6.4 and 1.6.5 and one managed subscription, live readonly
+and `workspace_write` runs read all six parts of a 155 KB input by the folder
+rule. Readonly on 1.6.4 also worked with a space, a comma and Cyrillic letters
+in the path. A file outside the workspace covered only by `read_file(*)` stayed
+closed on that subscription and on 1.6.4 opened on a personal account. An
+unpaired parenthesis prevented the rule and the run ended with
+`agy_own_input_unread`. On 1.6.5 `workspace_write` ran a sandboxed command, and
+a `read_file` deny rule saved in the profile still closed a workspace file
+beside the session's `allow`. Attachments on managed subscriptions remain
+untested live.
 On macOS with agy 1.5.14, Gemini 4 Neon High corrected one line in a sample
 project and ran `node --test` without intervention. The unchanged test passed.
 The same check passed again after the run-preparation fixes; neither run
 measured which files or network destinations the OS blocks.
-agy merges the session object
-into the profile settings key by key, replacing each permission list it names
-and refusing unknown top-level keys (probed on 1.5.0), so a readonly
-`--settings` file carries only `permissions`, with all three lists copied from
-the profile as read (the read grant included) and its denials appended
-(`agy_readonly_session_policy`), while a workspace_write file names the two
-terminal settings it requests and no list. A call a readonly denial matches then fails as its own tool step
-and the model continues. When only saving the read grant fails, a readonly
-run's session settings still carry it, and so does a workspace_write run's
-session file on agy 1.5.7 or newer: the three lists as read with the grant,
-and no other rule. Input delivered as files
-that only this carried grant lets agy read is refused before anything is sent
-when the file cannot be written (`agy_workspace_write_session_policy_unwritable`),
-and on an older or undetermined agy, which gets no such file, it is refused
-too (`agy_input_file_delivery_unavailable`); inline input runs either way. When
-profile settings cannot be read, or a list is not a list of rules, a readonly
-run refuses before starting (`agy_readonly_session_policy_unavailable`). A
-workspace_write run then saves no grant and requests no terminal mode: on agy
-1.5.8 or newer it says so (`agy_workspace_write_session_policy_unavailable`),
-and on an older or undetermined version it is refused as above. A
-workspace_write session file that cannot be written leaves a run with inline
-input without what it carried, said with
-`agy_workspace_write_session_policy_unwritable`. Beyond the check before the
-grant is saved, a restriction saved to the profile after the run read it and
-before the child starts is not in a session file that carries the lists.
-`--settings` needs agy `1.4.10` or newer (official `1.1.13` and
-tested `1.3.4` through `1.4.9` reject it while parsing arguments, before any
-model or account access, stopping with `agy_session_settings_unsupported` and an
-update remedy); full runs are unaffected, doctor reports
-`readonly_min_version` (`1.4.10+`) and `workspace_write_min_version` (`1.5.8+`
-for the terminal request and the admin-controls refusal, naming `1.5.7+` for
-a strict profile),
-and nothing updates agy. These minimums are separate from the 1.1.13 fixture
-and transport pin. Other asking categories (`read_url`, `execute_url`, `mcp`)
-may still end a turn. For readonly runs, the instructions end with an engine
-note naming the denial (`agy_readonly_access_note`). Events:
+agy 1.5.0 probes confirmed independent list replacement in `--settings` and
+rejection of unknown top-level keys. Readonly carries all three lists with
+the grant and denials (`agy_readonly_session_policy`). A denied step can
+return control to the model. For the folder rule `workspace_write` replaces
+only `allow`. The profile supplies `deny` and `ask`. Just before spawn,
+the adapter checks that the profile still allows every copied rule.
+A missing rule or unverifiable list stops dispatch without retry.
+Order and additions do not matter. The check takes no lock.
+A replaced list stays fixed for that launch.
+Without a folder rule `workspace_write` normally replaces no list.
+An unsaved grant travels with all three lists on readonly and on
+`workspace_write` from 1.5.7. File input relying on that grant requires a
+writable session file (`agy_workspace_write_session_policy_unwritable`)
+and fails on older or unknown versions (`agy_input_file_delivery_unavailable`).
+Other `workspace_write` runs warn and proceed without unwritable settings.
+Unreadable settings or invalid lists stop readonly
+(`agy_readonly_session_policy_unavailable`). On 1.5.8+ `workspace_write`
+then omits the grant and terminal request
+(`agy_workspace_write_session_policy_unavailable`), otherwise it stops.
+`--settings` requires 1.4.10+. Official 1.1.13 and tested 1.3.4–1.4.9 reject
+it before model or account access (`agy_session_settings_unsupported`).
+Doctor reports `readonly_min_version` (1.4.10+) and
+`workspace_write_min_version` (1.5.8+ for terminal and admin controls,
+1.5.7+ for strict, 1.5.22+ for the folder rule). These leave `full` and
+the 1.1.13 transport pin unchanged. The adapter never updates agy.
+`read_url`, `execute_url` and `mcp` can still end a turn. Readonly appends
+`agy_readonly_access_note` to the instructions. Events:
 `init` → `started` (the vendor `conversation_id` is the
 resumable native session id); tool steps emit `tool_call` on `ACTIVE`.
 `DONE` emits an error `tool_result` for native tool errors, a successful
@@ -4422,25 +4420,35 @@ try may also have opened an offered attachment copy, its refusal is
 record or value, malformed JSON,
 the same line in model text or a warning without a voiced failure decides
 nothing.
-A turn headless agy ended on an auto-denied approval is never a success (#818;
-INV-044: a terminal harness error, not a warning). Recorded on 1.5.25, it ends
-`SUCCESS` with `denied_actions` (that turn's own, not accumulated per
-conversation) and any text written; without text the `jetski` stderr diagnostic
-comes too. The parser decides at the result, before any final: each listed
-denied action is matched by typed tool kind/name against failed tool steps in
-that turn, and unless a later tool call or non-blank text followed the last
-matching failed step of every listed action (so a later unrelated tool error
-such as `read_file` on a directory does not erase progress after an earlier
-survived refusal), the partial response is retained non-success evidence beside
-one typed `permission_denial` (`agy_result_denied_actions`). A deny rule the
-model survived (an ERROR step, then more work, no `denied_actions`; #653) stays
-a success; a denial listed after later progress is a non-error
-`agy_permission_refused_actions` note. The `jetski` diagnostic alone (no
-`denied_actions`) types the same refusal (`agy_native_stderr`): a typed final is
-held until the process ends and kept as evidence (as it is when a terminal
-error follows on the same turn), and no second refusal is added
-when the parser typed one. The adapter then continues the same conversation
-(`--conversation <id>`, an engine note as the whole input) at most twice per call.
+Headless agy can end a turn on an approval request (#818, INV-044).
+On 1.5.25 the `SUCCESS` result carries partial text and `denied_actions` for
+this turn only. The parser matches each action to failed steps by tool kind/name.
+If a later tool call or non-blank text follows the last match for every action,
+the answer can stand with an `agy_permission_refused_actions` note. Otherwise
+the turn is cut, with one `permission_denial` (`agy_result_denied_actions`).
+A deny rule can also fail a step without ending the turn or naming the refusal
+(#653, commands on 1.5.0 and 1.5.25, a file read on 1.6.5). The exact `jetski:`
+or `agy:` headless stderr diagnostic alone also cuts the turn
+(`agy_native_stderr`). The adapter holds the final until exit and retains
+rejected text and usage without duplicating a refusal.
+
+Only a successful `read_file` or `view_file` with output confirms a task
+part. A file-read cut ends the attempt if this call requested an exact part
+and none was confirmed. Other cuts can continue the conversation twice
+(`--conversation <id>`), listing unread ranges. After a transport break,
+the same attempt on that profile and conversation keeps its task reads
+and failures in memory. Instructions arrive afresh. The adapter rejects an
+answer (`agy_own_input_unread`) if a requested part stayed unread (including
+a failed read under a mistyped input folder), a named file refusal left any
+part unread, or a failed or empty folder listing left all parts unread.
+Commands cannot confirm reads. A skipped task without an attempt or refusal
+goes undetected. No automatic retry, fallback model or Agent repair follows.
+The login and model remain available. Native Continue after this error
+includes the complete work order for delivery in the new run.
+If agy named no refusal, start the run again. Check the reported path and
+version, shorten the input to under 128 KiB, use another account or ask the
+administrator to allow reads only in each run's own `context/` directory.
+The error gives the path for this run.
 Each launch gets its own freshly materialized `--settings` file from the parent's
 immutable policy snapshot (Turn 0's file is deleted when Turn 0 exits), and before
 every continuation the adapter compares the regular profile `settings.json` or its

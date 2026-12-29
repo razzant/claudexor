@@ -36,6 +36,8 @@ export interface TransientFailureObservation {
   entitlementDenied?: true;
   /** Adapter-proven unpaid invoice, not merely the vendor's generic billing category. */
   cursorUnpaidInvoice?: true;
+  /** The adapter rejected the answer for missing input reads. In memory only. */
+  ownInputUnread?: true;
   /** The try's own account refused it before any send (`recordAccountRefusal`).
    * In memory only, for the in-run decision. */
   accountScoped?: true;
@@ -87,6 +89,7 @@ function observation(
     adapterCode: extra.adapterCode ?? null,
     ...(extra.entitlementDenied ? { entitlementDenied: true as const } : {}),
     ...(extra.cursorUnpaidInvoice ? { cursorUnpaidInvoice: true as const } : {}),
+    ...(extra.ownInputUnread ? { ownInputUnread: true as const } : {}),
     ...(extra.final ? { final: true as const } : {}),
   };
 }
@@ -107,8 +110,13 @@ export function classifyRateLimit(retryDelayMs: number | null): TransientFailure
   return observation("rate_limited", { retryDelayMs });
 }
 
-export function classifyPermissionDenial(): TransientFailureObservation {
-  return observation("capability_refused", { adapterCode: "permission_denied" });
+/** A refused tool or unread input says nothing about the login or model.
+ * Only a vendor-attested denial can carry permission_denied. */
+export function classifyPermissionDenial(event: HarnessEvent): TransientFailureObservation {
+  return observation("capability_refused", {
+    adapterCode: event.permission_denial ? "permission_denied" : "agy_own_input_unread",
+    ...(event.payload?.["own_input_unread"] === true ? { ownInputUnread: true as const } : {}),
+  });
 }
 
 /** Map the vendor's typed `status.error_category` onto the taxonomy. Only the
@@ -373,7 +381,9 @@ export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEve
   if (statusFailure?.adapterCode === "billing_error") t.billingRefused = true;
   if (ev.transient && !t.billingRefused)
     t.transientFailures.push(classifyTransientSignal(ev.transient));
-  if (ev.permission_denial) t.transientFailures.push(classifyPermissionDenial());
+  const refused =
+    ev.permission_denial || (ev.type === "error" && ev.payload?.own_input_unread === true);
+  if (refused) t.transientFailures.push(classifyPermissionDenial(ev));
   if (ev.rate_limit && !t.billingRefused) {
     t.rateLimits.push({
       retryDelayMs: ev.rate_limit.retry_delay_ms ?? null,
@@ -385,7 +395,7 @@ export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEve
   if (
     endsPendingLimit(ev) ||
     (statusFailure && !isLoginNotice(statusFailure)) ||
-    Boolean(ev.permission_denial) ||
+    refused ||
     t.billingRefused
   ) {
     t.tryQuotaRefusal = false;

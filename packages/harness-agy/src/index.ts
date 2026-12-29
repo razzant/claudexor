@@ -52,6 +52,7 @@ import { AGY_KNOWN_MODELS } from "./known-models.js";
 import { applyAgyRunProcessing, prepareAgyProcessing } from "./processing.js";
 import { prepareAgyRunInput } from "./run-input.js";
 import { agyAttachmentInputs, watchAgyAttachments } from "./attachments.js";
+import { readsForTry, watchAgyOwnInput } from "./own-input.js";
 import { withAgyTurnSessionPolicy, type AgyTurnSessionPolicyHandle } from "./session-policy.js";
 import {
   confirmAgyWorkspaceWriteProgram,
@@ -276,7 +277,7 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
       // OS-user-scoped and HOME scopes state only.
       const platformProof = agyPlatformIsolationDetail();
       // The readonly (1.4.10) and workspace_write (1.5.7 strict, 1.5.8 terminal
-      // and admin controls) minimums are separate from the fixture pin.
+      // and admin controls, 1.5.22 folder rule) minimums are separate from the fixture pin.
       const readonly = agyReadonlyDoctorCheck(installedSemver);
       const workspaceWrite = agyWorkspaceWriteDoctorCheck(installedSemver);
       const requestedSource = spec.authSource;
@@ -485,7 +486,8 @@ async function* runAgy(
   if (versioned && !cli) return;
 
   // Read grant, session policy (readonly or workspace_write), and inline or file input (#653).
-  const access = yield* prepareAgyRunInput(spec, route.home, cli?.facts);
+  const reads = readsForTry(spec);
+  const access = yield* prepareAgyRunInput(spec, route.home, cli?.facts, reads);
   if (!access) return;
   const { settings } = access;
 
@@ -506,10 +508,22 @@ async function* runAgy(
   // parent snapshot (Turn 0's file is removed on exit; continuations verify the
   // profile settings revision before spawning, #818).
   const resumeId = spec.resume_session_id?.trim() || null;
-  // What the launched agy did with offered copies, read from its own frames.
+  // What the launched agy did with offered copies and with the run's own input,
+  // read from its own frames.
   const watch = watchAgyAttachments(access.attachments);
   const run = async function* (policy: AgyTurnSessionPolicyHandle) {
     const launch = access.forLaunch(policy.settingsWritten);
+    const ownInput = watchAgyOwnInput(
+      access.inputParts,
+      {
+        profileId: profile.profile_id,
+        access: spec.access,
+        oldCli: spec.access === "workspace_write" && !cli?.facts.folderRule,
+        ruleWritten: policy.settingsWritten && access.carried.ownInputRules.length > 0,
+        settingsFailed: !policy.settingsWritten && access.carried.ownInputRules.length > 0,
+      },
+      reads,
+    );
     if (launch.accessNote) yield launch.accessNote;
     yield* runAgyWithPermissionContinuation({
       spec,
@@ -520,7 +534,7 @@ async function* runAgy(
       initialUsageBaseline: resumeId ? call.usageStore.get(profile.profile_id, resumeId) : null,
       onConfirmedUsage: (id, usage) => call.usageStore.set(profile.profile_id, id, usage),
       confirmPolicy: () => policy.confirmContinuationPolicy(),
-      // A copy that may have been read leaves this call one native dispatch.
+      ownInput,
       singleNativeDispatch: watch.exposed,
       ...(cli
         ? {
@@ -545,7 +559,10 @@ async function* runAgy(
                 observeStderr: vendor.observeStderr,
                 parseStderrFailure: vendor.parseStderrFailure,
                 parseEvent: watch.parser(vendor.parseEvent),
-                ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
+                beforeSpawn: () => {
+                  vendor.beforeSpawn?.();
+                  if (policy.settingsWritten) access.confirmAllow?.();
+                },
                 onLaunched: watch.started,
               }),
             );
@@ -562,6 +579,7 @@ async function* runAgy(
       access: spec.access === "workspace_write" ? "workspace_write" : "readonly",
       required: access.settingsRequired,
       terminalRequested: access.terminalRequested,
+      carried: access.carried,
       profileHome: route.home,
       policyRevision: access.policyRevision,
     },

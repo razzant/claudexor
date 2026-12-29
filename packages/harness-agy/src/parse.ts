@@ -292,6 +292,11 @@ export function parseAgyEvent(
 /** The `permission_denial.source` of a turn the vendor ended on a refusal. */
 export const AGY_RESULT_DENIAL_SOURCE = "agy_result_denied_actions";
 
+/** Only a named file read establishes a refusal for the input watcher. */
+export function isFileReadAction(action: string): boolean {
+  return ["read_file", "read", "file_read", "readfile", "view_file"].includes(action.toLowerCase());
+}
+
 /** Match a `result.denied_actions` entry to a failed tool step by typed tool
  * kind/name only (INV-049: never by parsing error prose). Unknown action labels
  * match any failed step conservatively so an unrecognized refusal fails closed. */
@@ -309,7 +314,7 @@ function matchesDeniedAction(action: string, step: AgyFailedToolStep): boolean {
     a === "file_write"
   )
     return step.isWrite;
-  if (a === "read_file" || a === "read" || a === "file_read" || a === "list_dir" || a === "search")
+  if (isFileReadAction(a) || a === "list_dir" || a === "search")
     return (step.kind === "file" && !step.isWrite) || step.kind === "search";
   if (a === "mcp" || a.startsWith("mcp_") || a.startsWith("mcp:") || a.startsWith("mcp/"))
     return step.kind === "mcp" || step.kind === "other";
@@ -338,7 +343,7 @@ function survivedDeniedActions(denied: readonly string[], turn: AgyTurnState): b
 }
 
 /** The action names of `result.denied_actions`, read defensively, unique. */
-function deniedActionNames(raw: unknown): string[] {
+export function deniedActionNames(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const names = raw.map((item) => {
     const record = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
@@ -368,9 +373,9 @@ export function refusedActionsNote(
   };
 }
 
-/** The `response` and object `structured_output` of a non-SUCCESS result,
+/** The `response` and object `structured_output` of a result that is no answer,
  * verbatim, as buffered (retained, never final or displayed) messages. */
-function nonSuccessEvidence(r: Json, sessionId: string, ts: string): HarnessEvent[] {
+export function nonSuccessEvidence(r: Json, sessionId: string, ts: string): HarnessEvent[] {
   const texts = [
     typeof r.response === "string" && r.response.trim() ? r.response : null,
     r.structured_output !== null && typeof r.structured_output === "object"

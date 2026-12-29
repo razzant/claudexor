@@ -1648,17 +1648,15 @@ operational setup miss leaves the vendor's config-file fallback available.
 The implementation creates the DB first under a neutral bootstrap filename
 and adopts the canonical name, avoiding Apple's user search-list side effect
 for a direct `create-keychain .../login.keychain-db` call. It never bridges the
-host Keychain or copies credential bytes. Before every agy child the adapter
-also ensures the profile's vendor `settings.json` allows `read_file(*)`, so
-reads outside the workspace are not auto-denied in headless runs, and a
-readonly child gets session-only settings that deny commands and writes. On agy
-1.5.8 or newer a workspace_write child's session-only settings request the
-vendor's terminal sandbox for shell commands, naming no permission list,
-unless the profile saved a different value for either of those two settings
-(each may be unset or already match), and add no command, write or network
-permission of their own; only when saving the read grant
-failed do they carry the profile's lists with the grant, on agy 1.5.7 or
-newer. Before its settings are written, a workspace_write run is refused for a
+host Keychain or copies credential bytes. The agy adapter adds `read_file(*)`
+to the profile where possible. Managed subscriptions can drop wildcard grants.
+On macOS and Linux a readonly session also names the run's `context/` folder
+when resolvable and expressible. From 1.5.22, `workspace_write` adds that rule
+for file input, copies or references there, replacing only `allow`. Readonly
+copies all three lists and denies commands and writes. A `workspace_write`
+session carries all three only for an unsaved grant (1.5.7+). From 1.5.8 it
+requests the terminal sandbox unless a saved value conflicts, adding no command,
+write or network permission. Before its settings are written, a workspace_write run is refused for a
 profile set to strict on an agy older than 1.5.7, and for one that saved
 `command(*)` or `always-proceed`, or whose settings cannot be checked, on an
 agy older than 1.5.8 (an unknown version counts as older). The grant is saved
@@ -10425,17 +10423,15 @@ answer. "Acted" is a
 sticky fact of the attempt (an accepted answer, agent progress, a file change
 or a diff in any try). An attempt that did not act keeps the rotation and
 transient rules above, except typed context exhaustion, the max-turns cap and
-native permission refusal end the attempt rather than replaying the same limitation. AGY's adapter
-recognizes headless auto-denial from the result's `denied_actions` on a turn the vendor
-ended there, or the exact native-stderr diagnostic, never empty output or model prose;
-such a turn is never a success, whatever text or typed final it produced. Inside one
-adapter call (run and review alike) the agy adapter normalizes that vendor protocol: a
-native denial that cut the turn leads to a bounded continuation of the same conversation
-without upgrading access, and the refused action is not retried (at most 2 per call, so
-per native try; finite across an attempt's retries). Only when it cannot go on does one
-`permission_denial` leave the adapter; it records
-`capability_refused`/`permission_denied` without upgrading access or retrying.
-A DONE tool without output is diagnostic, not successful read evidence.
+native permission refusal end the attempt rather than replaying the same limitation. AGY recognizes a cut by `denied_actions` without
+subsequent progress or by the native stderr diagnostic. In run and review it can
+continue the same conversation twice without upgrading access or repeating a
+refused action. An unresolved cut emits `permission_denial` (`capability_refused`).
+A read cut after requests for parts with none seen stops immediately.
+`agy_own_input_unread` rejects answers missing a requested part, any part after a
+file refusal, or all parts after a failed directory read. Native retries keep
+task reads within the same attempt. This error stops retries, model fallback
+and Agent repair. Native Continue supplies the work order again.
 
 <a id="claude-moved-session-custody"></a>
 After progress: a typed vendor limit on an
@@ -10777,6 +10773,7 @@ context/task.yaml
 context/context_pack.yaml?
 context/processing_intent.yaml?   (routed lanes' frozen speed intent; Codex applies it, §7)
 context/agy-input-<sha256>/*.txt? (AGY input too large for its stdin, exact parts)
+context/agy-attachments-<sha256>/*? (exact attachment copies offered to AGY)
 attempts/aNN/attempt.yaml       (Agent candidate evidence)
 attempts/aNN/answer.md?         (selected answer, even if capture failed)
 attempts/aNN/produced/<path>?   (Browser files and a Git workspace's images)

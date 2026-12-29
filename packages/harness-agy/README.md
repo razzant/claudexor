@@ -23,46 +23,45 @@ Readiness always comes from the bounded vendor `/model` probe, never from the
 presence or absence of `antigravity-oauth-token`. See `src/profile.ts` for the
 route and verification contract.
 
-A readonly run adds session-only settings that deny every command and file
-write while keeping the profile's own rules, so a denied call returns to the
-model as a tool error instead of ending the turn (`src/session-policy.ts`);
-this needs agy 1.4.10 or newer, and an older CLI stops a readonly run before
-the model with an update remedy. Settings it cannot read refuse the run before
-it starts. Every run takes its decisions, and the grant it saves, from one
-snapshot of the profile settings, and saves the grant only while the file
-still holds that snapshot; a run that finds it changed writes nothing and
-stops before sending, so start it again. An `allow`, `deny` or `ask` list that
-is not a list of rules is never rewritten and gets no terminal request. A
-workspace_write run adds no blanket permission for commands, writes or network access:
-on agy 1.5.8 or newer its session-only settings request the vendor's terminal
-sandbox (`enableTerminalSandbox` with `proceed-in-sandbox`), naming no
-permission list, unless the profile saved a different value for either of
-those two settings (each may be unset or already hold the requested value). The request is
-disclosed as requested only once its file is in place at launch; the
-effective mode is agy's. When only saving the read grant fails, the session
-file of a run on agy 1.5.7 or newer carries the profile's lists as read with
-the grant, and input delivered as files is refused rather than sent if that
-file cannot be written. The sandbox can read whatever the profile's read rules
-allow, including the `read_file(*)` grant every agy run keeps
-(`src/read-grant.ts`), so it is no isolation for untrusted code. On an agy
-older than 1.5.7, or of unknown version, a profile set to strict or with
-unreadable settings is refused before its settings are written or anything is
-sent (on macOS the profile keychain may already be prepared), because
-accept-edits may loosen strict there; from 1.5.7 a strict profile is admitted,
-but its edits still ask. On an agy older than 1.5.8, or of unknown version, a
-profile that saved `command(*)` or `toolPermission: "always-proceed"`, or
-whose settings cannot be checked, is refused the same way, because headless
-runs there could ignore Gemini Enterprise admin controls; updating agy lifts
-both refusals, and saved rules are never changed. Other runs on such a version
-keep ordinary edits without the request, and the run starts only on the
-program observation it decided on (`src/workspace-write-cli.ts`,
-`src/run-input.ts`). Input over a conservative 128 KiB limit (agy cut larger
+Readonly requires agy 1.4.10+ and readable profile settings. Session-only
+command and write denials return errors to the model (`src/session-policy.ts`).
+An older CLI stops before dispatch with an update remedy. The adapter adds
+`read_file(*)` using a single profile snapshot. A change detected just before
+saving stops dispatch without overwriting it. Invalid lists are never rewritten.
+
+On agy 1.5.8+, `workspace_write` requests the terminal sandbox
+(`enableTerminalSandbox` and `proceed-in-sandbox`) with valid lists and both
+settings unset or already matching. It grants no blanket command, write or
+network access. agy decides the effective mode. The sandbox mounts allowed
+paths, so use only trusted code. For an unsaved grant the adapter carries all
+three lists in session settings (readonly or `workspace_write` from 1.5.7).
+File input that depends on this grant requires a writable session file.
+
+Managed subscriptions may drop wildcard grants. On macOS and Linux, readonly
+also names the run's `context/` directory if its exact path fits a rule.
+From agy 1.5.22 `workspace_write` adds this rule to the profile's `allow` for
+file input, attachment copies or prompt references there, leaving `deny` and
+`ask` to the profile. Other exact grants still apply. Neither `full` nor
+`inherit_native` adds the rule. Administrator limits can apply even to `full`.
+
+Before 1.5.7 `workspace_write` refuses strict profiles because accept-edits
+could loosen strict. Later versions still ask about strict edits. Before
+1.5.8 it also refuses unreadable settings, `command(*)` grants and
+`always-proceed` because these versions can ignore administrator controls.
+Unknown versions count as older. These checks precede settings changes and
+dispatch, though macOS keychain preparation may already have run. Updating
+agy lifts these refusals. Other older installations keep ordinary edits.
+The adapter rechecks program identity at launch (`src/workspace-write-cli.ts`,
+`src/run-input.ts`).
+
+Input over a conservative 128 KiB limit (agy cut larger
 piped input at 192,000 bytes) is saved unchanged in the run's `context/`
 directory and named by a bootstrap that does not grow with it
-(`src/input-file.ts`); it is refused, with the reason, when no read grant
-reaches the run or the profile's own `strict` or a `read_file(*)` ask or deny
-rule holds every read. Only those known declarations are checked, so delivery
-is no guarantee that agy reads every file. Shorter input runs as before.
+(`src/input-file.ts`). A blanket read denial stops delivery. Outside `full`
+so do strict mode, a blanket read prompt or no grant. The adapter rejects an answer (`agy_own_input_unread`)
+when a requested part stayed unread, a file refusal left any part unread or a
+directory failure left all parts unread. A transport retry keeps this attempt's
+task reads. The check misses a skipped task with no attempt or refusal.
 
 Print mode has no native media input (its `--input-format stream-json` carries
 text only), so a PNG, PDF or MP4 attachment is offered as an exact private copy,

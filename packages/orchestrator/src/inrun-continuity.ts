@@ -77,6 +77,7 @@ export class InRunContinuity {
   private tryAbort: AbortController | null = null;
   private startedAccepted = false;
   private readonly nativeTry = new NativeTry();
+  private readonly inputAttempt = {}; // An opaque key shared only by this attempt's processes.
   private continued: ContinuedTry | null = null;
   private pending: ContinuedTry | null = null;
   private tryUsesPacket = false; // kept by a pre-progress replay
@@ -112,6 +113,7 @@ export class InRunContinuity {
     nativeTry: number,
     abort: AbortController,
   ): PreProgressRefusalSubject | null {
+    if (this.deps.adapter.id === "agy") runSpec.extra.agyInputAttempt = this.inputAttempt;
     this.poolEvidence.begin(runSpec, nativeTry);
     const { runId, attemptId } = this.deps;
     this.refusal = this.deps.bindRefusal(runSpec, { runId, attemptId, tryIndex: nativeTry });
@@ -317,6 +319,7 @@ export class InRunContinuity {
       return { kind: "terminal", error: modeRefusal };
     }
     if (this.permissionDenied) return this.breakWith("permission_denied");
+    if (facts.newTransients.some((f) => f.ownInputUnread)) return this.breakWith("other");
     if (facts.telemetry.contextExhausted) return this.breakWith("context_exhausted");
     if (facts.telemetry.turnLimitReached) return this.breakWith("turn_limit"); // #299
     if (move?.stopReason)

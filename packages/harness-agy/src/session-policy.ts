@@ -49,7 +49,7 @@ const AGY_TOOL_PERMISSIONS = ["request-review", "proceed-in-sandbox", "strict", 
 
 /** The readonly capability delta, disclosed in the child's own instructions. */
 export const AGY_READONLY_NOTE =
-  "ENGINE NOTE (read-only Antigravity run): Your file tools may read files and folders outside the workspace as well as inside it, except where the profile's own rules deny or ask about a read or its strict mode prompts for one. Shell commands and file writes are denied in this run: such a call returns a permission error instead of running, so do not retry it and inspect files with your file tools instead.";
+  "ENGINE NOTE (read-only Antigravity run): Your file tools may read files and folders outside the workspace as well as inside it, except where the profile's own rules deny or ask about a read, its strict mode prompts for one, or an organization that manages the subscription does not allow it: such a read is refused, so do not retry it. Shell commands and file writes are denied in this run: such a call returns a permission error instead of running, so do not retry it and inspect files with your file tools instead.";
 
 /** A workspace_write run that requested the terminal sandbox, in the child's
  * own instructions (#818): a request to leave the sandbox asks for an approval
@@ -66,12 +66,12 @@ export const AGY_WORKSPACE_WRITE_ASK_NOTE =
 /**
  * A run's session file. A readonly one carries the three permission lists with
  * its denials. A workspace_write one names the two terminal settings when it
- * requests them and, only when saving the read grant failed, the three lists
- * as read with the grant (`agyWorkspaceWriteSessionSettings`); otherwise it
- * names no list, so the profile's lists apply unchanged.
+ * requests them. It carries all three lists only for an unsaved grant.
+ * An exact folder rule alone replaces just allow, leaving deny and ask live.
  */
 export type AgySessionSettings = {
-  permissions?: AgyPermissionRules;
+  permissions?: Pick<AgyPermissionRules, "allow"> &
+    Partial<Pick<AgyPermissionRules, "deny" | "ask">>;
   enableTerminalSandbox?: true;
   toolPermission?: "proceed-in-sandbox";
 };
@@ -107,13 +107,10 @@ export function agyReadonlyPolicy(grant: AgyReadGrant): AgyReadonlyPolicy {
 
 /**
  * A workspace_write run's session file, or null when it needs none: the
- * terminal request, and the lists `carried` (the profile's lists as read with
- * the read grant, only when saving the grant failed). agy replaces each list
- * the file names, so carrying all three as read keeps every allow, deny and ask
- * rule of the snapshot; no other rule is added.
+ * terminal request and only the permission lists this run needs to replace.
  */
 export function agyWorkspaceWriteSessionSettings(
-  carried: AgyPermissionRules | null,
+  carried: AgySessionSettings["permissions"] | null,
   terminal: boolean,
 ): AgySessionSettings | null {
   if (!carried && !terminal) return null;
@@ -354,17 +351,39 @@ function materializeSettingsJson(
   }
 }
 
+/** The status event disclosing the rules a session file adds, once it is in place. */
+function agyOwnInputRuleEvent(
+  sessionId: string,
+  access: string,
+  rules: readonly string[],
+): HarnessEvent {
+  return {
+    type: "status",
+    session_id: sessionId,
+    ts: nowIso(),
+    text: `agy ${access}: session settings name this run's context directory in an exact read rule. Profile denials and administrator restrictions still apply.`,
+    payload: { code: "agy_own_input_read_rule", allow: [...rules] },
+  };
+}
+
+/** Why a session file carries the profile's lists, so a run without it can say what it lacks. */
+export type AgyCarriedLists = { unsavedGrant: boolean; ownInputRules: readonly string[] };
+
 function unwritableWorkspaceWriteStatus(
   settings: AgySessionSettings,
   sessionId: string,
   detail: string,
+  carried: AgyCarriedLists,
 ): HarnessEvent {
   const lacks = [
     settings.toolPermission
       ? "it requests no terminal sandbox (a shell command agy would ask about is denied without asking)"
       : null,
-    settings.permissions
+    carried.unsavedGrant
       ? "it carries no read grant in place of the one the profile could not save (agy may refuse reads outside the workspace)"
+      : null,
+    carried.ownInputRules.length > 0
+      ? "it does not name the run's own engine folder (agy may refuse to open it on a subscription an organization manages)"
       : null,
   ].filter(Boolean);
   return {
@@ -384,6 +403,7 @@ export async function* withAgySessionSettings(
     access?: "readonly" | "workspace_write";
     required?: boolean;
     written?: () => HarnessEvent[];
+    carried?: AgyCarriedLists;
   },
 ): AsyncGenerator<HarnessEvent> {
   if (!settings) {
@@ -394,7 +414,12 @@ export async function* withAgySessionSettings(
   const written = materializeSettingsJson(`${JSON.stringify(settings)}\n`);
   if (!written.ok) {
     if (access === "workspace_write" && options?.required !== true) {
-      yield unwritableWorkspaceWriteStatus(settings, sessionId, written.detail);
+      yield unwritableWorkspaceWriteStatus(
+        settings,
+        sessionId,
+        written.detail,
+        options?.carried ?? { unsavedGrant: settings.permissions !== undefined, ownInputRules: [] },
+      );
       yield* run([], () => {});
       return;
     }
@@ -439,6 +464,7 @@ export async function* withAgyTurnSessionPolicy(
     access: "readonly" | "workspace_write";
     required: boolean;
     terminalRequested: boolean;
+    carried: AgyCarriedLists;
     profileHome: string;
     policyRevision: AgyProfileSettingsRevision;
   },
@@ -483,8 +509,13 @@ export async function* withAgyTurnSessionPolicy(
     {
       access: options.access,
       required: options.required,
-      written: () =>
-        options.terminalRequested ? [agyWorkspaceWritePolicyEvent(options.sessionId)] : [],
+      carried: options.carried,
+      written: () => [
+        ...(options.terminalRequested ? [agyWorkspaceWritePolicyEvent(options.sessionId)] : []),
+        ...(options.carried.ownInputRules.length > 0
+          ? [agyOwnInputRuleEvent(options.sessionId, options.access, options.carried.ownInputRules)]
+          : []),
+      ],
     },
   );
 }

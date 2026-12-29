@@ -1,3 +1,4 @@
+import { RunPreparationError } from "@claudexor/core";
 import { ProcessingBudgetAdmissionError } from "./processing-dispatch.js";
 import { classifyBudgetFailure } from "./budgetFailure.js";
 import { join } from "node:path";
@@ -183,6 +184,7 @@ export function writeFailure(
 
 /** The typed provenance an error declared about its own terminal. */
 export interface DeclaredFailure {
+  preparationRefused?: true;
   requestRefusal?: HarnessRequestRefusal;
   quotaRefusal?: QuotaRefusal;
   rawContextShortfall?: RawContextShortfall;
@@ -221,9 +223,8 @@ export function requestRefusalFailure(requestRefusal: HarnessRequestRefusal): De
  * validated against the schema, so an unrelated error carrying a `category`
  * property of its own cannot smuggle in a bogus classification.
  *
- * A candidate attempt that dies on such an error records this on its
- * `CandidateRun`, so the refusal survives the per-slot catch that otherwise
- * reduces it to a message string.
+ * `CandidateRun` keeps typed refusals across the per-slot catch, including
+ * local preparation failures without a wire code.
  */
 export function declaredFailure(err: unknown): DeclaredFailure {
   const record = err && typeof err === "object" ? (err as Record<string, unknown>) : {};
@@ -236,6 +237,7 @@ export function declaredFailure(err: unknown): DeclaredFailure {
   const readiness = RunFailure.shape.credentialReadiness.safeParse(record["credentialReadiness"]);
   const actions = RunFailure.shape.nextActions.safeParse(record["nextActions"]);
   return {
+    ...(err instanceof RunPreparationError ? { preparationRefused: true as const } : {}),
     ...(readiness.success && readiness.data ? { credentialReadiness: readiness.data } : {}),
     ...(actions.success && actions.data.length ? { nextActions: actions.data } : {}),
     ...(typeof record["category"] === "string" && category.success

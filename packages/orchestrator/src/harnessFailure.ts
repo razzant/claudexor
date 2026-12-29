@@ -83,6 +83,15 @@ export function harnessFailureNextActions(
       observations.some((f) => f.cursorUnpaidInvoice) ? INVOICE_ACTION : BILLING_ACTION,
       "Open diagnostics",
     ];
+  const unread = observations?.find((f) => f.ownInputUnread);
+  if (unread)
+    return [
+      ...(!besideBilling && unread.adapterCode !== "permission_denied"
+        ? ["Start the run again"]
+        : []),
+      "Check the reported profile and folder access, or use another account that can read the input files",
+      "Shorten the prompt and instructions to under 128 KiB to send them inline",
+    ];
   // Another attempt's remedy is not a blanket instruction to replay the billing-refused run.
   const retry = (action: string) => (besideBilling ? [] : [action]);
   switch (category) {

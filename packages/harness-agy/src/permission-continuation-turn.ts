@@ -1,6 +1,7 @@
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { StreamEcho, nowIso } from "@claudexor/util";
 import { assertProcessingBindingCurrent } from "@claudexor/core";
+import type { AgyOwnInputWatch } from "./own-input.js";
 import { createAgyNativeCompletion } from "./native-completion.js";
 import { createAgyTurnParser, parseAgyUsage, refusedActionsNote } from "./parse.js";
 
@@ -42,6 +43,7 @@ export function createAgyUsageStore(maxEntries = 256): AgyUsageStore {
 }
 
 export type AgyTurnOptions = {
+  ownInput?: AgyOwnInputWatch;
   turnIndex: number;
   spec: HarnessRunSpec;
   args: readonly string[];
@@ -110,13 +112,8 @@ type AgyUsageKey = (typeof USAGE_KEYS)[number];
 const isNonNegativeCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-/**
- * agy reports continued-conversation `result.usage` cumulatively (recorded 1.5.25).
- * Resolve each counter independently: subtract a confirmed baseline for that counter
- * when monotonic; if the baseline counter is absent (never treated as 0) or higher,
- * use the current turn's reliable per-step sum for that counter alone; otherwise
- * omit that counter as unknown without dropping known counters.
- */
+/** Continued usage is cumulative (1.5.25). For each counter subtract a
+ * monotonic confirmed baseline, else use its reliable step sum or omit it. */
 function resolveResumedUsage(
   current: AgyUsage,
   previous: AgyUsage | null,
@@ -139,10 +136,7 @@ function resolveResumedUsage(
     }
     unknownKeys.push(key);
   }
-  return {
-    usage: Object.keys(out).length > 0 ? out : null,
-    unknownKeys,
-  };
+  return { usage: Object.keys(out).length > 0 ? out : null, unknownKeys };
 }
 
 function recordStepUsage(obj: unknown, byIndex: Map<number, AgyUsage>, extra: AgyUsage[]): void {
@@ -201,6 +195,7 @@ const isVendorOutputEvent = (ev: HarnessEvent, fromVendorFrame: WeakSet<HarnessE
   (ev.type === "error" &&
     (Boolean(ev.permission_denial) ||
       Boolean(ev.request_refusal) ||
+      ev.payload?.own_input_unread === true ||
       Boolean(ev.payload?.["vendor_failure"])));
 
 /** Per-turn speech keying and exact-echo tracking for review transcripts. */
@@ -332,6 +327,7 @@ export async function* runAgyTurn(
   const completion = createAgyNativeCompletion();
   const speech = new TurnSpeechProjection(options.speechKey, spec.session_id);
   const rawParse = createAgyTurnParser();
+  const observeInput = options.ownInput?.turn();
   const fromVendorFrame = new WeakSet<HarnessEvent>();
   const stepUsagesByIndex = new Map<number, AgyUsage>();
   const unindexedStepUsages: AgyUsage[] = [];
@@ -377,7 +373,10 @@ export async function* runAgyTurn(
         }
       }
     }
-    if (identity !== "rejected") recordStepUsage(obj, stepUsagesByIndex, unindexedStepUsages);
+    if (identity !== "rejected") {
+      observeInput?.(obj, frameIds[0]);
+      recordStepUsage(obj, stepUsagesByIndex, unindexedStepUsages);
+    }
     return parsed;
   };
 
@@ -392,7 +391,8 @@ export async function* runAgyTurn(
     ...(isContinuation ? { beforeSpawn: () => assertProcessingBindingCurrent(spec) } : {}),
   });
 
-  for await (const ev of completion.wrap(stream)) {
+  const settled = completion.wrap(stream);
+  for await (const ev of options.ownInput?.settle(settled) ?? settled) {
     if (ev.type === "completed") {
       completed = ev;
       continue;
@@ -522,7 +522,7 @@ export async function* runAgyTurn(
       yield ev;
       continue;
     }
-    if (ev.type === "error" && ev.permission_denial) {
+    if (ev.type === "error" && (ev.permission_denial || ev.payload?.own_input_unread === true)) {
       cut = ev;
       if (ev.rate_limit) rateLimited = true;
       continue;

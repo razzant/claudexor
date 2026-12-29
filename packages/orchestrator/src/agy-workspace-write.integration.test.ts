@@ -26,6 +26,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CliRunLoopOptions, HarnessAdapter } from "@claudexor/core";
 import {
+  type Attachment,
   ConformanceReport,
   CredentialProfile,
   HarnessManifest,
@@ -34,13 +35,16 @@ import {
 } from "@claudexor/schema";
 import { createAgyAdapter } from "../../harness-agy/src/index.js";
 import { agyPermissionContinuationNote } from "../../harness-agy/src/permission-continuation.js";
-import { Orchestrator } from "./orchestrator.js";
+import { AGY_FILE_ACCESS } from "./agy-vendor.test-support.js";
+import { Orchestrator, type RunInput } from "./orchestrator.js";
 
 const fixture = vi.hoisted(() => ({
   script: "",
   version: "1.5.14",
   scenario: {} as Record<string, unknown>,
   spawns: [] as CliRunLoopOptions[],
+  beforeSpawn: null as (() => void) | null,
+  launched: 0,
   onFirstSpawnFinished: null as (() => void) | null,
   priorSettingsExistedAtSecondSpawn: null as boolean | null,
 }));
@@ -64,6 +68,15 @@ vi.mock("@claudexor/core", async (original) => {
       fixture.spawns.push(options);
       const stream = actual.runCliHarness({
         ...options,
+        beforeSpawn: () => {
+          fixture.beforeSpawn?.();
+          fixture.beforeSpawn = null;
+          options.beforeSpawn?.();
+        },
+        onLaunched: () => {
+          fixture.launched++;
+          options.onLaunched?.();
+        },
         bin: process.execPath,
         args: [fixture.script, JSON.stringify(options.args), JSON.stringify(fixture.scenario)],
       });
@@ -90,19 +103,10 @@ const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
 const tool = (index, state, name, parameters, more) => emit({ event: 'step_update', step_update: { step_index: index, state, step_type: 'tool', tool_name: name, tool_info: { name, parameters, ...more } } });
 const fence = '\x60\x60\x60';
 const report = '\n\n' + fence + 'json\n{"work_report":{"state":"completed","required_inputs":[]}}\n' + fence;
-const at = args.indexOf('--settings');
-const session = at < 0 ? null : JSON.parse(fs.readFileSync(args[at + 1], 'utf8'));
-const profilePath = path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'settings.json');
-const profile = fs.existsSync(profilePath) ? JSON.parse(fs.readFileSync(profilePath, 'utf8')) : {};
-// Key by key; a list the session names replaces the profile's.
-const effective = { ...profile, ...(session ?? {}), permissions: { ...(profile.permissions ?? {}), ...(session?.permissions ?? {}) } };
-const allow = effective.permissions.allow ?? [];
-// On Windows agy strips the drive letter and turns backslashes into slashes first.
-const norm = (p) => p.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/');
-const readable = (target) => allow.includes('read_file(*)') || allow.some((rule) => rule.startsWith('read_file(') && norm(target).startsWith(norm(rule.slice(10, -1))));
+${AGY_FILE_ACCESS}
 const sandboxed = effective.enableTerminalSandbox === true && effective.toolPermission === 'proceed-in-sandbox';
 const softDeny = (permission) => {
-  emit({ event: 'result', result: { status: 'SUCCESS', response: '', usage: { input_tokens: 1, output_tokens: 1 } } });
+  emit({ event: 'result', result: { status: 'SUCCESS', response: '', ...deniedReads(), usage: { input_tokens: 1, output_tokens: 1 } } });
   process.stderr.write('jetski: no output produced — a tool required the "' + permission + '" permission that headless mode cannot prompt for, so it was auto-denied.\n');
   process.exit(0);
 };
@@ -132,13 +136,51 @@ if (scenario.refuse) {
   emit({ event: 'result', result: { status: 'SUCCESS', response: JSON.stringify({ ...seen, refused: 'curl' }) + report, usage: { input_tokens: 25, output_tokens: 2 } } });
   process.exit(0);
 }
-if (scenario.large) {
+if (scenario.retryTask) {
+  if (!args.includes('--conversation')) {
+    const lines = input.split('\n');
+    const dir = lines[lines.findIndex(line => line.endsWith('in this directory:')) + 1];
+    const files = fs.readdirSync(dir).filter(f=>f.startsWith('task-')).sort().map(f=>path.join(dir,f));
+    fs.writeFileSync(scenario.retryTask,JSON.stringify(files));
+    openFiles([files[0]]);
+    tool(2,'ERROR','read_file',{Path: files[1]}, {error:'interrupted'});
+    process.exit(0);
+  }
+  const files = JSON.parse(fs.readFileSync(scenario.retryTask, 'utf8'));
+  openFiles(files.slice(1));
+  if (refusedFiles.length) softDeny('read_file');
+}
+if (scenario.large && input.includes("in this directory:")) {
   // The bootstrap names the directory on the line after this one.
   const lines = input.split('\n');
   const dir = lines[lines.findIndex((line) => line.endsWith('in this directory:')) + 1];
-  if (!readable(dir)) softDeny('read_file');
-  const bytes = Buffer.concat(fs.readdirSync(dir).filter((name) => name.startsWith('task-')).sort().map((name) => fs.readFileSync(path.join(dir, name))));
-  seen.task = crypto.createHash('sha256').update(bytes).digest('hex');
+  const digest = (chunks) => crypto.createHash('sha256').update(Buffer.concat(chunks)).digest('hex');
+  const paths = fs.readdirSync(dir).sort().map(name => path.join(dir, name));
+  const tasks = paths.filter(file => path.basename(file).startsWith('task-'));
+  if (scenario.shellOnly) {
+    const CommandLine = 'cat ' + paths.map(file => JSON.stringify(file)).join(' ');
+    tool(50, 'ACTIVE', 'run_command', { CommandLine });
+    seen.task = digest(tasks.map(file => fs.readFileSync(file)));
+    tool(50, 'DONE', 'run_command', { CommandLine }, { output: 'The tool output was truncated.' });
+  } else {
+    const parts = openFiles(paths);
+    if (!refusedFiles.length) seen.task = digest(tasks.map(file => parts.get(file)));
+    else if (!scenario.goesOn) softDeny('read_file');
+    else {
+      const file = refusedFiles[0];
+      const CommandLine = scenario.goesOn === 'part' ? 'cat ' + JSON.stringify(file) :
+        scenario.goesOn === 'folder' ? 'ls ' + JSON.stringify(dir) : 'git status';
+      tool(50, 'ACTIVE', 'run_command', { CommandLine });
+      const output = scenario.goesOn === 'part' ? fs.readFileSync(file,'utf8') : fs.readdirSync(dir).join('\n');
+      tool(50, 'DONE', 'run_command', { CommandLine }, { output });
+    }
+  }
+}
+if (scenario.attached) {
+  // The engine note records each saved copy; the model opens it.
+  const { attachments } = JSON.parse(input.split('\n').find((line) => line.startsWith('{"attachments":')));
+  const copies = openFiles(attachments.map((item) => item.path));
+  seen.attached = [...copies.values()].map((bytes) => bytes && 'sha256:' + crypto.createHash('sha256').update(bytes).digest('hex'));
 }
 if (scenario.git) {
   // A sandboxed read-only Git command in the run's shared clone also reads the
@@ -153,9 +195,11 @@ if (scenario.git) {
   tool(3, 'DONE', 'run_command', { CommandLine: 'git status --porcelain' }, { output: 'status' });
 }
 // An ordinary edit inside the workspace: accept-edits approves it.
-tool(1, 'ACTIVE', 'write_to_file', { TargetFile: 'notes.md' });
-fs.writeFileSync(path.join(process.cwd(), 'notes.md'), 'edited by the fixture\n');
-tool(1, 'DONE', 'write_to_file', { TargetFile: 'notes.md' }, { output: 'wrote notes.md' });
+if (seen.mode === 'accept-edits') {
+  tool(1, 'ACTIVE', 'write_to_file', { TargetFile: 'notes.md' });
+  fs.writeFileSync(path.join(process.cwd(), 'notes.md'), 'edited by the fixture\n');
+  tool(1, 'DONE', 'write_to_file', { TargetFile: 'notes.md' }, { output: 'wrote notes.md' });
+}
 if (scenario.command) {
   // An ordinary build step inside the workspace. An allow rule naming it runs it
   // without asking (on a personal account also outside the sandbox); otherwise
@@ -171,7 +215,7 @@ if (scenario.command) {
   fs.writeFileSync(path.join(process.cwd(), 'build', 'output.txt'), 'built\n');
   tool(2, 'DONE', 'run_command', { CommandLine: command }, { output: 'built' });
 }
-emit({ event: 'result', result: { status: 'SUCCESS', response: JSON.stringify(seen) + report, usage: { input_tokens: 1, output_tokens: 1 } } });
+emit({ event: 'result', result: { status: 'SUCCESS', response: JSON.stringify(seen) + report, ...deniedReads(), usage: { input_tokens: 1, output_tokens: 1 } } });
 `;
 
 const TERMINAL = { enableTerminalSandbox: true, toolPermission: "proceed-in-sandbox" };
@@ -180,12 +224,14 @@ const roots: string[] = [];
 afterEach(() => {
   fixture.spawns.length = 0;
   fixture.version = "1.5.14";
+  fixture.beforeSpawn = null;
+  fixture.launched = 0;
   fixture.onFirstSpawnFinished = null;
   fixture.priorSettingsExistedAtSecondSpawn = null;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-function sandbox(profileSettings?: unknown) {
+function sandbox(profileSettings?: unknown, retries = 0) {
   const root = mkdtempSync(join(tmpdir(), "cx-agy-workspace-write-"));
   roots.push(root);
   fixture.script = join(root, "vendor.cjs");
@@ -218,7 +264,7 @@ function sandbox(profileSettings?: unknown) {
   writeFileSync(
     join(configDir, "config.yaml"),
     JSON.stringify({
-      runtime: { transient_retry: { max_retries: 0, initial_delay_ms: 1, max_delay_ms: 2 } },
+      runtime: { transient_retry: { max_retries: retries, initial_delay_ms: 1, max_delay_ms: 2 } },
       credential_profiles: [profile],
     }),
   );
@@ -237,6 +283,7 @@ function adapter(model?: string): HarnessAdapter {
         provider_family: "google",
         capabilities: {
           implement: true,
+          explain: true,
           read_files: true,
           work_report_transport: "validated",
           web_policy: "uncontrolled",
@@ -250,7 +297,7 @@ function adapter(model?: string): HarnessAdapter {
       return ConformanceReport.parse({
         harness_id: "agy",
         status: "ok",
-        enabled_intents: ["implement"],
+        enabled_intents: ["implement", "explain"],
         auth_sources: [
           { source: "native_session", availability: "available", verification: "passed" },
         ],
@@ -279,7 +326,14 @@ async function agent(
   prompt: string,
   scenario: Record<string, unknown>,
   inPlace = true,
-  opts?: { model?: string; quotaSnapshots?: () => QuotaSnapshot[] },
+  opts?: {
+    model?: string;
+    quotaSnapshots?: () => QuotaSnapshot[];
+    mode?: "agent" | "ask";
+    attempts?: number;
+    continuation?: RunInput["continuation"];
+    attachments?: Attachment[];
+  },
 ) {
   fixture.scenario = scenario;
   const events: RunEvent[] = [];
@@ -289,8 +343,11 @@ async function agent(
     quotaSnapshots: opts?.quotaSnapshots ?? (() => []),
   }).run({
     repoRoot: repo,
-    mode: "agent",
+    mode: opts?.mode ?? "agent",
+    attempts: opts?.attempts,
+    continuation: opts?.continuation,
     ...(inPlace ? { inPlace: true } : {}),
+    ...(opts?.attachments ? { attachments: opts.attachments } : {}),
     prompt,
     harnesses: ["agy"],
     ...(opts?.model ? { models: { agy: opts.model } } : {}),
@@ -307,10 +364,11 @@ async function agent(
     journal: readFileSync(join(result.runDir, "events.jsonl"), "utf8"),
     resumable: terminal?.payload["resumable"],
     seen: existsSync(final("answer.md"))
-      ? (JSON.parse(readFileSync(final("answer.md"), "utf8").split("\n")[0]!) as Record<
-          string,
-          unknown
-        >)
+      ? (JSON.parse(
+          readFileSync(final("answer.md"), "utf8")
+            .split("\n")
+            .find((line) => line.startsWith("{"))!,
+        ) as Record<string, unknown>)
       : null,
     patch: existsSync(final("patch.diff")) ? readFileSync(final("patch.diff"), "utf8") : null,
   };
@@ -504,6 +562,271 @@ describe("AGY workspace_write: a step agy refuses (#818)", () => {
     ).toHaveLength(1);
     expect(out.journal).toContain('"continuation_stopped":"exhausted"');
     expect(out.journal).toContain("Notes written; now fetching the page.");
+  });
+});
+
+describe("AGY on a subscription an organization manages: input and attachments", () => {
+  const prompt = `${"Implement the ledger line.\n".repeat(6_000)}TAIL-LEDGER`;
+  const lists = {
+    allow: ["command(npm run build)"],
+    deny: ["command(sudo)"],
+    ask: ["mcp(*)"],
+  };
+  const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+  function attached(repo: string): Attachment {
+    const bytes = Buffer.from("%PDF-1.7\nledger\n%%EOF\n");
+    const path = join(dirname(repo), digest(bytes));
+    writeFileSync(path, bytes);
+    return {
+      resource_id: "res-ledger",
+      kind: "file",
+      mime: "application/pdf",
+      name: "ledger.pdf",
+      sha256: `sha256:${digest(bytes)}`,
+      size_bytes: bytes.length,
+      path,
+    };
+  }
+
+  it.each([
+    ["ask", "plan"],
+    ["agent", "accept-edits"],
+  ] as const)(
+    "%s opens both by the exact rule, with every rule of the profile still there",
+    async (mode, cliMode) => {
+      fixture.version = "1.6.4";
+      const { repo, settingsPath } = sandbox({ permissions: lists });
+      const file = attached(repo);
+      const out = await agent(
+        repo,
+        prompt,
+        {
+          large: true,
+          attached: true,
+          command: mode === "agent",
+          organization: "drops wildcards",
+        },
+        mode === "agent",
+        { mode, attachments: [file] },
+      );
+      expect(fixture.spawns).toHaveLength(1);
+      if (process.platform === "win32") {
+        expect(out.journal).not.toContain('"code":"agy_own_input_read_rule"');
+        expect(out.result.lifecycle).toBe("failed");
+        return;
+      }
+      expect(out.result.lifecycle).toBe("succeeded");
+      expect(out.seen).toMatchObject({
+        mode: cliMode,
+        task: digest(fixture.spawns[0]!.spec.prompt),
+        attached: [file.sha256],
+      });
+      const session = out.seen!["session"] as { permissions: typeof lists };
+      const own = session.permissions.allow.slice(lists.allow.length + 1);
+      expect(session.permissions.allow).toEqual([...lists.allow, GRANT, ...own]);
+      expect(own).toContain(`read_file(${join(out.result.runDir, "context")})`);
+      if (mode === "ask") {
+        expect(session.permissions.ask).toEqual(lists.ask);
+        expect(session.permissions.deny).toEqual(expect.arrayContaining(lists.deny));
+      } else {
+        expect(session).toEqual({
+          permissions: { allow: [...lists.allow, GRANT, ...own] },
+          ...TERMINAL,
+        });
+        // The profile's own command rule decides as if the session named no list.
+        expect(out.seen!["ran"]).toBe("allow rule");
+      }
+      expect(savedProfile(settingsPath)).toEqual({
+        permissions: { ...lists, allow: [...lists.allow, GRANT] },
+      });
+      expect(out.journal).toContain('"code":"agy_own_input_read_rule"');
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["revoked", "unreadable", "reordered", "revoked before repair"])(
+    "checks borrowed allow rules right before the first launch (%s)",
+    async (edit) => {
+      fixture.version = "1.6.5";
+      const toolPermission = "request-review";
+      const { repo, settingsPath } = sandbox(
+        { toolPermission, permissions: { allow: [...lists.allow, GRANT] } },
+        2,
+      );
+      const updated =
+        edit === "unreadable"
+          ? "{"
+          : JSON.stringify({
+              toolPermission,
+              theme: "dark",
+              permissions: {
+                allow: edit.startsWith("revoked")
+                  ? [GRANT]
+                  : [GRANT, ...lists.allow, "read_file(/other)"],
+                deny: lists.deny,
+                ask: lists.ask,
+              },
+            });
+      fixture.beforeSpawn = () => writeFileSync(settingsPath, updated);
+      const out = await agent(
+        repo,
+        prompt,
+        { large: true, command: true },
+        true,
+        edit === "revoked before repair" ? { attempts: 2 } : {},
+      );
+      expect(readFileSync(settingsPath, "utf8")).toBe(updated);
+      expect(fixture.spawns).toHaveLength(1);
+      if (edit === "reordered") {
+        expect(fixture.launched).toBe(1);
+        expect(out.result.lifecycle).toBe("succeeded");
+        expect(out.seen?.ran).toBe("allow rule");
+        expect(out.seen?.session).toMatchObject({
+          permissions: {
+            allow: [...lists.allow, GRANT, `read_file(${join(out.result.runDir, "context")})`],
+          },
+        });
+      } else {
+        expect(fixture.launched).toBe(0);
+        expect(changed(repo)).toEqual([]);
+        expect(out.result.lifecycle).toBe("failed");
+        expect(out.result.summary).toContain("allow");
+        expect(out.journal).not.toContain("route.transient.retry_scheduled");
+        const failure = readFileSync(join(out.result.runDir, "final", "failure.yaml"), "utf8");
+        expect(failure).toContain("config_error");
+        expect(failure).not.toContain("Retry with more attempts");
+      }
+    },
+  );
+
+  it("fails once on an agy whose sandbox could not take the rule, instead of a false success", async () => {
+    fixture.version = "1.5.21";
+    const { repo } = sandbox();
+    const scenario = { large: true, organization: "drops wildcards", goesOn: "without it" };
+    const out = await agent(repo, prompt, scenario);
+    expect(fixture.spawns).toHaveLength(1);
+    expect(out.journal).not.toContain('"code":"agy_own_input_read_rule"');
+    expect(out.result.lifecycle).toBe("failed");
+    expect(out.seen).toBeNull();
+    expect(out.resumable).toMatchObject({ cause: "permission_denied" });
+    expect(out.journal).toContain('"code":"agy_own_input_unread"');
+    expect(out.journal).toContain('"task-001.txt","task-002.txt"');
+    expect(out.journal).toContain(
+      process.platform === "win32" ? "on Windows" : "update agy to 1.5.22",
+    );
+    const failure = readFileSync(join(out.result.runDir, "final", "failure.yaml"), "utf8");
+    expect(failure).toContain("128 KiB");
+    expect(failure).not.toContain("Retry with more attempts");
+    // The edit it made without its task stays in the tree for the person to judge.
+    expect(changed(repo)).toEqual(["?? notes.md"]);
+  });
+
+  it.each([
+    ["ask", false],
+    ["agent", false],
+    ["ask", true],
+  ] as const)(
+    "native Continue resends the unread task in the new %s run (refused again: %s)",
+    async (mode, refusedAgain) => {
+      fixture.version = "1.6.5";
+      const { repo } = sandbox();
+      const closed = { large: true, organization: "allows no outside read", goesOn: "without it" };
+      const first = await agent(repo, prompt, closed, true, {
+        mode,
+        continuation: { retain: true },
+      });
+      expect(first.result.lifecycle).toBe("failed");
+      expect(first.journal).toContain('"code":"agy_own_input_unread"');
+      fixture.spawns.length = 0;
+      const next = await agent(
+        repo,
+        "Finish the job",
+        refusedAgain
+          ? closed
+          : {
+              large: true,
+              organization: process.platform === "win32" ? undefined : "drops wildcards",
+            },
+        true,
+        {
+          mode,
+          continuation: {
+            retain: true,
+            from: {
+              runId: first.result.runId,
+              runDir: first.result.runDir,
+              state: "failed",
+              workOrder: prompt,
+              preference: "auto",
+            },
+          },
+        },
+      );
+      expect(fixture.spawns).toHaveLength(1);
+      const { spec, input } = fixture.spawns[0]!;
+      expect(spec.resume_session_id).toBe("fixture");
+      expect(spec.prompt.includes(prompt)).toBe(true);
+      expect(input).toContain(join(next.result.runDir, "context", "agy-input-"));
+      expect(input).not.toContain(first.result.runDir);
+      if (refusedAgain) {
+        expect(next.result.lifecycle).toBe("failed");
+        expect(next.journal).toContain('"code":"agy_own_input_unread"');
+      } else {
+        expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+        expect(next.seen?.task).toBe(digest(spec.prompt));
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "keeps the folder rule and lists only remaining task parts on a transport retry",
+    async () => {
+      fixture.version = "1.6.5";
+      const { repo } = sandbox(undefined, 1);
+      const retryTask = join(dirname(repo), "task-files.json");
+      const out = await agent(repo, prompt, { retryTask, organization: "drops wildcards" });
+      expect(out.result.lifecycle, out.result.summary).toBe("succeeded");
+      expect(fixture.spawns).toHaveLength(2);
+      const second = fixture.spawns[1]!;
+      expect(second.args).toContain("--conversation");
+      const files = JSON.parse(readFileSync(retryTask, "utf8")) as string[];
+      expect(second.input).toContain(dirname(files[0]!));
+      expect(second.input).toContain("task-002.txt to task-");
+      expect(second.input).not.toContain("task-001.txt");
+      expect(out.seen?.session).toMatchObject({
+        permissions: {
+          allow: expect.arrayContaining([`read_file(${second.spec.input_file_dir})`]),
+        },
+      });
+    },
+  );
+
+  it.each(["folder", "part"])(
+    "a command showing the %s cannot erase refused reads",
+    async (shown) => {
+      fixture.version = "1.6.4";
+      const { repo } = sandbox();
+      const out = await agent(repo, prompt, {
+        large: true,
+        organization: "allows no outside read",
+        goesOn: shown,
+      });
+      expect(fixture.spawns).toHaveLength(1);
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.journal).toContain('"code":"agy_own_input_unread"');
+      expect(out.journal).toContain("confirmed reading 0 of ");
+    },
+  );
+
+  it("accepts a task read only through a command with no refused calls", async () => {
+    fixture.version = "1.6.4";
+    const { repo } = sandbox();
+    const out = await agent(repo, prompt, { large: true, shellOnly: true });
+    expect(fixture.spawns).toHaveLength(1);
+    expect(out.result.lifecycle).toBe("succeeded");
+    expect(out.seen?.["task"]).toBe(digest(fixture.spawns[0]!.spec.prompt));
+    expect(out.journal).not.toContain("agy_own_input_unread");
   });
 });
 

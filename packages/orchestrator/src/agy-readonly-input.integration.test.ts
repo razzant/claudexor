@@ -15,6 +15,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,8 +28,12 @@ import {
   HarnessManifest,
   type RunEvent,
 } from "@claudexor/schema";
+import { AccountObservationLedger } from "../../daemon/src/account-observation-ledger.js";
+import { CredentialUnusableLedger } from "../../daemon/src/credential-unusable-ledger.js";
 import { createAgyAdapter } from "../../harness-agy/src/index.js";
+import { AGY_FILE_ACCESS } from "./agy-vendor.test-support.js";
 import { summarizeThreadPrefix } from "./continuity-summary.js";
+import { createCredentialExecutionObserver } from "./credential-execution.js";
 import { Orchestrator } from "./orchestrator.js";
 
 const fixture = vi.hoisted(() => ({
@@ -63,11 +68,10 @@ const tool = (index, state, name, parameters, more) => step(index, state, { step
 const fence = '\x60\x60\x60';
 const report = '\n\n' + fence + 'json\n{"work_report":{"state":"completed","required_inputs":[]}}\n' + fence;
 const result = (response, more) => emit({ event: 'result', result: { status: 'SUCCESS', response: response && response + report, usage: { input_tokens: 1, output_tokens: 1 }, ...more } });
-const at = args.indexOf('--settings');
-const settings = at < 0 ? null : JSON.parse(fs.readFileSync(args[at + 1], 'utf8'));
-if (scenario.recordSettingsPath && at >= 0) fs.writeFileSync(scenario.recordSettingsPath, args[at + 1]);
-if(scenario.permissionsFile)fs.writeFileSync(scenario.permissionsFile,JSON.stringify(settings?.permissions??null));
-const deny = settings?.permissions?.deny ?? [];
+${AGY_FILE_ACCESS}
+if (scenario.recordSettingsPath && settingsAt >= 0) fs.writeFileSync(scenario.recordSettingsPath, args[settingsAt + 1]);
+if(scenario.permissionsFile)fs.writeFileSync(scenario.permissionsFile,JSON.stringify(session?.permissions??null));
+const deny = session?.permissions?.deny ?? [];
 // The vendor keeps only the first 192,000 bytes of a larger piped prompt.
 if (input.length > 192000) input = Buffer.concat([input.subarray(0, 192000), Buffer.from('\n<truncated ' + (input.length - 192000) + ' bytes>')]);
 const text = input.toString('utf8');
@@ -87,11 +91,23 @@ function readListed(paths) {
   }
   return paths ?? listed;
 }
+// What the model read of each role; null once agy refused it a file.
 function digestOf(listed) {
+  const read = openFiles(Object.values(listed).flat());
+  if (refusedFiles.length) return null;
   return Object.fromEntries(Object.entries(listed).map(([role, files]) => {
-    const bytes = Buffer.concat(files.map((file) => fs.readFileSync(file)));
+    const bytes = Buffer.concat(files.map((file) => read.get(file)));
     return [role, { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), tail: bytes.subarray(-48).toString('utf8') }];
   }));
+}
+// How a turn ends that was refused a file: with a sure answer all the same, or with nothing.
+function endRefused() {
+  if (scenario.confident) {
+    step(900, 'ACTIVE', { step_type: 'agent_response', text_delta: 'The task is clear. ' });
+    return result('Every step of the task is done.', scenario.unnamed ? {} : deniedReads());
+  }
+  result('', scenario.stderrOnly ? {} : deniedReads());
+  process.stderr.write((scenario.stderrOnly || 'agy') + ': no output produced — a tool required the "read_file" permission that headless mode cannot prompt for, so it was auto-denied.\n');
 }
 if (scenario.kind === 'deny') {
   tool(1, 'ACTIVE', 'run_command', { CommandLine: 'ls -la' });
@@ -111,20 +127,41 @@ if (scenario.kind === 'deny') {
 } else if (scenario.kind === 'large') {
   const listed = readListed();
   const seen = Object.keys(listed).length ? digestOf(listed) : { inline: { sha256: crypto.createHash('sha256').update(input).digest('hex'), tail: input.subarray(-48).toString('utf8') } };
-  result(JSON.stringify(seen));
+  if (seen && scenario.also) {
+    openFiles([scenario.also]);
+    step(900, 'ACTIVE', { step_type: 'agent_response', text_delta: 'That file is closed; answering without it. ' });
+  }
+  if (!seen) endRefused();
+  else result(JSON.stringify(seen), deniedReads());
 } else if (scenario.kind === 'resume') {
   if (!args.includes('--conversation')) {
-    fs.writeFileSync(scenario.memory, JSON.stringify(readListed()));
-    tool(1, 'ACTIVE', 'read_file', { Path: 'first-part' });
-    tool(1, 'DONE', 'read_file', { Path: 'first-part' }, { output: 'partial' });
+    const listed = readListed();
+    fs.writeFileSync(scenario.memory, JSON.stringify(listed));
+    const Path = listed.task[0];
+    tool(1, 'ACTIVE', 'read_file', { Path });
+    tool(1, 'ERROR', 'read_file', { Path }, { error: 'read interrupted' });
     process.exit(0); // no terminal result: the engine continues this session
   }
-  result(JSON.stringify(digestOf(JSON.parse(fs.readFileSync(scenario.memory, 'utf8')))));
+  if (scenario.fromMemory) result('I remember everything.');
+  else if (scenario.longRetry) {
+    openFiles(Object.values(readListed()).flat());
+    const Path = JSON.parse(fs.readFileSync(scenario.memory, 'utf8')).task[0];
+    tool(2,'ERROR','read_file',{ Path },{ error:'still unreadable' });
+    result('Done despite the read failure.');
+  } else {
+    const seen = digestOf(JSON.parse(fs.readFileSync(scenario.memory, 'utf8')));
+    if (seen) result(JSON.stringify(seen));
+    else endRefused();
+  }
 } else if (scenario.kind === 'summary') {
   // A summariser that answers only from what it could read.
   const listed = readListed();
-  const answer = listed.task ? 'SUMMARY task=' + digestOf({ task: listed.task }).task.sha256 : 'SUMMARY inline=' + crypto.createHash('sha256').update(input).digest('hex');
-  emit({ event: 'result', result: { status: 'SUCCESS', response: answer, usage: { input_tokens: 1, output_tokens: 1 } } });
+  const seen = listed.task && digestOf({ task: listed.task });
+  if (seen === null) endRefused();
+  else {
+    const answer = seen ? 'SUMMARY task=' + seen.task.sha256 : 'SUMMARY inline=' + crypto.createHash('sha256').update(input).digest('hex');
+    emit({ event: 'result', result: { status: 'SUCCESS', response: answer, usage: { input_tokens: 1, output_tokens: 1 } } });
+  }
 } else if (scenario.kind === 'hang') {
   if (scenario.started) fs.writeFileSync(scenario.started, 'started');
   setTimeout(() => result('too late'), 60000);
@@ -137,7 +174,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 0); // synchronous cleanup: no deadline (#376, see vitest.setup.ts)
 
-function sandbox() {
+function sandbox(agySettings?: Record<string, unknown>) {
   const root = mkdtempSync(join(tmpdir(), "cx-agy-readonly-"));
   roots.push(root);
   fixture.script = join(root, "vendor.cjs");
@@ -167,12 +204,13 @@ function sandbox() {
     JSON.stringify({
       runtime: { transient_retry: { max_retries: 2, initial_delay_ms: 1, max_delay_ms: 2 } },
       credential_profiles: [profile],
+      ...(agySettings ? { harnesses: { agy: agySettings } } : {}),
     }),
   );
   return { root, repo, home, profile };
 }
 
-function adapter(): HarnessAdapter {
+function adapter(model?: string): HarnessAdapter {
   const native = createAgyAdapter({ prepareProfileKeychain: () => undefined });
   return {
     ...native,
@@ -214,7 +252,9 @@ function adapter(): HarnessAdapter {
       };
     },
     async models() {
-      return [];
+      return model
+        ? [{ id: model, label: model, context_window: null, routes: [], source: "live" as const }]
+        : [];
     },
   };
 }
@@ -222,13 +262,20 @@ function adapter(): HarnessAdapter {
 async function ask(
   repo: string,
   prompt: string,
-  extra: { instructions?: string; signal?: AbortSignal; onEvent?: (e: RunEvent) => void } = {},
+  extra: {
+    instructions?: string;
+    signal?: AbortSignal;
+    onEvent?: (e: RunEvent) => void;
+    model?: string;
+    deps?: Partial<ConstructorParameters<typeof Orchestrator>[0]>;
+  } = {},
 ) {
   const events: RunEvent[] = [];
   const result = await new Orchestrator({
-    registry: new Map([["agy", adapter()]]),
+    registry: new Map([["agy", adapter(extra.model)]]),
     reviewers: [],
     quotaSnapshots: () => [],
+    ...extra.deps,
   }).run({
     repoRoot: repo,
     mode: "ask",
@@ -236,6 +283,7 @@ async function ask(
     harnesses: ["agy"],
     review: false,
     web: "auto",
+    ...(extra.model ? { models: { agy: extra.model } } : {}),
     ...(extra.instructions ? { instructions: extra.instructions } : {}),
     ...(extra.signal ? { signal: extra.signal } : {}),
     onEvent: (event) => {
@@ -359,20 +407,223 @@ describe("AGY oversized input reaches the model whole (#653)", () => {
     ).toHaveLength(1);
   });
 
-  it("keeps the files readable for the resumed session of a later try", async () => {
+  it.each([
+    ["an account of one's own", undefined],
+    ["a subscription whose organization drops wildcard rules", "drops wildcards"],
+  ])("keeps the files readable for the resumed session of a later try on %s", async (_on, by) => {
     const { root, repo } = sandbox();
     const tail = "TAIL-AFTER-RESUME 🙂";
     const prompt = `${unit.repeat(9_000)}${tail}`;
-    fixture.scenario = { kind: "resume", memory: join(root, "conversation-memory.json") };
+    const memory = join(root, "conversation-memory.json");
+    fixture.scenario = { kind: "resume", memory, organization: by };
     const out = await ask(repo, prompt);
     expect(fixture.spawns.length).toBeGreaterThanOrEqual(2);
     const second = fixture.spawns[1]!;
     expect(second.args[second.args.indexOf("--conversation") + 1]).toBe("fixture");
     expect(second.spec.input_file_dir).toBe(fixture.spawns[0]!.spec.input_file_dir);
+    if (process.platform === "win32" && by) {
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.journal).toContain('"code":"agy_own_input_unread"');
+      return;
+    }
     expect(out.result.lifecycle).toBe("succeeded");
     const seen = seenBy(out.events);
     expect(seen.task.sha256).toBe(sha(fixture.spawns[0]!.spec.prompt));
     expect(fixture.spawns[0]!.spec.prompt).toContain(tail);
+  });
+});
+
+describe("AGY on a subscription an organization manages", () => {
+  const unit = 'Строка задания 🙂 with "quotes"\tand tabs\n';
+  const prompt = `${unit.repeat(9_000)}TAIL-MANAGED Ω`;
+  const instructions = `Rule: read everything.\n${unit.repeat(4_000)}`;
+  const model = "gemini-fixture";
+  const folders: [string, (base: string) => string][] = [
+    ["its usual folder", (base) => base],
+    [
+      "a folder named with a space, Cyrillic letters and parentheses",
+      (base) => {
+        mkdirSync(join(base, "Мои запуски (копия)"));
+        return join(base, "Мои запуски (копия)");
+      },
+    ],
+    [
+      "a folder behind a symbolic link",
+      (base) => {
+        mkdirSync(join(base, "stored"));
+        symlinkSync(join(base, "stored"), join(base, "linked"), "junction");
+        return join(base, "linked");
+      },
+    ],
+  ];
+
+  it.each(folders)("opens every part of its input by the exact rule in %s", async (_in, place) => {
+    process.env.CLAUDEXOR_CONFIG_DIR = place(process.env.CLAUDEXOR_CONFIG_DIR!);
+    const { root, repo, home } = sandbox();
+    const permissionsFile = join(root, "session-permissions.json");
+    fixture.scenario = { kind: "large", organization: "drops wildcards", permissionsFile };
+    const out = await ask(repo, prompt, { instructions });
+    expect(fixture.spawns).toHaveLength(1);
+    if (process.platform === "win32") {
+      const permissions = JSON.parse(readFileSync(permissionsFile, "utf8"));
+      expect(permissions.allow).toEqual(["read_file(*)"]);
+      expect(permissions.deny).toEqual(expect.arrayContaining(["command(*)", "write_file(*)"]));
+      expect(out.result.lifecycle).toBe("failed");
+      expect(out.journal).toContain('"code":"agy_own_input_unread"');
+      return;
+    }
+    const spec = fixture.spawns[0]!.spec;
+    expect(seenBy(out.events)).toEqual({
+      instructions: { sha256: sha(spec.instructions!.trim()), tail: expect.any(String) },
+      task: { sha256: sha(spec.prompt), tail: expect.any(String) },
+    });
+    expect(spec.prompt).toContain(prompt);
+    expect(out.result.lifecycle).toBe("succeeded");
+    // One folder, the run's own context, in this run's session file alone.
+    const [grant, ...own] = JSON.parse(readFileSync(permissionsFile, "utf8")).allow as string[];
+    expect(grant).toBe("read_file(*)");
+    expect(own).toContain(`read_file(${join(out.result.runDir, "context")})`);
+    expect(own.filter((rule) => !/^read_file\(.*[\\/]context\)$/.test(rule))).toEqual([]);
+    expect(
+      JSON.parse(readFileSync(join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8")),
+    ).toEqual({ permissions: { allow: ["read_file(*)"] } });
+    expect(out.journal).toContain('"code":"agy_own_input_read_rule"');
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "the folder rule leaves an unlisted outside file closed and the answer stands",
+    async () => {
+      const { root, repo } = sandbox();
+      const also = join(root, "outside.txt");
+      writeFileSync(also, "not the run's own\n");
+      fixture.scenario = { kind: "large", organization: "drops wildcards", also };
+      const out = await ask(repo, prompt);
+      expect(fixture.spawns).toHaveLength(1);
+      expect(out.result.lifecycle).toBe("succeeded");
+      expect(seenBy(out.events).task.sha256).toBe(sha(fixture.spawns[0]!.spec.prompt));
+      expect(out.journal).toContain('"code":"agy_permission_refused_actions"');
+      expect(out.journal).not.toContain("own_input_unread");
+    },
+  );
+
+  it.each(["from memory", "after a second read failure"])(
+    "rejects a resumed answer %s",
+    async (how) => {
+      const { root, repo } = sandbox();
+      fixture.scenario = {
+        kind: "resume",
+        memory: join(root, "conversation-memory.json"),
+        fromMemory: how === "from memory",
+        longRetry: how !== "from memory",
+      };
+      const out = await ask(repo, prompt, how === "from memory" ? {} : { instructions });
+      expect(fixture.spawns).toHaveLength(2);
+      const second = fixture.spawns[1]!;
+      expect(second.spec.resume_session_id).toBe("fixture");
+      expect(out.result.lifecycle).toBe("failed");
+      const firstDir = fixture.spawns[0]!.input!.split("\n").find((line) =>
+        line.includes("agy-input-"),
+      )!;
+      expect(second.input).toContain(firstDir);
+      expect(second.input).toContain("task-001.txt");
+      expect(second.input?.includes("input delivered as files")).toBe(how !== "from memory");
+      expect(out.journal).toContain('"code":"agy_own_input_unread"');
+    },
+  );
+
+  it("rejects an unread task without claiming a permission refusal that agy never named", async () => {
+    const { repo } = sandbox({ fallback_model: "gemini-other" });
+    fixture.scenario = {
+      kind: "large",
+      organization: "allows no outside read",
+      confident: true,
+      unnamed: true,
+    };
+    const out = await ask(repo, prompt, { model });
+    expect(fixture.spawns).toHaveLength(1);
+    expect(out.result.lifecycle).toBe("failed");
+    const errors = harnessEvents(out.events).filter((e) => e["type"] === "error");
+    expect(errors).toMatchObject([{ payload: { code: "agy_own_input_unread" } }]);
+    expect(errors[0]).not.toHaveProperty("permission_denial", expect.anything());
+    expect(out.result.summary).toContain("no file read refusal");
+    expect(out.result.summary).toContain("profile fixture");
+    expect(readFileSync(join(out.result.runDir, "final", "failure.yaml"), "utf8")).toContain(
+      "128 KiB",
+    );
+  });
+
+  it.each<[string, Record<string, boolean | string>]>([
+    ["answers all the same", { confident: true }],
+    ["stops with nothing", {}],
+    ["stops with nothing and no failed step", { silent: true }],
+    ["names the denial only on agy stderr", { silent: true, stderrOnly: "agy" }],
+  ])("fails, without an answer, when it may not read its input and %s", async (_how, how) => {
+    const { repo } = sandbox({ fallback_model: "gemini-other" });
+    fixture.scenario = { kind: "large", organization: "allows no outside read", ...how };
+    const out = await ask(repo, prompt, { instructions, model });
+    // Neither a retry of the try, nor a continuation that could help, nor the fallback model.
+    expect(fixture.spawns).toHaveLength(1);
+    expect(out.events.filter((event) => event.type === "route.fallback.started")).toEqual([]);
+    expect(out.result.lifecycle).toBe("failed");
+    const final = (name: string) => join(out.result.runDir, "final", name);
+    expect(existsSync(final("answer.md"))).toBe(false);
+    expect(harnessEvents(out.events).filter((event) => event["type"] === "error")).toMatchObject([
+      {
+        permission_denial: { permission: "read_file" },
+        payload: {
+          code: "agy_own_input_unread",
+          unread_files: expect.arrayContaining(["instructions-001.txt", "task-001.txt"]),
+        },
+      },
+    ]);
+    const terminal = out.events.find((event) => event.type === "run.failed");
+    expect(terminal?.payload["resumable"]).toMatchObject({ cause: "permission_denied" });
+    expect(out.result.summary).toContain("instructions-001.txt");
+    expect(out.result.summary).toContain("confirmed reading 0 of ");
+    const failure = readFileSync(final("failure.yaml"), "utf8");
+    expect(failure).toContain("128 KiB");
+    expect(failure).not.toContain("choose a permitted model");
+    // What the turn said and spent stays on record.
+    expect(harnessEvents(out.events).find((event) => event["type"] === "usage")).toMatchObject({
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+    if (how["confident"])
+      expect(readFileSync(final("retained-output.md"), "utf8")).toContain("The task is clear.");
+  });
+
+  it("leaves the login and its model available after such a refusal", async () => {
+    const unusable = new CredentialUnusableLedger(undefined, () => false);
+    const refusals = new AccountObservationLedger(undefined, () => false);
+    const deps: Partial<ConstructorParameters<typeof Orchestrator>[0]> = {
+      credentialObserverFactory: (subject) =>
+        createCredentialExecutionObserver(unusable, unusable.bind(subject)),
+      credentialUnusable: () => unusable.live(),
+      credentialEvidence: unusable,
+      preProgressRefusals: {
+        live: () => refusals.liveRefusals(),
+        generation: (harnessId, profileId) => refusals.generation(harnessId, profileId),
+        record: (value) => refusals.recordRefusal(value),
+        clear: (harnessId, profileId, served) => refusals.clearServed(harnessId, profileId, served),
+        services: null,
+      },
+    };
+    const { repo } = sandbox();
+    fixture.scenario = {
+      kind: "large",
+      organization: "allows no outside read",
+      confident: true,
+    };
+    expect((await ask(repo, prompt, { model, deps })).result.lifecycle).toBe("failed");
+    expect(unusable.live()).toEqual([]);
+    expect(refusals.liveRefusals()).toEqual([]);
+    // A task short enough to go inline needs no file and runs on the same login and model.
+    expect((await ask(repo, "Say hello.", { model, deps })).result.lifecycle).toBe("succeeded");
+    expect(
+      fixture.spawns.map(({ spec }) => [spec.credential_profile?.profile_id, spec.model_hint]),
+    ).toEqual([
+      ["fixture", model],
+      ["fixture", model],
+    ]);
   });
 });
 
@@ -414,7 +665,7 @@ describe("AGY readonly policy preparation at the consumer (#653 review)", () => 
           "nonce: nonce-unsaved-grant",
         );
         expect(JSON.parse(readFileSync(permissionsFile, "utf8"))).toMatchObject({
-          allow: ["command(ls -la)", "read_file(*)"],
+          allow: expect.arrayContaining(["command(ls -la)", "read_file(*)"]),
           deny: expect.arrayContaining(["command(*)"]),
         });
         expect(
@@ -488,10 +739,13 @@ describe("AGY thread summary pass through the enclosing run's context (#653 revi
     };
   }
 
-  it("summarises a prefix too large for stdin from files and answers only from them", async () => {
+  it.each([
+    ["an account of one's own", undefined],
+    ["a subscription whose organization drops wildcard rules", "drops wildcards"],
+  ])("summarises a prefix too large for stdin from files alone on %s", async (_on, by) => {
     const { root, repo, profile } = sandbox();
     const context = join(root, "run", "context");
-    fixture.scenario = { kind: "summary" };
+    fixture.scenario = { kind: "summary", organization: by };
     const summary = await summarizeThreadPrefix(summaryParams(profile, repo, context));
     expect(fixture.spawns).toHaveLength(1);
     const spec = fixture.spawns[0]!.spec;
@@ -501,8 +755,22 @@ describe("AGY thread summary pass through the enclosing run's context (#653 revi
       "no tool calls except to read this conversation if it was delivered to you as files",
     );
     expect(Buffer.byteLength(fixture.spawns[0]!.input!)).toBeLessThan(4_096);
-    expect(summary).toBe(`SUMMARY task=${sha(spec.prompt)}`);
+    expect(summary).toBe(
+      process.platform === "win32" && by ? null : `SUMMARY task=${sha(spec.prompt)}`,
+    );
     expect(readdirSync(context).filter((name) => name.startsWith("agy-input-"))).toHaveLength(1);
+  });
+
+  it("keeps the mechanical fallback when the pass could not read the conversation", async () => {
+    const { root, repo, profile } = sandbox();
+    fixture.scenario = {
+      kind: "summary",
+      organization: "allows no outside read",
+      confident: true,
+    };
+    const context = join(root, "run", "context");
+    expect(await summarizeThreadPrefix(summaryParams(profile, repo, context))).toBeNull();
+    expect(fixture.spawns).toHaveLength(1);
   });
 
   it("keeps the mechanical fallback without a run directory, sending nothing", async () => {

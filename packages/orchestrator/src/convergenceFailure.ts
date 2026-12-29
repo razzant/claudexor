@@ -40,11 +40,13 @@ export function convergenceAuthor(
     : { harnessId: null, attemptId: null };
 }
 
-/** An exact-mode rejection's declared remedy outranks earlier try observations. */
+/** A preparation refusal takes precedence over observations from earlier tries. */
 export function modeRefusalActions(
   run: CandidateRun | null | undefined,
   declared: DeclaredFailure | null | undefined,
 ): string[] | undefined {
+  if (run?.harnessId === "agy" && declared?.preparationRefused)
+    return ["Check the agy profile's permissions before starting a new run"];
   if (
     run?.telemetry.effortResolution?.resolution === "rejected" &&
     declared?.category === "config_error"
@@ -55,7 +57,7 @@ export function modeRefusalActions(
 /** Remediation for the last convergence round; the caller still owns budget
  * and publication overrides. An old refusal never replaces a newer terminal.
  * `accountRefused`: the vendor refused that round's billing or, finally, its
- * login, so its remedy is the account's and never another round. */
+ * login, or the input never arrived. Another round here cannot help. */
 function convergenceFailureGuidance(
   lastRun: CandidateRun | null | undefined,
   facts: RunOutcomeFacts,
@@ -71,7 +73,9 @@ function convergenceFailureGuidance(
   const capture = lastRun?.captureRefusal;
   const accountRefused =
     lastRun?.errored === true &&
-    (lastRun.telemetry.billingRefused === true || loginRefused(lastRun.telemetry)) &&
+    (lastRun.telemetry.billingRefused === true ||
+      loginRefused(lastRun.telemetry) ||
+      tryFailures(lastRun.telemetry).some((f) => f.ownInputUnread)) &&
     facts.reason === "not_converged" &&
     !decisionBlock &&
     !budgetSpeaks &&

@@ -1,26 +1,11 @@
 /**
  * The first try of a `continueFrom` successor (PLAN §2.3, INTERFACES §1 + §7).
  *
- * The in-run controller (`inrun-continuity.ts`) continues later tries of ONE
- * attempt; a successor run continues a terminal PREDECESSOR. Its first try is
- * planned here, once per run, through the same two planner functions: the
- * predecessor's session capsule, terminal `resumable` facts and evidence
- * decide the carrier; the spec is composed the way the controller composes a
- * continued try (a native carrier never resends the original prompt — the
- * notice plus the caller's text ride the user prompt; a packet re-briefs a
- * fresh session with the evidence index); the capsule is written into the
- * successor's attempt, so its later tries resume the same session; and the
- * controller is seeded with the predecessor's sticky `acted` and this try's
- * receipt (`from` = the predecessor, `same_root` / `different_root`), which
- * it emits when the try settles, with THIS try's attested model.
- *
- * A successor's work order is the chain's: the predecessor's work order plus
- * the caller's continuation text, recorded as `context/work-order.md` so the
- * next link reads one file instead of walking the chain. The receipt names the
- * actual source run, attempt and profile (an ancestor when the requested head
- * left no carrier); the requested head stays in the run's `continueFrom`.
- * Later attempts of the same run continue the recorded plan instead
- * (`continuation-later.ts`).
+ * The first try plans the predecessor's carrier once. A native session
+ * receives a notice, undelivered work and the caller's text. A packet
+ * re-briefs a fresh session. Later tries use the seeded controller.
+ * Keep the combined work order in context/work-order.md for the next link.
+ * The receipt names the actual source even if the requested head has none.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -57,6 +42,7 @@ import {
   type PredecessorEvidenceSource,
 } from "./continuation-evidence.js";
 import {
+  attemptHarnessEvents,
   collectEvidenceIndexInput,
   diffStatFromPatch,
   recordedFolderNote,
@@ -435,7 +421,7 @@ export async function openContinuity(
       ? new PendingMove(prepared.move.source, prepared.capsule, prepared.move.custody, limit)
       : undefined;
   return prepareMovedSpec(deps, move, async () => {
-    const uncertainInput = uncertainInputFor(
+    let uncertainInput = uncertainInputFor(
       pred.runDir,
       unconfirmedContinuationInputs([from, ...(from.ancestors ?? [])]),
       undefined,
@@ -445,6 +431,19 @@ export async function openContinuity(
       ? `Earlier continuation evidence expired by retention: ${from.expiredAncestors.join(", ")}. Continue using the intact predecessor's evidence; the expired trees are unavailable.`
       : "";
     const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
+    // The previous context directory is outside the new run's grant. Keep
+    // the complete task alongside any uncertain steering, beyond its 2,048-character cap.
+    if (
+      native &&
+      !completed &&
+      deps.adapter.id === "agy" &&
+      attemptHarnessEvents(pred.runDir, pred.attemptId).some(
+        (e) =>
+          e.type === "error" &&
+          (e.payload as Record<string, unknown> | undefined)?.code === "agy_own_input_unread",
+      )
+    )
+      uncertainInput = [pred.workOrder, uncertainInput].filter(Boolean).join("\n\n");
     const folderNote = recordedFolderNote(deps.cwd, evidenceSources, previousFolder, native);
     // Native sessions need the work and replies they may lack. A packet carries them all.
     const outside =
