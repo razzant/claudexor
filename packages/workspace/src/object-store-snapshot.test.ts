@@ -363,7 +363,8 @@ describe("a store that cannot be opened for a snapshot", () => {
     onSize = (path) => {
       if (!path.includes(join("many", ""))) return;
       sized += 1;
-      controller.abort("user_cancelled");
+      // As a stop comes in: between two turns of the event loop, never inside one.
+      setImmediate(() => controller.abort("user_cancelled"));
     };
 
     await expect(
