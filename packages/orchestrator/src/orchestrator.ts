@@ -5862,7 +5862,7 @@ export class Orchestrator {
             break;
           if (
             outcome.telemetry?.turnLimitReached ||
-            (laneRun && outcome.telemetry?.missingResume) ||
+            (laneRun && outcome.telemetry?.missingResume && !outcome.telemetry.resumeSettled) ||
             outcome.telemetry?.billingRefused ||
             outcome.telemetry?.creditContinuationStopped
           )

@@ -5,6 +5,7 @@ import {
   createAttemptTelemetry,
   observeAttemptTelemetry,
 } from "./attemptTelemetry.js";
+import { RESUME_SESSION_MISSING } from "@claudexor/core";
 import { AttemptTelemetryRecord, RunTelemetry, type HarnessEvent } from "@claudexor/schema";
 import { beginNativeRetry } from "./native-retry-telemetry.js";
 import { dominantHarnessFailureCategory } from "./harnessFailure.js";
@@ -302,6 +303,29 @@ describe("harness-reported terminal error (exit evidence)", () => {
       { exit_code: 1, vendor_failure: vendorFailure },
     ])
       expect(completed(payload).vendorFailure, JSON.stringify(payload)).toBeNull();
+  });
+
+  it("a typed missing session is itself the reason of its exit, for that first try only", () => {
+    const exit = ev({
+      type: "completed",
+      credential_route: "vendor_native",
+      payload: {
+        code: RESUME_SESSION_MISSING,
+        native_session_id: "gone",
+        exit_code: 1,
+        harness_reported_error: true,
+      },
+    });
+    const t = fresh();
+    observeAttemptTelemetry(t, exit);
+    expect(t.missingResume).toMatchObject({ tryId: "s", sessionId: "gone", defer: false });
+    expect(t.transientFailures).toEqual([]);
+    beginNativeRetry(t);
+    observeAttemptTelemetry(t, exit);
+    expect(t.missingResume).toBeUndefined();
+    expect(t.transientFailures).toMatchObject([
+      { category: "unknown_harness_error", adapterCode: "exit_1" },
+    ]);
   });
 
   it("keeps a SILENT non-zero exit a process_crash (unchanged)", () => {
