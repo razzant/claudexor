@@ -483,6 +483,13 @@ it.each([
   expect(o.result.lifecycle, o.result.summary).toBe(lifecycle);
   expect(methods(calls, "turn/start")).toHaveLength(0);
   expect(s.input.onSessionRejected.mock.calls).toEqual([["codex", "a", old]]);
+  // Nobody is told to send it again while another planner may still answer.
+  const first = o.events.find((event) => event.type === "harness.completed");
+  expect(formatRunEventLine(first!)).toContain(
+    cleanup
+      ? "Windows could not confirm that the whole process tree stopped. Send a new message in this thread."
+      : "Send a new message in this thread if no other planner answers",
+  );
 });
 
 it.each(["solo", "Windows", "Council", "ordinary failure"])(

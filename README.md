@@ -537,7 +537,7 @@ not be passed to the model`. The turn normally proceeds. Recovery after
 [Claude](docs/ARCHITECTURE.md#claude-missing-chat) loses a local chat requires a packet
 for a same-turn restart. After a confirmed refusal single-try runs, Auto without a
 named account and limited Windows cleanup proof leave the message unsent until you
-try again, and so does Plan unless another planner of its pool answers.
+try again. A Plan sends it to the next planner of its pool, if there is one.
 If another account finishes a turn, returning to the
 first session brings it the missed question and answer. A stopped turn comes
 back with its recorded output marked unfinished. Deep Scan reports and plans

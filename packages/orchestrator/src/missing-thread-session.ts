@@ -71,13 +71,16 @@ function unsent(spec: HarnessRunSpec, telemetry: AttemptTelemetry): boolean {
   );
 }
 
-/** Keep the decision and remedy together within the CLI's attempt preview. */
-function nextTurn(telemetry: AttemptTelemetry): string {
-  const reason = "The saved local chat is missing. No message was sent.";
+/** Keep the decision and remedy together within the CLI's attempt preview. In a pool of
+ * planners the next one may still get the request, so the remedy waits for that. */
+function nextTurn(telemetry: AttemptTelemetry, pool = false): string {
+  const reason = "The saved local chat is missing. No message was sent";
   const action = "Send a new message in this thread";
-  return telemetry.missingResume?.defer
-    ? `${reason} Windows could not confirm that the whole process tree stopped. ${action}.`
-    : `${reason} ${action} to continue from its recorded turns.`;
+  if (telemetry.missingResume?.defer)
+    return `${reason}. Windows could not confirm that the whole process tree stopped. ${action}.`;
+  return pool
+    ? `${reason} to this planner. ${action} if no other planner answers.`
+    : `${reason}. ${action} to continue from its recorded turns.`;
 }
 
 /** The recovery decision and next step lead the native diagnostic. */
@@ -132,7 +135,7 @@ export function deferMissingPlanSession(
   if (!error || input.signal?.aborted || !unsent(spec, telemetry)) return null;
   rejectThreadSession(input, harness, spec);
   if (!telemetry.missingResume?.defer) telemetry.resumeSettled = true;
-  return nextTurn(telemetry);
+  return nextTurn(telemetry, input.harnesses?.length !== 1);
 }
 
 /** Agent and Ask use the ordinary attempt loop and all its admission gates.

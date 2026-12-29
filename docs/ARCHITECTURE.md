@@ -5510,8 +5510,8 @@ not retry automatically.
   After disconnect, continuation or repair requires a confirmed start and
   that turn's own work. Ask cannot replay it on a fallback model.
   Single-try runs and Auto without a named account stop and retire only
-  that binding for the next turn. So does Plan, except that in a pool the
-  next planner may still answer. The Windows tree-proof limitation alone,
+  that binding for the next turn. So does Plan, and in a pool the next
+  planner then gets the request. The Windows tree-proof limitation alone,
   with no observed survivors and the warning intact, stops them all.
   Solo Plan keeps the last planner's guidance even when an earlier planner
   missed required web evidence. Other cleanup uncertainty prevents recovery.
