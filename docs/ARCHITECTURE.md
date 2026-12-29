@@ -7343,14 +7343,20 @@ same pass applies the run-age window (30 days by default) to Codex rollout files
 Claude sessions and Antigravity conversations under the engine's owned default home
 (Antigravity has none) and every registered config-dir profile, including
 disabled profiles. A full reference inventory precedes deletion: all non-purged
-SQL thread sessions across retained generations, every retained attempt's typed
-session capsule, and every retained run's typed resumable record protect their
-native session IDs across all homes of that harness. Archived threads and pinned
+SQL thread sessions across retained generations protect their native session IDs
+across all homes of that harness, and so do the typed session capsules and resumable
+record of every run that is unfinished, ended inside the window, or is named by a chat, a
+waiting question or unfinished work (`openRunIds`), with those of the runs it went on
+from. A finished run past the window that nothing like that names is a record: its answer,
+result and journal stay as long as the run does, its conversation does not, and who
+continues it gets a new session told from that record. Where the adapter has no
+`continuity` (Antigravity) it could not tell that a conversation is gone, so there every
+retained run keeps its own. Archived threads and pinned
 account continuations retain that protection. Missing artifacts have no reference;
 malformed or unreadable references, linked artifact directories, unavailable
 project bindings, pending recovery, a command in an unrecognized state, or active/unconfirmed setup work prevent
 native pruning. Running work whose run directory is not bound yet holds nothing:
-its predecessors are referenced without a run directory, every retained run's
+its predecessors are referenced without a run directory, so their
 capsules and resumables are read, and a session younger than the age window is kept. SQL rows and filesystem inventory yield to admission. Active and
 queued product work protects its named sessions and continuation sources, without
 holding unrelated cold sessions. The pass rereads changed SQL owners and each active
@@ -7365,7 +7371,7 @@ identifies a new reference, the pass is truncated. An imported file may already
 have supplied its header under another name. The next pass takes the ID as an
 initial reference. Each unlink synchronously rechecks setup, references and file
 identity. An unreadable owner keeps the remaining files and the receipt includes
-completed deletions. A retained run can retain its session even after it no longer
+completed deletions. A run inside the window can retain its session even after it no longer
 needs resume. Capsules, resumables and thread rows name the latest try of an attempt:
 the session of an earlier try or of a reviewer, which only a run journal names, goes
 after the window for every vendor, and a later export of its thread names the gap.

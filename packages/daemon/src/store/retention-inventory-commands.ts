@@ -90,7 +90,8 @@ export interface InventoryCommandRow {
 }
 
 export interface InventoryCommandSink {
-  addReference: (id: string | null | undefined) => void;
+  /** `ended`: named only as what a finished run went on from. */
+  addReference: (id: string | null | undefined, ended?: boolean) => void;
   addAlias: (id: string, runId: string) => void;
   addRecord: (entry: InventoryCommandRecord) => void;
   setActive: (id: string, active: boolean) => void;
@@ -220,7 +221,7 @@ export function evaluateInventoryCommandRow(
           : readContinuationSources(row.runDir, { strict: true });
         if (terminal) memoSet(context.memo.continuationsByRunDir, row.runDir, sources);
       }
-      for (const source of sources) sink.addReference(source.runId);
+      for (const source of sources) sink.addReference(source.runId, terminal);
     }
     let params = context.memo.paramsBySha.get(row.params_sha);
     if (!params) {
@@ -238,7 +239,7 @@ export function evaluateInventoryCommandRow(
       params.planRef?.runId,
       params.planRunId,
     ]) {
-      sink.addReference(ref);
+      sink.addReference(ref, terminal);
     }
     if (row.runId !== null) {
       sink.addAlias(row.id, row.runId);

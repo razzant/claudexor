@@ -39,6 +39,7 @@ export function createCommandReferenceAccumulator(
   store: EngineStore,
   retained: (pid: number) => boolean,
   referencedRunIds = new Set<string>(),
+  openRunIds = new Set<string>(),
 ) {
   const memo = getStoreInventoryMemo(store);
   const aliases = new Map<string, string>();
@@ -50,11 +51,12 @@ export function createCommandReferenceAccumulator(
   const uncertainNativeOwners = new Map<string, InventoryUncertainOwner>();
   const unsettledDeliveries = new Map<string, UnsettledDeliveryHold>();
 
-  const add = (id: string | null | undefined) => {
-    if (!id) return;
-    referencedRunIds.add(id);
-    const runId = aliases.get(id);
-    if (runId) referencedRunIds.add(runId);
+  const add = (id: string | null | undefined, ended = false) => {
+    for (const name of [id, id && aliases.get(id)]) {
+      if (!name) continue;
+      referencedRunIds.add(name);
+      if (!ended) openRunIds.add(name);
+    }
   };
 
   const addRecord = (incoming: InventoryCommandRecord) => {
@@ -91,7 +93,7 @@ export function createCommandReferenceAccumulator(
     addReference: add,
     addAlias: (id: string, runId: string) => {
       aliases.set(id, runId);
-      if (referencedRunIds.has(id)) add(runId);
+      if (referencedRunIds.has(id)) add(runId, !openRunIds.has(id));
     },
     addRecord,
     setActive: (id: string, isActive: boolean) => {
@@ -130,6 +132,7 @@ export function createCommandReferenceAccumulator(
     ingestSlice(slice: {
       aliases: ReadonlyArray<[string, string]>;
       referencedRunIds: readonly string[];
+      endedReferences: readonly string[];
       records: readonly InventoryCommandRecord[];
       activeCommandIds: readonly string[];
       nativeRunDirs: readonly string[];
@@ -145,6 +148,7 @@ export function createCommandReferenceAccumulator(
       }
       for (const [id, runId] of slice.aliases) aliases.set(id, runId);
       for (const ref of slice.referencedRunIds) add(ref);
+      for (const ref of slice.endedReferences) add(ref, true);
       for (const entry of slice.records) addRecord(entry);
       for (const id of slice.activeCommandIds) active.add(id);
       for (const dir of slice.nativeRunDirs) nativeRunDirs.add(dir);
@@ -154,7 +158,7 @@ export function createCommandReferenceAccumulator(
     },
     finalizeOrder() {
       records.sort((a, b) => byRun.get(a.runId)!.firstRowid - byRun.get(b.runId)!.firstRowid);
-      for (const id of [...referencedRunIds]) add(id);
+      for (const id of [...referencedRunIds]) add(id, !openRunIds.has(id));
     },
     nativeReferenceError: () =>
       [...uncertainNativeOwners.values()]

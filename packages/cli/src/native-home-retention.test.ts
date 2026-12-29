@@ -137,7 +137,7 @@ function recordedNative(
     sql.store,
   );
 }
-it("protects archived SQL sessions, retained run capsules and resumable pins, and prunes an idle disabled home", async () => {
+it("protects archived SQL sessions, young runs' capsules and resumable pins, and prunes an idle disabled home", async () => {
   const repo = join(root, "repo");
   mkdirSync(repo);
   const project = sql.graph.projects.register({
@@ -155,6 +155,7 @@ it("protects archived SQL sessions, retained run capsules and resumable pins, an
   const held = seed(1);
   const heldRun = seed(2);
   capsule(2);
+  command(2, "succeeded");
   const pinned = seed(3);
   const final = join(new ArtifactStore(repo).runsDir(), "stopped", "final", "resumable.yaml");
   mkdirSync(dirname(final), { recursive: true });
@@ -173,6 +174,15 @@ it("protects archived SQL sessions, retained run capsules and resumable pins, an
       }),
     ),
   );
+  const commands = sql.graph.commands.current();
+  commands.accept({
+    id: "stopped",
+    params: { prompt: "Work" },
+    idempotencyKey: "stopped",
+    clientId: "fixture",
+  });
+  const finishedAt = new Date().toISOString();
+  commands.update("stopped", { state: "cancelled", runId: "stopped", finishedAt });
   const discard = seed(4);
   const gc = native();
   expect(
@@ -624,7 +634,14 @@ it("prunes under unrelated thread metadata writes and unbound queued work", asyn
 function runDir(n: number) {
   return join(new ArtifactStore(join(root, "unregistered")).runsDir(), `run-${n}`);
 }
-function command(n: number, state: "running" | "succeeded" | "failed", extra = {}) {
+const threadPid = (threadId: string) =>
+  (sql.store.prepare("SELECT pid FROM thread WHERE id=?").get(threadId) as { pid: number }).pid;
+function command(
+  n: number,
+  state: "running" | "succeeded" | "failed" | "cancelled",
+  extra = {},
+  end = { finishedAt: new Date().toISOString() },
+) {
   const commands = sql.graph.commands.current();
   commands.accept({
     id: `command-${n}`,
@@ -636,9 +653,58 @@ function command(n: number, state: "running" | "succeeded" | "failed", extra = {
     state,
     runId: `run-${n}`,
     runDir: runDir(n),
-    ...(state === "running" ? {} : { finishedAt: new Date().toISOString() }),
+    ...(state === "running" ? {} : end),
   });
 }
+it("lets a finished run past the window go without its conversation, unless a chat or a later run has it", async () => {
+  const past = { finishedAt: "2020-01-02T00:00:00.000Z" };
+  const rollouts = [1, 2, 3, 4, 5, 6, 7].map((n) => seed(n));
+  for (const n of [1, 2, 3, 4, 5, 6, 7]) capsule(n);
+  command(1, "succeeded", {}, past); // nothing else names it
+  command(2, "succeeded"); // inside the window
+  command(3, "cancelled", {}, past); // the next one went on from it
+  command(4, "running", { continueFrom: "run-3" });
+  command(5, "succeeded", {}, past); // a turn of a chat
+  command(6, "failed", {}, past); // a chain that ended as a whole
+  command(7, "succeeded", { continueFrom: "run-6" }, past);
+  const thread = sql.graph.threads.createThread({ title: "Open", workspace: "in_place" });
+  const created_at = "2020-01-02T00:00:00.000Z";
+  const turn = { id: "t", thread_id: thread.id, ordinal: 1, run_id: "run-5", created_at };
+  sql.store.transaction(() =>
+    sql.store
+      .prepare(
+        "INSERT INTO turn(id,pid,thread_id,ordinal,run_id,created_at,prompt_sha,body) VALUES('t',?,?,1,'run-5',?,'p',?)",
+      )
+      .run(threadPid(thread.id), thread.id, created_at, Buffer.from(JSON.stringify(turn))),
+  );
+  const result = await native()(request());
+  expect(result.errors).toEqual([]);
+  expect(rollouts.map(existsSync)).toEqual([false, true, true, true, true, false, false]);
+});
+
+it("keeps a finished run's conversation for a vendor whose adapter cannot tell that it is gone", async () => {
+  const adapter = createCodexAdapter();
+  const lifetime = adapter.nativeHomeLifetime!;
+  if (lifetime.status !== "managed") throw new Error("missing native owner");
+  const named: string[][] = [];
+  const prune = vi.fn(async (input: Parameters<typeof lifetime.prune>[0]) => {
+    named.push([...input.protectedSessionIds]);
+    return lifetime.prune(input);
+  });
+  capsule(1);
+  command(1, "succeeded", {}, { finishedAt: "2020-01-02T00:00:00.000Z" });
+  for (const continuity of [adapter.continuity, undefined]) {
+    const subject = { ...adapter, continuity, nativeHomeLifetime: { ...lifetime, prune } };
+    await createNativeHomeRetention({
+      threads: sql.graph.threads,
+      isBusy: () => false,
+      registry: () => new Map([["codex", subject]]),
+      profiles: () => [],
+    })(request());
+  }
+  expect(named).toEqual([[], [id(1)]]);
+});
+
 it("prunes unrelated cold rollouts while active output and a queued continuation chain stay protected", async () => {
   const held = [seed(1), seed(2), seed(3)];
   for (const n of [1, 2, 3]) capsule(n);
