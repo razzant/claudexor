@@ -1,7 +1,5 @@
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { processTiming } from "@claudexor/util";
+import { processTiming, workerEntry } from "@claudexor/util";
 import { RetainedOutputPublisher } from "./retained-output.js";
 import {
   BULK_WORKER_ROLE,
@@ -13,15 +11,6 @@ import {
 } from "./bulk-protocol.js";
 // Keep the role in single-file bundles. Its guarded entry is inert on the main thread.
 import "./bulk-worker.js";
-
-function workerEntry(): URL {
-  const adjacent = new URL("./bulk-worker.js", import.meta.url);
-  if (existsSync(adjacent)) return adjacent;
-  // Source tests/dev use the built worker; production packages ship adjacent dist files.
-  if (import.meta.url.endsWith(".ts")) return new URL("../dist/bulk-worker.js", import.meta.url);
-  // esbuild defines import.meta.url to the containing CJS/ESM bundle URL.
-  return new URL(import.meta.url);
-}
 
 export function bulkUnavailable(
   code: "bulk_worker_failed" | "bulk_read_cancelled" | "daemon_stopping",
@@ -59,7 +48,7 @@ export class BulkExecutor {
 
   constructor(
     private readonly createWorker: () => Worker = () =>
-      new Worker(fileURLToPath(workerEntry()), {
+      new Worker(workerEntry(import.meta.url, "bulk-worker.js"), {
         workerData: { role: BULK_WORKER_ROLE },
         name: "claudexor-control-bulk",
       }),

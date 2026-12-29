@@ -12,6 +12,7 @@ export * from "./stream-echo.js";
 export * from "./text-preview.js";
 export * from "./libuv-pool.js";
 export * from "./ordered-append.js";
+export * from "./worker-entry.js";
 import { sensitiveResourcePolicy } from "./sensitive-resource.js";
 import { measureSync } from "./process-timing.js";
 import { createHash, randomUUID } from "node:crypto";
