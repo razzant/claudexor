@@ -39,7 +39,7 @@ const gone = (path: string) => lstatSync(path, { throwIfNoEntry: false }) === un
  * refused: it can lead to the person's own conversations. */
 function storeFolder(home: string, name: string): string | null {
   let path = home;
-  for (const part of [".gemini", "antigravity-cli", name]) {
+  for (const part of ["", ".gemini", "antigravity-cli", name]) {
     path = join(path, part);
     const entry = lstatSync(path, { throwIfNoEntry: false });
     if (!entry) return null;

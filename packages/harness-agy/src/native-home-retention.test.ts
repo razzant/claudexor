@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -235,10 +236,20 @@ it("leaves a folder that was written to, or led elsewhere, while the vendor clea
     rmSync(brains[0]!, { recursive: true });
     symlinkSync(brains[1]!, brains[0]!, "junction");
   });
-  expect((await moved.prune({})).errors).toEqual([
-    expect.stringContaining("is not a plain directory"),
-  ]);
-  expect(existsSync(outside.brain(1))).toBe(true);
+  // The whole profile, moved to another place with a link left behind.
+  const away = fixture();
+  away.seed(1);
+  const place = `${away.home}-moved`;
+  roots.push(place);
+  away.duringClean(() => {
+    renameSync(away.home, place);
+    symlinkSync(place, away.home, "junction");
+  });
+  for (const f of [moved, away])
+    expect((await f.prune({})).errors).toEqual([
+      expect.stringContaining("is not a plain directory"),
+    ]);
+  for (const f of [outside, away]) expect(existsSync(f.brain(1))).toBe(true);
 });
 
 it("holds a home whose store is reached through a link, and deletes nothing behind it", async () => {

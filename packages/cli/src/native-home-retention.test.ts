@@ -656,8 +656,21 @@ function command(
     ...(state === "running" ? {} : end),
   });
 }
+/** A chat whose only turn is `run-<n>`. */
+function chat(n: number) {
+  const thread = sql.graph.threads.createThread({ title: "Open", workspace: "in_place" });
+  const [run_id, created_at] = [`run-${n}`, past.finishedAt];
+  const turn = { id: "t", thread_id: thread.id, ordinal: 1, run_id, created_at };
+  sql.store.transaction(() =>
+    sql.store
+      .prepare(
+        "INSERT INTO turn(id,pid,thread_id,ordinal,run_id,created_at,prompt_sha,body) VALUES('t',?,?,1,?,?,'p',?)",
+      )
+      .run(threadPid(thread.id), thread.id, run_id, created_at, Buffer.from(JSON.stringify(turn))),
+  );
+}
+const past = { finishedAt: "2020-01-02T00:00:00.000Z" };
 it("lets a finished run past the window go without its conversation, unless a chat or a later run has it", async () => {
-  const past = { finishedAt: "2020-01-02T00:00:00.000Z" };
   const rollouts = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => seed(n));
   for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9]) capsule(n);
   command(1, "succeeded", {}, past); // nothing else names it
@@ -669,20 +682,28 @@ it("lets a finished run past the window go without its conversation, unless a ch
   command(7, "succeeded", { continueFrom: "run-6" }, past);
   command(8, "succeeded", { delegatedFromRunId: "run-5" }, past); // the chat's own child
   command(9, "succeeded", { continueFrom: "run-8" }, past); // and what went on from it
-  const thread = sql.graph.threads.createThread({ title: "Open", workspace: "in_place" });
-  const created_at = "2020-01-02T00:00:00.000Z";
-  const turn = { id: "t", thread_id: thread.id, ordinal: 1, run_id: "run-5", created_at };
-  sql.store.transaction(() =>
-    sql.store
-      .prepare(
-        "INSERT INTO turn(id,pid,thread_id,ordinal,run_id,created_at,prompt_sha,body) VALUES('t',?,?,1,'run-5',?,'p',?)",
-      )
-      .run(threadPid(thread.id), thread.id, created_at, Buffer.from(JSON.stringify(turn))),
-  );
+  chat(5);
   const result = await native()(request());
   expect(result.errors).toEqual([]);
   const kept = [false, true, true, true, true, false, false, true, true];
   expect(rollouts.map(existsSync)).toEqual(kept);
+});
+
+it("keeps what hangs on a chat through a whole pass, however many runs came after it", async () => {
+  writeFileSync(
+    join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+    "retention:\n  keep_last_runs_per_project: 0\n",
+  );
+  const rollouts = [1, 5, 8, 9].map((n) => seed(n, undefined, defaultNativeCodexHome()));
+  for (const n of [1, 5, 8, 9]) capsule(n);
+  command(1, "succeeded", {}, past);
+  command(5, "succeeded", {}, past);
+  command(8, "succeeded", { delegatedFromRunId: "run-5" }, past);
+  command(9, "succeeded", { continueFrom: "run-8" }, past);
+  chat(5);
+  const receipt = await recordedNative()({ dry_run: false });
+  expect(receipt.deleted_runs.map((run) => run.run_id)).toEqual(["run-1"]);
+  expect(rollouts.map(existsSync)).toEqual([false, true, true, true]);
 });
 
 it("keeps a finished run's conversation for a vendor whose adapter cannot tell that it is gone", async () => {

@@ -90,8 +90,9 @@ export function createCommandReferenceAccumulator(
     }
   };
 
-  /** An open chat keeps all that a thread export reaches from it: the export follows these links
-   * both ways (`readThreadClosure`), and a conversation that is gone makes it partial. */
+  /** An open chat keeps all that a thread export reaches from it, the runs as well as their
+   * conversations: the export follows these links both ways (`readThreadClosure`), and one that
+   * is gone makes it partial. */
   const openLinked = () => {
     const linked = new Map<string, string[]>();
     const link = (from: string, to: string) => {
@@ -108,7 +109,7 @@ export function createCommandReferenceAccumulator(
     for (let id = pending.pop(); id !== undefined; id = pending.pop())
       for (const next of linked.get(id) ?? []) {
         if (openRunIds.has(next)) continue;
-        openRunIds.add(next);
+        add(next);
         pending.push(next);
       }
   };
