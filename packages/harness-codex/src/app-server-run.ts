@@ -5,7 +5,6 @@ import type { HarnessEvent } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import {
   asObject,
-  codexAppServerEvents,
   codexAppServerQuota,
   codexAppServerReply,
   createCodexSteer,
@@ -43,6 +42,7 @@ import {
   ownsNotification,
 } from "./app-server-threads.js";
 import { CodexRpcRequests } from "./app-server-rpc.js";
+import { codexFrameReader, mapQueuedCodexEvents } from "./app-server-frame.js";
 import { streamCodexAppServer } from "./app-server-process.js";
 import { CodexAudioDelivery } from "./app-server-audio.js";
 import { CodexCompactionObserver } from "./app-server-compaction.js";
@@ -179,25 +179,19 @@ export async function* runCodexAppServer(
   };
   const observeOwnNotification = (frame: JsonObject): void =>
     compaction.observeArrival(frame, nativeThreadId, observeOwnFrame);
-  const onMessage = (message: unknown): void => {
-    const object = asObject(message);
-    if (!object) throw new Error("Codex app-server sent a non-object JSON-RPC frame");
-    if (!exact && !compaction.handedBack) autoReview.observe(object);
-    if (approvals.observe(object)) return;
-    if (typeof object["id"] === "number") {
-      if (rpc.receive(object["id"], object)) harnessReportedError = true;
-      return;
-    }
-    if (typeof object["method"] === "string") {
-      quota.observe(object);
-      observeOwnNotification(object);
-      steer.observeEcho(object);
-      enqueue(object);
-    }
-  };
+  const receive = codexFrameReader({
+    autoReview: () => (!exact && !compaction.handedBack ? autoReview : null),
+    approvals,
+    rpc,
+    reportError: () => void (harnessReportedError = true),
+    quota,
+    observeOwnNotification,
+    steer: (frame) => steer.observeEcho(frame),
+    enqueue,
+  });
   const process = (async (): Promise<void> => {
     try {
-      await streamCodexAppServer(input, abort.signal, onMessage, {
+      await streamCodexAppServer(input, abort.signal, receive, {
         onSpawn(childIo) {
           io = childIo;
           void childIo.closed.then(closeOwners);
@@ -409,7 +403,7 @@ export async function* runCodexAppServer(
             steer.deliveredEvents(notification) ??
             compaction.events(notification) ??
             quota.events(notification) ??
-            codexAppServerEvents(notification, sessionId, parseState, acceptsAnswer);
+            mapQueuedCodexEvents(notification, sessionId, parseState, acceptsAnswer);
           if (mapped) {
             for (const event of mapped) {
               if (event.type === "error") harnessReportedError = true;

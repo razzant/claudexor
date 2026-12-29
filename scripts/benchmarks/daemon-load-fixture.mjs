@@ -58,8 +58,8 @@ async function main() {
     });
   });
   const nativeRoll = LoopFactsWindow.prototype.roll;
-  LoopFactsWindow.prototype.roll = function () {
-    const window = nativeRoll.call(this);
+  LoopFactsWindow.prototype.roll = function (end) {
+    const window = nativeRoll.call(this, end);
     // Roll at the SAME boundary as the status facts, not the polling boundary.
     process.send?.({
       loopWindow: syncWindows.roll(window),

@@ -128,7 +128,74 @@ describe("bounded process timing", () => {
     expect(named).not.toContain("control.handler");
     // A quiet window names nothing: an old hold never sticks to a later one.
     timing.roll(10_000, "2026-12-23T00:00:30.000Z");
-    expect(timing.windowSections()).toEqual({ longest: [], longestDisk: [], work: {}, ioWork: {} });
+    expect(timing.windowSections()).toEqual({
+      longest: [],
+      longestDisk: [],
+      work: {},
+      ioWork: {},
+      longestCodexMessage: null,
+      longestCodexMapping: null,
+      longestMaintenance: null,
+      activeMaintenance: null,
+    });
+  });
+
+  it("keeps the worker's elapsed time across windows and consumes a queued reply once", () => {
+    const timing = new ProcessTiming();
+    const clock = new BigInt64Array(new SharedArrayBuffer(16));
+
+    timing.trackMaintenance(clock, "thread_closure");
+    timing.roll(10_000, "first", 310_000_000_000n);
+    expect(timing.windowSections().activeMaintenance).toBeNull(); // still starting up
+    clock[0] = 317_000_000_000n;
+    timing.roll(10_000, "started", 320_000_000_000n);
+    expect(timing.windowSections().activeMaintenance?.ageMs).toBe(3000);
+    timing.roll(10_000, "later", 620_000_000_000n);
+    expect(timing.windowSections().activeMaintenance).toEqual({
+      kind: "thread_closure",
+      ageMs: 303_000,
+    });
+    clock[1] = 621_000_000_000n;
+    timing.roll(10_000, "reply pending", 630_000_000_000n);
+    expect(timing.windowSections()).toMatchObject({
+      longestMaintenance: { kind: "thread_closure", durationMs: 304_000 },
+      activeMaintenance: null,
+    });
+    timing.finishMaintenance(clock);
+    timing.roll(10_000, "reply read");
+    expect(timing.windowSections().longestMaintenance).toBeNull();
+    for (const [kind, ms] of [
+      ["vacuum_into", 4],
+      ["integrity_check", 1],
+    ] as const) {
+      timing.trackMaintenance(clock, kind);
+      clock.set([1n, 1n + BigInt(ms) * 1_000_000n]);
+      timing.finishMaintenance(clock);
+    }
+    timing.roll(10_000, "two replies");
+    expect(timing.windowSections().longestMaintenance).toEqual({
+      kind: "vacuum_into",
+      durationMs: 4,
+    });
+    expect(timing.facts()).not.toHaveProperty("longestMaintenance");
+  });
+
+  it("chooses the oldest and longest maintenance requests before rounding", () => {
+    const timing = new ProcessTiming();
+    const first = new BigInt64Array(new SharedArrayBuffer(16));
+    const second = new BigInt64Array(new SharedArrayBuffer(16));
+    timing.trackMaintenance(first, "vacuum_into");
+    timing.trackMaintenance(second, "integrity_check");
+    first[0] = 100n;
+    second[0] = 400n;
+    timing.roll(1, "active", 1_000_500n);
+    expect(timing.windowSections().activeMaintenance).toEqual({ kind: "vacuum_into", ageMs: 1 });
+    first[1] = second[1] = 2_000_500n;
+    timing.roll(2, "completed", 3_000_000n);
+    expect(timing.windowSections().longestMaintenance).toEqual({
+      kind: "vacuum_into",
+      durationMs: 2,
+    });
   });
 
   it("keeps later disk ties and copies only named prune facts", () => {

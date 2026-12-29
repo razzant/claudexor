@@ -62,13 +62,16 @@ export function codexAppServerQuota({
 }: Pick<CodexAppServerRunInput, "spec" | "managedSubscription">) {
   const queued = new WeakMap<JsonObject, HarnessEvent[]>();
   return {
-    observe(frame: JsonObject): void {
-      if (!managedSubscription || frame["method"] !== ACCOUNT_RATE_LIMIT_UPDATE) return;
+    observe(frame: JsonObject): number | null {
+      if (!managedSubscription || frame["method"] !== ACCOUNT_RATE_LIMIT_UPDATE) return null;
       const params = asObject(frame["params"]);
-      if (!params || typeof params["threadId"] === "string") return;
+      if (!params || typeof params["threadId"] === "string") return null;
       const events = codexRateLimitEvents(params, spec.session_id);
       queued.set(frame, events);
+      let windows = 0;
       for (const event of events) {
+        // One event per mapped window. Credit depletion alone has neither field.
+        if (event.quota || event.payload?.["native_quota"]) windows++;
         event.credential_route = "vendor_native";
         const profileId = spec.credential_profile?.profile_id;
         if (profileId) {
@@ -77,6 +80,7 @@ export function codexAppServerQuota({
         }
         observeCredentialEventOnArrival(spec, event);
       }
+      return windows;
     },
     events: (frame: JsonObject) => queued.get(frame),
   };

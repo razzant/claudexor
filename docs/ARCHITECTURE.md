@@ -4897,15 +4897,38 @@ extends `windowMs`. The first window starts when the daemon arms the timer.
 
 A maximum delay or late close ≥1 s logs `loop_stall` with these facts, RSS,
 heap used and main-thread user plus system CPU (`threadCpuMs`, null if
-unavailable). Low CPU can reflect infrequent scheduling, paging or a wait
-in an unmeasured call.
-The log names the window's three longest labeled spans (`worstSyncInWindow`)
-and its three longest measured removal, rename or fsync calls (`longestDisk`,
-fixed site, completion time and duration). The write counts toward the next
-window. The log keeps the eight largest `work` totals and separate `ioWork`
-totals. It omits classes below 1 ms, including their disk samples.
-The lists overlap, so adding them double counts time. Unattributed busy
-time cannot be inferred by subtraction.
+unavailable). Low CPU can reflect scheduling, paging or a wait. Log-only details:
+
+- Codex keeps two independent maxima, each null without a sample ≥1 ms.
+  Both use fixed names (`other` for unlisted methods or item types, null for
+  absent item type). `fileChanges` gives the length of the `changes` array
+  on a fileChange item, otherwise null.
+- `longestCodexMessage` times synchronous JSON parsing through dispatch or
+  failure, including nested work. It gives UTF-8 bytes without framing and
+  elapsed `phasesMs` for stages reached. Parsing includes validation. Initial
+  `autoReview` precedes `approvals`. Replies use `rpc` and the pending method
+  if known. After `quota`, `notification` groups root handling (including
+  root-only review), steering and enqueueing. `checkedFilePaths` counts file
+  approval checks attempted, including move destinations and the first
+  refused path (zero if none, null outside file requests). `quotaWindows`
+  counts windows mapped on arrival (zero for credits alone, null if skipped
+  or interrupted).
+- `longestCodexMapping` times shared root and subagent event conversion,
+  excluding queue wait and delivery. The Codex `run.stream` total includes
+  arrivals and conversions of any duration, counting each section separately.
+- Store maintenance reports kind and age of the oldest active request
+  (`activeMaintenance`) and kind and duration of the longest completion
+  (`longestMaintenance`). Each completion counts once, on reply, exit or
+  the first loop close that sees its end stamp at or before the loop's
+  monotonic cutoff. Missing samples are null. Worker stamps cover non-SQL
+  work too, excluding queue and reply transit. Exit without an end stamp
+  contributes no duration.
+- `worstSyncInWindow` lists the three longest labeled spans. `longestDisk`
+  lists up to three removal, rename or fsync calls by duration, site and
+  completion time. The log keeps the eight largest `work` totals and separate
+  `ioWork` totals, omitting classes below 1 ms and their disk samples. The
+  write counts toward the next window. Samples overlap and cannot account
+  for all busy time.
 
 The root owner writes JSON stages and `[time] message` lines to `claudexord.log`
 (16 KiB per record, 256 KiB per generation). Opens check parent privacy, owner,

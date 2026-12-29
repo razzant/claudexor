@@ -76,6 +76,10 @@ export class CodexRpcRequests {
     });
   }
 
+  pendingMethod(id: number): string | undefined {
+    return this.pending.get(id)?.method;
+  }
+
   /** The caller has already separated incoming server requests from replies. */
   receive(id: number, frame: JsonObject): boolean {
     const request = this.pending.get(id);

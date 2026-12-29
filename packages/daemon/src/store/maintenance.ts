@@ -1,4 +1,4 @@
-import { measureWork } from "@claudexor/util";
+import { measureWork, processTiming } from "@claudexor/util";
 import { unlinkSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { BlobFiles } from "./blob-files.js";
@@ -25,6 +25,7 @@ import "./maintenance-worker.js";
 export interface MaintenanceWorkerData {
   [STORE_WORKER_DATA_KEY]: "maintenance";
   dbPath: string;
+  clock: BigInt64Array;
   hooks?: MaintenanceWorkerHooks;
 }
 
@@ -128,7 +129,7 @@ export interface MaintenanceControllerOptions {
 interface Pending {
   request: MaintenanceRequest;
   resolve: (value: never) => void;
-  reject: (error: Error) => void;
+  reject: (error: unknown) => void;
 }
 
 /**
@@ -148,6 +149,9 @@ export class MaintenanceController {
   private readonly processStartedAt: number;
   private readonly blobs: BlobFiles;
   private worker: Worker | null = null;
+  private readonly clock = new BigInt64Array(
+    new SharedArrayBuffer(2 * BigInt64Array.BYTES_PER_ELEMENT),
+  );
   private readonly queue: Pending[] = [];
   private inFlight: Pending | null = null;
   private nextId = 1;
@@ -307,10 +311,20 @@ export class MaintenanceController {
   }
 
   private pump(): void {
-    if (this.inFlight || this.queue.length === 0 || this.closing) return;
-    const pending = this.queue.shift()!;
-    this.inFlight = pending;
-    this.ensureWorker().postMessage(pending.request);
+    while (!this.inFlight && this.queue.length && !this.closing) {
+      const pending = this.queue.shift()!;
+      this.inFlight = pending;
+      try {
+        const worker = this.ensureWorker();
+        processTiming.trackMaintenance(this.clock, pending.request.kind);
+        worker.postMessage(pending.request);
+      } catch (error) {
+        // Startup or structured clone failed. No reply will release this slot.
+        processTiming.finishMaintenance(this.clock);
+        this.inFlight = null;
+        pending.reject(error);
+      }
+    }
   }
 
   private ensureWorker(): Worker {
@@ -318,6 +332,7 @@ export class MaintenanceController {
     const data: MaintenanceWorkerData = {
       [STORE_WORKER_DATA_KEY]: "maintenance",
       dbPath: this.store.paths.database,
+      clock: this.clock,
       ...(this.options.hooks ? { hooks: this.options.hooks } : {}),
     };
     const worker = new Worker(this.entry, {
@@ -328,6 +343,7 @@ export class MaintenanceController {
     worker.on("message", (response: MaintenanceResponse) => {
       const current = this.inFlight;
       if (!current || current.request.id !== response.id) return;
+      processTiming.finishMaintenance(this.clock);
       this.inFlight = null;
       if (response.ok) current.resolve(response.result as never);
       else {
@@ -335,7 +351,7 @@ export class MaintenanceController {
           response.code === "store_corrupt"
             ? new StoreCorruptError(response.error)
             : new StoreError("store_maintenance_failed", 503, true, response.error);
-        current.reject(this.store.failure(error, "maintenance worker") as Error);
+        current.reject(this.store.failure(error, "maintenance worker"));
       }
       this.pump();
     });
@@ -349,6 +365,7 @@ export class MaintenanceController {
       this.options.log?.(`store maintenance worker error: ${error.message}`);
     });
     worker.on("exit", (code) => {
+      processTiming.finishMaintenance(this.clock);
       if (this.worker !== worker) return;
       this.worker = null;
       if (this.closing) return;
