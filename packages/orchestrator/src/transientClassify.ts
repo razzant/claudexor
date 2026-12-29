@@ -315,6 +315,9 @@ export function completionVendorFailure(
 export interface FailureTelemetryState {
   /** Only this try can prove the rejected resume. */
   missingResume?: { tryId: string; sessionId: string; profileId: string | null; defer: boolean };
+  /** Its stale binding is retired, nothing was sent and its process is known to have ended: the
+   * next planner of a pool may still answer the turn. */
+  resumeSettled?: true;
   /** The recovery attempt can outlive its first process. Once it works, only a
    * continuation or a repair can follow, never Ask's original-prompt fallback. */
   recoveryTurn?: "pending" | "progressed" | "packet_failed";

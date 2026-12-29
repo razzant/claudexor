@@ -5509,9 +5509,10 @@ not retry automatically.
   account or Ask model. A lost send reply stops recovery for inspection.
   After disconnect, continuation or repair requires a confirmed start and
   that turn's own work. Ask cannot replay it on a fallback model.
-  Plan, single-try runs and Auto without a named account stop and retire
-  only that binding for the next turn. So does the Windows tree-proof
-  limitation alone, with no observed survivors and the warning intact.
+  Single-try runs and Auto without a named account stop and retire only
+  that binding for the next turn. So does Plan, except that in a pool the
+  next planner may still answer. The Windows tree-proof limitation alone,
+  with no observed survivors and the warning intact, stops them all.
   Solo Plan keeps the last planner's guidance even when an earlier planner
   missed required web evidence. Other cleanup uncertainty prevents recovery.
 - <a id="claude-missing-chat"></a>**Missing Claude chat.** Unless told otherwise,

@@ -24,6 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { runCliHarness, type spawnProcess } from "@claudexor/core";
+import { createFakeHarness } from "@claudexor/harness-fake";
 import { HarnessModel, RunFailure } from "@claudexor/schema";
 import {
   threadContinuityContext,
@@ -343,6 +344,23 @@ it("Plan says that nothing was sent, and the next message is told the whole thre
     expect(failure).toMatchObject({ category: "harness_error", nextActions: [REMEDY] });
     const next = await send(THREE);
     expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+    expect(next.launches).toEqual([{ who: "a", resumed: null, told: [ONE, TWO], end: "answered" }]);
+  }));
+
+it("Plan goes on with the next planner of its pool, and Claude is told the whole thread later", () =>
+  inThread(["a"], async ({ send, opened }) => {
+    const { sid, transcript } = await opened();
+    rmSync(transcript);
+    const other = createFakeHarness("fake-same-model-fallback");
+    const plan = await send(TWO, {
+      mode: "plan",
+      others: [other],
+      input: { primaryHarness: "claude", harnesses: ["claude", other.id], authPreference: "auto" },
+    });
+    expect(plan.launches).toEqual([lost(sid)]);
+    expect(plan.result.lifecycle, plan.result.summary).toBe("succeeded");
+    expect(existsSync(join(plan.result.runDir, "final", "plan.md"))).toBe(true);
+    const next = await send(THREE);
     expect(next.launches).toEqual([{ who: "a", resumed: null, told: [ONE, TWO], end: "answered" }]);
   }));
 

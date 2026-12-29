@@ -461,6 +461,30 @@ it("Plan fails once and the next message gets a packet with the whole thread", a
   assertPacket(calls);
 });
 
+it.each([
+  ["goes on with the next planner once the miss is certain", undefined, "succeeded"],
+  ["stops while the old process may still be there", windows, "failed"],
+] as const)("Plan in a pool %s", async (_, cleanup, lifecycle) => {
+  const s = thread();
+  const calls: Call[] = [];
+  const other = createFakeHarness("fake-same-model-fallback");
+  const o = await run({
+    ...s,
+    mode: "plan",
+    others: [other],
+    input: {
+      ...s.input,
+      primaryHarness: "codex",
+      harnesses: ["codex", other.id],
+      authPreference: "auto",
+    },
+    script: scripted(calls, { cleanup }),
+  });
+  expect(o.result.lifecycle, o.result.summary).toBe(lifecycle);
+  expect(methods(calls, "turn/start")).toHaveLength(0);
+  expect(s.input.onSessionRejected.mock.calls).toEqual([["codex", "a", old]]);
+});
+
 it.each(["solo", "Windows", "Council", "ordinary failure"])(
   "keeps the earlier Plan web block and attributes the last planner's remedy (%s)",
   async (scenario) => {

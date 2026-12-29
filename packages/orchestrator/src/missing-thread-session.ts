@@ -120,7 +120,7 @@ export async function rotatedTry(
   return error ? { kind: "terminal", error } : { kind: "continue", spec, delayMs: 0 };
 }
 
-/** Plan permits one native try. Leave its turn failed and invalidate only
+/** Plan permits one native try. Leave that try failed and invalidate only
  * the exact rejected binding, so a later turn receives the conversation. */
 export function deferMissingPlanSession(
   input: RunInput,
@@ -131,6 +131,7 @@ export function deferMissingPlanSession(
 ): string | null {
   if (!error || input.signal?.aborted || !unsent(spec, telemetry)) return null;
   rejectThreadSession(input, harness, spec);
+  if (!telemetry.missingResume?.defer) telemetry.resumeSettled = true;
   return nextTurn(telemetry);
 }
 

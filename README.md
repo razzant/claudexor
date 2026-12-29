@@ -535,8 +535,9 @@ fails, the field says `degraded` and the CLI and app show `earlier messages coul
 not be passed to the model`. The turn normally proceeds. Recovery after
 [Codex](docs/ARCHITECTURE.md#codex-missing-chat) or
 [Claude](docs/ARCHITECTURE.md#claude-missing-chat) loses a local chat requires a packet
-for a same-turn restart. Plan, single-try runs, Auto without a named account
-and limited Windows cleanup proof leave the message unsent until you try again.
+for a same-turn restart. After a confirmed refusal single-try runs, Auto without a
+named account and limited Windows cleanup proof leave the message unsent until you
+try again, and so does Plan unless another planner of its pool answers.
 If another account finishes a turn, returning to the
 first session brings it the missed question and answer. A stopped turn comes
 back with its recorded output marked unfinished. Deep Scan reports and plans
