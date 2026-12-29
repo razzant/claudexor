@@ -654,8 +654,9 @@ describe("AGY on a subscription an organization manages: input and attachments",
     return target;
   }
 
-  it.skipIf(process.platform === "win32").each(["policy_changed", "policy_unverifiable"])(
-    "keeps the command refusal and prior work when checking borrowed allow at continuation spawn (%s)",
+  const revisions = ["unchanged", "policy_changed", "policy_unverifiable"];
+  it.skipIf(process.platform === "win32").each(revisions)(
+    "checks borrowed allow at continuation spawn (%s)",
     async (reason) => {
       fixture.version = "1.6.5";
       const original = { permissions: { ...lists, allow: [...lists.allow, GRANT] } };
@@ -665,17 +666,36 @@ describe("AGY on a subscription an organization manages: input and attachments",
         fixture.beforeSpawn = () => {
           // Admission passed. Even an identical list behind a link cannot prove the revision.
           if (reason === "policy_changed") writeFileSync(settingsPath, JSON.stringify(revoked));
-          else linkSettings(settingsPath);
+          else if (reason === "policy_unverifiable") linkSettings(settingsPath);
         };
       };
       const out = await agent(repo, prompt, { refuse: true });
       expect(fixture.spawns).toHaveLength(2);
-      expect(fixture.launched).toBe(1);
       const args = fixture.spawns[1]!.args;
       expect(args).toContain("--conversation");
       expect(args).toContain("--settings");
       expect(existsSync(args[args.indexOf("--settings") + 1]!)).toBe(false);
       expect(savedProfile(settingsPath)).toEqual(reason === "policy_changed" ? revoked : original);
+      if (reason === "unchanged") {
+        expect(fixture.launched).toBe(2);
+        expect(args[args.indexOf("--conversation") + 1]).toBe("fixture");
+        expect(out.result.lifecycle).toBe("succeeded");
+        expect(out.seen).toMatchObject({
+          note: true,
+          refused: "curl",
+          session: {
+            permissions: {
+              allow: expect.arrayContaining([
+                ...original.permissions.allow,
+                `read_file(${join(out.result.runDir, "context")})`,
+              ]),
+            },
+          },
+        });
+        expect(changed(repo)).toEqual(["?? after.md", "?? notes.md"]);
+        return;
+      }
+      expect(fixture.launched).toBe(1);
       expect(changed(repo)).toEqual(["?? notes.md"]);
       expect(out.result.lifecycle).toBe("failed");
       expect(out.resumable).toMatchObject({

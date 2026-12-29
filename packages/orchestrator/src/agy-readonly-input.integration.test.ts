@@ -141,7 +141,8 @@ if (scenario.kind === 'deny') {
     if (scenario.instruction) openFiles([...listed.instructions.slice(1), ...listed.task]);
     tool(1, 'ACTIVE', 'read_file', { Path });
     tool(1, 'ERROR', 'read_file', { Path }, { error: scenario.instruction ? 'permission denied' : 'read interrupted' });
-    // Let stdout drain without a terminal result. The engine continues this session.
+    // The engine continues the started session after a missing or conflicting result.
+    if (scenario.conflict) result('Foreign answer.', { conversation_id: 'other' });
   } else if (scenario.instruction) {
     const listed = readListed();
     if (listed.task) openFiles(listed.task);
@@ -511,17 +512,20 @@ describe("AGY on a subscription an organization manages", () => {
     },
   );
 
-  it.each(["from memory", "after a second read failure"])(
+  it.each(["from memory", "after a second read failure", "after a conflicting result"])(
     "rejects a resumed answer %s",
     async (how) => {
       const { root, repo } = sandbox();
+      const longRetry = how === "after a second read failure";
+      const conflict = how === "after a conflicting result";
       fixture.scenario = {
         kind: "resume",
         memory: join(root, "conversation-memory.json"),
-        fromMemory: how === "from memory",
-        longRetry: how !== "from memory",
+        fromMemory: !longRetry,
+        longRetry,
+        conflict,
       };
-      const out = await ask(repo, prompt, how === "from memory" ? {} : { instructions });
+      const out = await ask(repo, prompt, longRetry ? { instructions } : {});
       expect(fixture.spawns).toHaveLength(2);
       const second = fixture.spawns[1]!;
       expect(second.spec.resume_session_id).toBe("fixture");
@@ -531,7 +535,26 @@ describe("AGY on a subscription an organization manages", () => {
       )!;
       expect(second.input).toContain(firstDir);
       expect(second.input).toContain("task-001.txt");
-      expect(second.input?.includes("input delivered as files")).toBe(how !== "from memory");
+      expect(second.input?.includes("input delivered as files")).toBe(longRetry);
+      if (conflict) {
+        const events = harnessEvents(out.events);
+        expect(events.some((event) => event.final)).toBe(false);
+        expect(events.filter((event) => event.type === "error")).toMatchObject([
+          {
+            payload: {
+              code: "agy_conversation_id_conflict",
+              earlier_session_id: "fixture",
+              native_session_id: "other",
+            },
+          },
+          {
+            payload: {
+              code: "agy_own_input_unread",
+              unread_files: expect.arrayContaining(["task-001.txt"]),
+            },
+          },
+        ]);
+      }
       expect(out.journal).toContain('"code":"agy_own_input_unread"');
     },
   );

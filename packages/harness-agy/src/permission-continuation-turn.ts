@@ -12,8 +12,7 @@ export type AgyProcessLaunch = {
   parseEvent: (obj: unknown, sessionId: string) => HarnessEvent[] | null;
   observeStderr: (text: string) => void;
   parseStderrFailure: (tail: string, sessionId: string) => HarnessEvent | null;
-  /** Set only for an in-call continuation: the launcher runs it right before
-   * spawn, after its own async preparation (`runCliHarness` `beforeSpawn`). */
+  /** In-call continuations only. runCliHarness calls this after async prep, just before spawn. */
   beforeSpawn?: () => void;
 };
 
@@ -307,8 +306,7 @@ class TurnSpeechProjection {
   }
 }
 
-/** Run ONE vendor process through its parser and native completion, projecting
- * its events (except `completed`) and returning the turn's typed outcome. */
+/** Yield one process's parsed events, returning `completed` in the turn outcome. */
 export async function* runAgyTurn(
   options: AgyTurnOptions,
 ): AsyncGenerator<HarnessEvent, AgyTurnOutcome> {
@@ -336,8 +334,7 @@ export async function* runAgyTurn(
   let cut: HarnessEvent | null = null;
   let notRetryable = false;
   let rateLimited = false;
-  // One irreversible conversation identity state per process: once rejected
-  // (mismatch, conflict, or premature vendor output), no later `init` can confirm it.
+  // A later `init` cannot undo rejection for a mismatch, conflicting IDs or premature output.
   let identity: "pending" | "confirmed" | "rejected" = expected !== null ? "pending" : "confirmed";
   let mismatch: string | null = null;
   let reportedConversation: string | null = null;
@@ -406,6 +403,7 @@ export async function* runAgyTurn(
         ) {
           identity = "confirmed";
           reportedConversation = expected;
+          options.ownInput?.confirmConversation(expected);
           observedModel = nonEmptyString(ev.observed_model);
           speech.interrupt();
           yield isContinuation
@@ -453,7 +451,11 @@ export async function* runAgyTurn(
         if (reported !== null && anchor !== null && reported !== anchor) {
           rejectIdentity(reported);
         } else {
-          if (reportedConversation === null) reportedConversation = reported;
+          // The orchestrator can retry this session even if a later frame conflicts.
+          if (reportedConversation === null && reported !== null) {
+            reportedConversation = reported;
+            options.ownInput?.confirmConversation(reported);
+          }
           if (seenFrameConversation === null) seenFrameConversation = reported;
           observedModel ??= nonEmptyString(ev.observed_model);
           speech.interrupt();
@@ -575,8 +577,6 @@ export async function* runAgyTurn(
     yield* projected.events;
   }
 
-  if (identity === "confirmed" && reportedConversation)
-    options.ownInput?.confirmConversation(reportedConversation);
   return {
     completed,
     ownAborted: own.signal.aborted,

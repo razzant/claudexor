@@ -36,7 +36,7 @@ describe("typed permission refusal across real attempt/continuity owner", () => 
     expect(outcome.result.lifecycle).toBe("failed");
   });
 
-  it("suggests starting again first when no read refusal was reported", () => {
+  it("suggests checking prior actions before restarting when no read refusal was reported", () => {
     const failure = classifyPermissionDenial({
       type: "error",
       session_id: "s",
@@ -44,7 +44,7 @@ describe("typed permission refusal across real attempt/continuity owner", () => 
       payload: { own_input_unread: true },
     });
     expect(harnessFailureNextActions(failure.category, [failure])[0]).toContain(
-      "Start the run again",
+      "Check what the run already did before restarting it",
     );
   });
 

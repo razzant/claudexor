@@ -4450,8 +4450,11 @@ retries and Ask's `fallback_model`. Agent stops even with another harness
 available because commands may already have run. Solo Plan may try the next
 planner. Ordinary `permission_denied` alone still permits configured fallback
 and repair. After `agy_own_input_unread`, explicit native Continue carries
-the full work order with undelivered follow-ups as uncertain input until
-an accepted start. Steering stays separate. The login and model remain available.
+the full work order with undelivered follow-ups as uncertain input. Steering
+stays separate. If a continuation crashes after copying the session capsule
+but before startup and its first continuity receipt, the next native Continue
+may omit the original task. Check `context/work-order.md` before proceeding.
+The login and model remain available.
 Check the reported path and version. If agy reported no refusal, check for
 prior effects before restarting. Otherwise shorten the input to fit inline,
 choose another account or ask the administrator to allow reads only in

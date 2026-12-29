@@ -71,8 +71,9 @@ profile and confirmed conversation retains reads and failed requests for
 task files and identical numbered instruction parts. Inline instructions
 replace their files. Unread input stops Agent even if another harness is
 available. Ask skips its fallback model. Solo Plan may try the next planner.
-Explicit native Continue carries the full work order and undelivered
-follow-ups as uncertain input until a process starts with them.
+After this error, explicit native Continue carries the full work order and
+undelivered follow-ups as uncertain input. If a continuation crashes before
+its first continuity receipt, the next native Continue may omit the original task.
 
 Print mode has no native media input (its `--input-format stream-json` carries
 text only), so a PNG, PDF or MP4 attachment is offered as an exact private copy,

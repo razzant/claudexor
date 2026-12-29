@@ -232,7 +232,7 @@ export function watchAgyOwnInput(
     const profile = options.profileId ? ` (profile ${options.profileId})` : "";
     const report = denial
       ? "agy reported a file read refusal."
-      : "agy reported no file read refusal. Start the run again.";
+      : "agy reported no file read refusal. Check what the run already did before restarting it.";
     const help = remedy(options, directory);
     const advice = denial
       ? `Shorten the input to under 128 KiB, use another account or ask the administrator to allow reads only in each run's own context directory (${dirname(directory)}).`

@@ -5247,10 +5247,13 @@ not retry automatically.
   work: the index carries its work order). Another harness, a session bound to
   another or an unrecorded folder or missing from the store the successor reads,
   and `continueCarrier: "packet"` leave only the last two. Native Continue sends
-  a notice (cause, undelivered input) and the caller's text. Only after
-  `agy_own_input_unread` does it include the full work order as uncertain input.
-  Until an accepted start, native retries and successors linked to the same
-  source attempt, conversation and profile carry it with undelivered follow-ups.
+  a notice (cause, undelivered input) and the caller's text. After
+  `agy_own_input_unread`, explicit native Continue and its retries carry the
+  full work order as uncertain input until an accepted start. Each intervening
+  run that copied the capsule without starting the session needs a
+  first-try `run.continuity` receipt linking the same conversation and profile
+  to the exact source run and attempt. A crash after copying the capsule but
+  before that receipt can leave the session resumable without the full order.
   Finished work with confirmed delivery needs only the caller's text.
   Empty follow-ups get a neutral notice, including on packets and after a
   rejected native first try falls back to a packet.
@@ -10434,8 +10437,7 @@ A read cut after requests for parts with none seen stops immediately.
 file refusal, or all parts after a failed directory read. It stops retries,
 Ask's `fallback_model` and further Agent rounds on any harness, since commands
 may already have run. Solo Plan can try the next planner. A permission denial
-alone still allows configured fallback or repair. Only unread input triggers
-the full work order on explicit native Continue.
+alone still allows configured fallback or repair.
 
 <a id="claude-moved-session-custody"></a>
 After progress: a typed vendor limit on an
@@ -10552,10 +10554,9 @@ before and after progress; other harnesses keep their prior dated-limit rules.
 A later typed non-quota failure of the same try (a final login refusal or an
 `api_error_status` other than 429) retires that try's quota signal before rotation
 or retry is decided. On a native carrier
-the user prompt is one constant notice ("the previous process stopped …
+the user prompt includes a standard notice ("the previous process stopped …
 continue from where it stopped … a cut-off tool call may or may not have taken
-effect … finish with a self-contained final message"). Only explicit Continue
-after `agy_own_input_unread` adds the full work order, until an accepted start.
+effect … finish with a self-contained final message").
 `instructions` are untouched (Claude resends its recorded
 system prompt on resume). Native and packet continuations pin an initially
 unspecified model to its attested id only when the route lists that id; observed

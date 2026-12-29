@@ -267,7 +267,9 @@ describe("agy input reads over a whole conversation dispatch", () => {
       { payload: { code: "agy_own_input_unread", denied_actions: [] } },
     ]);
     expect(errors[0]?.permission_denial).toBeUndefined();
-    expect(errors[0]?.error).toContain("no file read refusal. Start the run again");
+    expect(errors[0]?.error).toContain(
+      "no file read refusal. Check what the run already did before restarting it.",
+    );
   });
 
   it.each([undefined, 1.5, 1])(

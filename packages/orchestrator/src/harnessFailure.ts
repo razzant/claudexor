@@ -87,7 +87,7 @@ export function harnessFailureNextActions(
   if (unread)
     return [
       ...(!besideBilling && unread.adapterCode !== "permission_denied"
-        ? ["Start the run again"]
+        ? ["Check what the run already did before restarting it"]
         : []),
       "Check the reported profile and folder access, or use another account that can read the input files",
       "Shorten the prompt and instructions to under 128 KiB to send them inline",
