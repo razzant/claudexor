@@ -408,10 +408,11 @@ export function observeFailureTelemetry(t: FailureTelemetryState, ev: HarnessEve
         profileId: ev.credential_profile_id ?? null,
       };
     const vendorFailure = completionVendorFailure(ev);
-    const crash = classifyCompletedCrash(
-      ev.payload,
-      t.tryQuotaRefusal === true && vendorFailure !== null,
-    );
+    // The typed miss already says why its process exited (Claude Code exits 1 on it).
+    const crash =
+      t.missingResume?.tryId === ev.session_id
+        ? null
+        : classifyCompletedCrash(ev.payload, t.tryQuotaRefusal === true && vendorFailure !== null);
     if (crash) t.transientFailures.push(crash);
     t.vendorFailure = vendorFailure;
     t.tryQuotaRefusal = false;

@@ -13,7 +13,11 @@ import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { acceptedClaudeSubscription, reconcileClaudeMove } from "./session-move.js";
 import { readMove } from "./session-move-record.js";
-import { AmbiguousClaudeTranscript, claudeResumeFile } from "./continuity.js";
+import {
+  AmbiguousClaudeTranscript,
+  claudeResumeFile,
+  typeMissingClaudeSession,
+} from "./continuity.js";
 import { isSuccessResultFrame, isResultFrame } from "./interactive.js";
 import { FOREIGN_RESULT } from "./live-input.js";
 import { claudeRunPatchPath, probeClaudeHelp } from "./effort-probe.js";
@@ -74,6 +78,7 @@ export async function prepareMovedInvocation(
     subscription && sid && consentAllowed() && (await probe(spec, signal)) === "passed";
   let flagPassed = false;
   let launched = false;
+  let store: string | undefined;
   const status = (payload: Record<string, unknown>): HarnessEvent => ({
     type: "status",
     session_id: spec.session_id,
@@ -104,6 +109,7 @@ export async function prepareMovedInvocation(
           : null;
   return {
     launch(args: string[], effectiveStore?: string) {
+      store = effectiveStore;
       return {
         args,
         ...(writerGone ? { onTerminationConfirmed: writerGone, reportObservedExit: true } : {}),
@@ -199,7 +205,7 @@ export async function prepareMovedInvocation(
             disclosed = true;
             yield receipt;
           }
-          yield event;
+          yield subscription ? typeMissingClaudeSession(event, spec, store) : event;
         }
       } catch (error) {
         const receipt = !disclosed && consentReceipt();

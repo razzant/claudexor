@@ -6,13 +6,19 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { CONTINUITY_PROFILE_LOCATOR_ENV } from "@claudexor/core";
-import { HarnessEvent } from "@claudexor/schema";
-import { claudeContinuity, claudeProjectDirName, claudeStoreDir } from "./continuity.js";
+import { CONTINUITY_PROFILE_LOCATOR_ENV, RESUME_SESSION_MISSING } from "@claudexor/core";
+import { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import {
+  claudeContinuity,
+  claudeProjectDirName,
+  claudeStoreDir,
+  typeMissingClaudeSession,
+} from "./continuity.js";
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((r) => rmSync(r, { recursive: true, force: true })), 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
@@ -202,6 +208,94 @@ describe("claude continuity", () => {
         HarnessEvent.parse({ session_id: "s", ts: "t", ...event }),
       ),
     ).toBe(false);
+  });
+});
+
+describe("the exit of a resume whose conversation is gone", () => {
+  const sid = "00000000-0000-4000-8000-000000000001";
+  const line = `No conversation found with session ID: ${sid}`;
+  const typed = (
+    dir: string,
+    payload: Record<string, unknown> = {},
+    resume_session_id: string | null = sid,
+  ) => {
+    const ev = HarnessEvent.parse({
+      type: "completed",
+      session_id: "s",
+      ts: "t",
+      ...(payload["aborted"] ? { aborted: true } : {}),
+      payload: { exit_code: 1, stderr_tail: line, ...payload },
+    });
+    const spec = HarnessRunSpec.parse({
+      session_id: "s",
+      intent: "explain",
+      prompt: "q",
+      access: "readonly",
+      cwd: "/w",
+      resume_session_id,
+      credential_profile: {
+        profile_id: "a",
+        harness_id: "claude",
+        display_name: "a",
+        credential_kind: "config_dir_login",
+        isolation_locator: dir,
+      },
+    });
+    const out = typeMissingClaudeSession(ev, spec, dir);
+    if (out !== ev)
+      expect(out).toEqual({
+        ...ev,
+        credential_route: "vendor_native",
+        credential_profile_id: "a",
+        payload: { ...ev.payload, code: RESUME_SESSION_MISSING, native_session_id: sid },
+      });
+    return out !== ev;
+  };
+  const empty = () => {
+    const dir = store(process.env.CLAUDEXOR_CONFIG_DIR!, "gone");
+    seed(dir, "/w", "another-session", false);
+    return dir;
+  };
+
+  it.each([
+    [{}],
+    [{ harness_reported_error: true, process_exit_observed: true }],
+    [{ stderr_tail: `a warning\r\n${line}\r\n` }],
+  ])("is typed once the store holds no transcript of that id (%j)", (payload) => {
+    expect(typed(empty(), payload)).toBe(true);
+  });
+
+  it.each([
+    ["another id", { stderr_tail: line.replace(/1$/, "2") }],
+    ["words inside other text", { stderr_tail: `Example: ${line}` }],
+    ["a clean exit", { exit_code: 0 }],
+    ["a kill", { exit_code: undefined, exit_signal: "SIGKILL" }],
+    ["a Stop", { aborted: true }],
+    ["output cut short", { output_drain: "truncated" }],
+    ["an unconfirmed process tree", { termination_unconfirmed: { survivors: [], unresolved: [] } }],
+  ])("is not typed from %s", (_, payload) => {
+    expect(typed(empty(), payload)).toBe(false);
+  });
+
+  it("is not typed for a fresh launch", () => {
+    expect(typed(empty(), {}, null)).toBe(false);
+  });
+
+  it.each([
+    ["under this project", ["/w"]],
+    ["under the folder's former name", ["/former"]],
+    ["twice", ["/former", "/copy"]],
+  ])("is not typed while the store still holds the conversation %s", (_, folders) => {
+    const dir = empty();
+    for (const cwd of folders) seed(dir, cwd, sid, false);
+    expect(typed(dir)).toBe(false);
+  });
+
+  it("is not typed when the store cannot be read whole", () => {
+    const dir = store(process.env.CLAUDEXOR_CONFIG_DIR!, "linked");
+    const target = store(process.env.CLAUDEXOR_CONFIG_DIR!, "elsewhere");
+    symlinkSync(target, join(dir, "projects"), "junction");
+    expect(typed(dir)).toBe(false);
   });
 });
 

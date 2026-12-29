@@ -517,7 +517,7 @@ isolated throwaway envelopes and AUTO-ADOPTS the winner's patch into the live
 tree.
 
 After a lane switch, a gap (A→B→A), a change of folder (Antigravity) or a
-missing local chat (Cursor or Codex), a session can get the turns it missed in
+missing local chat (Cursor, Codex or Claude), a session can get the turns it missed in
 a bounded **continuation packet**. It carries recent turns verbatim, older turns
 as a cached summary or short entries, the active plan pointer and a workspace
 anchor. The packet is written as a file of that
@@ -532,8 +532,9 @@ carries the stats, the turn record stamps a `continuity` field (`native_resume` 
 prints one line. On a switch, the CLI and Mac app include the previous profile
 when known, e.g. `continued with thread context · 2 turns · switched from codex (work)`. If the packet
 fails, the field says `degraded` and the CLI and app show `earlier messages could
-not be passed to the model`. The turn normally proceeds. [Recovery after Codex
-loses a local chat](docs/ARCHITECTURE.md#codex-missing-chat) requires a packet
+not be passed to the model`. The turn normally proceeds. Recovery after
+[Codex](docs/ARCHITECTURE.md#codex-missing-chat) or
+[Claude](docs/ARCHITECTURE.md#claude-missing-chat) loses a local chat requires a packet
 for a same-turn restart. Plan, single-try runs, Auto without a named account
 and limited Windows cleanup proof leave the message unsent until you try again.
 If another account finishes a turn, returning to the

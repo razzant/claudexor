@@ -3658,7 +3658,9 @@ the operator's HOME and take from the lane only what lets Ask and Plan resume th
 session (`laneConfigEnv`): its `CLAUDE_CONFIG_DIR` for a Claude key or token, with or
 without a profile, and its chats for a Cursor account. An in-run account hop replaces
 that too. Missing Claude transcripts on those routes cause thread hydration instead
-of a dead `--resume`. Best-of and other disposable candidates keep their
+of a dead `--resume`. On a config-directory login Claude Code's own refusal decides
+(see [missing Claude chat](#claude-missing-chat)).
+Best-of and other disposable candidates keep their
 per-attempt envelope homes. Read-only Deep Scan scouts also use temporary homes
 and do not take a scoped key or token session from the lane. A missing profile
 ID by itself identifies neither the store nor the credential.
@@ -5512,6 +5514,21 @@ not retry automatically.
   limitation alone, with no observed survivors and the warning intact.
   Solo Plan keeps the last planner's guidance even when an earlier planner
   missed required web evidence. Other cleanup uncertainty prevents recovery.
+- <a id="claude-missing-chat"></a>**Missing Claude chat.** Unless told otherwise,
+  Claude Code deletes a conversation that was idle for 30 days. On a
+  config-directory login its `--resume` then exits 1 before any request, with
+  `No conversation found with session ID: <id>`. The same words cover a
+  conversation stored twice or out of reach for now. So the adapter reports
+  `resume_session_missing` only when a fully read exit refused exactly the
+  requested id and no project folder of that account's store holds its
+  transcript. Any other refusal fails the try and keeps the binding. A moved
+  project needs none of this: Claude Code finds the only transcript of an id in
+  any project of the store.
+  The [recovery](#codex-missing-chat) is the same but for one thing. Claude Code
+  takes the message with its launch, so there is no separate send to watch: the
+  new session follows the ordinary rules of a first try. It can be retried, move
+  to another account or, in Ask, use the fallback model, each time with the
+  whole-thread packet. A PDF in the refused message was not sent either.
 - `POST /v2/threads/:id/trash` moves a thread into recoverable trash for 30 days
   (`trashedAt`, `purgeAfter`); a trashed thread refuses edits and new turns, and
   a turn already running finishes normally. `restore` returns it to its

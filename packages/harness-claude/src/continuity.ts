@@ -20,10 +20,12 @@ import {
   CONTINUITY_PROFILE_KIND_ENV,
   CONTINUITY_HELD_FILE_ENV,
   normalizeThroughExistingAncestor,
+  RESUME_SESSION_MISSING,
   type EnvMap,
   type HarnessContinuityCapability,
   type NativeSessionFormatEvidence,
 } from "@claudexor/core";
+import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { claudeNativeEnv, claudeOAuthConfigDir } from "./native-home.js";
 import { canonicalProfileConfigDir } from "./profile.js";
 import {
@@ -120,6 +122,37 @@ function locateTranscript(sid: string, cwd: string, store: string, strict = fals
 /** Recheck the vendor's session lookup immediately before dispatch. */
 export function claudeResumeFile(sid: string, cwd: string, store: string, moved: boolean) {
   return locateTranscript(sid, cwd, canonicalProfileConfigDir(store), moved)?.file;
+}
+
+/**
+ * Type the exit of a login's resume whose conversation is gone (`RESUME_SESSION_MISSING`).
+ * Claude Code looks a conversation up before it sends anything, so its refusal of this exact id
+ * says that no message went out. The same words also cover a conversation stored twice or out
+ * of reach for now, so no project folder of the store this process ran on may hold it either.
+ */
+export function typeMissingClaudeSession(
+  ev: HarnessEvent,
+  { resume_session_id: sid, credential_profile: profile, cwd }: HarnessRunSpec,
+  store: string | undefined,
+): HarnessEvent {
+  if (ev.type !== "completed" || ev.aborted || !ev.payload || !sid || !store) return ev;
+  const { exit_code, stderr_tail, output_drain, termination_unconfirmed } = ev.payload;
+  const stderr = typeof stderr_tail === "string" ? stderr_tail.split(/\r?\n/) : [];
+  const refused = stderr.some(
+    (line) => line.trim() === `No conversation found with session ID: ${sid}`,
+  );
+  if (!refused || !exit_code || output_drain || termination_unconfirmed) return ev;
+  try {
+    if (claudeResumeFile(sid, cwd, store, false)) return ev;
+  } catch {
+    return ev; // A store that cannot be read proves no absence.
+  }
+  return {
+    ...ev,
+    credential_route: "vendor_native",
+    ...(profile ? { credential_profile_id: profile.profile_id } : {}),
+    payload: { ...ev.payload, code: RESUME_SESSION_MISSING, native_session_id: sid },
+  };
 }
 
 export const claudeContinuity: HarnessContinuityCapability = {
