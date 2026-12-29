@@ -68,6 +68,19 @@ export const GcRunDeletion = z
   .strict();
 export type GcRunDeletion = z.infer<typeof GcRunDeletion>;
 
+export const GcKeptCopies = z
+  .object({
+    reason: z
+      .enum(["work", "unproven"])
+      .describe(
+        "work: a change, a new file or a Git object of its own, or kept because its changes could not be captured; unproven: Git could not tell, or its record names another place.",
+      ),
+    count: z.number().int().positive(),
+    example: z.string().describe("One of them: its run and its directory."),
+  })
+  .strict();
+export type GcKeptCopies = z.infer<typeof GcKeptCopies>;
+
 export const GcKeepCounts = z
   .object({
     active: z.number().int().nonnegative().default(0),
@@ -249,6 +262,18 @@ export const ControlGcReceipt = z
       .nonnegative()
       .default(0)
       .describe("Number of orphan lane directories removed during this pass."),
+    released_copies: z
+      .array(GcRunDeletion)
+      .default([])
+      .describe(
+        "Working copies of stopped runs released (or would-be under dry_run), each with its scoped home: past the run window and proven to hold nothing beyond their checkout. The run named here follows the ordinary run rules from now on.",
+      ),
+    kept_copies: z
+      .array(GcKeptCopies)
+      .default([])
+      .describe(
+        "Working copies of stopped runs that are past the run window and stay though no live run, thread or retained command names them, by reason. Informational, never a hold: such a copy waits to be continued, applied or discarded and holds nothing else back.",
+      ),
     freed_bytes: z
       .number()
       .int()

@@ -3878,7 +3878,8 @@ Read raw `events.jsonl` or `--json-stream`: the `harness.event` status has
 fact on the outer `run.continuity` payload. The strict continuity receipt and
 the structured Control API and MCP continuity summaries omit this field.
 Events: `system/init` → `started` (carries `native_session_id` for
-`--resume`); `system/api_retry` → typed `status` (kind `api_retry`, typed
+`--resume`, see [missing chat recovery](ARCHITECTURE.md#claude-missing-chat));
+`system/api_retry` → typed `status` (kind `api_retry`, typed
 `rate_limit`/`transient` enrichment); `assistant` content blocks → `message` /
 `thinking` / `tool_call` (Edit/Write family also → `file_change`; TodoWrite
 and Task tools also carry plan progress); `user` tool_result blocks →

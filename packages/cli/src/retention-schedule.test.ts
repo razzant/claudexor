@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -13,6 +13,7 @@ afterEach(() => {
 const receipt = {
   freed_bytes: 0,
   deleted_runs: [],
+  released_copies: [{ run_id: "run-old", project_root: "/project", freed_bytes: 0 }],
   deleted_reviews: [],
   errors: [],
 } as unknown as ControlGcReceipt;
@@ -36,9 +37,11 @@ it("promptly drains capped passes, revisits age eligibility periodically, and ca
   };
   const more = vi.fn((completed?: ControlGcReceipt) => completed === receipt && calls < 3);
   run.hasMore = more;
-  const stop = scheduleStartupRetention(run, options());
+  const opts = options();
+  const stop = scheduleStartupRetention(run, opts);
   await vi.advanceTimersByTimeAsync(10);
   expect(more).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(readFileSync(opts.logPath, "utf8")).toContain("(0 runs, 1 working copies, 0 reviews, ");
   await vi.advanceTimersByTimeAsync(2);
   expect(calls).toBe(3);
   await vi.advanceTimersByTimeAsync(999);

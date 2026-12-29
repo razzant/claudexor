@@ -21,6 +21,18 @@ export function gcReceiptNotes(receipt: ControlGcReceipt, ownedRoot: string): st
   );
   for (const hold of receipt.holds)
     notes.push(`hold ${hold.class}: ${hold.count}; ${hold.example}`);
+  const copies = receipt.released_copies;
+  if (copies.length > 0) {
+    const verb = receipt.dry_run ? "would release" : "released";
+    const mb = copies.reduce((sum, copy) => sum + copy.freed_bytes, 0) / (1024 * 1024);
+    notes.push(
+      `${verb} ${copies.length} untouched working cop${copies.length === 1 ? "y" : "ies"} of stopped runs, ${mb.toFixed(1)} MiB`,
+    );
+  }
+  for (const { reason, count, example } of receipt.kept_copies)
+    notes.push(
+      `old working copies kept, ${reason === "work" ? "with work in them" : "which nobody could compare"}: ${count}; ${example}`,
+    );
   // Advisory disclosure of foreign top-level data-root entries (never
   // deleted; absent on old daemons or a failed scan — errors carry the why).
   const foreign = receipt.data_root_unrecognized;
