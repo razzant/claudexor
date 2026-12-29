@@ -29,6 +29,7 @@ export type NativeHomeLifetime =
   | {
       status: "managed";
       preserves: string;
-      home(env: EnvMap): string;
+      /** Null where the route uses the person's own vendor home, which the engine never prunes. */
+      home(env: EnvMap): string | null;
       prune(input: NativeHomeRetentionInput): Promise<NativeHomeRetentionResult>;
     };

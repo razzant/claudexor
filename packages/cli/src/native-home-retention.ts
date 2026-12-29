@@ -141,6 +141,10 @@ export function createNativeHomeRetention(deps: {
                 ? { [CONTINUITY_PROFILE_LOCATOR_ENV]: profile.isolation_locator }
                 : {},
             );
+            if (report.home === null) {
+              report.reason = "this route uses the person's own vendor home, not one of the engine";
+              continue;
+            }
             if (seen.has(report.home)) {
               report.reason = "same native home already considered this pass";
               continue;

@@ -50,7 +50,7 @@ vi.mock("@claudexor/harness-agy", async (importOriginal) => {
     prepareAgyProfileKeychain: vi.fn(),
     runAgyPrintCommand: (...args: Parameters<typeof actual.runAgyPrintCommand>) =>
       printSeam.fake
-        ? printSeam.fake(args[0], args[1], args[2])
+        ? printSeam.fake(args[0], String(args[1]), args[2])
         : actual.runAgyPrintCommand(...args),
   };
 });

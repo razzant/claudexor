@@ -301,7 +301,7 @@
               "type": "integer",
               "exclusiveMinimum": 0,
               "default": 30,
-              "description": "Delete terminal, unreferenced run trees older than this many days."
+              "description": "Delete terminal, unreferenced run trees older than this many days, and with them the conversations of Codex, Claude Code and Antigravity that nothing names any more."
             },
             "reviews_max_age_days": {
               "type": "integer",

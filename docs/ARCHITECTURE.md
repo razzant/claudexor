@@ -7339,8 +7339,9 @@ finished (or would-be-finished) purges; like `data_root_unrecognized` both are
 opt-in (`trash_purge_report`, sent only by a lockstep CLI), the startup pass
 requests them for its log line, and `claudexor gc` prints them.
 NATIVE HOME RETENTION uses each adapter's `nativeHomeLifetime` contract. The
-same pass applies the run-age window (30 days by default) to Codex rollout files
-under its owned default home and every registered config-dir profile, including
+same pass applies the run-age window (30 days by default) to Codex rollout files,
+Claude sessions and Antigravity conversations under the engine's owned default home
+(Antigravity has none) and every registered config-dir profile, including
 disabled profiles. A full reference inventory precedes deletion: all non-purged
 SQL thread sessions across retained generations, every retained attempt's typed
 session capsule, and every retained run's typed resumable record protect their
@@ -7399,10 +7400,29 @@ same race applies while recording the parent directory's metadata after unlink.
 Each pass removes at most 500 native files and promptly continues when capped.
 Credentials, configuration, SQLite logs/indexes, archived sessions, unknown
 filenames/layouts and symlinks remain untouched. Codex SQLite reclamation
-is **not pruned: no proven independent row/file lifetime contract**. Claude is
-**not pruned: its CLI owns transcript expiry and the engine has no independent
-sidecar deletion proof**. Cursor, Agy and OpenCode are **not pruned: their native
-session/index relationships have no proven independent pruning contract**. ACP is
+is **not pruned: no proven independent row/file lifetime contract**.
+
+Antigravity conversations in a named profile HOME follow the same window and the same
+reference inventory, through the vendor's own `agy conversations clean --yes <id…>` (CLI
+1.5.19 or newer; an older one keeps the home and says so). A conversation is as young as
+the last write to its database, its log or anything in its `brain/<id>` folder. Up to 50
+ids go in one call, after a fresh reference proof with no await in between. The vendor
+removes the database with its index entry, passes over a conversation that a process has
+open, and leaves `brain/<id>`; the engine removes that folder only for a conversation whose
+database it saw disappear. Without a named profile the CLI runs in the person's own HOME,
+which the engine never prunes.
+
+Claude sessions in the owned default home and every config-dir profile follow the same
+window and inventory. A session is `projects/<folder>/<id>.jsonl` with the `<id>/` folder
+beside it, in every working folder's directory that holds the id, and is as young as the
+last write to any of them. After a fresh reference proof its transcripts are checked against
+the inventory and unlinked in one synchronous step, and the folders follow. Memory, plugins,
+settings, names of any other form and links stay. The CLI's own daily sweep
+(`cleanupPeriodDays`, 30 days unless the account's `settings.json` says otherwise) runs
+beside it; it takes the small files kept by session id elsewhere, and because it sees idle
+time only it can also remove a session that a thread still names. The engine never passes it
+a shorter period. Cursor and OpenCode are **not pruned: their native session/index
+relationships have no proven independent pruning contract**. ACP is
 **not pruned: the protocol supplies no vendor-independent native storage contract**.
 The adapter is the owner of those declarations; the engine never guesses a format.
 

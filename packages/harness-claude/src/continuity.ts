@@ -268,7 +268,7 @@ const CLAUDE_SESSION_EVIDENCE: NativeSessionFormatEvidence = {
 };
 
 /** Native persistence is owned together with this adapter's resume contract. */
-export const claudePersistence = {
+export const claudeSessionPersistence = {
   continuity: claudeContinuity,
   nativeSessionExport: {
     storeRoot: claudeStoreDir,
@@ -302,10 +302,5 @@ export const claudePersistence = {
           "project files and temporary output a transcript names are not session material and are never followed",
       },
     ],
-  },
-  nativeHomeLifetime: {
-    status: "not_pruned" as const,
-    reason:
-      "The Claude CLI owns transcript expiry; independent pruning of its session sidecars is not proven safe.",
   },
 };

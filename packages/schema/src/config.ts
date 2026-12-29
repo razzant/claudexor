@@ -285,7 +285,9 @@ export const GlobalConfig = z
           .int()
           .positive()
           .default(30)
-          .describe("Delete terminal, unreferenced run trees older than this many days."),
+          .describe(
+            "Delete terminal, unreferenced run trees older than this many days, and with them the conversations of Codex, Claude Code and Antigravity that nothing names any more.",
+          ),
         reviews_max_age_days: z
           .number()
           .int()

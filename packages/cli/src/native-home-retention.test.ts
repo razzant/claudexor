@@ -298,7 +298,7 @@ it("integrates native cleanup with GC even without opt-in and discloses it only 
 });
 it("declares unsupported vendor contracts instead of guessing database ownership", () => {
   const adapters = buildRegistry({ includeFakes: false });
-  for (const name of ["claude", "cursor", "agy", "opencode", "copilot"]) {
+  for (const name of ["cursor", "opencode", "copilot"]) {
     const adapter = adapters.get(name);
     expect(adapter, name).toBeDefined();
     expect(adapter!.nativeHomeLifetime).toMatchObject({
@@ -306,6 +306,30 @@ it("declares unsupported vendor contracts instead of guessing database ownership
       reason: expect.stringMatching(/contract|expiry/),
     });
   }
+});
+
+it("leaves the person's own vendor home alone, without a hold or an error", async () => {
+  const adapter = buildRegistry({ includeFakes: false }).get("agy")!;
+  const lifetime = adapter.nativeHomeLifetime!;
+  if (lifetime.status !== "managed") throw new Error("missing native owner");
+  const prune = vi.fn(lifetime.prune);
+  adapter.nativeHomeLifetime = { ...lifetime, prune };
+  const result = await createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => false,
+    registry: () => new Map([["agy", adapter]]),
+    profiles: () => [],
+  })(request());
+  expect(result).toMatchObject({ errors: [], holds: [], heldHomes: 0, truncated: false });
+  expect(result.reports).toMatchObject([
+    {
+      harness_id: "agy",
+      home: null,
+      status: "not_pruned",
+      reason: expect.stringContaining("own vendor home"),
+    },
+  ]);
+  expect(prune).not.toHaveBeenCalled();
 });
 
 it("completes with zero holds using the production default native registry and no projects", async () => {
@@ -543,11 +567,11 @@ it("preserves native hold history when cancelled as native evaluation starts", a
   });
   await run({ dry_run: false });
   const first = readLastRetention(sql.store)!;
-  expect(first.held).toEqual({ roots: 1, native_homes: 1 });
-  expect(first.holds.map((hold) => hold.class).sort()).toEqual([
-    "missing_partition",
-    "native_home_veto",
-  ]);
+  // The engine's own default homes of Codex and of Claude.
+  expect(first.held).toEqual({ roots: 1, native_homes: 2 });
+  expect(new Set(first.holds.map((hold) => hold.class))).toEqual(
+    new Set(["missing_partition", "native_home_veto"]),
+  );
   cancel = true;
   const interrupted = await run({ dry_run: false, native_home_report: true });
   await drain;
