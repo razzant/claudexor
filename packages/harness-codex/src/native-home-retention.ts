@@ -7,6 +7,7 @@ import type {
 } from "@claudexor/core";
 import { canonicalIsolationLocator } from "@claudexor/core";
 import { codexContinuity, codexStoreHome } from "./continuity.js";
+import { forgetVanishedConversations } from "./history-view.js";
 import { CODEX_SESSION_ID, RolloutInventory, rolloutPathDisappeared } from "./rollout-lineage.js";
 
 /** Retire cold dated rollout files only after the inventory has accounted for
@@ -197,9 +198,10 @@ async function prune(input: NativeHomeRetentionInput) {
 const codexNativeHomeLifetime: NativeHomeLifetime = {
   status: "managed",
   preserves:
-    "Credentials, configuration, SQLite logs/indexes, archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass.",
+    "Credentials, configuration, SQLite logs/indexes (of the history index all but the rows of conversations without a file), archived sessions, unknown layouts, referenced or recent rollout groups, and all rollouts named as history bases during this pass.",
   home: (env) => canonicalIsolationLocator(codexStoreHome(env), "Codex retention home"),
   prune,
+  tidy: forgetVanishedConversations,
 };
 
 export const codexPersistence = {

@@ -656,6 +656,39 @@ function command(
     ...(state === "running" ? {} : end),
   });
 }
+it("tidies the homes once all of them are pruned, counts what that gave back and names a failure", async () => {
+  const adapter = createCodexAdapter();
+  const lifetime = adapter.nativeHomeLifetime!;
+  if (lifetime.status !== "managed") throw new Error("missing native owner");
+  const steps: string[] = [];
+  const prune = (input: Parameters<typeof lifetime.prune>[0]) => {
+    steps.push("prune");
+    return lifetime.prune(input);
+  };
+  const tidy = async (home: string) => {
+    steps.push("tidy");
+    if (home === profile().isolation_locator) throw new Error("unreadable index");
+    return { freedBytes: 5, more: true };
+  };
+  const gc = createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => false,
+    registry: () =>
+      new Map([["codex", { ...adapter, nativeHomeLifetime: { ...lifetime, prune, tidy } }]]),
+    profiles: () => [profile()],
+  });
+  await gc(request(true));
+  expect(steps.splice(0)).toEqual(["prune", "prune"]);
+  const result = await gc(request());
+  expect(steps).toEqual(["prune", "prune", "tidy", "tidy"]);
+  expect(result).toMatchObject({ freedBytes: 5, truncated: true });
+  expect(result.errors).toEqual([expect.stringContaining("unreadable index")]);
+  expect(result.reports.map((report) => [report.freed_bytes, report.truncated])).toEqual([
+    [5, true],
+    [0, false],
+  ]);
+});
+
 /** A chat whose only turn is `run-<n>`. */
 function chat(n: number) {
   const thread = sql.graph.threads.createThread({ title: "Open", workspace: "in_place" });
