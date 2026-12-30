@@ -32,18 +32,24 @@ on GitHub Releases.
 
      The conversation of an earlier try or of a reviewer goes after the window, and a
      later export of the chat names the gap. If you need complete transcripts, run
-     `claudexor thread export` before you upgrade. Sign-ins, settings and Claude's
-     memory stay. Your own Claude Code and Antigravity folders are not touched.
-     Claude Code itself still deletes conversations that were idle for 30 days.
+     `claudexor thread export` before you upgrade. `claudexor thread-retire` refuses
+     such a chat from then on, even with a complete export made earlier: finish a
+     planned retirement before you upgrade.
+
+     Sign-ins, settings and Claude's memory stay. Your own Claude Code and
+     Antigravity folders are not touched. Claude Code itself still deletes
+     conversations that were idle for 30 days.
   2. **Working copies of interrupted runs (#914).** An isolated copy is kept so that
      its run can be continued in it. Past the run window it is now released if
      nothing names its run and Git finds no change, no new file and no commit or
      stash of its own in it. **Files that your ignore rules hide do not count as
      work.** They go with the copy, and so does its private home folder. A copy with
-     work in it stays until you continue, apply or discard it. While the run is
-     listed it can still be continued, and then starts from the project itself.
-     `claudexor gc` counts the released and the kept copies;
-     `claudexor gc --dry-run --json` names the runs.
+     work in it stays until you continue, apply or discard it, and so does one with a
+     file marked `assume-unchanged` or `skip-worktree`, which Git does not look at.
+     While the run is listed it can still be continued, and then starts from the
+     project itself. `claudexor gc` counts the released and the kept copies;
+     `claudexor gc --dry-run --json` names every copy it would release and one
+     example of those that stay.
   3. **Space that comes back by itself (#903, #905).** Every accepted request is
      stored once. The engine used to keep a second copy in its event stream. It now
      compares the existing copies larger than 64 KiB with their originals in the
