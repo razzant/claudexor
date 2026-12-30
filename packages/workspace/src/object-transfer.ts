@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { stat } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileSink, gitObserved, GitOperationError } from "./git-observed.js";
 import {
@@ -76,19 +76,16 @@ function packIndexObjectCount(idxPath: string): number {
 }
 
 /** Object ids of a version-2 pack index, read in bounded chunks (no whole-file read). */
-export function packIndexObjectIds(
-  idxPath: string,
-  hashLength: 20 | 32,
-  checkLayout = false,
-): string[] {
+export function packIndexObjectIds(idxPath: string, hashLength: 20 | 32, verify = false): string[] {
   const fd = openSync(idxPath, "r");
   try {
     const { header, count } = readPackIndexHeader(fd, idxPath);
     // v2 layout: header, fanout, sorted oids, crc32s, offsets, large offsets, checksums.
     const minimum = PACK_INDEX_HEADER + count * (hashLength + 8) + 2 * hashLength;
-    const extra = fstatSync(fd).size - minimum;
+    const size = fstatSync(fd).size;
+    const extra = size - minimum;
     if (extra < 0) throw new Error(`short pack index ${idxPath}`);
-    if (checkLayout) {
+    if (verify) {
       // Git can reject the index and still answer "missing" with exit zero. Before
       // trusting an absence, rule out a torn fanout and an impossible offset table.
       for (let at = 12; at < header.length; at += 4)
@@ -96,22 +93,27 @@ export function packIndexObjectIds(
           throw new Error(`non-monotonic pack index ${idxPath}`);
       if (extra % 8 || extra > count * 8) throw new Error(`invalid pack index size ${idxPath}`);
     }
-    const oids: string[] = [];
+    // A smaller count can make the last entries look like large offsets. Prune
+    // must verify the bytes it reads, including the pack checksum at the end.
+    const checksum = verify
+      ? createHash(hashLength === 20 ? "sha1" : "sha256").update(header)
+      : null;
     const chunk = Buffer.alloc(hashLength * 4096);
-    for (let index = 0; index < count;) {
-      const take = Math.min(4096, count - index);
-      const read = readSync(
-        fd,
-        chunk,
-        0,
-        take * hashLength,
-        PACK_INDEX_HEADER + index * hashLength,
-      );
-      if (read !== take * hashLength) throw new Error(`short pack index ${idxPath}`);
-      for (let entry = 0; entry < take; entry += 1)
-        oids.push(chunk.toString("hex", entry * hashLength, (entry + 1) * hashLength));
-      index += take;
+    const read = (at: number, length: number) => {
+      if (readSync(fd, chunk, 0, length, at) !== length)
+        throw new Error(`short pack index ${idxPath}`);
+      return chunk.subarray(0, length);
+    };
+    const oids: string[] = [];
+    const end = checksum ? size - hashLength : PACK_INDEX_HEADER + count * hashLength;
+    for (let at = PACK_INDEX_HEADER; at < end; at += chunk.length) {
+      const bytes = read(at, Math.min(chunk.length, end - at));
+      checksum?.update(bytes);
+      for (let i = 0; i < bytes.length && oids.length < count; i += hashLength)
+        oids.push(bytes.toString("hex", i, i + hashLength));
     }
+    if (checksum && !checksum.digest().equals(read(end, hashLength)))
+      throw new Error(`invalid pack index checksum ${idxPath}`);
     return oids;
   } finally {
     closeSync(fd);

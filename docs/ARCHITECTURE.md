@@ -12596,11 +12596,11 @@ code touching one of these areas must honor it or change it explicitly here.
   that an interrupted Git was still streaming a big file into
   (`objects/pack/tmp_*`), and a pack goes with all that Git put beside it (a fetched
   one's `.promisor` and `.rev`). An object Git misses may live only in the user's
-  repository. Prune checks each gap against loose names and paired pack indexes.
+  repository. Prune checks gaps against loose names and paired pack indexes.
   Git ignores either file alone. It can list a tree without reading it, so one
   `diff-tree --stdin` checks each tree's direct children against the walk.
-  A missed local object or a read error defers deletion. An invalid index header
-  or size fails the pass before the sweep.
+  A missed local object or read error defers deletion. A bad index header,
+  size or checksum fails the pass before the sweep.
   A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole
   and unreadable still refuses pruning, and an owner whose presence cannot be

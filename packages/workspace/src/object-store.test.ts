@@ -162,23 +162,28 @@ async function usedStore(objectFormat: GitObjectFormat = "sha1") {
   };
 }
 
-/** One complete tree, no boundary gaps to trigger a check. Its only file and unrelated
- * garbage are old enough to be swept together if Git skips the directory. */
-function completeStore(objectFormat: GitObjectFormat) {
+function bareStore(objectFormat: GitObjectFormat) {
   const store = mkdtempSync(join(tmpdir(), "claudexor-store-complete-"));
   dirs.push(store);
   git(store, ["init", "-q", "--bare", `--object-format=${objectFormat}`]);
   const env = storeEnv(store);
   const objects = join(store, "objects");
   const blob = (text: string) => git(store, ["hash-object", "-w", "--stdin"], env, text);
+  const prune = () => pruneObjectStore({ store, objectFormat, graceMs: 60_000 });
+  const old = new Date(Date.now() - 3_600_000);
+  return { store, env, objects, blob, prune, old };
+}
+
+/** One complete tree, no boundary gaps to trigger a check. Its only file and unrelated
+ * garbage are old enough to be swept together if Git skips the directory. */
+function completeStore(objectFormat: GitObjectFormat) {
+  const { store, env, objects, blob, prune, old } = bareStore(objectFormat);
   const live = blob("saved");
   const dead = blob("garbage");
   const dir = git(store, ["mktree"], env, `100644 blob ${live}\tfile\n`);
   const root = git(store, ["mktree"], env, `040000 tree ${dir}\tdir\n`);
   writeRootRecord(store, store, [root]);
-  const old = new Date(Date.now() - 3_600_000);
   for (const oid of [root, dir, live, dead]) utimesSync(looseObjectPath(objects, oid), old, old);
-  const prune = () => pruneObjectStore({ store, objectFormat, graceMs: 60_000 });
   const read = () => git(store, ["cat-file", "blob", `${root}:dir/file`], env);
   return { store, env, root, directory: looseObjectPath(objects, dir), dead, prune, read };
 }
@@ -362,6 +367,44 @@ describe("project object store (rev 12/14 D)", () => {
       expect((await prune()).yielded).toBe(false);
       expect(read()).toBe("saved");
       expect(holdsObject(store, dead, env)).toBe(false);
+    },
+  );
+
+  it.each(["sha1", "sha256"] as const)(
+    "keeps a packed root and its loose blob when a plausible fanout hides the root (#916, %s)",
+    async (format) => {
+      const { store, env, objects, blob, prune, old } = bareStore(format);
+      const blobs = Array.from({ length: 10 }, (_, i) => blob(`file ${i}`));
+      const entries = blobs.map((oid) => `100644 blob ${oid}\tfile\n`).join("\n");
+      const trees = git(store, ["mktree", "--batch"], env, entries).split("\n");
+      expect(trees).toHaveLength(10);
+      const root = [...trees].sort().at(-1)!;
+      const file = trees.indexOf(root);
+      writeRootRecord(store, store, [root]);
+      const base = join(objects, "pack", "pack");
+      const pack = git(store, ["pack-objects", "-q", base], env, `${trees.join("\n")}\n`);
+      git(store, ["prune-packed", "-q"], env);
+      utimesSync(`${base}-${pack}.pack`, old, old);
+      for (const oid of blobs) utimesSync(looseObjectPath(objects, oid), old, old);
+
+      const index = `${base}-${pack}.idx`;
+      const original = readFileSync(index);
+      const broken = Buffer.from(original);
+      // The missing entries look like seven (SHA-1) or five (SHA-256) large offsets.
+      const limit = format === "sha1" ? 8 : 9;
+      for (let at = 8; at < 8 + 256 * 4; at += 4)
+        broken.writeUInt32BE(Math.min(broken.readUInt32BE(at), limit), at);
+      rmSync(index);
+      writeFileSync(index, broken);
+      const files = () => readdirSync(objects, { encoding: "utf8", recursive: true }).sort();
+      const before = files();
+      await expect.soft(prune()).rejects.toThrow(/pack index checksum/);
+      expect(files()).toEqual(before);
+
+      writeFileSync(index, original);
+      expect((await prune()).yielded).toBe(false);
+      expect(objectIds(store, env)).toEqual([root, blobs[file]!].sort());
+      expect(git(store, ["cat-file", "blob", `${root}:file`], env)).toBe(`file ${file}`);
     },
   );
 
