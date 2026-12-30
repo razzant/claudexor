@@ -15,7 +15,7 @@ import {
   AttemptPostStreamError,
   attemptFailureCost,
   attemptFailureRecord,
-  releaseStoppedPreparation,
+  attemptErrorAfterStop,
   settleGrantedAttemptLease,
   withAttemptFailureCost,
 } from "./attemptUsageCost.js";
@@ -672,7 +672,7 @@ describe("a stopped preparation's lease and completion (#694)", () => {
   ])("$what", ({ error, released, cancelled, completions }) => {
     const ledgerCancelled: string[] = [];
     const emitted: Array<[string, Record<string, unknown>]> = [];
-    const args: Parameters<typeof releaseStoppedPreparation>[1] = {
+    const args: Parameters<typeof attemptErrorAfterStop>[1] = {
       ledger: { cancel: (id) => void ledgerCancelled.push(id) },
       leaseId: "lease-1",
       // The double's return value is never consumed: the release records, it
@@ -685,7 +685,8 @@ describe("a stopped preparation's lease and completion (#694)", () => {
       harnessId: "h",
       attemptId: "a1",
     };
-    expect(releaseStoppedPreparation(error(), args)).toBe(released);
+    const failure = error();
+    expect(attemptErrorAfterStop(failure, args)).toEqual(released ? null : { error: failure });
     expect(ledgerCancelled).toEqual(cancelled); // the one lease it owns, never another
     expect(emitted).toEqual(completions.map((payload) => ["harness.completed", payload]));
   });

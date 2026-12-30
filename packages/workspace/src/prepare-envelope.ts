@@ -15,6 +15,7 @@ import { repositoryObjectFormat } from "./git-result.js";
 import { assertProjectObjectFormat } from "./object-store.js";
 import { ensureHarnessHomeAsync } from "./harness-home.js";
 import { createDirectoryEnvelope } from "./directory-workspace.js";
+import { DirectoryProgress, type DirectoryMessage } from "./directory-progress.js";
 import type { RunContentIndex } from "./content-index.js";
 import { fileSpaceFailure } from "./file-copy.js";
 import { processStartTime } from "./envelope-recovery.js";
@@ -24,6 +25,7 @@ import { rawAcceptedPaths, rawAwareSnapshot, transferRawRecords } from "./raw-pa
 import { ensureClaudeBridge, writeBridgeCreatedMarker } from "./claude-bridge.js";
 import {
   afterScopeSettled,
+  PreparationCancelled,
   scopeMarkerOf,
   throwIfCancelled,
   unconfirmedTerminationOf,
@@ -63,6 +65,8 @@ export interface CreateEnvelopeOptions {
    * Git child is stopped (`PreparationStopped`); its Git children join the scope the
    * signal carries (`withScopeMarker`). */
   signal?: AbortSignal;
+  /** Progress and cleanup of an isolated directory copy, before any harness starts. */
+  onDirectoryProgress?: (attemptId: string, envelopeId: string, message: DirectoryMessage) => void;
   /** Set by the run's manager: a directory baseline shares the run's immutable bytes. */
   contentIndex?: RunContentIndex;
 }
@@ -99,11 +103,11 @@ export async function prepareEnvelope(input: {
     )
     .catch((error: unknown) => {
       if ((error as NodeJS.ErrnoException)?.code === "EEXIST")
-        throw new WorkspaceError(
+        error = new WorkspaceError(
           `workspace envelope already exists for ${opts.taskId}/${opts.attemptId}`,
           { cause: error },
         );
-      throw directorySpaceFailure(opts, error);
+      throw preparationFailure(opts, error);
     });
   // Under way until this call returns: an operator's confirmation never takes it.
   const done = preparationUnderWay(base);
@@ -118,16 +122,25 @@ async function prepareOrKeep(
   input: Parameters<typeof prepareEnvelope>[0],
 ): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
   const { base, opts } = input;
+  let progress: DirectoryProgress | undefined;
   try {
-    const prepared = await prepareAt(input);
+    const envelopeId = newId("env");
+    const report = opts.onDirectoryProgress;
+    if (report && !opts.inPlace && opts.workspaceKind === "directory")
+      progress = new DirectoryProgress(
+        (message) => report(opts.attemptId, envelopeId, message),
+        opts.signal,
+      );
+    const prepared = await prepareAt(input, envelopeId, progress);
     // Handed over: the preparation is complete (a failed write fails it).
     await updateEnvelopePreparationAsync(base, (facts) =>
       facts ? { ...facts, preparing: false } : null,
     );
+    if (!opts.inPlace && opts.workspaceKind === "directory") throwIfCancelled(opts.signal);
     return prepared;
   } catch (thrown) {
     // Before the removal below, so its cleanup facts join the typed refusal.
-    const error = directorySpaceFailure(opts, thrown);
+    const error = preparationFailure(opts, thrown);
     const isolated = !opts.inPlace && opts.workspaceKind !== "directory";
     // An isolated base whose stopped Git (or what it started) may still run is
     // kept with that fact, never removed under it nor reused (its path is
@@ -158,17 +171,20 @@ async function prepareOrKeep(
     // has no scope census: there the removal attempt itself is all that can tell.
     if (isolated && scopeMarkerOf(opts.signal) && process.platform !== "win32")
       throw await releaseFailedScopedBase(base, opts.signal, error);
-    throw await discardUnstartedEnvelope(base, error);
+    throw await discardUnstartedEnvelope(base, error, progress);
+  } finally {
+    progress?.dispose();
   }
 }
 
-/** A directory workspace's preparation that ran out of room, at any step (its
- * base, owner.json, the scoped home, the copies), is the typed space refusal; its
- * cause keeps the system's code. Git preparations keep their own errors. */
-function directorySpaceFailure(opts: CreateEnvelopeOptions, error: unknown): unknown {
-  return opts.workspaceKind === "directory"
-    ? fileSpaceFailure(error, "directory preparation")
-    : error;
+/** Decide before cleanup. A stopped copy releases its lease even if the same
+ * step failed. Keep that failure for the attempt, including metadata writes. */
+function preparationFailure(opts: CreateEnvelopeOptions, error: unknown): unknown {
+  if (opts.workspaceKind !== "directory") return error;
+  const failure = fileSpaceFailure(error, "directory preparation");
+  if (opts.inPlace || !opts.signal?.aborted || failure instanceof PreparationCancelled)
+    return failure;
+  return Object.assign(new PreparationCancelled(opts.signal.reason), { cause: failure });
 }
 
 /**
@@ -198,15 +214,13 @@ async function releaseFailedScopedBase(
   return Object.assign(error as object, { heldBase: base });
 }
 
-async function prepareAt(input: {
-  repoRoot: string;
-  projectRoot: string | undefined;
-  base: string;
-  opts: CreateEnvelopeOptions;
-}): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
+async function prepareAt(
+  input: Parameters<typeof prepareEnvelope>[0],
+  envelopeId: string,
+  progress?: DirectoryProgress,
+): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
   const { repoRoot, projectRoot, base, opts } = input;
   const signal = opts.signal;
-  const envelopeId = newId("env");
   const workspaceMode = opts.inPlace ? "in_place" : "isolated";
   // Liveness marker for crash GC, written whole once the base exists and before
   // the scoped home (#704): the sweeper must never dispose an envelope whose
@@ -232,6 +246,7 @@ async function prepareAt(input: {
   if (opts.workspaceKind === "directory") {
     const envelope = await createDirectoryEnvelope({
       ...opts,
+      progress,
       sourceRoot: repoRoot,
       envelopeRoot: base,
       envelopeId,

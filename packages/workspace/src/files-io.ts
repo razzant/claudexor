@@ -72,8 +72,13 @@ export async function directoryInventory(
   excluded: readonly string[] = [],
   signal?: AbortSignal,
   index?: RunContentIndex,
+  onCount?: (entries: number) => void,
 ): Promise<Map<string, WorkspaceFileState>> {
   const entries = new Map<string, WorkspaceFileState>();
+  const record = (path: string, state: WorkspaceFileState) => {
+    entries.set(path, state);
+    onCount?.(entries.size);
+  };
   const visited = new Set<string>();
   const walk = async (relative: string): Promise<void> => {
     if (
@@ -86,7 +91,7 @@ export async function directoryInventory(
     const path = await workspaceFilePath(root, relative);
     const state = await readWorkspaceFile(path, contentDir, index);
     if (!state) return;
-    if (relative !== ".") entries.set(relative, state);
+    if (relative !== ".") record(relative, state);
     if (state.kind === "directory") {
       throwIfCancelled(signal);
       for (const name of (await readdir(path)).sort())
@@ -100,7 +105,7 @@ export async function directoryInventory(
       const parent = parts.slice(0, count).join("/");
       throwIfCancelled(signal);
       const state = await readWorkspaceFile(await workspaceFilePath(root, parent));
-      if (state?.kind === "directory") entries.set(parent, state);
+      if (state?.kind === "directory") record(parent, state);
     }
     await walk(relative);
   }
@@ -108,7 +113,7 @@ export async function directoryInventory(
 }
 
 /** Materialize exactly one immutable state; callers own target preimage checks.
- * `durable: false` for a disposable tree (a copy for review or verification). */
+ * `durable: false` for a disposable working, review or verification copy. */
 export async function materializeWorkspaceFile(
   path: string,
   state: WorkspaceFileState,

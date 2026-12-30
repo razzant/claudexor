@@ -100,6 +100,14 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
         // only — with maxEvents=1 this can be the sole page line while a
         // separate snapshot went terminal.
         return `[${String(p["released_attempt_id"] ?? "?")}] claudexor: cleanup of this slot's temporary environment started`;
+      if (
+        sub === "status" &&
+        p["source"] === "claudexor" &&
+        p["phase"] === "workspace.directory_preparation" &&
+        typeof p["title"] === "string" &&
+        typeof p["text"] === "string"
+      )
+        return truncate(`${p["title"]} · ${p["text"]}`, 300);
       if (isPreviousRunUnconfirmed(p)) return `WARNING: ${String(p["text"])}`;
       if (
         sub === "status" &&

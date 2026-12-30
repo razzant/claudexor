@@ -11,6 +11,7 @@ import {
 import { nowIso, sha256 } from "@claudexor/util";
 import { envelopeBaseOf } from "./envelope-custody.js";
 import type { RunContentIndex } from "./content-index.js";
+import type { DirectoryProgress } from "./directory-progress.js";
 import {
   adoptImmutableFile,
   fileSpaceFailure,
@@ -45,6 +46,7 @@ export async function createDirectoryEnvelope(input: {
   inPlace?: boolean;
   accessProfile?: AccessProfile;
   signal?: AbortSignal;
+  progress?: DirectoryProgress;
   /** The run's immutable bytes: a baseline shares what another attempt's already holds. */
   contentIndex?: RunContentIndex;
 }): Promise<WorkspaceEnvelope> {
@@ -89,6 +91,7 @@ export async function prepareDirectoryWorkspace(
   } catch (error) {
     throw fileSpaceFailure(error, "directory preparation");
   }
+  if (!input.inPlace) throwIfCancelled(input.signal);
 }
 
 async function prepareDirectory(input: {
@@ -100,8 +103,9 @@ async function prepareDirectory(input: {
   /** Preparation's stop, checked before and inside both scans and between copied entries. */
   signal?: AbortSignal;
   contentIndex?: RunContentIndex;
+  progress?: DirectoryProgress;
 }): Promise<void> {
-  const { sourceRoot, executionRoot, envelopeRoot, scopePaths, inPlace, signal } = input;
+  const { sourceRoot, executionRoot, envelopeRoot, scopePaths, inPlace, signal, progress } = input;
   const content = join(envelopeRoot, "baseline", "content");
   throwIfCancelled(signal);
   const entries = await directoryInventory(
@@ -111,18 +115,35 @@ async function prepareDirectory(input: {
     [],
     signal,
     input.contentIndex,
+    progress?.count,
   );
   if (!inPlace) {
+    throwIfCancelled(signal);
+    progress?.start("copying");
     await mkdir(executionRoot, { recursive: true });
     for (const [path, state] of entries) {
       throwIfCancelled(signal);
+      const target = await workspaceFilePath(executionRoot, path);
+      throwIfCancelled(signal);
       await materializeWorkspaceFile(
-        await workspaceFilePath(executionRoot, path),
+        target,
         state,
         state.kind === "file" ? join(content, state.sha256.slice(7)) : undefined,
+        false, // A directory continueFrom run prepares a fresh copy.
       );
+      progress?.copied();
     }
-    const current = await directoryInventory(sourceRoot, scopePaths, undefined, [], signal);
+    throwIfCancelled(signal);
+    progress?.start("rechecking");
+    const current = await directoryInventory(
+      sourceRoot,
+      scopePaths,
+      undefined,
+      [],
+      signal,
+      undefined,
+      progress?.count,
+    );
     if (
       current.size !== entries.size ||
       [...entries].some(([path, state]) => !sameWorkspaceFile(state, current.get(path) ?? null))

@@ -2126,6 +2126,35 @@ test("battery evidence rejects malformed and alien telemetry", () => {
   }
 });
 
+test("only exact directory preparation status frames may omit adapter identity", () => {
+  const frame = {
+    type: "status",
+    source: "claudexor",
+    phase: "workspace.directory_preparation",
+    title: "Directory copy [a02]",
+    text: "Copying selected entries (2 copied).",
+  };
+  const check = (patch) =>
+    checkBatteryJournal({ ...batteryHarnessEvent(), payload: { ...frame, ...patch } });
+  expect(check({})).toMatchObject({ valid: true, reason: null });
+  for (const patch of [
+    { type: "message" },
+    { source: "adapter" },
+    { phase: "workspace.release_started" },
+    { title: undefined },
+    { text: undefined },
+    { title: 1 },
+    { text: "" },
+    { harness_id: "codex" },
+    { attempt_id: "a01" },
+    { session_id: "session-1" },
+    { tool: {} },
+    { envelope_id: "env-1" },
+  ]) {
+    expect(check(patch)).toMatchObject({ valid: false, reason: "run_events_missing_or_malformed" });
+  }
+});
+
 test("engine status frames carry no harness identity; adapter frames still must (#794)", () => {
   const common = {
     job: { runId: "run-1", taskId: "task-1" },

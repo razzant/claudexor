@@ -197,6 +197,19 @@ describe("claudexor follow", () => {
     );
   });
 
+  it("shows a directory preparation status only from the engine", () => {
+    const payload = {
+      type: "status",
+      phase: "workspace.directory_preparation",
+      title: "Directory copy [a01]",
+      text: "Cleanup started.",
+    };
+    expect(formatRunEventLine({ type: "harness.event", payload })).toBeNull();
+    expect(
+      formatRunEventLine({ type: "harness.event", payload: { ...payload, source: "claudexor" } }),
+    ).toBe("Directory copy [a01] · Cleanup started.");
+  });
+
   it("prints an earlier run that may still have a process here as a warning (#888)", () => {
     const payload = previousRunUnconfirmed(["run-earlier"]);
     expect(formatRunEventLine({ type: "harness.event", payload })).toBe(`WARNING: ${payload.text}`);

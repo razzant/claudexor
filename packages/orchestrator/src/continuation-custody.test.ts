@@ -26,6 +26,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import type { CandidateRun } from "./candidateEvidence.js";
 import { unsavedOutputHold } from "./captureRefusal.js";
 import {
+  directoryProgress,
   flushContinuationTerminal,
   forRun,
   RunEventsLost,
@@ -113,6 +114,39 @@ function setup(retain: boolean, signal?: AbortSignal) {
   const create = () => kept.envelope(wsm, { taskId: "task-1", attemptId: "a01", baseRef: "HEAD" });
   return { repo, runDir, paths, kept, wsm, create, events, refused };
 }
+
+it("journals directory preparation outside adapter history and identifies a failed cleanup", () => {
+  const { log, events, refused } = fakeLog();
+  const report = directoryProgress(log);
+  report("a02", "env-2", "Cleanup started.");
+  const token = ["sk-proj", "Diag", "q7Lm2Xv9Rk4Tz8Nw3Bp6Hs1Jd5Gf0Yc2Ae9U"].join("-");
+  const fault = { base: "/workspaces/task/a02", error: new Error(`EBUSY: ${token}`) };
+  report("a02", "env-2", fault);
+  expect(events).toEqual([
+    {
+      type: "harness.event",
+      payload: {
+        type: "status",
+        source: "claudexor",
+        phase: "workspace.directory_preparation",
+        title: "Directory copy [a02]",
+        text: "Cleanup started.",
+      },
+    },
+    {
+      type: "workspace.settlement_failed",
+      payload: {
+        attempt_id: "a02",
+        envelope_id: "env-2",
+        root: fault.base,
+        stage: "dispose",
+        cause: "EBUSY: [redacted]",
+      },
+    },
+  ]);
+  refused.add("workspace.settlement_failed");
+  expect(() => report("a02", "env-2", fault)).not.toThrow();
+});
 
 describe("candidate envelope custody (A9)", () => {
   it.each([true, false])(

@@ -18,6 +18,7 @@ import {
 import type { EventLog } from "@claudexor/event-log";
 import {
   preparationStopsOf,
+  PreparationCancelled,
   PreparationStopped,
   terminationDisclosure,
   unconfirmedTerminationOf,
@@ -120,17 +121,13 @@ export function emitHarnessStarted(
 
 /** True for a preparation step's stop: a strategy that owns its cancelled
  * terminal (with its own remedies) ends through it instead of rethrowing. */
-export function preparationStopped(error: unknown): boolean {
+export function preparationStopped(error: unknown): error is PreparationStopped {
   return error instanceof PreparationStopped;
 }
 
-/**
- * A preparation stop ends an attempt before its execution path began, so no
- * dispatch can have happened: its lease is released uncharged (never settled as
- * unknown cost) and its completion says `cancelled`, not a workspace failure.
- * False, with nothing done, for any other error.
- */
-export function releaseStoppedPreparation(
+/** Release an undispatched lease on Stop. Only a pure stop completes here.
+ * A concurrent copy failure takes the same attempt path as any other error. */
+export function attemptErrorAfterStop(
   err: unknown,
   args: {
     ledger: Pick<BudgetLedger, "cancel">;
@@ -139,9 +136,10 @@ export function releaseStoppedPreparation(
     harnessId: string;
     attemptId: string;
   },
-): boolean {
-  if (!preparationStopped(err)) return false;
+): { error: unknown } | null {
+  if (!preparationStopped(err)) return { error: err };
   args.ledger.cancel(args.leaseId);
+  if (err instanceof PreparationCancelled && err.cause !== undefined) return { error: err.cause };
   // Cancelled either way (the user's stop); an end that was not proven is a
   // separate disclosure with what stays held until a read proves it.
   args.log.emit("harness.completed", {
@@ -151,7 +149,7 @@ export function releaseStoppedPreparation(
     phase: "workspace",
     ...preparationTerminationFacts(err),
   });
-  return true;
+  return null;
 }
 
 type PreparationFacts = ReturnType<typeof preparationStopsOf>;
