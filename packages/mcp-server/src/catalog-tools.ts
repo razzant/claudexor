@@ -8,13 +8,15 @@ import type { McpTool, RunnerFn } from "./index.js";
 
 /** Existing read-only catalog registrations, kept together outside the run surface. */
 export function catalogTools(runner: RunnerFn): McpTool[] {
-  const handler = (mode: string) => async () => {
-    const result = await runner({ mode });
-    return {
-      text: formatRunResult(result),
-      structured: (result && typeof result === "object" ? result : {}) as Record<string, unknown>,
+  const handler =
+    (mode: string): McpTool["handler"] =>
+    async (_args, ctx) => {
+      const result = await runner({ mode }, ctx);
+      return {
+        text: formatRunResult(result),
+        structured: (result && typeof result === "object" ? result : {}) as Record<string, unknown>,
+      };
     };
-  };
   return [
     {
       name: "claudexor_status",

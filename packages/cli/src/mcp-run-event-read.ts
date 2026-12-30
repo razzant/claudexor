@@ -21,7 +21,8 @@ export async function runEventReadQuery(
     });
   const input = McpRunEventReadInput.parse(rawInput);
   signal?.throwIfAborted();
-  const connection = await connectDaemonIfRunning();
+  const connection = await connectDaemonIfRunning(undefined, { signal });
+  signal?.throwIfAborted();
   if (!connection) throw daemonUnavailableError(false, "event reads do not start one");
   const query = new URLSearchParams({
     offset: String(input.offset),

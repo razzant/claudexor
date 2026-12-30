@@ -7,6 +7,7 @@ import {
   McpRunWaitResult,
 } from "@claudexor/schema";
 import { connectDaemonIfRunning } from "./daemon-run.js";
+import { interruptibleRead } from "./interruptible-read.js";
 import type { ControlApiAddress } from "./live.js";
 import { daemonUnavailableError } from "./mcp-daemon-unavailable.js";
 import { canonicalRunId } from "./mcp-run-projections.js";
@@ -27,31 +28,23 @@ const Snapshot = ControlRunDetail.pick({
   pendingInteractions: ControlRunDetail.shape.pendingInteractions.removeDefault(),
 });
 
-/** The existing discovery API has no signal parameter; bound the caller's wait.
- * Its read-only handshake may still settle in the background after cancellation. */
-export async function connectForObservation(signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  let onAbort = () => {};
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const interrupted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal?.reason ?? new Error("run observation aborted"));
-    signal?.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(
-      () =>
-        reject(
-          Object.assign(new Error("run observation daemon discovery timed out"), {
-            code: "run_observation_timeout",
-            retryable: true,
-          }),
-        ),
-      STAGE_BUDGET_MS,
-    );
-  });
+/** The observation timer owns both the caller's wait and the in-flight probe. */
+export async function connectForObservation(host?: AbortSignal) {
+  const timeout = new AbortController();
+  const signal = host ? AbortSignal.any([host, timeout.signal]) : timeout.signal;
+  // Let an already decoded response settle in this turn. Host abort stays immediate.
+  const timer = setTimeout(process.nextTick, STAGE_BUDGET_MS, () =>
+    timeout.abort(
+      Object.assign(new Error("run observation daemon discovery timed out"), {
+        code: "run_observation_timeout",
+        retryable: true,
+      }),
+    ),
+  );
   try {
-    return await Promise.race([connectDaemonIfRunning(), interrupted]);
+    return await interruptibleRead(signal, () => connectDaemonIfRunning(undefined, { signal }));
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
   }
 }
 

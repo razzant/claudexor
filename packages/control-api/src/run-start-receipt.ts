@@ -392,6 +392,7 @@ export async function respondToTurnJob(
       rec = await ctx.waitForRunStart(jobId);
     } catch (error) {
       return ctx.json(res, 500, {
+        code: "run_observation_lost",
         error: `job ${jobId} was accepted but its start could not be observed: ${error instanceof Error ? error.message : String(error)}`,
         jobId,
         turnId,
@@ -464,6 +465,7 @@ export async function respondToRunCreate(
     if (code === "store_identity_unavailable" || code === "store_flush_unavailable")
       return ctx.requestError(res, error, 500);
     return ctx.json(res, 500, {
+      code: "run_observation_lost",
       error: `job ${jobId} was accepted but its start could not be observed: ${error instanceof Error ? error.message : String(error)}`,
       jobId,
     });

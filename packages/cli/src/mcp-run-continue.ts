@@ -11,7 +11,7 @@ import { controlProblemError } from "./cli-error.js";
 import { controlApiFetch } from "./live.js";
 import { daemonUnavailableError } from "./mcp-daemon-unavailable.js";
 import { projectLaunchHandle } from "./mcp-launch-handle.js";
-import { acceptedPreRunFailure } from "./run-start-acceptance.js";
+import { acceptedPreRunFailure, runStartError } from "./run-start-acceptance.js";
 
 /**
  * The successor controls a caller may state explicitly, by their canonical
@@ -52,6 +52,7 @@ const TRANSPORT_FIELDS = new Set(["mode", "runId", "idempotencyKey", "delegatedF
 export async function runContinueQuery(
   input: Record<string, unknown>,
   beltContext = false,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   if (beltContext || input["delegatedFromRunId"] !== undefined) {
     throw Object.assign(new Error("the delegation belt cannot continue runs"), {
@@ -84,8 +85,9 @@ export async function runContinueQuery(
       status: 400,
     });
   }
-  const connection = await connectDaemonIfRunning();
+  const connection = await connectDaemonIfRunning(undefined, { signal });
   if (!connection) throw daemonUnavailableError(false, "run continuation does not start one");
+  signal?.throwIfAborted();
   const response = await controlApiFetch(connection.addr, "/runs", {
     method: "POST",
     headers: {
@@ -100,12 +102,7 @@ export async function runContinueQuery(
   if (!response.ok) {
     // A successor accepted and then refused before its run started is a handle, not a lost launch.
     out = acceptedPreRunFailure(response.status, result);
-    if (!out)
-      throw controlProblemError(
-        response.status,
-        result,
-        `run continuation failed (HTTP ${response.status})`,
-      );
+    if (!out) throw runStartError(response.status, result, "run continuation");
   } else {
     const parsed = ControlRunStartResponse.safeParse(result);
     if (!parsed.success) {

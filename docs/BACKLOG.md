@@ -177,38 +177,17 @@ deferred; they are recorded here now.
 
 ## v3.2.0 dogfood CLI-projector residue
 
-- D-7 sibling sweep: finish routing typed control-API failures through the
-  canonical CLI projector outside the now-correct Settings path. Reachable
-  residues remain in quota, trust, credential profiles, secrets, selected ops
-  reads/writes, run attachment and project bootstrap, handshake/setup attach,
-  apply, and the interactive REPL. Treat this as a bounded migration with
-  per-command golden tests because these endpoints mix problem, result, binary,
-  SSE, and interactive transports; do not hide the behavior change in one
-  generic fetch wrapper. Existing N2 and X208/F45 are subsets of this item.
-  The #93 typed-handshake work adds these named residues to the same sweep:
-  `claudexor release check` still collapses every failure — typed handshake
-  refusals and a corrupt pointer included — to "engine unknown" (read-only by
-  design); `claudexor daemon start` human wording ("socket is alive but its
-  control API is not ready" / "did not become ready within <start budget>s")
-  predates typed refusals, though the refusal itself now propagates typed;
-  `daemonReachable`'s socket-RPC health() still flattens every socket-level
-  failure to "not reachable" (a diverged future socket protocol would
-  auto-start into the singleton guard — same class, different transport); MCP
-  catalog/recovery/journal queries and quota/trust/credential/gc response
-  failures still throw hand-rolled plain Errors instead of
-  controlProblemError, so they carry no skew context; the MCP SDK tool-error
-  projection renders only the message, dropping requiredActions/context
-  (engineSkew included) on the MCP host surface; `claudexor follow`'s
-  human-fallback one-liner stays for UNTYPED transport errors only; REPL turn
-  failures stay message-only; the corrupt-pointer CliError is minted without
-  stampEngineSkew and socket-absence returns do not clear the skew record (a
-  practically unstampable window); the corrupt-pointer + auto-start
-  first-poll race is one-shot and self-heals on rerun; `engine.entry` is
-  canonically validated but not exposed (no consumer exists);
-  `daemon-run.ts` sits exactly at its 600-line ratchet cap, so any future
-  edit must move logic out first (engine-skew.ts has headroom); and the
-  absence-vs-refusal socket test fixtures are Unix-socket-only — a win32 CI
-  leg would need named-pipe variants.
+- D-7 (includes N2, X208/F45 and #93): extend the Settings failure projector
+  to quota, trust, credential profiles, secrets, remaining ops, run attachments,
+  project bootstrap, handshake/setup attach, apply and REPL. Test problem,
+  result, binary, SSE and interactive transports per command with golden tests.
+  Do not hide behavior changes in a generic fetch wrapper. `release check`
+  can say “engine not running” after a refused handshake or bad pointer.
+  Hand-built quota, trust, credential and gc errors can omit skew.
+  MCP text shows code and message. Actions and context (including skew) live
+  in `structuredContent.failure`. REPL errors remain text-only.
+  Corrupt pointers lack a skew stamp. Validated
+  `engine.entry` has no consumer. Cover Unix socket refusals on Windows pipes.
 
 ## Discovery/distribution review advisories (3.2 wave; X243-X261)
 

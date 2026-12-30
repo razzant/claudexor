@@ -150,7 +150,15 @@ export async function stopRemoteDaemonForRuntimeReplacement(
   deps: RemoteRuntimeStopDeps = productionRemoteRuntimeStopDeps,
 ): Promise<number> {
   const socketPath = deps.socketPath();
-  const daemon = await deps.connect();
+  const daemon = await deps.connect().catch((error) => {
+    if (
+      error?.code === "daemon_busy" ||
+      error?.code === "daemon_unavailable" ||
+      error?.code === "daemon_stopping"
+    )
+      throw runtimeActivityUnknown("cannot confirm remote daemon activity: " + error.message);
+    throw error;
+  });
   if (!daemon) {
     const decision = decideRuntimeReplacementWithoutControl(
       await deps.socketReachable(socketPath),

@@ -14,11 +14,10 @@ import {
   type DaemonStopSender,
   type DeferredMessageStopReport,
   type RuntimeConcurrencyCaps,
-  type DaemonStoreFacts,
   type ConcurrencyLimit,
   type JobAdmission,
 } from "@claudexor/schema";
-import { daemonHealth, daemonConcurrencyCaps } from "./daemon-health.js";
+import { daemonHealth, daemonConcurrencyCaps, probe, type HealthOptions } from "./daemon-health.js";
 import { RpcFollowers } from "./rpc-followers.js";
 import { nowIso, pathExists } from "@claudexor/util";
 import { DeferredMessages, type DeferredStartPreparation } from "./deferred-messages.js";
@@ -65,14 +64,13 @@ export interface RunContext {
 
 export type RunnerFn = (params: unknown, ctx: RunContext) => Promise<unknown>;
 
-export interface DaemonOptions extends RuntimeReplacementAuthority {
+export interface DaemonOptions extends RuntimeReplacementAuthority, HealthOptions {
   socketPath: string;
   token: string;
   runner: RunnerFn;
   maxConcurrent?: ConcurrencyLimit;
   /** Startup-frozen admission and strategy caps; omission has no finite admission ceiling. */
   runtimeConcurrencyCaps?: RuntimeConcurrencyCaps;
-  storeFacts?: () => DaemonStoreFacts;
   commands: CommandBackend;
   deferredStart?: () => DeferredStartPreparation | undefined;
   delegationAuthority?: DelegationAdmissionAuthority;
@@ -323,6 +321,7 @@ export class DaemonServer {
     if (shutdown) return shutdown;
     const servingMode = servingModeOf(this.opts.servingMode);
     if (method === "claudexor.health") {
+      if (params?.probe === 1) return probe(this.opts, servingMode, this.stopping);
       const health = daemonHealth(
         this.startedAt,
         this.queue.length,

@@ -43,6 +43,7 @@ import {
   acceptedReceiptMetadata,
   CONTROL_STORE_IDENTITY_HEADER,
 } from "@claudexor/schema";
+import { humanJobFailure } from "./run-start-acceptance.js";
 import { applyCheckRefusal, deliveryEffects } from "./apply-output.js";
 import { projectObjectResultDisclosure } from "./mcp-run-projections.js";
 import { nativeRouteLines, webRouteLines } from "./inspect-route-lines.js";
@@ -57,7 +58,13 @@ import {
 } from "./args.js";
 import { exitAfterOutputFlush } from "./cli-io.js";
 import { print, printJson, printJsonLine, printUsageError, statusGlyph } from "./cli-io.js";
-import { controlProblemError, minIntError, renderCliFailure, usageError } from "./cli-error.js";
+import {
+  controlProblemError,
+  minIntError,
+  renderCliFailure,
+  usageError,
+  withAcceptedReceipt,
+} from "./cli-error.js";
 import {
   cliOutputMode,
   type CliOutputMode,
@@ -83,9 +90,9 @@ import {
 } from "./command-scope.js";
 import { buildAgentCapabilityCatalog } from "./capabilities.js";
 import { aboutJson, renderAbout } from "./about-command.js";
-import { dispatchOpsCommand } from "./ops-commands.js";
+import { dispatchOpsCommand, followCommand } from "./ops-commands.js";
 import { reviewCommand } from "./review-command.js";
-import { controlApiFetch, followRun } from "./live.js";
+import { controlApiFetch } from "./live.js";
 import { retryCommand, runAgainCommand } from "./retry-command.js";
 import { dispatchRetainedCommand } from "./retained-command-dispatch.js";
 import { uploadCommand } from "./upload-command.js";
@@ -97,18 +104,16 @@ import {
   ensureDaemon,
   enqueueAndAwait,
   exitCodeForState,
-  fetchApplyEligibility,
-  fetchCouncil,
-  fetchRunOutcomeFacts,
-  projectRunOutcomeFacts,
-  mergeDaemonRunOutcome,
+  followAcceptedRun,
   type DaemonRunOutcome,
 } from "./daemon-run.js";
 import { inspectDelegationLines } from "./delegation-output.js";
 import {
   inspectBudgetLine,
   presentRunPrimaryOutput,
+  projectApplyEligibility,
   projectInspectToolDiagnostics,
+  projectRunCouncil,
 } from "./run-detail-projections.js";
 import { readRunFactsArtifact } from "./run-facts-projection.js";
 import { resolveRunStore, type ResolvedRunStore } from "./run-store-lookup.js";
@@ -127,6 +132,7 @@ import { accountResetCommand } from "./account-reset-command.js";
 import { accountCreditsCommand } from "./account-credits-command.js";
 import { cliCreditApproval } from "./account-credits-client.js";
 import { inspectCreditLines } from "./account-credits-output.js";
+import { checkedCliOutcome } from "./daemon-outcome.js";
 import { fetchCliRunDetail } from "./run-detail-fetch.js";
 import { quotaCommand } from "./quota-command.js";
 import { trustCommand } from "./trust-command.js";
@@ -508,11 +514,6 @@ interface DaemonRunParams {
   scope: CliRunScope;
 }
 
-/** The accepted job and receipt store (or group pair) a machine failure after admission keeps. */
-function acceptedRunFacts(out: DaemonRunOutcome): Record<string, unknown> {
-  return { ...(out.jobId ? { jobId: out.jobId } : {}), ...acceptedReceiptMetadata(out) };
-}
-
 /**
  * All five product modes enter through the managed daemon and control API.
  * `--json` prints one stable `{ runId, runDir, status }` machine envelope.
@@ -610,30 +611,30 @@ async function daemonRun(
     ...(p.reviewerEfforts ? { reviewerEfforts: p.reviewerEfforts } : {}),
   };
 
-  // The last run id this command bound, a per-command extra on the failure envelope: a run
-  // that DID start (or finish) keeps its handle when a post-terminal read raises (500 run_facts_invalid).
-  let terminalRunId = "";
-  // Its accepted job and receipt store (or group pair), kept so a failed later read loses neither.
-  let acceptedRun: Record<string, unknown> = {};
+  // An accepted job survives an observation error. Only a confirmed terminal
+  // can label the final NDJSON frame if a subsequent detail read fails.
+  let accepted: DaemonRunOutcome | undefined;
+  let terminal: DaemonRunOutcome | undefined;
   try {
     if (flagBool(args, "new-thread")) body["threadId"] = threadId = await startAskThread(addr, p);
     const creditApproval = await cliCreditApproval(addr, p.paidBudget);
     if (creditApproval) body["creditApproval"] = creditApproval;
-    if (jsonStream) {
-      // NDJSON machine surface (W13): an EARLY runId frame first, every run
-      // event as its own line (the shared follow pipeline in json mode), and
-      // the same terminal object --json prints as the LAST line. --json keeps
-      // its exactly-one-object contract untouched.
-      const started = await enqueueAndAwait(client, addr, body, { waitForTerminal: false });
-      if (!started.runId) {
-        // Even the early-failure path stays valid NDJSON (compact, one line).
+    const waitForTerminal = json && !jsonStream;
+    const started = await enqueueAndAwait(client, addr, body, { waitForTerminal });
+    accepted = started;
+    if ((!started.runId || !started.runDir) && !waitForTerminal) {
+      if (jsonStream) {
         printJsonLine(
           projectTerminalRunOutput(started, p.mode, null, { frame: "run.terminal", threadId }),
         );
-        return exitCodeForState(started.status);
+      } else {
+        print(`run did not start: ${started.status}${started.error ? ` — ${started.error}` : ""}`);
+        if (threadId) print(`  thread: ${threadId}`);
+        for (const line of terminalRunRequiredActionLines(started)) print(line);
       }
-      terminalRunId = started.runId;
-      acceptedRun = acceptedRunFacts(started);
+      return exitCodeForState(started.status, started.outcomeFacts);
+    }
+    if (jsonStream) {
       printJsonLine({
         frame: "run.started",
         ...acceptedReceiptMetadata(started),
@@ -643,62 +644,33 @@ async function daemonRun(
         mode: p.mode,
         ...(threadId ? { threadId } : {}),
       });
-      // Per-event lines: followRun(json=true) already writes one COMPACT object
-      // per event via print(JSON.stringify(ev)).
-      await followRun(started.runId, true);
-      const final = started.jobId ? await client.status(started.jobId) : null;
-      const out = mergeDaemonRunOutcome(started, final);
-      const status = out.status;
-      const detail = await fetchCliRunDetail(addr, out.runId, !!creditApproval);
-      const facts = projectRunOutcomeFacts(detail);
-      const reason = daemonOutcomeSummary({ ...out, outcomeFacts: facts ?? undefined });
-      printJsonLine(
-        projectTerminalRunOutput(out, p.mode, detail, {
-          frame: "run.terminal",
-          summary: reason,
-          threadId,
-        }),
-      );
-      return exitCodeForState(status, projectRunOutcomeFacts(detail));
     }
+    // Text and NDJSON stream live. Plain JSON waits on the socket and emits
+    // just one object. All three project the same detail read (INV-120/122).
+    let out = waitForTerminal
+      ? started
+      : await followAcceptedRun(client, addr, started, jsonStream);
+    terminal = out;
+    if (!json) {
+      print("");
+      print(`run ${out.runId} [${out.status}]`);
+      if (threadId) print(threadContinueLine(p.mode, threadId, p));
+    }
+    let { detail: terminalDetail, facts } = checkedCliOutcome(
+      await fetchCliRunDetail(addr, out.runId, !!creditApproval),
+      out,
+    );
     if (json) {
-      // Pure machine surface: await the terminal outcome and print one JSON object.
-      const out = await enqueueAndAwait(client, addr, body, { waitForTerminal: true });
-      terminalRunId = out.runId;
-      acceptedRun = acceptedRunFacts(out);
-      // ADD-ONLY key (bench contract keeps {runId,runDir,status}): the derived apply-gate
-      // verdict, so callers need not re-imply eligibility from status. ONE GET /runs/:id
-      // feeds all three terminal projections (INV-120/122).
-      const detail = await fetchCliRunDetail(addr, out.runId, !!creditApproval);
-      // Preserve bench keys while deriving the human summary from the same
-      // canonical receipt that feeds the machine terminal fields.
-      const reason = daemonOutcomeSummary({
-        ...out,
-        outcomeFacts: projectRunOutcomeFacts(detail) ?? undefined,
+      out.outcomeFacts = facts?.lifecycle === out.status ? facts : undefined;
+      const output = projectTerminalRunOutput(out, p.mode, terminalDetail, {
+        ...(jsonStream && { frame: "run.terminal" }),
+        summary: daemonOutcomeSummary(out),
+        threadId,
       });
-      printJson(projectTerminalRunOutput(out, p.mode, detail, { summary: reason, threadId }));
-      return exitCodeForState(out.status, projectRunOutcomeFacts(detail));
+      if (jsonStream) printJsonLine(output);
+      else printJson(output);
+      return exitCodeForState(out.status, facts);
     }
-    // Text mode: enqueue, live-stream through the shared follow pipeline (replay + push +
-    // interactive TTY question answering), then print the honest terminal line + artifacts dir.
-    const started = await enqueueAndAwait(client, addr, body, { waitForTerminal: false });
-    if (!started.runId) {
-      print(`run did not start: ${started.status}${started.error ? ` — ${started.error}` : ""}`);
-      if (threadId) print(`  thread: ${threadId}`);
-      for (const line of terminalRunRequiredActionLines(started)) print(line);
-      return exitCodeForState(started.status);
-    }
-    terminalRunId = started.runId;
-    await followRun(started.runId, false);
-    const final = started.jobId ? await client.status(started.jobId) : null;
-    const out = mergeDaemonRunOutcome(started, final);
-    const status = out.status;
-    const publicStatus = status;
-    print("");
-    print(`run ${started.runId} [${publicStatus}]`);
-    if (threadId) print(threadContinueLine(p.mode, threadId, p));
-    // Server-owned outcome headline (D18), printed verbatim above any output.
-    const terminalDetail = await fetchCliRunDetail(addr, started.runId, !!creditApproval);
     for (const line of terminalRunDetailLines(terminalDetail)) print(line);
     print(`  artifacts: ${out.runDir}`);
     if (out.error) print(`  error: ${out.error}`);
@@ -707,12 +679,11 @@ async function daemonRun(
     // (review blocked / checks failed). The apply-eligibility verdict (state
     // needs_review) is the ONE source for the unblock guidance (D8).
     // The plan question loop advances this past each answered follow-up turn.
-    let effectiveRunId = started.runId;
-    if (exitCodeForState(status) === 0) {
+    if (exitCodeForState(out.status) === 0) {
       // Plan runs: server-derived readiness (D17) + interactive answer loop.
       if (p.mode === "plan") {
         if (p.council) {
-          const council = await fetchCouncil(addr, started.runId);
+          const council = projectRunCouncil(terminalDetail);
           if (council) {
             print(
               `  council: merged by ${council.mergedBy ?? "(none)"}; ${council.drafted} of ${council.requested} contract-accepted draft(s)${council.degraded ? " (degraded)" : ""}`,
@@ -725,19 +696,26 @@ async function daemonRun(
             }
           }
         }
-        effectiveRunId = await runPlanQuestionLoop({
+        // Later turns own their own receipts, including failures before binding.
+        terminal = undefined;
+        const next = await runPlanQuestionLoop({
           client,
           addr,
           threadId,
           runId: started.runId,
-          interactive: !json && !jsonStream, // TTY plan turns answer inline
+          detail: terminalDetail,
           promptCacheTtl: p.promptCacheTtl,
           paidBudget: p.paidBudget,
         });
-        terminalRunId = effectiveRunId;
+        if (next) {
+          out = next.out;
+          terminalDetail = next.detail;
+          facts = next.facts;
+          if (exitCodeForState(out.status) !== 0) return exitCodeForState(out.status, facts);
+        }
       }
-      // Offer apply only after a positive gate; otherwise print inspect/unblock guidance.
-      const eligibility = await fetchApplyEligibility(addr, effectiveRunId);
+      const effectiveRunId = out.runId;
+      const eligibility = projectApplyEligibility(terminalDetail);
       if (eligibility?.eligible) {
         print(`  apply with: claudexor apply ${effectiveRunId}`);
       } else if (eligibility?.state === "needs_review") {
@@ -750,20 +728,27 @@ async function daemonRun(
         print(`  inspect with: claudexor inspect ${effectiveRunId}`);
       }
     }
-    return exitCodeForState(status, await fetchRunOutcomeFacts(addr, effectiveRunId));
+    return exitCodeForState(out.status, facts);
   } catch (err) {
-    // D-7 projector: a typed control problem (code/retryable/context) survives
-    // intact; --json-stream stays valid NDJSON via the compact-line stream option.
-    // A run that already started keeps its handle in the envelope (extras).
-    return renderCliFailure(json || jsonStream, err, {
-      messagePrefix: "claudexor:",
-      stream: jsonStream,
-      ...threadFailureFacts(
-        threadId,
-        jsonStream,
-        terminalRunId ? { runId: terminalRunId, ...acceptedRun } : {},
-      ),
-    });
+    return renderCliFailure(
+      json || jsonStream,
+      terminal ? withAcceptedReceipt(err, terminal) : json ? err : humanJobFailure(err),
+      {
+        messagePrefix: "claudexor:",
+        stream: jsonStream,
+        ...threadFailureFacts(threadId, jsonStream && !accepted, {
+          ...(accepted && acceptedReceiptMetadata(accepted)),
+          ...(accepted?.runId && { runId: accepted.runId }),
+          ...(accepted?.jobId && { jobId: accepted.jobId }),
+          ...(terminal && {
+            ...(jsonStream && { frame: "run.terminal" }),
+            status: terminal.status,
+            ...(terminal.outcomeFacts && { outcomeFacts: terminal.outcomeFacts }),
+            ...(terminal.streamIncomplete && { streamIncomplete: true }),
+          }),
+        }),
+      },
+    );
   }
 }
 
@@ -988,7 +973,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
       if (!runId) {
         return printUsageError(json, "usage: claudexor follow <run_id>");
       }
-      return followRun(runId, json);
+      return followCommand(runId, json);
     }
 
     case "retry":

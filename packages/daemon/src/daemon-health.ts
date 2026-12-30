@@ -5,12 +5,31 @@ import {
   RuntimeConcurrencyCaps,
   concurrencyValues,
   runtimeConcurrencyCaps,
+  type DaemonStoreFacts,
   type JobAdmissionActivity,
   type RuntimeConcurrencySources,
 } from "@claudexor/schema";
 import type { DaemonServingMode } from "./serving-admission.js";
 import { loopFacts } from "./loop-facts.js";
 import { memoryFacts } from "./memory-facts.js";
+
+export interface HealthOptions {
+  storeFacts?: () => DaemonStoreFacts;
+  controlEndpoint?: () => string | null;
+}
+
+export function probe(
+  { controlEndpoint }: HealthOptions,
+  servingMode: DaemonServingMode,
+  stopping: boolean,
+) {
+  return {
+    ok: true,
+    servingMode,
+    stopping,
+    ...(controlEndpoint && { pid: process.pid, controlEndpoint: controlEndpoint() }),
+  };
+}
 
 export function daemonHealth(
   startedAt: number,

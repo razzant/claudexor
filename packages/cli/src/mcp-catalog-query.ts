@@ -7,48 +7,44 @@ import { readRoutingEvidence } from "./account-routing-read.js";
 export async function catalogQuery(
   mode: "__status" | "__capabilities" | "__accounts",
   requireExistingDaemon = false,
-  options: { fresh?: boolean; beltContext?: boolean } = {},
+  options: { fresh?: boolean; beltContext?: boolean; signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown>> {
-  const connection = requireExistingDaemon ? await connectDaemonIfRunning() : await ensureDaemon();
+  const { signal } = options;
+  const connection = requireExistingDaemon
+    ? await connectDaemonIfRunning(undefined, { signal })
+    : await ensureDaemon(undefined, signal);
+  signal?.throwIfAborted();
   if (!connection)
     throw daemonUnavailableError(options.beltContext === true, "catalog unavailable");
-  const { addr } = connection;
-  // __accounts retains the first readiness acquisition with its age and
-  // composes current quota/registry facts. The explicit snapshot refresh does a
-  // live probe per profile, a full doctor sweep, and the vendor quota
-  // fan-out — and is requested only by fresh:true (which itself honors the
-  // subject rate-limit cooldowns and retained legacy vendor floors).
-  const path =
-    mode === "__status"
-      ? "/harnesses"
-      : mode === "__accounts"
-        ? options.fresh === true
-          ? "/credential-profiles?snapshot=true"
-          : "/credential-profiles"
-        : "/agent-capabilities";
-  const response = await controlApiFetch(addr, path);
-  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!response.ok)
-    throw controlProblemError(
-      response.status,
-      body,
-      `control API ${path} failed (HTTP ${response.status})`,
+  const get = async (path: string) => {
+    signal?.throwIfAborted();
+    const response = await controlApiFetch(connection.addr, path, { signal });
+    const { status } = response;
+    const body = await response.json().catch((error) => {
+      signal?.throwIfAborted();
+      if (response.ok) throw error;
+      return {};
+    });
+    signal?.throwIfAborted();
+    if (!response.ok) {
+      const problem = controlProblemError(
+        status,
+        body,
+        `control API ${path} failed (HTTP ${status})`,
+      );
+      throw Object.assign(problem, { status });
+    }
+    return body as Record<string, unknown>;
+  };
+  if (mode === "__accounts") {
+    const body = await get(
+      options.fresh === true ? "/credential-profiles?snapshot=true" : "/credential-profiles",
     );
-  // Accounts join the additive model-scoped evidence; 404 = an older engine.
-  if (mode === "__accounts")
-    return {
-      ...body,
-      ...(await readRoutingEvidence(async (evidencePath) => {
-        const evidence = await controlApiFetch(addr, evidencePath);
-        const payload: unknown = await evidence.json().catch(() => ({}));
-        if (!evidence.ok)
-          throw Object.assign(
-            controlProblemError(evidence.status, payload, `HTTP ${evidence.status}`),
-            { status: evidence.status },
-          );
-        return payload;
-      })),
-    };
+    const routing = await readRoutingEvidence(get);
+    signal?.throwIfAborted();
+    return { ...body, ...routing };
+  }
+  const body = await get(mode === "__status" ? "/harnesses" : "/agent-capabilities");
   if (mode !== "__status") return body;
   const harnesses = Array.isArray(body["harnesses"])
     ? (body["harnesses"] as Record<string, unknown>[])

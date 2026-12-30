@@ -23,7 +23,7 @@ export async function runMessageQuery(
     .min(1)
     .parse(input["idempotencyKey"]);
   const request = ControlRunMessageRequest.parse(input["request"]);
-  const connection = await connectDaemonIfRunning();
+  const connection = await connectDaemonIfRunning(undefined, { signal });
   signal?.throwIfAborted();
   if (!connection) throw daemonUnavailableError(false, "live messages do not start one");
   const response = await controlApiFetch(

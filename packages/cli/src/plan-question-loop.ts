@@ -10,17 +10,19 @@
  * without a live daemon or TTY.
  */
 import { createInterface } from "node:readline/promises";
-import type { PaidBudget, PlanQuestion, PromptCacheTtl } from "@claudexor/schema";
+import {
+  ControlRunDetail,
+  type PaidBudget,
+  type PlanQuestion,
+  type PromptCacheTtl,
+} from "@claudexor/schema";
 import { cliCreditApproval } from "./account-credits-client.js";
 import { parseChoiceIndexes } from "./choice-input.js";
+import { withAcceptedReceipt } from "./cli-error.js";
 import { print } from "./cli-io.js";
-import {
-  enqueueAndAwait,
-  fetchPlanQuestions,
-  fetchPlanReadiness,
-  mergeDaemonRunOutcome,
-} from "./daemon-run.js";
-import { followRun, type ControlApiAddress } from "./live.js";
+import { checkedCliOutcome } from "./daemon-outcome.js";
+import { enqueueAndAwait, followAcceptedRun } from "./daemon-run.js";
+import type { ControlApiAddress } from "./live.js";
 import { fetchCliRunDetail } from "./run-detail-fetch.js";
 import { terminalRunDetailLines, terminalRunRequiredActionLines } from "./terminal-run-output.js";
 
@@ -113,34 +115,35 @@ export function printPlanReadiness(
   }
 }
 
+const planFields = ControlRunDetail.pick({ planReadiness: true, planQuestions: true });
+
 /**
  * Plan question loop (D17/D31): print the plan's derived readiness, then — on
  * an interactive TTY plan turn that belongs to a THREAD (a lane to continue) —
  * offer to answer the typed questions inline and submit them as a FOLLOW-UP
- * PLAN TURN through the same POST /threads/:id/turns path. Returns the latest
- * plan run id (advanced past each answered round). Non-TTY / thread-less / --json
- * turns just print readiness and return the original run id (behavior unchanged).
+ * PLAN TURN through the same POST /threads/:id/turns path. Return the last
+ * follow-up and its detail so the CLI can project it without a second read.
  */
 export async function runPlanQuestionLoop(opts: {
   client: Parameters<typeof enqueueAndAwait>[0];
   addr: ControlApiAddress;
   threadId: string | undefined;
   runId: string;
-  interactive: boolean;
+  detail: Record<string, unknown> | null;
   /** The command's prompt-cache lifetime; a thread turn does not inherit it. */
   promptCacheTtl?: PromptCacheTtl;
   paidBudget?: PaidBudget;
-}): Promise<string> {
-  const { client, addr, threadId, interactive } = opts;
+}) {
+  const { client, addr, threadId } = opts;
+  let last;
   let currentRunId = opts.runId;
-  let readiness = await fetchPlanReadiness(addr, currentRunId);
-  printPlanReadiness(readiness);
-  if (!interactive || !threadId || !process.stdin.isTTY) return currentRunId;
-  // Bounded rounds: each round submits one follow-up plan turn with the answers
-  // and re-reads readiness; the user can skip out at any prompt (blank input).
-  for (let round = 0; round < 5 && readiness?.state === "needs_answers"; round += 1) {
-    const questions = await fetchPlanQuestions(addr, currentRunId);
-    const answerPrompt = await promptPlanAnswersOnTty(questions);
+  let detail = opts.detail;
+  for (let round = 0; detail; round += 1) {
+    const { planReadiness, planQuestions } = planFields.parse(detail);
+    printPlanReadiness(planReadiness);
+    if (!threadId || !process.stdin.isTTY) break;
+    if (round >= 5 || planReadiness?.state !== "needs_answers") break;
+    const answerPrompt = await promptPlanAnswersOnTty(planQuestions);
     if (!answerPrompt) break; // skipped every question — leave the plan as-is
     print("");
     print("  submitting answers as a follow-up plan turn...");
@@ -161,27 +164,35 @@ export async function runPlanQuestionLoop(opts: {
       },
       { waitForTerminal: false },
     );
-    if (!next.runId) {
+    if (!next.runId || !next.runDir) {
       print(
         `  follow-up turn did not start: ${next.status}${next.error ? ` — ${next.error}` : ""}`,
       );
       for (const line of terminalRunRequiredActionLines(next)) print(line);
-      break;
+      return { out: next, detail: null, facts: next.outcomeFacts ?? null };
     }
-    await followRun(next.runId, false);
-    const nextFinal = next.jobId ? await client.status(next.jobId) : null;
-    const nextOutcome = mergeDaemonRunOutcome(next, nextFinal);
+    const nextOutcome = await followAcceptedRun(client, addr, next, false);
     const nextStatus = nextOutcome.status;
     print("");
     print(`run ${next.runId} [${nextStatus}]`);
-    const detail = await fetchCliRunDetail(addr, next.runId, !!creditApproval);
+    try {
+      last = {
+        out: nextOutcome,
+        ...checkedCliOutcome(
+          await fetchCliRunDetail(addr, next.runId, !!creditApproval),
+          nextOutcome,
+        ),
+      };
+      detail = last.detail;
+    } catch (error) {
+      throw withAcceptedReceipt(error, nextOutcome);
+    }
     for (const line of terminalRunDetailLines(detail)) print(line);
     print(`  artifacts: ${nextOutcome.runDir}`);
     if (nextOutcome.error) print(`  error: ${nextOutcome.error}`);
     for (const line of terminalRunRequiredActionLines(nextOutcome)) print(line);
+    if (nextStatus !== "succeeded") break;
     currentRunId = next.runId;
-    readiness = await fetchPlanReadiness(addr, currentRunId);
-    printPlanReadiness(readiness);
   }
-  return currentRunId;
+  return last;
 }

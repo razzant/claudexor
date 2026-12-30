@@ -168,11 +168,9 @@ export function accountsTool(runner: RunnerFn, outputSchema: Record<string, unkn
     },
     outputSchema,
     annotations: { readOnlyHint: true },
-    handler: async (args) => {
-      const result = await runner({
-        mode: "__accounts",
-        ...(args?.fresh === true ? { fresh: true } : {}),
-      });
+    handler: async (args, ctx) => {
+      const refresh = args?.fresh === true ? { fresh: true } : {};
+      const result = await runner({ mode: "__accounts", ...refresh }, ctx);
       const structured = projectAccountsStructuredContent(result, outputSchema);
       return {
         text: formatRunResult(result),

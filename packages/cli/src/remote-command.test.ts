@@ -128,6 +128,22 @@ describe("remote runtime lifecycle", () => {
       expect(() => assertRemoteEngineIdentity(observed, "3.4.0", sha)).toThrow(/identity mismatch/);
   });
 
+  it.each(["daemon_busy", "daemon_unavailable", "daemon_stopping"])(
+    "keeps remote activity unknown after %s",
+    async (code) => {
+      await expect(
+        stopRemoteDaemonForRuntimeReplacement("3.4.0", "a".repeat(40), {
+          connect: async () => {
+            throw Object.assign(new Error("no answer"), { code });
+          },
+          socketPath: () => "fixture",
+          socketReachable: async () => false,
+          inspectLease: () => STALE_LEASE,
+        }),
+      ).rejects.toMatchObject({ code: "runtime_activity_unknown", retryable: true });
+    },
+  );
+
   it("wires the shared no-Control policy for an unreachable proven-stale lease", async () => {
     const output: string[] = [];
     const stdout = vi.spyOn(process.stdout, "write").mockImplementation((value: unknown) => {

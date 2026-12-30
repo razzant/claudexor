@@ -2455,10 +2455,9 @@ over per-target problems, which remain visible. Results are capped at 128 KiB
 of logical JSON and requests at 1 MiB; MCP text mirrors the structured result.
 CLI `--json-stream` emits one compact line, including on error. Observation flags
 do not set run limits. Discovery gets 5s and HTTP, including its body read, gets
-`waitMs+5s`, for a total of up to `waitMs+10s`. Host abort closes only the read;
-the existing read-only discovery handshake may settle in the background. Missing
-or unsupported daemons fail without auto-start, reconnect or fallback to
-individual waits. This tool is absent from the Delegate belt.
+`waitMs+5s`, up to `waitMs+10s` total. Host abort cancels discovery or the
+current read and leaves runs alone. Missing or unsupported daemons fail
+without auto-start, reconnect or individual waits. No Delegate belt access.
 
 A `problems` response still contains the healthy targets. Keep their handles and
 tokens; reconcile each problematic position separately. A problem row's `token`
@@ -2639,20 +2638,16 @@ census is unsupported, so a predecessor's process custody is never proven:
 every draft holds as `settlement_unknown`, and an automatic next message is not
 available there.
 
-Stop is `claudexor_run_cancel` (HTTP `POST /v2/runs/:id/control`) on the
-predecessor. Before acceptance it holds the waiting draft (`stop_requested`)
-whatever the predecessor's lifecycle, including while dispatch validation runs
-after the predecessor ended, and returns the held draft as `deferredMessage`;
-promotion rechecks the Stop inside its acceptance transaction, so a stopped
-draft is never sent. If the hold cannot be saved, the draft stays waiting but
-unsent (the daemon keeps it fenced and a restart holds it), and Stop answers
-503 `next_message_hold_failed` instead of a held draft, after it has stopped a
-live predecessor; retry the Stop to record the hold. Stop never cancels an
-accepted successor: a terminal predecessor whose draft was dispatched answers 409
-`next_message_dispatched`, whose problem context carries the draft as
-`deferredMessage`, including the successor job and run; stop the successor by
-its own handle. A terminal run without a pending draft keeps the plain 409
-(nothing to stop).
+Stop (`claudexor_run_cancel`, HTTP `POST /v2/runs/:id/control`) holds a waiting
+draft even during dispatch validation or after the predecessor ends. It returns
+`deferredMessage` with `stop_requested`. Promotion rechecks the hold in its
+acceptance transaction. If saving fails, the daemon fences the waiting draft
+and a restart holds it. HTTP 503 `next_message_hold_failed` can follow a live
+cancel. For this or `delegation_cancel_incomplete`, read `claudexor_run_status`
+before deciding whether another Stop is needed. An accepted successor keeps
+running. A terminal predecessor returns 409 `next_message_dispatched` with
+`deferredMessage` and the successor handles. Stop that successor by its own ID.
+Without a pending draft a terminal run returns plain 409 (nothing to stop).
 
 A held draft is not rearmed. After reading the predecessor result, clear the
 draft and, if a successor is still wanted, start it deliberately with
@@ -3079,22 +3074,42 @@ contains the binding, register it explicitly instead of guessing another root.
 An explicit new binding changes the selected command/root. Generated host caches
 still require the host's normal reload or reinstall from that canonical source.
 
-The ordinary full MCP and acting CLI attach only to that application's daemon.
-Absence returns `daemon_unavailable` without creating a root/token, launching a
-replacement or triggering authentication. Recovery-only admission stays visible;
-recovery reads remain available. Operator `daemon start`, `stop` and
-`rotate-token` refuse with `daemon_lifecycle_external`, while `daemon floor` still
-reads the recorded floor and changes nothing; the owning application's own
-lifecycle entrypoints remain available. A custom root alone does not select
-external ownership: standalone installations retain ordinary startup behavior.
+Full MCP and acting CLI only attach to that application's daemon.
+Absence returns `daemon_unavailable` without root or token creation, launch
+or authentication. Recovery-only mode stays visible and supports recovery
+reads. The owning application retains its lifecycle controls. CLI `daemon start`,
+`stop` and `rotate-token` refuse with `daemon_lifecycle_external`. `daemon floor`
+stays read-only. A custom root alone retains standalone startup.
 
-MCP, CLI fallback examples, plugin doctor and Claude statusline share the command,
-root and ownership projection. Shell examples use POSIX syntax or explicitly
-named PowerShell syntax on Windows. The manifest retains its actual generator
-version. Dynamic launches validate binding format `1` rather than an exact
-runtime version, so the stable command can follow an application runtime update.
-Unknown formats refuse with `host_binding_unsupported`. Fixed-runtime plugins
-keep their existing exact-version skew check.
+Retry reads on `daemon_busy`. Silence preserves the last confirmed
+`recovery_only` mode. If later evidence rules it out, discovery errors carry
+`lastKnownServingMode`. Observation timeouts give `run_observation_timeout`,
+missing entries `daemon_entry_missing`, child exits or startup timeouts
+`daemon_start_failed`, corrupt pointers `control_pointer_invalid`. The owner
+enables disabled Control. Busy, unavailable or stopping discovery gives remote
+replacement `runtime_activity_unknown`. CLI `release check` can still report
+“engine not running” after failed discovery.
+
+On launch, turn or continuation, HTTP 500 `run_observation_lost` confirms
+acceptance. A generic 500 with only a job ID leaves it unconfirmed. In both
+cases use `claudexor follow <jobId>` with `context.jobId`. Do not resubmit.
+A job that ends before binding keeps its ID and reason. Without a run
+directory `inspect` returns `run_not_materialized`.
+
+Host cancellation interrupts in-flight MCP reads for `claudexor_status`,
+`claudexor_capabilities`, `claudexor_accounts`, `claudexor_run_wait` and
+`claudexor_runs_wait`. It stops discovery for `claudexor_thread_read` and
+`claudexor_account_resources` (also checked before dispatch). Their HTTP
+requests can continue. The `claudexor_` tools `runs`, `inspect`, `run_interactions`,
+`apply_check`, `run_status` and `run_result` omit the signal. Explicit cancel
+and answer never resend. Check with `claudexor_run_status` and `claudexor_run_wait`
+respectively. Delegate still retries unacknowledged cancellation internally.
+
+MCP, CLI fallback examples, plugin doctor and Claude statusline share command,
+root and owner. Examples use POSIX shell or explicitly named Windows PowerShell.
+Manifests retain generator versions. Dynamic launches follow application updates
+by checking binding format `1` (`host_binding_unsupported` for unknown formats).
+Fixed plugins require exact runtime versions.
 
 ### Portable Agent Skill and host packages
 

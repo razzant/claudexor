@@ -200,11 +200,11 @@ describe("ops-commands: ad-hoc failure envelopes route through the ONE projector
   ] as const)(
     "`daemon start` reports %s with explicit-start provenance",
     async (servingMode, pid) => {
-      const markReady = vi.fn();
+      const closeCapture = vi.fn();
       const launchSpy = vi.spyOn(daemonLaunch, "launchDetachedDaemon").mockReturnValue({
         pid,
         failure: () => null,
-        markReady,
+        closeCapture,
         waitForFailure: async () => ({
           kind: "preclaim_exit",
           exitCode: 0,
@@ -214,6 +214,7 @@ describe("ops-commands: ad-hoc failure envelopes route through the ONE projector
         callerError: () => new CliError("operational", "unused"),
       });
       vi.spyOn(daemonRun, "waitForDaemonReady").mockResolvedValue({
+        pid,
         client: {} as never,
         addr: { baseUrl: "http://127.0.0.1:1", token: "token" },
         engine: { engineVersion: null, engineBuildSha: null, servingMode },
@@ -230,7 +231,7 @@ describe("ops-commands: ad-hoc failure envelopes route through the ONE projector
           launchSource: daemonLaunch.CLI_DAEMON_LAUNCH_SOURCES.explicitStart,
         }),
       );
-      expect(markReady).toHaveBeenCalledTimes(1);
+      expect(closeCapture).toHaveBeenCalledTimes(1);
     },
   );
 

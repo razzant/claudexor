@@ -7,6 +7,7 @@ import {
   type McpThreadTurnResult,
 } from "@claudexor/schema";
 import { connectDaemonIfRunning, ensureDaemon } from "./daemon-run.js";
+import { runStartError } from "./run-start-acceptance.js";
 import { controlProblemError } from "./cli-error.js";
 import { controlApiFetch } from "./live.js";
 import { daemonUnavailableError } from "./mcp-daemon-unavailable.js";
@@ -16,6 +17,7 @@ export async function threadQuery(
   input: Record<string, unknown>,
   requireExistingDaemon: boolean,
   beltContext = false,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const creating = input["mode"] === "__thread_create";
   const reading = input["mode"] === "__thread_read";
@@ -25,7 +27,9 @@ export async function threadQuery(
       : ResourceAttachmentRef.array().parse(input["attachments"]);
   // Reads never boot a daemon: an absent one is a typed, retryable refusal.
   const connection =
-    requireExistingDaemon || reading ? await connectDaemonIfRunning() : await ensureDaemon();
+    requireExistingDaemon || reading
+      ? await connectDaemonIfRunning(undefined, { signal })
+      : await ensureDaemon(undefined, signal);
   if (!connection)
     throw daemonUnavailableError(
       beltContext,
@@ -84,6 +88,7 @@ export async function threadQuery(
         ...(input["timeLimitMode"] ? { timeLimitMode: input["timeLimitMode"] } : {}),
         ...(input["execution"] ? { execution: input["execution"] } : {}),
       };
+  signal?.throwIfAborted();
   const response = await controlApiFetch(connection.addr, path, {
     method: "POST",
     headers: {
@@ -98,10 +103,11 @@ export async function threadQuery(
   });
   const result = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
+    if (!creating) throw runStartError(response.status, result, "thread turn");
     throw controlProblemError(
       response.status,
       result,
-      `thread ${creating ? "create" : "turn"} failed (HTTP ${response.status})`,
+      `thread create failed (HTTP ${response.status})`,
     );
   }
   if (creating) {
