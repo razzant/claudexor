@@ -2,8 +2,8 @@ import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import { summarizeDiffPaths } from "@claudexor/core";
 import { hasCandidateChanges, type CandidateRun } from "./candidateEvidence.js";
-import { emitBestEffort, type EventLog } from "@claudexor/event-log";
-import { captureInventoryLines, revertUnavailable } from "@claudexor/schema";
+import type { EventLog } from "@claudexor/event-log";
+import { captureInventoryLines } from "@claudexor/schema";
 import type {
   ActiveTaskContract,
   CaptureChangeInventory,
@@ -21,6 +21,7 @@ import {
   type CapturedWorkspaceDiff,
 } from "@claudexor/workspace";
 import { sha256 } from "@claudexor/util";
+import { noteRevertUnavailable } from "./continuation-custody.js";
 import {
   omittedRecord,
   producedOmissionSummaryLine,
@@ -112,13 +113,9 @@ export function revertAnchors(execRoot: string, projectRoot: string, log: EventL
     /** Either the attempt base or the opening snapshot proves Git was available. */
     turn: async (run: CandidateRun, pre: string | null, post: string | null) => {
       if (!run.baseSha && !pre) return null;
-      return createTurnRevertAnchorOrNull(execRoot, pre, post, projectRoot, (reason) => {
-        try {
-          emitBestEffort(log, "harness.event", revertUnavailable(reason));
-        } catch {
-          // A refused diagnostic cannot change the outcome or restore the anchor.
-        }
-      });
+      return createTurnRevertAnchorOrNull(execRoot, pre, post, projectRoot, (reason) =>
+        noteRevertUnavailable(log, reason),
+      );
     },
     /** After a protected adoption: the actual delivery pair when one was written,
      * else the legacy exact-patch anchor. */

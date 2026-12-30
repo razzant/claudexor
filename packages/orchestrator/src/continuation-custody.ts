@@ -17,6 +17,7 @@ import { emitBestEffort, type EventLog } from "@claudexor/event-log";
 import {
   RunResumable,
   engineClockAbortReason,
+  revertUnavailable,
   type EnvelopeCustody,
   type ResumableCause,
   type RunOutcomeFacts,
@@ -248,6 +249,19 @@ export function directoryProgress(
       text: message,
     });
   };
+}
+
+/** The engine's own line for a turn that got no Revert point. Its reason can quote a
+ * file name, so it is masked. A refused line changes neither the outcome nor the anchor. */
+export function noteRevertUnavailable(log: EventLog, reason: string): void {
+  try {
+    emitBestEffort(log, "harness.event", {
+      ...revertUnavailable(safeErrorMessage(reason)),
+      type: "status",
+    });
+  } catch {
+    // Best effort: the turn keeps its outcome.
+  }
 }
 
 type SettlementStage = "custody" | "dispose" | "retain" | "resumable";
