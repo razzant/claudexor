@@ -7358,10 +7358,12 @@ anchor for that pass. A namespace whose registration changed during the pass, or
 whose delivery is unsettled, keeps only its own anchors: its runs still join the
 name scan, and every other namespace unlinks its unnamed due anchors. A namespace
 created after the listing can name only anchors published, and so touched, during
-the pass. `pruneProjectObjectStore` runs immediately for
-projects that retired runs in this pass and sweeps at most 50 cold `git-store`
-repositories per pass round-robin (without advancing the cursor on dry runs). An unnamed anchor is unlinked
-only beyond `runs_max_age_days`, using a fresh mtime
+the pass. `pruneProjectObjectStore` sweeps projects that just retired runs
+and up to 50 cold `git-store` repositories per pass, round-robin. Dry runs
+leave the cursor in place. Retention requires `git rev-parse --show-object-format`
+to succeed and print `sha1` or `sha256`. Otherwise, including on Git versions
+that echo the option, it reports an error and skips the store even in a dry run.
+An unnamed anchor is unlinked only beyond `runs_max_age_days`, using a fresh mtime
 check immediately before synchronous unlink. Every anchor publication, create or
 reuse, touches its mtime, and a reuse claims the anchor this way before its Git
 I/O; a pair file removed while its custody was pending is published again in the
