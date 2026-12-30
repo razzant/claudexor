@@ -177,6 +177,7 @@ export async function runMaintenanceWorker(
   const inventoryMemo = createRetentionInventoryMemo();
   port.on("message", (request: MaintenanceRequest) => {
     let response: MaintenanceResponse;
+    Atomics.store(data.clock, 0, process.hrtime.bigint());
     try {
       switch (request.kind) {
         case "integrity_check":
@@ -230,6 +231,8 @@ export async function runMaintenanceWorker(
         error: error instanceof Error ? error.message : String(error),
         ...(mapped instanceof StoreCorruptError ? { code: "store_corrupt" as const } : {}),
       };
+    } finally {
+      Atomics.store(data.clock, 1, process.hrtime.bigint());
     }
     port.postMessage(response);
   });

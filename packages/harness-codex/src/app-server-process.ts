@@ -10,7 +10,7 @@ import {
 export async function streamCodexAppServer(
   input: CodexAppServerRunInput,
   signal: AbortSignal,
-  onMessage: (message: unknown) => void,
+  onLine: (line: string) => void,
   observer: Pick<SpawnOptions, "onSpawn" | "onTerminationUnconfirmed"> & {
     launchAdvisory(detail: string): void;
     stderr: string[];
@@ -34,7 +34,7 @@ export async function streamCodexAppServer(
   )) {
     if (event.type === "stdout") {
       try {
-        measureWork("run.stream", () => onMessage(JSON.parse(event.line)), "codex");
+        measureWork("run.stream", () => onLine(event.line), "codex");
       } catch (error) {
         if (error instanceof CodexServerRequestRefusal) throw error;
         throw new Error(`Invalid Codex app-server frame: ${errorText(error)}`);

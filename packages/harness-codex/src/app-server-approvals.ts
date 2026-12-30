@@ -21,7 +21,7 @@ import {
   type JsonObject,
 } from "./app-server-protocol.js";
 
-const FILE_APPROVAL = "item/fileChange/requestApproval";
+export const FILE_APPROVAL = "item/fileChange/requestApproval";
 const COMMAND_APPROVAL = "item/commandExecution/requestApproval";
 const MCP_ELICITATION = "mcpServer/elicitation/request";
 const MAX_REVIEW_CHARS = 32_000;
@@ -56,7 +56,7 @@ export class CodexApprovals {
     this.channel = interactionChannelFromSpec(deps.spec);
   }
 
-  observe(frame: JsonObject): boolean {
+  observe(frame: JsonObject, checks?: { checkedFilePaths: number }): boolean {
     const method = frame["method"];
     const id = frame["id"];
     const params = asObject(frame["params"]);
@@ -163,7 +163,7 @@ export class CodexApprovals {
           "Codex reused a server request id",
         );
       this.seen.add(id);
-      const details = this.live() ? this.reviewDetails(method, params) : null;
+      const details = this.live() ? this.reviewDetails(method, params, checks) : null;
       if (!this.live() || typeof details !== "string")
         refuseCodexServerRequest(
           frame,
@@ -286,7 +286,11 @@ export class CodexApprovals {
   }
 
   /** The review text, the length of one too large to review, or null when unreviewable. */
-  private reviewDetails(method: string, params: JsonObject | null): string | number | null {
+  private reviewDetails(
+    method: string,
+    params: JsonObject | null,
+    checks?: { checkedFilePaths: number },
+  ): string | number | null {
     if (
       !params ||
       params["threadId"] !== this.deps.threadId() ||
@@ -342,9 +346,12 @@ export class CodexApprovals {
     if (typeof review === "string" && "changes" in action) {
       const { cwd, auxiliary_writable_roots } = this.deps.spec;
       for (const { path, kind } of action.changes) {
+        if (checks) checks.checkedFilePaths++;
         if (!reviewPath(path, cwd, auxiliary_writable_roots)) return null;
-        if (kind.move_path != null && !reviewPath(kind.move_path, cwd, auxiliary_writable_roots))
-          return null;
+        if (kind.move_path != null) {
+          if (checks) checks.checkedFilePaths++;
+          if (!reviewPath(kind.move_path, cwd, auxiliary_writable_roots)) return null;
+        }
       }
     }
     return review;

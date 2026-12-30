@@ -44,7 +44,7 @@ export function loopStallMessage(
   expectedMs: number,
   threadCpuMs: number | null,
 ): string {
-  const { longest, work, ioWork, longestDisk } = processTiming.windowSections(1);
+  const { longest, ...sections } = processTiming.windowSections(1);
   const { rss, heapUsed } = process.memoryUsage();
   return `loop window delayed ${JSON.stringify({
     expectedMs,
@@ -57,9 +57,7 @@ export function loopStallMessage(
     gc: facts.gc,
     memory: { rssBytes: rss, heapUsedBytes: heapUsed },
     worstSyncInWindow: longest,
-    work,
-    ioWork,
-    longestDisk,
+    ...sections,
   })}`;
 }
 

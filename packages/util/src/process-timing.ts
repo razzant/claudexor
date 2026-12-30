@@ -82,7 +82,23 @@ type ProcessCall = {
   site: "identity" | "processTable" | "taskkill" | "startTime" | "version" | "keychain";
 };
 type IoTotals = WorkTotals & { site?: ProcessCall["site"] };
+type CodexFrame = {
+  method: string;
+  itemType: string | null;
+  fileChanges: number | null;
+};
+type CodexMessage = CodexFrame & {
+  bytes: number;
+  checkedFilePaths: number | null;
+  quotaWindows: number | null;
+  phasesMs: Record<string, number>;
+};
+type MaintenanceSample = { kind: string; durationMs: number };
 const emptySections = () => ({
+  longestCodexMessage: null as (CodexMessage & { durationMs: number }) | null,
+  longestCodexMapping: null as (CodexFrame & { durationMs: number }) | null,
+  longestMaintenance: null as MaintenanceSample | null,
+  activeMaintenance: null as { kind: string; ageMs: number } | null,
   longest: [] as (SyncSample & PruneDetail)[],
   disk: [] as (Pick<DiskCall, "operation" | "site"> & { durationMs: number; at: string })[],
   io: new Map<IoWorkClass, IoTotals>(),
@@ -171,6 +187,51 @@ export class ProcessTiming {
   >();
   private windowMs: number | null = null;
   private windowEndedAt: string | null = null;
+  private readonly maintenance = new Map<BigInt64Array, string>();
+
+  /** Project only a new maximum. Never retain the frame or its reader. */
+  recordCodexMessage(durationMs: number, describe: () => CodexMessage): void {
+    if (durationMs < (this.current.longestCodexMessage?.durationMs ?? 0)) return;
+    this.current.longestCodexMessage = { durationMs, ...describe() };
+  }
+
+  recordCodexMapping(durationMs: number, describe: () => CodexFrame): void {
+    if (durationMs < (this.current.longestCodexMapping?.durationMs ?? 0)) return;
+    this.current.longestCodexMapping = { durationMs, ...describe() };
+  }
+
+  /** One reusable pair of hrtime stamps per serial worker. The worker writes
+   * both, so startup and waiting for the main loop to read a reply don't count. */
+  trackMaintenance(clock: BigInt64Array, kind: string): void {
+    clock.fill(0n);
+    this.maintenance.set(clock, kind);
+  }
+
+  finishMaintenance(clock: BigInt64Array): void {
+    const kind = this.maintenance.get(clock);
+    this.maintenance.delete(clock);
+    const start = Atomics.load(clock, 0);
+    const end = Atomics.load(clock, 1);
+    if (!kind || !start || !end) return;
+    const durationMs = Number(end - start) / 1e6;
+    if (durationMs >= (this.current.longestMaintenance?.durationMs ?? 0))
+      this.current.longestMaintenance = { kind, durationMs };
+  }
+
+  private sampleMaintenance(now: bigint): void {
+    for (const [clock, kind] of this.maintenance) {
+      const start = Atomics.load(clock, 0);
+      if (!start || start > now) continue;
+      const end = Atomics.load(clock, 1);
+      // A reply may still be queued. Consume its completed sample only once.
+      if (end && end <= now) this.finishMaintenance(clock);
+      else {
+        const ageMs = Number(now - start) / 1e6;
+        if (ageMs >= (this.current.activeMaintenance?.ageMs ?? 0))
+          this.current.activeMaintenance = { kind, ageMs };
+      }
+    }
+  }
 
   /** Main-thread time of one section of `kind`, by harness for run streams. Past
    * 54 keys a new harness folds into `other`, so with the nine classes the facts
@@ -289,7 +350,12 @@ export class ProcessTiming {
   }
 
   /** With no completed window, discard startup activity but keep lifetime counters. */
-  roll(windowMs: number | null, windowEndedAt: string | null): void {
+  roll(
+    windowMs: number | null,
+    windowEndedAt: string | null,
+    endNs = process.hrtime.bigint(),
+  ): void {
+    this.sampleMaintenance(endNs);
     for (const entry of this.routes.values()) {
       entry.window = windowMs === null ? null : entry.current.facts();
       entry.current.reset();
@@ -322,7 +388,28 @@ export class ProcessTiming {
         ioWork[kind] = totals.site
           ? { ...roundedWork(totals), site: totals.site }
           : roundedWork(totals);
+    const { longestCodexMessage, longestCodexMapping, longestMaintenance, activeMaintenance } =
+      this.window;
     return {
+      longestCodexMessage: longestCodexMessage && {
+        ...longestCodexMessage,
+        durationMs: roundedMs(longestCodexMessage.durationMs),
+        phasesMs: Object.fromEntries(
+          Object.entries(longestCodexMessage.phasesMs).map(([phase, ms]) => [phase, roundedMs(ms)]),
+        ),
+      },
+      longestCodexMapping: longestCodexMapping && {
+        ...longestCodexMapping,
+        durationMs: roundedMs(longestCodexMapping.durationMs),
+      },
+      longestMaintenance: longestMaintenance && {
+        ...longestMaintenance,
+        durationMs: roundedMs(longestMaintenance.durationMs),
+      },
+      activeMaintenance: activeMaintenance && {
+        ...activeMaintenance,
+        ageMs: roundedMs(activeMaintenance.ageMs),
+      },
       ioWork,
       longestDisk: this.window.disk.filter((s) => ioWork[s.operation]).map((s) => ({ ...s })),
       longest: this.window.longest.map((sample) => ({ ...sample })),
