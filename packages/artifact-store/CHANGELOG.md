@@ -1,5 +1,14 @@
 # @claudexor/artifact-store
 
+## 6.12.1
+
+### Patch Changes
+
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+  - @claudexor/util@6.12.1
+
 ## 6.12.0
 
 ### Patch Changes

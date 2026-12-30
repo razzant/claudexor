@@ -1,5 +1,19 @@
 # claudexor
 
+## 6.12.1
+
+### Patch Changes
+
+- 00a53ff: The engine now forgets expired conversations in Codex's history index as well. Codex keeps the text of every conversation a second time in `thread_history_1.sqlite` and never takes one out, so it stayed there after the conversations themselves had expired: on a busy installation 43 GB in 22 accounts, about five sixths of it for conversations that no longer exist. The retention pass now removes the rows of conversations whose files are gone and gives the space back piece by piece, also while Codex is running; on a busy machine a large backlog can take a day or more. Conversations that still exist keep their history and their place in the index. `claudexor gc` counts the returned bytes in what it freed.
+- 04dd599: The working copy of an interrupted run no longer stays on disk forever when nothing was done in it. The copy is kept so that the run can be continued in it; once it is older than the run window (`retention.runs_max_age_days`, 30 days by default), the retention pass now releases it if it holds no change, no new file and no commit or stash of its own. If the project folder or its Git repository is gone, a rename, a copy or a deletion that was only staged in the copy cannot be seen and does not keep it. The copy's home folder goes with it unexamined: notes a run wrote there and, for some tools, their conversation. A copy with work in it still stays until it is continued, applied or discarded. The run itself then follows the ordinary retention rules; while it is there it can still be continued, and the next run starts from the project itself. `claudexor gc` reports the released copies and counts the old ones that stay, and `gc --dry-run` lists them first.
+- 5fdad84: Every accepted request is now stored once. The engine used to keep a second full copy of each run's request, and another one for every message sent to a running run, inside its event stream; on a busy installation those copies took about 29 GB. After an update the daemon checks the existing copies larger than 64 KiB against the original requests in the background and removes the ones that match; smaller copies stay in the database until their runs leave. Nothing else about a run changes. In `GET /v2/global/events` and `GET /v2/projects/:id/events`, a new `command.accepted` event names its request by `paramsSha256` and `paramsBytes` instead of repeating it, and an older one may take either form: an integration that copied requests out of this stream has to keep the ones it sends. A started run still states its request in its `context/task.yaml` artifact.
+- d23e5f5: Old conversations of Claude Code and Antigravity no longer pile up in the engine's account folders, and fewer of Codex's do. Once a conversation has been idle for the run window (`retention.runs_max_age_days`, 30 days by default) the retention pass deletes it, unless a chat has it or a run that is unfinished or younger than the window does. A finished run past the window keeps its answer, its result and its journal; whoever continues it gets a new conversation that is told from that record. Antigravity conversations also stay for as long as their run is kept, because Antigravity cannot say that one is missing. They go through Antigravity's own command, which needs its CLI 1.5.19 or newer, together with the working folder that command leaves behind; an older CLI keeps everything and the receipt says so. Logins, settings and memory stay, and so do conversations in the person's own Claude Code and Antigravity folders, which the engine never touches.
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [a71e400]
+  - @claudexor/cli@6.12.1
+
 ## 6.12.0
 
 ### Patch Changes
