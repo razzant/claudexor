@@ -426,9 +426,7 @@ async function* runAgy(
     return;
   }
   const profile = spec.credential_profile;
-  // Л-4: no engine-default credential — an unpinned agy run has nothing to
-  // route. Typed stream refusal (error then completed), the one refusal
-  // mechanism every adapter's profile gate uses.
+  // Л-4: no default login. Use the standard error + completed refusal for an unpinned run.
   if (!profile) {
     yield {
       type: "error",
@@ -466,11 +464,8 @@ async function* runAgy(
     // The vendor probe/run remains the final transport authority.
   }
 
-  // ONE prepared result: the id sent is the processing receipt's
-  // submittedNative (the effort-selected family variant); spec.model_hint
-  // stays the caller's requested id. It is chosen first: an effort may ask
-  // the account's `agy models` list, and the access decisions below are taken
-  // after that wait, as close to the launch as they can be.
+  // Use submittedNative, the effort-selected variant. Keep spec.model_hint as requested.
+  // Resolve it before checking access: `agy models` can delay launch.
   const prepared = await applyAgyRunProcessing(spec, listModels);
   spec = prepared.spec;
   if (call.cancel.aborted || abortSignalFromSpec(spec)?.aborted) {
@@ -517,8 +512,7 @@ async function* runAgy(
   // parent snapshot (Turn 0's file is removed on exit; continuations verify the
   // profile settings revision before spawning, #818).
   const resumeId = spec.resume_session_id?.trim() || null;
-  // What the launched agy did with offered copies and with the run's own input,
-  // read from its own frames.
+  // Track attachment and input reads from native frames.
   const watch = watchAgyAttachments(access.attachments);
   const run = async function* (policy: AgyTurnSessionPolicyHandle) {
     const launch = access.forLaunch(policy.settingsWritten);
