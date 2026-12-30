@@ -85,7 +85,8 @@ import ClaudexorKit
         let message = ArtifactFetchError.unrenderedPatchMessage(body: body)
         #expect(message?.contains("too large to show as one patch") == true)
         #expect(message?.contains("3 changed files") == true)
-        #expect(message?.contains("Apply and Revert still work") == true)
+        #expect(message?.contains("Open the run folder") == false)
+        #expect(message?.contains("Apply and Revert still work") == false)
         #expect(message?.contains("No changes") == false)
         if case .notRenderable(let text) = ArtifactFetchError.payloadError(
             from: GatewayError.http(status: 413, body: body), path: "final/patch.diff") {
@@ -103,7 +104,8 @@ import ClaudexorKit
         #expect(message?.contains("could not be rendered") == true)
         #expect(message?.contains("too large") == false)
         #expect(message?.contains("1 changed file;") == true)
-        #expect(message?.contains("Apply and Revert still work") == true)
+        #expect(message?.contains("Open the run folder") == false)
+        #expect(message?.contains("Apply and Revert still work") == false)
     }
 
     @Test func changedRunWithoutPatchFileStillFetchesTheView() {
@@ -126,7 +128,9 @@ import ClaudexorKit
     /// A changed run listing final/work_product.yaml but no final/patch.diff, loaded
     /// through an engine that answers every request with `status`.
     @MainActor
-    private func loadChangedRun(answering status: Int, listing paths: [String]) async -> RunDiffLoadOutcome {
+    private func loadChangedRun(
+        answering status: Int, listing paths: [String], runDir: String? = nil
+    ) async -> RunDiffLoadOutcome {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StatusByHostURLProtocol.self]
         let client = GatewayClient(baseURL: URL(string: "http://status-\(status).invalid")!, token: "fixture",
@@ -138,6 +142,7 @@ import ClaudexorKit
             spendUsd: 0, capUsd: 0, spendKnown: false, capKnown: false, routeProof: .unverified,
             attentionNote: nil, plan: [], activity: [], candidates: [], findings: [], diff: [])
         run.artifactPaths = paths
+        run.runDir = runDir
         run.outcomeFacts = RunOutcomeFacts(
             lifecycle: "succeeded", noChanges: false, checks: "not_configured", review: "not_run", reason: nil)
         model.liveTasks = [run]
@@ -163,12 +168,24 @@ import ClaudexorKit
         }
     }
 
-    @MainActor @Test func unrenderedObjectResultStillAnswersItsTypedViewAbsence() async {
-        let outcome = await loadChangedRun(answering: 413, listing: ["final/work_product.yaml"])
+    @MainActor @Test(arguments: [nil, "/runs/run-1"] as [String?])
+    func unrenderedObjectResultStillAnswersItsTypedViewAbsence(runDir: String?) async {
+        let outcome = await loadChangedRun(answering: 413, listing: ["final/work_product.yaml"], runDir: runDir)
         if case .tooLarge(let message) = outcome {
-            #expect(message.contains("Apply and Revert still work"))
+            #expect(message.contains("Open the run folder") == (runDir != nil))
+            #expect(!message.contains("Apply and Revert still work"))
         } else {
             Issue.record("the typed 413 of an unrendered object result must stay tooLarge, not \(outcome)")
+        }
+    }
+
+    @MainActor @Test func unparseablePatchWithoutRunDirectoryOffersNoFolderAction() async {
+        let outcome = await loadChangedRun(answering: 200, listing: ["final/patch.diff"])
+        if case .failed(let message) = outcome {
+            #expect(message.contains("not a renderable text diff"))
+            #expect(!message.contains("Open the run folder"))
+        } else {
+            Issue.record("an unparseable patch must disclose the failure")
         }
     }
 }

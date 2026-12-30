@@ -9,8 +9,7 @@ enum RunDiffLoadOutcome {
     /// or a fetched zero-byte canonical patch. Distinct from `.failed`: Retry can
     /// never make an immutable empty terminal artifact non-empty (QA-008).
     case empty
-    /// #535: an exact result with no rendered patch view (too large to render, or
-    /// its render failed); the result itself stays applyable and revertable.
+    /// #535: an exact result whose patch view was too large or failed to render.
     case tooLarge(String)
     case failed(String)
 }
@@ -53,6 +52,7 @@ extension AppModel {
         guard let requestClient = gateway(for: locationID) else {
             return .failed("final/patch.diff: Engine offline — reconnect to load this diff.")
         }
+        let folderHint = task.runDir == nil ? "" : " Open the run folder to inspect the files."
         let patch: String
         do {
             patch = try await requestClient.artifactText(
@@ -60,7 +60,7 @@ extension AppModel {
         } catch {
             if case GatewayError.http(413, let body) = error,
                let unrendered = ArtifactFetchError.unrenderedPatchMessage(body: body) {
-                return .tooLarge(unrendered)
+                return .tooLarge(unrendered + folderHint)
             }
             // Fetched only for that typed answer: a directory result also has
             // final/work_product.yaml and never a patch view, so the engine has
@@ -85,7 +85,7 @@ extension AppModel {
             else { return .loaded }
             liveTasks[index].diff = Self.parseUnifiedDiff(patch)
             return liveTasks[index].diff.isEmpty
-                ? .failed("final/patch.diff is not a renderable text diff. Open the run folder for the full artifact.")
+                ? .failed("final/patch.diff is not a renderable text diff." + folderHint)
                 : .loaded
         }
         guard let index = remoteTasks[locationID]?.firstIndex(where: { $0.id == runId }),
@@ -93,7 +93,7 @@ extension AppModel {
         else { return .loaded }
         remoteTasks[locationID]?[index].diff = Self.parseUnifiedDiff(patch)
         return remoteTasks[locationID]?[index].diff.isEmpty == true
-            ? .failed("final/patch.diff is not a renderable text diff. Open the run folder for the full artifact.")
+            ? .failed("final/patch.diff is not a renderable text diff." + folderHint)
             : .loaded
     }
 }

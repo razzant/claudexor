@@ -1514,8 +1514,8 @@ scanning it for `pr` is a follow-up), `final/patch.diff` is
 absent with `meta.patch_view.available: false` and a bounded `change_inventory`;
 the artifact route answers 413 `patch_view_unavailable`, MCP results carry
 `objectResult` (run tools and read tools alike, in text and structured content),
-and apply, verify and revert still work. A render that fails for another cause
-is the same typed absence with `reason: render_failed`. A delivery that would
+and verification, Apply and Revert can use the saved objects. Other render
+failures report `reason: render_failed`. A delivery that would
 overwrite what Git does not track (an ignored file at a path the result adds)
 refuses `delivery_path_occupied`, one that must address a name that is not
 valid UTF-8 (a name the result changes) refuses `result_path_encoding`, and in a
@@ -1533,8 +1533,13 @@ before writing. `apply/check` answers a store, Git or filesystem fault with the
 same typed `refusal` as the delivery. A `branch`, `commit` or `pr` delivery
 commits onto HEAD and leaves what assume-unchanged or skip-worktree marks hide
 locally on disk and out of the commit; a result that changes such a file
-refuses `delivery_conflict`. A `revert_run` refused for anything but a later
-edit of what the run changed answers 409 `revert_refused` with
+refuses `delivery_conflict`. A live Git subfolder turn with outside changes
+or a failed scope check reports `revertable: false`. Its best-effort
+`harness.event` status (`source: claudexor`, `phase: workspace.revert_unavailable`)
+names the first outside path or reports a missing snapshot or failed check.
+The CLI text stream, `follow`, live feed and run details show it. A new
+`revert_run` request without a point returns 409.
+With a point, a refusal other than a later edit returns 409 `revert_refused` with
 `context.reason: reverse_apply_failed` and the typed cause as
 `context.refusalCode` (the message names a fixed remedy where one exists, such
 as widening the sparse checkout); only `postimage_diverged` means the revert is

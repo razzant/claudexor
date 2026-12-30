@@ -132,8 +132,7 @@ extension AppModel {
 
     /// Restore the snapshot's preparation and interaction receipts while the
     /// stream catches up. Replayed receipts share the live block id and appear once.
-    /// A timeline row without the original payload adds nothing.
-    /// The earlier-run warning also shares one id across stream and snapshot.
+    /// Engine status rows retain their title and severity but omit the phase.
     /// A remote run folds into its own location-keyed reducer, never the local maps.
     func foldTimelineNotices(_ runId: String, _ timeline: [TimelineEvent], at location: ExecutionLocationID = .local) {
         let notices = timeline.compactMap { row -> (id: String, notice: TranscriptNotice)? in
@@ -145,8 +144,8 @@ extension AppModel {
             }
             // The engine's own status row names no harness and is a warning.
             if row.type == "harness.event", row.harnessId == nil, notice.warning,
-               row.title == TranscriptNotice.previousRunTitle {
-                return (TranscriptNotice.previousRunId, notice)
+               let id = TranscriptNotice.workspaceWarnings.first(where: { $0.value == row.title })?.key {
+                return (id, notice)
             }
             return nil
         }
@@ -155,7 +154,9 @@ extension AppModel {
         let key = RunDetailLoadKey(locationID: location, runId: runId)
         var transcript = location != .local ? remoteTranscripts[key] ?? TranscriptReducer()
             : liveBoxes[runId]?.transcript ?? transcripts[runId] ?? TranscriptReducer()
-        for item in notices.reversed() { transcript.applyNotice(id: item.id, item.notice, atStart: true) }
+        for item in notices.reversed() {
+            transcript.applyNotice(id: item.id, item.notice, atStart: item.id != TranscriptNotice.revertId)
+        }
         for item in replies { transcript.applyNotice(id: item.id, item.notice) }
         if location != .local { remoteTranscripts[key] = transcript }
         else if let box = liveBoxes[runId] { box.transcript = transcript } else { transcripts[runId] = transcript }

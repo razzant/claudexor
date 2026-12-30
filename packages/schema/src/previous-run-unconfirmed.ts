@@ -5,6 +5,7 @@
  * is found refuses the start instead.
  */
 const PHASE = "workspace.previous_run_unconfirmed";
+const REVERT_PHASE = "workspace.revert_unavailable";
 const NAMED_RUNS = 5;
 
 /** The `harness.event` payload that names those earlier runs. */
@@ -22,9 +23,22 @@ export function previousRunUnconfirmed(runs: readonly string[]) {
   };
 }
 
-/** Whether a `harness.event` payload is that line: its typed fields decide, never its text. */
+export function revertUnavailable(reason: string) {
+  return {
+    type: "status",
+    source: "claudexor",
+    phase: REVERT_PHASE,
+    title: "Revert unavailable",
+    text: `Revert is unavailable for this turn. ${reason}`,
+  };
+}
+
+export function isWorkspaceWarning(payload: Record<string, unknown>): boolean {
+  const { type, source, phase } = payload;
+  return type === "status" && source === "claudexor" && (phase === PHASE || phase === REVERT_PHASE);
+}
+
+/** The original public predicate recognizes only the earlier-run warning. */
 export function isPreviousRunUnconfirmed(payload: Record<string, unknown>): boolean {
-  return (
-    payload["type"] === "status" && payload["source"] === "claudexor" && payload["phase"] === PHASE
-  );
+  return payload["phase"] === PHASE && isWorkspaceWarning(payload);
 }

@@ -1,13 +1,16 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { dirname, join } from "node:path";
 import {
   fsyncDirectory,
@@ -19,6 +22,7 @@ import {
 import { WorkspaceError } from "@claudexor/core";
 import { GIT_OBJECTS_V1, GitDeliveryPair } from "@claudexor/schema";
 import { repositoryObjectFormat, storeBoundaryCommit, treeOf } from "./git-result.js";
+import { gitOutputBytes } from "./git-snapshot.js";
 import { repositoryEndpoint, retainInObjectStore } from "./object-store.js";
 
 const ANCHOR_ID = /^sha256:[0-9a-f]{64}$/;
@@ -119,6 +123,75 @@ export function readRevertPair(projectRoot: string, id: string): GitDeliveryPair
   return GitDeliveryPair.parse(JSON.parse(text));
 }
 
+class RevertScopeError extends WorkspaceError {}
+
+function quotePath(path: Buffer): string {
+  const utf8 = isUtf8(path);
+  const quoted = JSON.stringify(path.toString(utf8 ? "utf8" : "latin1"));
+  const escape = utf8 ? /[\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g : /[\x7f-\xff]/g;
+  return quoted.replace(escape, (c) => {
+    const hex = c.charCodeAt(0).toString(16);
+    return utf8 ? "\\u" + hex.padStart(4, "0") : "\\x" + hex;
+  });
+}
+
+/** A missing snapshot or an unreadable first tree says nothing about the folder. */
+async function atWorktreeRoot(repo: string): Promise<boolean> {
+  const args = ["rev-parse", "--show-cdup"];
+  const raw = await gitOutputBytes(repo, args, { label: "revert location" }).catch(() => null);
+  return raw?.equals(Buffer.from("\n")) ?? false;
+}
+
+/** Git may keep a directory's earlier spelling. Check each component from the top
+ * down so a symlink into the project cannot pass as another spelling. */
+function projectAlias(repo: string, prefix: Buffer, name: Buffer): Buffer | null {
+  const depth = prefix.toString().split("/").length - 1;
+  const parts = name.toString().split("/", depth + 1);
+  if (parts.length <= depth) return null;
+  if (!isUtf8(name)) throw new WorkspaceError("unreadable path");
+  // Follow symlinks before "..", like git -C. Lossy decoding could name a sibling.
+  const physical = realpathSync.native(repo, { encoding: "buffer" });
+  if (!isUtf8(physical)) throw new WorkspaceError("unreadable path");
+  const expected: string[] = [];
+  let path = physical.toString();
+  for (let i = 0; i < depth; i++) {
+    expected.push(path);
+    path = dirname(path);
+  }
+  parts.pop();
+  for (const part of parts) {
+    path = join(path, part);
+    const a = lstatSync(path, { bigint: true });
+    const b = lstatSync(expected.pop()!, { bigint: true });
+    if (!a.isDirectory() || !b.isDirectory() || !a.ino || !b.ino)
+      throw new WorkspaceError("unverified directory");
+    if (a.dev !== b.dev || a.ino !== b.ino) return null;
+  }
+  return Buffer.from(parts.join("/") + "/");
+}
+
+/** A rename across the boundary must expose both names. Git pathspecs never enter this check. */
+async function firstOutside(repo: string, prefix: Buffer, pre: string, post: string) {
+  const flags = ["--no-renames", "--no-relative", "--ignore-submodules=none"];
+  const args = ["diff-tree", "-r", "--name-only", "-z", ...flags, pre, post, "--"];
+  const names = await gitOutputBytes(repo, args, { label: "diff-tree (turn scope)" });
+  if (names.at(-1) !== 0) throw new WorkspaceError("incomplete turn path list");
+  let alias: Buffer | null = null;
+  for (let start = 0; start < names.length;) {
+    const end = names.indexOf(0, start);
+    const name = names.subarray(start, end);
+    if (
+      !name.subarray(0, prefix.length).equals(prefix) &&
+      !(alias && name.subarray(0, alias.length).equals(alias))
+    ) {
+      alias = projectAlias(repo, prefix, name);
+      if (!alias) return quotePath(name);
+    }
+    start = end + 1;
+  }
+  return null;
+}
+
 /** An in-place turn's pair from its pre/post snapshot commits (no patch is rendered). */
 export async function createRevertAnchor(
   repo: string,
@@ -126,14 +199,44 @@ export async function createRevertAnchor(
   postTurnSha: string,
   projectRoot = repo,
 ): Promise<string> {
+  const unknown = new RevertScopeError(
+    "Claudexor could not verify that all changes were inside this project folder.",
+  );
+  // Git also prints an empty prefix outside core.worktree. Require membership first.
+  // Only the final line is an ID: a folder can contain LF.
+  const args = [
+    "rev-parse",
+    "--is-inside-work-tree",
+    "--show-prefix",
+    "--verify",
+    "--quiet",
+    preTurnSha + "^{tree}",
+  ];
+  const raw = await gitOutputBytes(repo, args, { label: "rev-parse scope" }).catch(() => null);
+  const match = raw && /^true\n(.*)\n([0-9a-f]{40}|[0-9a-f]{64})\n$/s.exec(raw.toString("latin1"));
+  if (!match || (match[1] && !match[1].endsWith("/"))) {
+    if (await atWorktreeRoot(repo)) throw new WorkspaceError("unreadable pre-turn tree");
+    throw unknown;
+  }
+  const prefix = Buffer.from(match[1]!, "latin1");
+  const pre = match[2]!;
+  const post = await treeOf(repo, postTurnSha).catch((error) => {
+    throw prefix.length ? unknown : error;
+  });
+  if (prefix.length && pre !== post) {
+    const path = await firstOutside(repo, prefix, pre, post).catch(() => undefined);
+    if (path === undefined) throw unknown;
+    if (path)
+      throw new RevertScopeError(`A file outside the project changed during this turn: ${path}.`);
+  }
   return createPairRevertAnchor(
     repo,
     {
       schema: GIT_OBJECTS_V1,
       object_format: await repositoryObjectFormat(repo),
       pre_commit: preTurnSha,
-      pre_tree: await treeOf(repo, preTurnSha),
-      post_tree: await treeOf(repo, postTurnSha),
+      pre_tree: pre,
+      post_tree: post,
     },
     projectRoot,
   );
@@ -236,10 +339,24 @@ export async function createRevertAnchorOrNull(
   postTurnSha: string | null,
   projectRoot = repo,
 ): Promise<string | null> {
-  if (!preTurnSha || !postTurnSha) return null;
+  return createTurnRevertAnchorOrNull(repo, preTurnSha, postTurnSha, projectRoot);
+}
+
+export async function createTurnRevertAnchorOrNull(
+  repo: string,
+  preTurnSha: string | null,
+  postTurnSha: string | null,
+  projectRoot: string,
+  warn?: (reason: string) => void,
+): Promise<string | null> {
+  if (!preTurnSha || !postTurnSha) {
+    if (warn && !(await atWorktreeRoot(repo))) warn("A required Git snapshot is missing.");
+    return null;
+  }
   try {
     return await createRevertAnchor(repo, preTurnSha, postTurnSha, projectRoot);
-  } catch {
+  } catch (error) {
+    if (error instanceof RevertScopeError) warn?.(error.message);
     return null;
   }
 }

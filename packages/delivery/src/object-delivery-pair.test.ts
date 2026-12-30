@@ -6,9 +6,12 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   captureWorkingTreeTransient,
   createPairRevertAnchor,
+  createRevertAnchor,
   composeOnTarget,
   GitOperationError,
   isolatedCloneAdd,
+  snapshotTree,
+  worktreeTopLevel,
 } from "@claudexor/workspace";
 import { revertInPlaceFromAnchor, verifyAndDeliver } from "./index.js";
 import { targetSnapshots } from "./object-custody.js";
@@ -100,6 +103,23 @@ async function fixture() {
 
 const noSpace = () =>
   new GitOperationError("capture_space_insufficient", "object copy needs more space than is free");
+
+it.skipIf(process.platform === "win32")(
+  "reverts only the linked worktree ending in a space",
+  async () => {
+    const { repo } = await fixture();
+    const linked = repo + " ";
+    git(repo, ["worktree", "add", "--detach", linked, "HEAD"]);
+    dirs.push(linked);
+    const pre = await snapshotTree(linked);
+    for (const dir of [repo, linked]) writeFileSync(join(dir, "a.txt"), "same edit\n");
+    const anchor = await createRevertAnchor(linked, pre, await snapshotTree(linked));
+    expect.soft(await worktreeTopLevel(linked)).toMatch(/ $/);
+    expect((await revertInPlaceFromAnchor(linked, anchor)).reverted).toBe(true);
+    expect.soft(readFileSync(join(repo, "a.txt"), "utf8")).toBe("same edit\n");
+    expect(readFileSync(join(linked, "a.txt"), "utf8")).toBe("base\n");
+  },
+);
 
 it("composes a second edit of an accepted ignored file onto a target in a repository subdirectory (#594)", async () => {
   const repo = mkdtempSync(join(tmpdir(), "cx-delivery-sub-"));

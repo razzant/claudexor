@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { makeOutcomeFacts, previousRunUnconfirmed, RunEvent } from "@claudexor/schema";
+import {
+  makeOutcomeFacts,
+  previousRunUnconfirmed,
+  revertUnavailable,
+  RunEvent,
+} from "@claudexor/schema";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
 import { captureText } from "./test-support/command-output.js";
 import { CliError, renderCliFailure } from "./cli-error.js";
@@ -213,6 +218,21 @@ describe("claudexor follow", () => {
   it("prints an earlier run that may still have a process here as a warning (#888)", () => {
     const payload = previousRunUnconfirmed(["run-earlier"]);
     expect(formatRunEventLine({ type: "harness.event", payload })).toBe(`WARNING: ${payload.text}`);
+  });
+
+  it("prints the Revert warning in text mode and follow before the terminal", async () => {
+    const payload = revertUnavailable(
+      'A file outside this project folder changed during the turn: "note.txt".',
+    );
+    const warning = `WARNING: ${payload.text}`;
+    expect(formatRunEventLine({ type: "harness.event", payload })).toBe(warning);
+    const result = await follow((_last, res) => {
+      res.write(frame(1, "harness.event", payload));
+      res.write(frame(2, "run.completed", { lifecycle: "succeeded" }));
+      res.end("event: end\ndata: {}\n\n");
+    }, false);
+    expect(result.code).toBe(0);
+    expect(result.text.split("\n")[0]).toBe(warning);
   });
 
   it("renders deadline and operator cancellation from canonical terminal facts", () => {

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import { EventLog } from "@claudexor/event-log";
+import { EventLog, readRunEvents } from "@claudexor/event-log";
 import { projectRuntimeDir, sha256 } from "@claudexor/util";
 import type { CandidateRun } from "./candidateEvidence.js";
 import { createAttemptTelemetry } from "./attemptTelemetry.js";
@@ -65,6 +65,10 @@ describe("uncaptured in-place receipt", () => {
     expect(receipt).not.toContain("exact_patch_object");
     expect(receipt).toContain(`patch_sha256: ${sha256(diff)}`);
     expect(receipt).toContain("apply_state: applied_review_blocked");
+    expect(receipt).toContain("revert_anchor_id: null");
+    expect(readRunEvents(paths.eventsPath).events.map((e) => e.payload.phase)).not.toContain(
+      "workspace.revert_unavailable",
+    );
   });
 });
 

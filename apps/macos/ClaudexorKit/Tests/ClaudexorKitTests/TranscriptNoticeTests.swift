@@ -67,6 +67,28 @@ import Testing
             title: TranscriptNotice.previousRunTitle, text: "why", warning: true))])
     }
 
+    @Test func aRestoredRevertWarningStaysLastWhileToolsAndDeltasReplay() {
+        let id = TranscriptNotice.revertId
+        let notice = TranscriptNotice(title: "Revert unavailable", text: "why", warning: true)
+        var reducer = TranscriptReducer()
+        reducer.applyNotice(id: id, notice)
+        reducer.apply(tool(1, "tool_call"))
+        for seq in 2...3 {
+            reducer.apply(BusEnvelope(seq: seq, kind: "harness.event", event: .object([
+                "type": .string("harness.event"),
+                "payload": .object(["type": .string("message"), "delta": .bool(true), "text": .string("a")])
+            ])))
+        }
+        reducer.apply(tool(4, "tool_result", status: "ok"))
+        #expect(reducer.blocks.map(\.id) == ["tool-1", "msg-2", id])
+        guard case .tool(_, let block)? = reducer.blocks.first else {
+            Issue.record("the tool disappeared")
+            return
+        }
+        #expect(block.status == .ok)
+        #expect(reducer.blocks.suffix(2) == [.message(id: "msg-2", text: "aa"), .notice(id: id, notice)])
+    }
+
     @Test func anOverlongReceiptIsBoundedAndDisclosed() {
         var reducer = TranscriptReducer(blockCharCap: 100)
         let paths = (0..<50).map { "out/file-\($0).md" }

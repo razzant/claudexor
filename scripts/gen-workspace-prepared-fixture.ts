@@ -12,7 +12,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { format } from "prettier";
-import { previousRunUnconfirmed } from "../packages/schema/src/previous-run-unconfirmed.js";
+import {
+  previousRunUnconfirmed,
+  revertUnavailable,
+} from "../packages/schema/src/previous-run-unconfirmed.js";
 import { WorkspacePreparedPayload } from "../packages/schema/src/workspace-preparation.js";
 import { timelineEvents } from "../packages/control-api/src/run-timeline.js";
 
@@ -69,10 +72,21 @@ const earlier = {
 };
 const previousRun = { event: earlier, row: timelineEvents({}, [earlier])[0] };
 
+const closing = {
+  ...earlier,
+  payload: revertUnavailable('A file outside the project changed during this turn: "draft.txt".'),
+};
+
 const fixture = {
-  generatedBy: ["WorkspacePreparedPayload", "previousRunUnconfirmed", "timelineEvents"],
+  generatedBy: [
+    "WorkspacePreparedPayload",
+    "previousRunUnconfirmed",
+    "revertUnavailable",
+    "timelineEvents",
+  ],
   cases,
   previousRun,
+  revert: { event: closing, row: timelineEvents({}, [closing])[0] },
 };
 const body = await format(JSON.stringify(fixture), { parser: "json", printWidth: 100 });
 if (process.argv.includes("--check")) {

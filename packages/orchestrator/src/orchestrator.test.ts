@@ -14550,6 +14550,10 @@ describe("delegation belt injection (D32)", () => {
     const workProduct = readFileSync(join(res.runDir, "final", "work_product.yaml"), "utf8");
     expect(workProduct).not.toContain("persisted_patch");
     expect(workProduct).toContain("apply_state: applied");
+    expect(workProduct).toContain("revert_anchor_id: null");
+    expect(readRunEvents(res.runDir).map((e) => e.payload.phase)).not.toContain(
+      "workspace.revert_unavailable",
+    );
     expect(readFileSync(join(res.runDir, "final", "answer.md"), "utf8")).toContain("Implemented.");
     expect(res.winner).toBe("a01");
     const packet = readFileSync(

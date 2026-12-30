@@ -109,7 +109,7 @@ extension AppModel {
     func applyRemoteHistoryCardEvent(_ event: BusEnvelope, runID: String, at location: ExecutionLocationID) {
         // Remote engine notices and Claude turn replies share the card reducer.
         let type = event.event["type"]?.stringValue ?? event.kind
-        let notice = type == "workspace.prepared" || TranscriptNotice.previousRun(event.event["payload"]) != nil
+        let notice = type == "workspace.prepared" || TranscriptNotice.workspaceWarning(event.event["payload"]) != nil
         if location != .local, notice || ClaudeTurnReplies.journalReply(in: event) != nil {
             let owner = replyRunID(runID, at: location)
             guard notice || ClaudeTurnReplies.matchesAddress(event, runID: owner) else { return }

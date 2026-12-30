@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { ArtifactStore } from "@claudexor/artifact-store";
 import { summarizeDiffPaths } from "@claudexor/core";
 import { hasCandidateChanges, type CandidateRun } from "./candidateEvidence.js";
+import type { EventLog } from "@claudexor/event-log";
 import { captureInventoryLines } from "@claudexor/schema";
 import type {
   ActiveTaskContract,
@@ -14,12 +15,13 @@ import type {
 import {
   createPairRevertAnchorOrNull,
   createRevertAnchorFromPatchOrNull,
-  createRevertAnchorOrNull,
+  createTurnRevertAnchorOrNull,
   incompleteWorkspaceCapture,
   type WorkspaceManager,
   type CapturedWorkspaceDiff,
 } from "@claudexor/workspace";
 import { sha256 } from "@claudexor/util";
+import { noteRevertUnavailable } from "./continuation-custody.js";
 import {
   omittedRecord,
   producedOmissionSummaryLine,
@@ -106,11 +108,15 @@ export function exactRoundIdentity(
 }
 
 /** The revert handles of one run: Git reads where it executed; its project keeps them. */
-export function revertAnchors(execRoot: string, projectRoot: string) {
+export function revertAnchors(execRoot: string, projectRoot: string, log: EventLog) {
   return {
-    /** An in-place turn's pair, from its pre/post snapshots. */
-    turn: (preTurnSha: string | null, postTurnSha: string | null) =>
-      createRevertAnchorOrNull(execRoot, preTurnSha, postTurnSha, projectRoot),
+    /** Either the attempt base or the opening snapshot proves Git was available. */
+    turn: async (run: CandidateRun, pre: string | null, post: string | null) => {
+      if (!run.baseSha && !pre) return null;
+      return createTurnRevertAnchorOrNull(execRoot, pre, post, projectRoot, (reason) =>
+        noteRevertUnavailable(log, reason),
+      );
+    },
     /** After a protected adoption: the actual delivery pair when one was written,
      * else the legacy exact-patch anchor. */
     after: async (
@@ -312,7 +318,7 @@ export function resultSummaryLines(
           ? "its patch view could not be rendered"
           : "too large to show as one patch") +
         ` (estimated ${view.estimatedBytes ?? "unknown"} bytes, view limit ${view.limitBytes}).` +
-        " It can still be verified, applied and reverted.",
+        " Verification, Apply and Revert use the saved objects when available.",
       ...(run.inventory ? captureInventoryLines(run.inventory).map((line) => `  ${line}`) : []),
     );
   }

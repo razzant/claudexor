@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts, previousRunUnconfirmed } from "@claudexor/schema";
+import {
+  COMMAND_EXIT_OBSERVED,
+  makeOutcomeFacts,
+  previousRunUnconfirmed,
+  revertUnavailable,
+} from "@claudexor/schema";
 import { timelineEvents } from "./run-timeline.js";
 
 describe("interaction receipts", () => {
@@ -74,6 +79,24 @@ it("shows an earlier run that may still have a process here as a warning (#888)"
     attemptId: null,
   });
   expect(rows[1]!.severity).toBe("info");
+});
+
+it("marks only the engine's Revert status as a warning", () => {
+  const payload = revertUnavailable("reason");
+  const rows = timelineEvents(
+    {},
+    [payload, { ...payload, source: "codex" }, { ...payload, type: "message" }].map((p) => ({
+      type: "harness.event",
+      payload: p,
+    })),
+  );
+  expect(rows[0]).toMatchObject({
+    severity: "warning",
+    title: "Revert unavailable",
+    detail: payload.text,
+    harnessId: null,
+  });
+  expect(rows.slice(1).map((row) => row.severity)).toEqual(["info", "info"]);
 });
 
 describe("timeline preparation stop disclosure", () => {

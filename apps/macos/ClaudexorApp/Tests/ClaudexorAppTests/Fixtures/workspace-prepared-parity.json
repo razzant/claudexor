@@ -1,5 +1,10 @@
 {
-  "generatedBy": ["WorkspacePreparedPayload", "previousRunUnconfirmed", "timelineEvents"],
+  "generatedBy": [
+    "WorkspacePreparedPayload",
+    "previousRunUnconfirmed",
+    "revertUnavailable",
+    "timelineEvents"
+  ],
   "cases": [
     {
       "name": "nothing-selected",
@@ -366,6 +371,40 @@
       "outcome": null,
       "title": "Previous run not confirmed stopped",
       "detail": "Claudexor could not rule out that run run-earlier, from before the engine restarted, left a process working in this folder. If so, it may still change files here.",
+      "textKind": null,
+      "textDelta": false,
+      "speechKey": null,
+      "speechOp": null,
+      "textFinal": false,
+      "severity": "warning",
+      "toolName": null,
+      "target": null,
+      "errorSummary": null,
+      "ignoredSettings": [],
+      "rawRef": "events.jsonl"
+    }
+  },
+  "revert": {
+    "event": {
+      "type": "harness.event",
+      "ts": "2026-11-01T00:00:00.000Z",
+      "payload": {
+        "type": "status",
+        "source": "claudexor",
+        "phase": "workspace.revert_unavailable",
+        "title": "Revert unavailable",
+        "text": "Revert is unavailable for this turn. A file outside the project changed during this turn: \"draft.txt\"."
+      }
+    },
+    "row": {
+      "type": "harness.event",
+      "ts": "2026-11-01T00:00:00.000Z",
+      "harnessId": null,
+      "attemptId": null,
+      "messageId": null,
+      "outcome": null,
+      "title": "Revert unavailable",
+      "detail": "Revert is unavailable for this turn. A file outside the project changed during this turn: \"draft.txt\".",
       "textKind": null,
       "textDelta": false,
       "speechKey": null,
