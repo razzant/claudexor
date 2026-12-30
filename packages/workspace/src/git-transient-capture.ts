@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import {
   CAPTURE_BUFFER_BUDGET_BYTES,
   CaptureOutputExceeded,
@@ -41,6 +41,7 @@ import {
   retainInObjectStore,
   type PendingRoots,
 } from "./object-store.js";
+import { alternates } from "./object-transfer.js";
 
 /**
  * Capture the current worktree against an exact base as Git objects (#535
@@ -88,12 +89,6 @@ export interface TransientCaptureOptions {
   owner?: string;
   /** Paths an accepted raw patch wrote: captured whatever the ignore rules say (#594). */
   keep?: readonly string[];
-}
-
-function alternates(paths: string[]): string {
-  // Git parses this as a path-list; C-style quoting keeps a legal `:` in a
-  // macOS path from becoming a separator (and escapes quotes/backslashes).
-  return paths.map((path) => JSON.stringify(path)).join(delimiter);
 }
 
 export async function captureWorkingTreeTransient(

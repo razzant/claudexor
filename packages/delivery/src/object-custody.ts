@@ -11,6 +11,7 @@ import {
   GitOperationError,
   heldBy,
   importIntoRepository,
+  overProjectStore,
   pairPaths,
   readRevertAnchor,
   readRevertPair,
@@ -19,10 +20,13 @@ import {
   revertDeliveryPair,
   revertWorkingTreePatch,
   snapshotTree,
+  stashCreate,
   storeBoundaryCommit,
   treeOf,
+  unreachableObjects,
   worktreeTopLevel,
   type PairRevertResult,
+  type StoreOver,
 } from "@claudexor/workspace";
 import { redactSecrets } from "@claudexor/util";
 
@@ -154,48 +158,84 @@ export async function retainPairOrRefuse(
   }
 }
 
-/** Revert one object delivery on its actual pair (rev 12 B), importing T and M first (D1). */
+/**
+ * Revert one object delivery on its actual pair (rev 12 B). Git works over the project
+ * store: T and M are read there (a live turn's snapshots are nowhere else) or in the
+ * user's repository, and what it writes on the way (the state S the worktree holds now,
+ * untracked files included, and the composition) stays there, unowned, until the next
+ * prune. Only the restored files are written on the user's side. When the store cannot be
+ * used so, the revert runs in the repository itself, with T and M imported first (D1).
+ */
 export async function revertDeliveredPairUnlocked(
   repoRoot: string,
   pair: GitDeliveryPair,
   projectRoot = repoRoot,
   /** Taking back a failed write: the paths whose content proof did not hold. */
   unproven?: readonly string[],
-): Promise<{
+): Promise<PairRevertAnswer> {
+  const top = await worktreeTopLevel(repoRoot);
+  const inRepository = async () => {
+    const missing = await importOrRefuse(projectRoot, top, [pair.pre_tree, pair.post_tree]);
+    return missing
+      ? failedRevert(missing)
+      : revertOver({ source: await repositoryEndpoint(top) }, repoRoot, pair, unproven);
+  };
+  try {
+    return await overProjectStore(
+      top,
+      projectRoot,
+      (over) => revertOver(over, repoRoot, pair, unproven),
+      inRepository,
+    );
+  } catch (error) {
+    // What fails inside is answered there: neither place could even be opened.
+    return failedRevert(
+      storeFaultRefusal(error, "the revert could not run, so nothing was restored"),
+    );
+  }
+}
+
+export interface PairRevertAnswer {
   reverted: boolean;
   removed: string[];
   reason?: string;
   reasonCode?: "postimage_diverged" | "reverse_apply_failed";
   refusal?: GitResultRefusal;
-}> {
-  const top = await worktreeTopLevel(repoRoot);
-  const missing = await importOrRefuse(projectRoot, top, [pair.pre_tree, pair.post_tree]);
-  if (missing)
-    return {
-      reverted: false,
-      removed: [],
-      reason: missing.message,
-      reasonCode: "reverse_apply_failed",
-      refusal: missing,
-    };
-  const failed = (refusal: GitResultRefusal) => ({
-    reverted: false,
-    removed: [],
-    reason: refusal.message,
-    reasonCode: "reverse_apply_failed" as const,
-    refusal,
-  });
+}
+
+const failedRevert = (refusal: GitResultRefusal): PairRevertAnswer => ({
+  reverted: false,
+  removed: [],
+  reason: refusal.message,
+  reasonCode: "reverse_apply_failed",
+  refusal,
+});
+
+async function revertOver(
+  { source }: Pick<StoreOver, "source">,
+  repoRoot: string,
+  pair: GitDeliveryPair,
+  unproven?: readonly string[],
+): Promise<PairRevertAnswer> {
+  const { cwd: top, env: objects } = source;
   let current: string;
   try {
+    const missing = await unreachableObjects(source, [pair.pre_tree, pair.post_tree]);
+    if (missing.length > 0) return failedRevert(objectsMissing(missing));
     // What the delivery changed is read by content, never taken from the stat cache:
     // a file that kept its size and times still holds what it holds.
-    const exact = await pairPaths(top, pair.pre_tree, pair.post_tree);
+    const exact = await pairPaths(top, pair.pre_tree, pair.post_tree, objects);
     // Revert must include explicitly accepted ignored additions in its current
     // preimage; otherwise the pair sees the target without the delivered file
     // and cannot prove or remove the postimage on the next Apply/Revert cycle.
-    current = await treeOf(top, await snapshotTree(repoRoot, exact, exact));
+    // The place as a function: what a partial clone's HEAD lacks is fetched into
+    // the repository, whose it is, and not into the store.
+    const snapshot = await stashCreate(repoRoot, async () => objects, exact, exact);
+    current = await treeOf(top, snapshot ?? "HEAD", objects);
   } catch (error) {
-    return failed(storeFaultRefusal(error, "the revert could not run, so nothing was restored"));
+    return failedRevert(
+      storeFaultRefusal(error, "the revert could not run, so nothing was restored"),
+    );
   }
   let reverted: PairRevertResult;
   try {
@@ -203,12 +243,13 @@ export async function revertDeliveredPairUnlocked(
       worktree: top,
       pair,
       currentTree: current,
+      objects,
       ...(unproven ? { unproven } : {}),
     });
   } catch (error) {
     // Thrown from inside the revert, possibly after its checkout began: nothing
     // here says what it restored, so neither "nothing" nor "all" is claimed.
-    return failed(
+    return failedRevert(
       storeFaultRefusal(
         error,
         "the revert stopped on an unexpected fault, so what it restored is unknown",

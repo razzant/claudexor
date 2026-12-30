@@ -350,8 +350,9 @@ Git-ignored evidence never enters `patch.diff`), never applies the workspace to
 the project (Thread Apply refuses `thread_workspace_caller_owned`), and never
 resets, cleans, or deletes it; purge removes only Claudexor's lane state and
 keeps the binding as history. The snapshot is written with a scratch index
-into the workspace's own object store; the workspace's HEAD, index, refs, and
-stash are not changed. `/produced`, revert, continuation, and the Run Again
+into the project object store ([Design constraints](#design-constraints) name the
+exceptions); the workspace's HEAD, index, refs, and stash are not changed, and its
+object database takes nothing of the snapshot. `/produced`, revert, continuation, and the Run Again
 draft all read the recorded `execution.workspaceRoot` and never fall back to
 `scope.root`. Run summaries project that address as `executionRoot` beside the
 stable `project.root` (the project root for every other project run, null
@@ -9444,7 +9445,9 @@ fence (Bible INV-113); an unlisted mutation path is a release blocker:
    machinery for Git-backed turns): a pre-turn snapshot is taken at turn/run start and a
    post-turn snapshot at turn end (the per-turn diff base, so prior dirty state
    is never attributed to the turn; a turn whose complete final capture found no
-   change has no revert target and takes none), and the server-owned `revert_run` decision
+   change has no revert target and takes none), both kept in the project object
+   store for as long as the run is, not in the user's repository
+   ([Design constraints](#design-constraints) name the exceptions), and the server-owned `revert_run` decision
    uses an external content-addressed pre/post anchor (overlapping later user
    edits are refused, below). Explicit directory execution records its selected
    footprint and observed effects instead; it does not promise a whole-tree
@@ -9504,11 +9507,18 @@ fence (Bible INV-113); an unlisted mutation path is a release blocker:
    immutable external anchor its run recorded (`revert_anchor_id`; object and
    patch anchors share one id space under `<project runtime>/anchors/objects`).
    An object anchor (`<hex>.pair`: the pre tree T and post tree M of an
-   in-place turn's snapshots, or of a delivery or adoption) imports its trees
-   first, then reverts on that pair by item 1's composition with roles (base
+   in-place turn's snapshots, or of a delivery or adoption) is reverted on that
+   pair by item 1's composition with roles (base
    M, target the current tree S, candidate T) and the same materialization, so
-   later changes outside the delivery survive. S reads the pair's paths by
-   content, never from the index's stat cache: a delivered file whose old mtime
+   later changes outside the delivery survive. Git reads and writes objects in
+   the project object store meanwhile, the repository's own being its alternate:
+   an in-place turn's T and M are only there, and S, untracked files included,
+   and the composition go there unowned, for the next prune, so the restored
+   files are all that a revert writes on the user's side (in a partial clone also
+   what its HEAD lacks, fetched as its own Git would). A store that cannot be
+   opened leaves the revert to the repository, T and M imported first. S reads
+   the pair's paths by content, never from the index's stat cache: a delivered
+   file whose old mtime
    came back is still reverted, a later edit of that shape is an overlap the
    revert refuses, and only a file that truly holds T is an already-reverted
    no-op. A snapshot leaves ignored files
@@ -12560,8 +12570,13 @@ code touching one of these areas must honor it or change it explicitly here.
   refs but not its shallow boundary, so the clone also gets the source's own
   `shallow` file, located by `git rev-parse --git-path shallow`; history reads there
   stop at that boundary instead of failing on parents the clone does not hold. These
-  clones list the store as a second alternate, and a dirty isolated base enters the
-  store before the clone, so it resolves after the user's prune. A clone whose
+  clones list the store as a second alternate, and a dirty isolated base is in the
+  store before the clone, so it resolves whatever the user prunes. Git writes no
+  object it finds in an alternate, so a commit made in such a clone can name a file
+  that the store holds for something else: another run that made or saw it, or a
+  revert's reading of the tree, which nothing owns. The clone's own result is
+  complete, but that commit loses the file if the store lets it go (that run is
+  retired, the revert's hour is over) while the clone lives (#910). A clone whose
   checkout leaves files absent because none of its object directories holds their
   content is refused, never used: an envelope before its run, a verify before any
   write. Git's transport copy of a shallow source must read everything HEAD, the
@@ -12577,13 +12592,17 @@ code touching one of these areas must honor it or change it explicitly here.
   from live root records (a dry run counts the runs it would retire as dead
   too), yields to a live import (pending records against a prune lock), gives
   the event loop a turn every 2,048 loose objects it walks, and
-  never prunes objects younger than one hour. A root record appears whole by one
+  never prunes objects younger than one hour. Past that hour it also removes a pack
+  that an interrupted Git was still streaming a big file into
+  (`objects/pack/tmp_*`), and a pack goes with all that Git put beside it (a fetched
+  one's `.promisor` and `.rev`). A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole
   and unreadable still refuses pruning, and an owner whose presence cannot be
   told (only ENOENT and ENOTDIR say it is gone) keeps its objects. A control
   directory (root or pending records) that cannot be searched is never read as
-  empty: the prune and a replay's look for its kept pair fail loudly instead. Whatever mounts the store as an alternate
-  (a capture, `apply/check`, a copy of saved files) holds a pending record while
+  empty: the prune and a replay's look for its kept pair fail loudly instead. Whatever mounts the store
+  (a capture, `apply/check` and a copy of saved files as an alternate; a snapshot, a
+  revert anchor and a revert as Git's object directory) holds a pending record while
   it does. A record its holder cannot remove when done (a directory that refuses the
   unlink) is not released: it stays and only delays pruning, while the holder's
   answer and the rest of its cleanup stand. A pending record names its
@@ -12676,6 +12695,47 @@ code touching one of these areas must honor it or change it explicitly here.
   Capture and review scratch removal awaits each child operation before returning
   or failing, so a failed recursive removal cannot keep deleting into a later capture.
   No truncated exact Git patch is delivered. Cursor NDJSON frames remain uncapped.
+- A snapshot of a dirty tree that no ref of the user names is kept in the project
+  object store, never in the user's repository, where nothing would remove it: a
+  live turn's state before and after it, and the dirty base of an envelope, in
+  place or isolated, untracked files included. Git runs in the user's worktree
+  with the store as its object directory and the repository's own database as a
+  read-only alternate; never the other way round, because Git writes no object it
+  finds in an alternate, and the repository would then depend on the store. What
+  the snapshot needs beyond its parent commit is completed in the store (an object
+  only the repository held is hard-linked where the filesystem can) and verified
+  there, so the user's own `git gc` takes nothing from a run. What the HEAD of a
+  partial clone still lacks is fetched into the repository, as its own Git would,
+  while whether a repository holds an object is never asked of its remote (Git
+  2.45 or newer); and Git's automatic maintenance, which ends such a fetch and
+  drops what no ref reaches, is switched off for every Git that writes into the
+  store. No hook of the user runs for a private index, there or in a capture: one
+  that keeps every index as a ref would leave the user a ref to an object only the
+  store or a scratch directory holds. The project's filters run as ever. A clean tree
+  is its HEAD and opens no store.
+  The run directory owns the run's snapshots: it exists before the first, and they
+  are read after the envelope is gone. An envelope owns its base as well, since a
+  continuation can carry it past its run. An untracked file that does not change
+  is therefore stored once for all the runs that saw it, and goes with the last of
+  them by the ordinary run retention. A run that starts during a prune waits for
+  it, as every import does.
+  Where a snapshot goes is decided once, when the store is opened for it. A store
+  can be impossible to open: an unusable one, a prune that does not end, another
+  volume without room for the whole dirty state, whatever of it the store holds
+  already. A live turn then leaves its snapshot in the user's repository as a
+  dangling commit and goes on; if it changed something, it still needs the store for
+  its capture, whose refusal names the cause. An isolated run ends there with nothing
+  written, for its clone needs the store. Once the store is open, a step that fails
+  (Git's time limit, a filter, a file that cannot be read) fails the snapshot: the
+  tree is never read a second time into the repository, where the whole state would
+  stay after all, and where what the user changed meanwhile would become part of the
+  turn. What reads a snapshot looks in both places, so the ids that older runs
+  recorded there stay readable. Four things of a run are still written into the user's repository, and
+  nothing removes them but the user's own Git: the base and the watermarks of a
+  thread's worktree (the thread's branch names the newest); what a delivery reads and
+  imports (apply, adoption, a thread's apply: the result with its base, and the state
+  of a dirty target); the trees of an accepted raw patch, whether or not its result is
+  adopted; and a live turn's snapshots when the store could not be opened.
 - Isolated-thread worktrees are pinned by persistent `claudexor/thread-*`
   branches. The stored SHA is a checked cache; successful apply advances the
   branch, and explicit trash/restore/purge owns its retention lifecycle.

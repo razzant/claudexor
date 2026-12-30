@@ -9,8 +9,8 @@ import {
   GitCapabilityError,
   GitInitializationError,
   PreparationStopped,
-  rawAwareSnapshot,
   type EnsureGitRepositoryResult,
+  type WorkspaceManager,
 } from "@claudexor/workspace";
 import { writeFailure } from "./runTerminalResults.js";
 import { safeErrorMessage } from "./runSupport.js";
@@ -24,8 +24,11 @@ const NO_PROJECT_ROOT = noProjectRepoRoot();
 
 /** The in-place revert fence before a turn: a snapshot failure only makes revert
  * unavailable (null), but a stop is the run's stop and is never read as "no fence". */
-export function preTurnSnapshot(root: string, signal?: AbortSignal): Promise<string | null> {
-  return rawAwareSnapshot(root, signal).catch((error: unknown) => {
+export function preTurnSnapshot(
+  wsm: WorkspaceManager,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  return wsm.turnSnapshot(signal).catch((error: unknown) => {
     if (error instanceof PreparationStopped) throw error;
     return null;
   });

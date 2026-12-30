@@ -13,10 +13,16 @@ import {
   fstatSync,
 } from "node:fs";
 import { stat } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileSink, gitObserved, GitOperationError } from "./git-observed.js";
-import { removeAfterDirectGit, scopeMarkerOf, unconfirmedTerminationOf } from "./git-run.js";
+import {
+  removeAfterDirectGit,
+  scopeMarkerOf,
+  throwIfCancelled,
+  unconfirmedTerminationOf,
+} from "./git-run.js";
 import { selfOwner } from "./object-store-leases.js";
 import { writeStagingOwner, type StagingOwnerRecord } from "./staging-owner.js";
 import { holdPreparationChild, preparationUnderWay } from "./preparation-release.js";
@@ -29,6 +35,13 @@ export interface ObjectEndpoint {
   env: Record<string, string>;
   /** The object directory files are linked into or read from. */
   objectsDir: string;
+}
+
+/** A `GIT_ALTERNATE_OBJECT_DIRECTORIES` value naming exactly `paths`. Git parses it as a
+ * path list; C-style quoting keeps a legal `:` in a macOS path from becoming a
+ * separator (and escapes quotes and a Windows path's backslashes). */
+export function alternates(paths: readonly string[]): string {
+  return paths.map((path) => JSON.stringify(path)).join(delimiter);
 }
 
 /** Margin kept free on the destination filesystem beyond what a copy needs. */
@@ -92,7 +105,8 @@ export function packIndexObjectIds(idxPath: string, hashLength: 20 | 32): string
   }
 }
 
-function sameDevice(a: string, b: string): boolean {
+/** Whether two paths are on one filesystem; false when that cannot be read. */
+export function sameDevice(a: string, b: string): boolean {
   try {
     return statSync(a).dev === statSync(b).dev;
   } catch {
@@ -127,6 +141,10 @@ function tryLink(source: string, target: string): boolean {
     rmSync(temp, { force: true });
   }
 }
+
+/** Linking loose objects gives the event loop a turn this often: a dirty tree's
+ * snapshot can hold as many as the user has files. */
+const LINKS_PER_TURN = 256;
 
 /** Bytes free for an unprivileged writer on the filesystem holding `path`;
  * null when the platform or filesystem cannot report it (free space unknown). */
@@ -170,7 +188,8 @@ export async function objectDiskSizes(
   return sizes;
 }
 
-/** The subset of `oids` an endpoint lacks (its own objects plus any alternates its env names). */
+/** The subset of `oids` an endpoint lacks (its own objects plus any alternates its env names).
+ * A partial clone answers for what it holds, never by asking its remote for each of them. */
 export async function missingObjects(
   endpoint: ObjectEndpoint,
   oids: readonly string[],
@@ -178,7 +197,7 @@ export async function missingObjects(
 ): Promise<string[]> {
   if (oids.length === 0) return [];
   const result = await gitObserved(endpoint.cwd, ["cat-file", "--batch-check=%(objectname)"], {
-    env: endpoint.env,
+    env: { ...endpoint.env, GIT_NO_LAZY_FETCH: "1" },
     input: `${oids.join("\n")}\n`,
     label: "cat-file --batch-check",
     signal,
@@ -290,6 +309,10 @@ async function transferObjectsUnchecked(
       if (!tryLink(source, looseObjectPath(to.objectsDir, oid))) break;
       wanted.delete(oid);
       result.linkedLoose += 1;
+      if (result.linkedLoose % LINKS_PER_TURN === 0) {
+        await nextTurn();
+        throwIfCancelled(signal);
+      }
     }
   }
   if (wanted.size > 0) {

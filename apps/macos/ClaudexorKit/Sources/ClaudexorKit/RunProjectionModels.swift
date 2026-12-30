@@ -151,9 +151,10 @@ public struct RunResult: Codable, Sendable, Equatable {
     public let adopted: Bool?
     /// not_applied | applied | applied_review_blocked | reverted.
     public let applyState: String
-    /// Tree SHA before this turn mutated the in-place tree (revert restore target).
+    /// Commit of the tree before this turn mutated it in place (revert restore target). For a
+    /// tree with uncommitted changes the engine's object store holds it, not the repository.
     public let preTurnSha: String?
-    /// Tree SHA right after this turn's mutation (revert divergence fence).
+    /// Commit of the tree right after this turn's mutation (revert divergence fence).
     public let postTurnSha: String?
     /// Immutable external content-addressed revert anchor (survives git gc).
     public let revertAnchorId: String?

@@ -11,6 +11,7 @@ import type {
 import { sha256 } from "@claudexor/util";
 import { gitObserved } from "./git-observed.js";
 import { gitEnv, SCRATCH_INDEX_CONFIG } from "./git-run.js";
+import { storeSnapshot, type SnapshotCustody } from "./object-store-snapshot.js";
 import { transferObjects, type ObjectEndpoint } from "./object-transfer.js";
 import { applyPatchProtected, git, materializePatchTree, revParse, snapshotTree } from "./git.js";
 
@@ -319,20 +320,32 @@ export function captureRawPatchEnvelope(
  * holds now, as capture would record it (tracked and untracked, without ignored files
  * except the accepted paths, {@link rawAcceptedPaths}), read through a scratch index so
  * neither the worktree's index nor HEAD moves. It equals the run's base tree until a
- * round changes something. */
+ * round changes something. Its objects are the envelope's private clone's own, and go
+ * with it. */
 export async function rawCandidateTree(worktreePath: string): Promise<string> {
-  return revParse(worktreePath, `${await rawAwareSnapshot(worktreePath)}^{tree}`);
+  const keep = await rawAcceptedPaths(worktreePath, "HEAD");
+  return revParse(worktreePath, `${await snapshotTree(worktreePath, [], keep)}^{tree}`);
 }
 
-/** The per-turn snapshot of a tree that may hold accepted paths the ignore rules hide.
- * `without`: as for {@link snapshotTree}. */
+/**
+ * The per-turn snapshot of a tree a run changes where it is (tracked and untracked, the
+ * accepted paths the ignore rules hide included): HEAD when it is clean. This is the
+ * per-turn diff base and the Revert pair of a live turn: snapshot at its start, snapshot
+ * at its end, and the difference is exactly that turn's net change, since prior dirty
+ * state is folded into the first. No ref names it, so it goes to the project store and
+ * `custody` says who keeps it there ({@link storeSnapshot}). `without`: as for
+ * {@link snapshotTree}.
+ */
 export async function rawAwareSnapshot(
   worktreePath: string,
+  custody: SnapshotCustody,
   signal?: AbortSignal,
   without: readonly string[] = [],
 ): Promise<string> {
   const keep = await rawAcceptedPaths(worktreePath, "HEAD", signal);
-  return snapshotTree(worktreePath, [], keep, signal, without);
+  const options = { keep, without, signal, orRepository: true };
+  const snapshot = await storeSnapshot(worktreePath, custody, options);
+  return snapshot?.commit ?? revParse(worktreePath, "HEAD", signal);
 }
 
 /**

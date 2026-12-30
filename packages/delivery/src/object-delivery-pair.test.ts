@@ -9,6 +9,7 @@ import {
   composeOnTarget,
   GitOperationError,
   isolatedCloneAdd,
+  objectStorePath,
 } from "@claudexor/workspace";
 import { revertInPlaceFromAnchor, verifyAndDeliver } from "./index.js";
 import { targetSnapshots } from "./object-custody.js";
@@ -222,7 +223,7 @@ describe("delivery pair custody precedes mutation (F7)", () => {
     expect(existsSync(join(f.repo, "new.txt"))).toBe(false);
   });
 
-  it("a revert whose import faults answers typed, nothing changed", async () => {
+  it("a revert that can use neither the store nor an import answers typed, nothing changed", async () => {
     const f = await fixture();
     const delivered = await verifyAndDeliver(
       f.repo,
@@ -232,6 +233,10 @@ describe("delivery pair custody precedes mutation (F7)", () => {
     );
     expect(delivered.applied).toBe(true);
     const anchor = await createPairRevertAnchor(f.repo, delivered.deliveryPair!, f.repo);
+    // A store that lists alternates is refused before use: the pair would be imported.
+    const info = join(objectStorePath(f.repo), "objects", "info");
+    mkdirSync(info, { recursive: true });
+    writeFileSync(join(info, "alternates"), "/nowhere\n");
     importFault = noSpace();
 
     const reverted = await revertInPlaceFromAnchor(f.repo, anchor, f.repo);

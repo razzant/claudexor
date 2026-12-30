@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { captureWorkingTreeTransient, stashCreate } from "./git.js";
+import { objectStorePath, storeEnv } from "./object-store.js";
 import { rawAcceptedPaths, rawAwareSnapshot, RAW_ACCEPTED_REF } from "./raw-patch.js";
 
 const roots: string[] = [];
@@ -202,7 +203,15 @@ it("takes accepted ignored paths from a subdirectory by their top-relative names
   }).trim();
   git(root, "update-ref", RAW_ACCEPTED_REF, tree);
   expect(await rawAcceptedPaths(sub, "HEAD")).toEqual(["sub/result.log"]);
-  expect(names(await rawAwareSnapshot(sub))).toContain("sub/result.log");
+  // The per-turn snapshot, whose commit is in the project store and not in this repository.
+  const turn = await rawAwareSnapshot(sub, { projectRoot: root, owners: [root] });
+  const store = objectStorePath(root);
+  const listed = execFileSync("git", ["-C", store, "ls-tree", "-r", "--name-only", turn], {
+    env: { ...process.env, ...storeEnv(store) },
+    encoding: "utf8",
+  }).split("\n");
+  expect(listed).toContain("sub/result.log");
+  expect(() => names(turn)).toThrow();
 });
 
 it("excludes a nested repository by its literal name, never as a glob over its siblings", async () => {

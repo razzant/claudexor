@@ -74,12 +74,13 @@ export function parseRawRecords(stdout: string): RawRecord[] {
 }
 
 export interface ComposeInput {
-  /** Repository whose object database holds B, T and C (imported first). */
+  /** Repository whose object database holds B, T and C (imported first), unless `env`
+   * says where they are. */
   repo: string;
   base: string;
   target: string;
   candidate: string;
-  /** Extra environment (object directory overrides for tests are NOT used for user repos). */
+  /** Where Git reads and writes objects instead: a check's scratch, a revert's project store. */
   env?: Record<string, string>;
 }
 
