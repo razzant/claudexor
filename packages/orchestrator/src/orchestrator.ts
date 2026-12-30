@@ -3425,7 +3425,7 @@ export class Orchestrator {
         } else if (input.signal?.aborted) return;
         const failureCost = AC.attemptFailureCost(err, "post-stream-error", 0);
         markCandidateFinalizationFailure(retained.telemetry);
-        if (lease?.state === "reserved") ledger.settle(lease.lease_id, failureCost.settlement);
+        if (lease) ledger.settle(lease.lease_id, failureCost.settlement);
         const message = safeErrorMessage(err);
         const declared = declaredFailure(err);
         const infraPhase: "workspace" | "harness" =
@@ -3881,8 +3881,7 @@ export class Orchestrator {
               // Keep the accounts tried even if synthesis never joined `runs`.
               const recorded = runs.some((run) => run.attemptId === "synth");
               if (!recorded) thrownSynthesis = { poolAttempts: synthTried.snapshot() };
-              if (lease.lease?.state === "reserved")
-                ledger.settle(leaseId, AC.attemptFailureCost(err, "synthesis-error").settlement);
+              ledger.settle(leaseId, AC.attemptFailureCost(err, "synthesis-error").settlement);
               // Handoff clears the envelope before review; a recorded synthesis still ran.
               const phase = envelope || recorded ? "harness" : "workspace";
               log.emit(
