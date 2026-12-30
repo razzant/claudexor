@@ -56,33 +56,46 @@ export function looseObjectPath(objectsDir: string, oid: string): string {
 
 const PACK_INDEX_HEADER = 8 + 256 * 4;
 
-/** The object count of a version-2 pack index: its fanout total, one fixed read. */
-function readPackIndexCount(fd: number, idxPath: string): number {
+/** The fanout of a version-2 pack index and its total, one fixed read. */
+function readPackIndexHeader(fd: number, idxPath: string) {
   const header = Buffer.alloc(PACK_INDEX_HEADER);
   if (readSync(fd, header, 0, header.length, 0) !== header.length)
     throw new Error(`short pack index ${idxPath}`);
   if (header.readUInt32BE(0) !== 0xff744f63 || header.readUInt32BE(4) !== 2)
     throw new Error(`unsupported pack index ${idxPath}`);
-  return header.readUInt32BE(8 + 255 * 4);
+  return { header, count: header.readUInt32BE(8 + 255 * 4) };
 }
 
 function packIndexObjectCount(idxPath: string): number {
   const fd = openSync(idxPath, "r");
   try {
-    return readPackIndexCount(fd, idxPath);
+    return readPackIndexHeader(fd, idxPath).count;
   } finally {
     closeSync(fd);
   }
 }
 
 /** Object ids of a version-2 pack index, read in bounded chunks (no whole-file read). */
-export function packIndexObjectIds(idxPath: string, hashLength: 20 | 32): string[] {
+export function packIndexObjectIds(
+  idxPath: string,
+  hashLength: 20 | 32,
+  checkLayout = false,
+): string[] {
   const fd = openSync(idxPath, "r");
   try {
-    const count = readPackIndexCount(fd, idxPath);
+    const { header, count } = readPackIndexHeader(fd, idxPath);
     // v2 layout: header, fanout, sorted oids, crc32s, offsets, large offsets, checksums.
-    if (fstatSync(fd).size < PACK_INDEX_HEADER + count * (hashLength + 8) + 2 * hashLength)
-      throw new Error(`short pack index ${idxPath}`);
+    const minimum = PACK_INDEX_HEADER + count * (hashLength + 8) + 2 * hashLength;
+    const extra = fstatSync(fd).size - minimum;
+    if (extra < 0) throw new Error(`short pack index ${idxPath}`);
+    if (checkLayout) {
+      // Git can reject the index and still answer "missing" with exit zero. Before
+      // trusting an absence, rule out a torn fanout and an impossible offset table.
+      for (let at = 12; at < header.length; at += 4)
+        if (header.readUInt32BE(at) < header.readUInt32BE(at - 4))
+          throw new Error(`non-monotonic pack index ${idxPath}`);
+      if (extra % 8 || extra > count * 8) throw new Error(`invalid pack index size ${idxPath}`);
+    }
     const oids: string[] = [];
     const chunk = Buffer.alloc(hashLength * 4096);
     for (let index = 0; index < count;) {

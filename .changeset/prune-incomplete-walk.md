@@ -2,4 +2,4 @@
 "@claudexor/workspace": patch
 ---
 
-Pruning the project object store no longer risks deleting objects it still holds when Git cannot read one during its walk. If the walk reports an object missing that the store holds, or the store cannot be read to tell, the prune yields, removes no object, and tries again on a later pass.
+Cleanup of the project object store now checks the contents of each saved tree. If Git skips a stored object or reports a read error, cleanup waits for the next pass. An invalid pack index header or size stops the pass before it deletes any objects.

@@ -12595,12 +12595,12 @@ code touching one of these areas must honor it or change it explicitly here.
   never prunes objects younger than one hour. Past that hour it also removes a pack
   that an interrupted Git was still streaming a big file into
   (`objects/pack/tmp_*`), and a pack goes with all that Git put beside it (a fetched
-  one's `.promisor` and `.rev`). Git's walk reports as missing both what only the
-  user's repository holds and what it failed to read, so the prune looks for each
-  missed object in the store's own directories and pack indexes (an index whose pack
-  is gone, as a removal cut short leaves it, holds nothing). A match, a failed directory
-  or index read, or a read error from the walk makes the prune yield without deleting
-  objects. An invalid index detected in this check fails the pass before the sweep.
+  one's `.promisor` and `.rev`). An object Git misses may live only in the user's
+  repository. Prune checks each gap against loose names and paired pack indexes.
+  Git ignores either file alone. It can list a tree without reading it, so one
+  `diff-tree --stdin` checks each tree's direct children against the walk.
+  A missed local object or a read error defers deletion. An invalid index header
+  or size fails the pass before the sweep.
   A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole
   and unreadable still refuses pruning, and an owner whose presence cannot be

@@ -6,9 +6,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -27,23 +29,32 @@ import {
   pruneObjectStore,
   retainInObjectStore,
   storeEnv,
+  writeRootRecord,
 } from "./object-store.js";
 import { looseObjectPath, transferObjects, type ObjectEndpoint } from "./object-transfer.js";
 
 // Real Git runs behind this wrapper. While the step named here runs, one file is out of its
 // reach, and back once the step ends: a lookup that fails only for a moment (#916).
-let outOfReach: { during: string; path: string } | null = null;
+let outOfReach: { during: string; path: string; dangling?: boolean } | null = null;
+let rootDiagnostic = false;
 vi.mock("./git-observed.js", async (original) => {
   const actual = await original<typeof import("./git-observed.js")>();
   return {
     ...actual,
     gitObserved: async (...args: Parameters<typeof actual.gitObserved>) => {
-      const path = outOfReach?.during === args[2].label ? outOfReach.path : null;
-      if (path === null) return actual.gitObserved(...args);
+      if (rootDiagnostic && args[2].label === "cat-file --batch-check") {
+        rootDiagnostic = false;
+        const result = await actual.gitObserved(...args);
+        return { ...result, stderr: "error: could not read index\n" };
+      }
+      if (!outOfReach || outOfReach.during !== args[2].label) return actual.gitObserved(...args);
+      const { path, dangling } = outOfReach;
       renameSync(path, `${path}.away`);
       try {
+        if (dangling) symlinkSync("absent", path);
         return await actual.gitObserved(...args);
       } finally {
+        if (dangling) rmSync(path, { force: true });
         renameSync(`${path}.away`, path);
       }
     },
@@ -151,8 +162,30 @@ async function usedStore(objectFormat: GitObjectFormat = "sha1") {
   };
 }
 
+/** One complete tree, no boundary gaps to trigger a check. Its only file and unrelated
+ * garbage are old enough to be swept together if Git skips the directory. */
+function completeStore(objectFormat: GitObjectFormat) {
+  const store = mkdtempSync(join(tmpdir(), "claudexor-store-complete-"));
+  dirs.push(store);
+  git(store, ["init", "-q", "--bare", `--object-format=${objectFormat}`]);
+  const env = storeEnv(store);
+  const objects = join(store, "objects");
+  const blob = (text: string) => git(store, ["hash-object", "-w", "--stdin"], env, text);
+  const live = blob("saved");
+  const dead = blob("garbage");
+  const dir = git(store, ["mktree"], env, `100644 blob ${live}\tfile\n`);
+  const root = git(store, ["mktree"], env, `040000 tree ${dir}\tdir\n`);
+  writeRootRecord(store, store, [root]);
+  const old = new Date(Date.now() - 3_600_000);
+  for (const oid of [root, dir, live, dead]) utimesSync(looseObjectPath(objects, oid), old, old);
+  const prune = () => pruneObjectStore({ store, objectFormat, graceMs: 60_000 });
+  const read = () => git(store, ["cat-file", "blob", `${root}:dir/file`], env);
+  return { store, env, root, directory: looseObjectPath(objects, dir), dead, prune, read };
+}
+
 beforeEach(() => {
   outOfReach = null;
+  rootDiagnostic = false;
   process.env["CLAUDEXOR_CONFIG_DIR"] = mkdtempSync(join(tmpdir(), "claudexor-store-config-"));
   dirs.push(process.env["CLAUDEXOR_CONFIG_DIR"]);
 });
@@ -269,15 +302,66 @@ describe("project object store (rev 12/14 D)", () => {
         ["cat-file --batch-check", paths.root],
         ["rev-list reachable", paths.directory],
         ["rev-list reachable", paths.pack],
+        ["rev-list reachable", paths.index],
       ] as const) {
         outOfReach = { during, path };
         expect(await prune(), path).toEqual({ freedBytes: 0, yielded: true });
         expect(files()).toEqual(before);
       }
-      // Once Git sees all of it, the garbage goes, and only the garbage.
       outOfReach = null;
+      // Even a successful root probe with plausible stdout can report a read error.
+      rootDiagnostic = true;
+      expect(await prune()).toEqual({ freedBytes: 0, yielded: true });
+      expect(files()).toEqual(before);
+      // Once Git sees all of it, the garbage goes, and only the garbage.
       expect((await prune()).yielded).toBe(false);
       expect(objects()).toEqual(live);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each(["sha1", "sha256"] as const)(
+    "keeps descendants when Git lists a tree but silently skips its children (#916, %s)",
+    async (format) => {
+      const { store, env, directory, dead, prune, read } = completeStore(format);
+      // Git can see the name (lstat) but cannot open it. rev-list can exit 0 and print
+      // the directory as present, without a single '?' or error.
+      for (const during of ["rev-list reachable", "diff-tree reachable"]) {
+        outOfReach = { during, path: directory, dangling: true };
+        expect(await prune(), during).toEqual({ yielded: true, freedBytes: 0 });
+        expect(read()).toBe("saved");
+        expect(holdsObject(store, dead, env)).toBe(true);
+      }
+      outOfReach = null;
+      expect((await prune()).yielded).toBe(false);
+      expect(read()).toBe("saved");
+      expect(holdsObject(store, dead, env)).toBe(false);
+    },
+  );
+
+  it.each(["sha1", "sha256"] as const)(
+    "reports a damaged pack index hiding the only root before deleting anything (#916, %s)",
+    async (format) => {
+      const { store, env, root, dead, prune, read } = completeStore(format);
+      const base = join(store, "objects", "pack", "pack");
+      const pack = git(store, ["pack-objects", "-q", base], env, `${root}\n`);
+      git(store, ["prune-packed", "-q"], env);
+      const index = `${base}-${pack}.idx`;
+      const original = readFileSync(index);
+      const broken = Buffer.from(original);
+      broken.writeUInt32BE(1, 8 + 254 * 4);
+      broken.writeUInt32BE(0, 8 + 255 * 4);
+      rmSync(index);
+      writeFileSync(index, broken);
+      await expect(prune()).rejects.toThrow(/non-monotonic pack index/);
+      // A zeroed fanout is monotonic, but the file is too long for an empty index.
+      writeFileSync(index, broken.fill(0, 8, 8 + 256 * 4));
+      await expect(prune()).rejects.toThrow(/invalid pack index size/);
+      writeFileSync(index, original);
+      expect(read()).toBe("saved");
+      expect(holdsObject(store, dead, env)).toBe(true);
+      expect((await prune()).yielded).toBe(false);
+      expect(read()).toBe("saved");
+      expect(holdsObject(store, dead, env)).toBe(false);
     },
   );
 
