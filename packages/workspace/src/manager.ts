@@ -68,6 +68,9 @@ export class WorkspaceManager {
   /** The project whose object store keeps this manager's Git objects, when it is
    * not the root Git runs in (a delegated run, an isolated thread). */
   private readonly projectRoot: string | undefined;
+  /** The directory of the run this manager serves: while it exists, that object store
+   * keeps the run's snapshots. */
+  private readonly runDir: string | undefined;
   private readonly artifactOwnership: ArtifactOwnership;
 
   /** Current-prep bridge ownership, also persisted beside owner.json for recovery.
@@ -83,10 +86,11 @@ export class WorkspaceManager {
 
   constructor(
     private readonly repoRoot: string,
-    options: { runtimeRoot?: string; projectRoot?: string } = {},
+    options: { runtimeRoot?: string; projectRoot?: string; runDir?: string } = {},
   ) {
     this.runtimeRoot = options.runtimeRoot ?? projectRuntimeDir(repoRoot);
     this.projectRoot = options.projectRoot;
+    this.runDir = options.runDir;
     this.artifactOwnership = new ArtifactOwnership((env) =>
       join(this.baseOf(env), "artifact-created.json"),
     );
@@ -114,12 +118,19 @@ export class WorkspaceManager {
     return path;
   }
 
-  /** The live tree as a turn leaves it, for the turn's Revert. The run's own artifact folders
-   * stay out of it: they are no change of the turn, and one kept past cleanup may hold the
-   * only copy of a file. What an earlier run kept is there before and after, like any file. */
-  async turnSnapshot(): Promise<string> {
+  /** The live tree as a turn finds it and as it leaves it, for the turn's Revert. The run's
+   * own artifact folders stay out of it: they are no change of the turn, and one kept past
+   * cleanup may hold the only copy of a file. What an earlier run kept is there before and
+   * after, like any file. The run keeps it: the first is taken before there is an envelope,
+   * and both are read after the envelope is gone. */
+  async turnSnapshot(signal?: AbortSignal): Promise<string> {
+    if (!this.runDir) throw new WorkspaceError("a turn's snapshot needs the run that keeps it");
     const own = await folderExcludes(this.repoRoot, [...this.liveArtifactPaths]);
-    return rawAwareSnapshot(this.repoRoot, undefined, own);
+    const custody = {
+      projectRoot: this.projectRoot ?? this.repoRoot,
+      owners: [this.runDir],
+    } as const;
+    return rawAwareSnapshot(this.repoRoot, custody, signal, own);
   }
 
   ownedArtifactRelativeDirectory(env: WorkspaceEnvelope): string | null {
@@ -146,6 +157,7 @@ export class WorkspaceManager {
     const { envelope, bridgeCreated } = await prepareEnvelope({
       repoRoot: this.repoRoot,
       projectRoot: this.projectRoot,
+      runDir: this.runDir,
       base: this.envelopeBase(opts.taskId, opts.attemptId),
       opts: { ...opts, contentIndex: this.contentIndex },
     });
@@ -218,8 +230,9 @@ export class WorkspaceManager {
     }
     // In-place: there is no isolated worktree. Capture the candidate tree in a
     // temporary object database so the capture itself never adds dangling
-    // objects to the user's repository. The exact per-turn base still folds
-    // prior dirty state out of this turn's diff.
+    // objects to the user's repository; its base snapshot is not there either,
+    // but in the project store, which the capture reads. The exact per-turn base
+    // still folds prior dirty state out of this turn's diff.
     const artifactDirs = this.artifactOwnership.excludedDirectories(env);
     if (env.worktree_path === env.repo_root) {
       if (env.base_sha) {
@@ -335,7 +348,12 @@ export class WorkspaceManager {
     }
   }
 
-  async dispose(env: WorkspaceEnvelope, onReleaseStarted?: () => void): Promise<void> {
+  /** `signal` ends the removal of the files; what stays is an ordinary orphan of the next start. */
+  async dispose(
+    env: WorkspaceEnvelope,
+    onReleaseStarted?: () => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
     // The release's own kept/no-op choice: an envelope kept past disposal (for
     // continuation or as the only copy of candidate bytes) is left on disk, its
     // release does nothing, and nothing is announced (#794).
@@ -372,10 +390,11 @@ export class WorkspaceManager {
     // under the external runtime workspaces root, so deriving from ids prevents
     // dispose() from ever deleting the live tree. Off the main thread, owner.json last (#688).
     try {
-      await removeTree(this.baseOf(env), { lastEntry: "owner.json" });
+      await removeTree(this.baseOf(env), { lastEntry: "owner.json", signal });
     } catch {
       /* best-effort */
     }
+    if (signal?.aborted) return;
     // Prune the now-empty per-task parent dir (envelopeBase = <task>/<attempt>),
     // guarded to stay strictly inside the workspaces dir. The kernel removes it
     // only while it is empty, so a sibling another `create` makes meanwhile

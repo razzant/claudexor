@@ -18,7 +18,7 @@ import { gitObserved, GitOperationError } from "./git-observed.js";
 import { throwIfCancelled } from "./git-run.js";
 import { repositoryObjectFormat, repositoryObjectFormatOrNull } from "./git-result.js";
 import { liveRootRecords, retainedPairOf, writeRootRecord } from "./object-store-roots.js";
-import { clearStoreSkeleton, retireEmptyObjectStore } from "./object-store-retire.js";
+import { clearStoreSkeleton, removePack, retireEmptyObjectStore } from "./object-store-retire.js";
 import {
   acquirePruneLock,
   beginPendingRoots,
@@ -26,6 +26,7 @@ import {
   endPendingRoots,
   livePendingRecords,
   ownerState,
+  type PendingRoots,
 } from "./object-store-leases.js";
 import { stagingVerdict } from "./staging-owner.js";
 import type { PreparationQuietRead } from "./preparation-hold.js";
@@ -48,7 +49,7 @@ export function objectStorePath(projectRoot: string): string {
   return join(projectRuntimeDir(projectRoot), "git-store");
 }
 
-export { beginPendingRoots, endPendingRoots, type PendingRoots } from "./object-store-leases.js";
+export { beginPendingRoots, endPendingRoots, type PendingRoots };
 
 const HASH_LENGTH: Record<GitObjectFormat, 20 | 32> = { sha1: 20, sha256: 32 };
 
@@ -191,6 +192,25 @@ export async function ensureObjectStore(
   return { store, objectFormat: format };
 }
 
+/** The project store, made when there is none, under a pending lease on `roots` that the
+ * caller ends. */
+export async function leaseObjectStore(
+  projectRoot: string,
+  roots: string[],
+  objectFormat: GitObjectFormat,
+  signal?: AbortSignal,
+): Promise<PendingRoots> {
+  const lease = async () => {
+    const { store } = await ensureObjectStore(projectRoot, objectFormat, signal);
+    return beginPendingRoots(store, roots, signal);
+  };
+  const pending = await lease();
+  if (existsSync(join(pending.store, "objects"))) return pending;
+  // A strictly empty store was retired between ensure and this lease: make it again.
+  endPendingRoots(pending);
+  return lease();
+}
+
 export { liveRootRecords, writeRootRecord } from "./object-store-roots.js";
 
 /** The newest delivery pair kept under `owner` whose post-tree is `postTree` (see retainedPairOf). */
@@ -241,13 +261,7 @@ export interface RetainResult extends TransferResult {
   rootRecord: string;
 }
 
-/**
- * Copy what a result needs beyond its boundary into the project store, verify
- * it against the store alone, then record its roots durably under `owner`. A
- * pending record covers the import itself (two-flag protocol with prune).
- */
-export async function retainInObjectStore(input: {
-  projectRoot: string;
+interface RetainInput {
   source: ObjectEndpoint;
   roots: string[];
   boundary: { commit: string; tree: string } | null;
@@ -258,38 +272,49 @@ export async function retainInObjectStore(input: {
   pair?: GitDeliveryPair;
   /** Preparation's stop: its own children end, its pending lease is released. */
   signal?: AbortSignal;
-}): Promise<RetainResult> {
-  const { signal } = input;
-  let { store } = await ensureObjectStore(input.projectRoot, input.objectFormat, signal);
-  let pending = await beginPendingRoots(store, input.roots, signal);
-  if (!existsSync(join(store, "objects"))) {
-    // A strictly empty store was retired between ensure and this lease: make it again.
-    endPendingRoots(pending);
-    ({ store } = await ensureObjectStore(input.projectRoot, input.objectFormat, signal));
-    pending = await beginPendingRoots(store, input.roots, signal);
-  }
+}
+
+/**
+ * Copy what a result needs beyond its boundary into the project store, verify
+ * it against the store alone, then record its roots durably under `owner`. A
+ * pending record covers the import itself (two-flag protocol with prune).
+ */
+export async function retainInObjectStore(
+  input: RetainInput & { projectRoot: string },
+): Promise<RetainResult> {
+  const { projectRoot, roots, objectFormat, signal } = input;
+  const pending = await leaseObjectStore(projectRoot, roots, objectFormat, signal);
   try {
-    const needed = await closureBeyond(input.source, input.roots, input.boundary, signal);
-    const target = storeEndpoint(store);
-    const transfer = await transferObjects(
-      input.source,
-      target,
-      needed,
-      HASH_LENGTH[input.objectFormat],
-      signal,
-    );
-    const absent = await missingObjects(target, needed, signal);
-    if (absent.length > 0) {
-      throw new GitOperationError(
-        "capture_object_missing",
-        `${absent.length} object(s) did not reach the project store (first ${absent[0]})`,
-      );
-    }
-    const rootRecord = writeRootRecord(store, input.owner, input.roots, input.pair);
-    return { ...transfer, store, objects: needed.length, rootRecord };
+    return await retainInLeasedStore(pending.store, input);
   } finally {
     endPendingRoots(pending);
   }
+}
+
+/** {@link retainInObjectStore} for a caller that holds a lease on `store`. */
+export async function retainInLeasedStore(
+  store: string,
+  input: RetainInput,
+): Promise<RetainResult> {
+  const { signal } = input;
+  const needed = await closureBeyond(input.source, input.roots, input.boundary, signal);
+  const target = storeEndpoint(store);
+  const transfer = await transferObjects(
+    input.source,
+    target,
+    needed,
+    HASH_LENGTH[input.objectFormat],
+    signal,
+  );
+  const absent = await missingObjects(target, needed, signal);
+  if (absent.length > 0) {
+    throw new GitOperationError(
+      "capture_object_missing",
+      `${absent.length} object(s) did not reach the project store (first ${absent[0]})`,
+    );
+  }
+  const rootRecord = writeRootRecord(store, input.owner, input.roots, input.pair);
+  return { ...transfer, store, objects: needed.length, rootRecord };
 }
 
 export interface RepositoryImport extends TransferResult {
@@ -462,10 +487,11 @@ export async function pruneObjectStore(input: {
     const starts = roots.filter((oid) => !absentRoots.has(oid));
     const live = new Set<string>();
     if (starts.length > 0) {
+      // On stdin: a busy project's roots outgrow a command line (32K characters on Windows).
       const listed = await gitObserved(
         store,
-        ["rev-list", "--objects", "--no-walk", "--missing=allow-any", ...starts],
-        { env: endpoint.env, label: "rev-list reachable" },
+        ["rev-list", "--objects", "--no-walk", "--missing=allow-any", "--stdin"],
+        { env: endpoint.env, input: `${starts.join("\n")}\n`, label: "rev-list reachable" },
       );
       for (const line of listed.stdout.split("\n")) if (line) live.add(line.split(" ")[0]!);
     }
@@ -513,7 +539,13 @@ export async function pruneObjectStore(input: {
       }
     }
     const packDir = join(objectsDir, "pack");
+    if (!hold.stillHeld()) return { freedBytes, yielded: true };
     for (const name of existsSync(packDir) ? readdirSync(packDir) : []) {
+      if (name.startsWith("tmp_") && containerAge(join(packDir, name)) < cutoff) {
+        // A pack Git was still streaming a big file into when it was stopped or killed.
+        freedBytes += statSync(join(packDir, name)).size;
+        if (!input.dryRun) unlinkSync(join(packDir, name));
+      }
       if (!name.endsWith(".idx")) continue;
       const idx = join(packDir, name);
       const pack = idx.slice(0, -4) + ".pack";
@@ -529,8 +561,7 @@ export async function pruneObjectStore(input: {
       // The kept objects stream into a fresh pack before the old one goes.
       if (kept.length > 0) await repackKept(store, endpoint, kept, input.objectFormat);
       if (!hold.stillHeld()) return { freedBytes, yielded: true };
-      unlinkSync(idx);
-      unlinkSync(pack);
+      removePack(packDir, name);
       freedBytes += size;
     }
     if (input.retireEmpty && !input.dryRun && roots.length === 0 && hold.stillHeld())

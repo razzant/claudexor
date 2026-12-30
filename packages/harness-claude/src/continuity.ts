@@ -20,10 +20,13 @@ import {
   CONTINUITY_PROFILE_KIND_ENV,
   CONTINUITY_HELD_FILE_ENV,
   normalizeThroughExistingAncestor,
+  RESUME_SESSION_MISSING,
   type EnvMap,
   type HarnessContinuityCapability,
   type NativeSessionFormatEvidence,
 } from "@claudexor/core";
+import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
+import { measureWork } from "@claudexor/util";
 import { claudeNativeEnv, claudeOAuthConfigDir } from "./native-home.js";
 import { canonicalProfileConfigDir } from "./profile.js";
 import {
@@ -92,7 +95,7 @@ export class AmbiguousClaudeTranscript extends Error {}
 
 function locateTranscript(sid: string, cwd: string, store: string, strict = false) {
   if (!/^[A-Za-z0-9_-]+$/.test(sid)) return null;
-  const candidates = transcriptCandidates(store, sid, cwd);
+  const candidates = measureWork("file.walk", () => transcriptCandidates(store, sid, cwd));
   if (strict && candidates.length > 1)
     throw new AmbiguousClaudeTranscript(`Ambiguous Claude transcript for ${sid}`);
   // An ordinary resume can write in the project dir of a different cwd. Keep
@@ -120,6 +123,44 @@ function locateTranscript(sid: string, cwd: string, store: string, strict = fals
 /** Recheck the vendor's session lookup immediately before dispatch. */
 export function claudeResumeFile(sid: string, cwd: string, store: string, moved: boolean) {
   return locateTranscript(sid, cwd, canonicalProfileConfigDir(store), moved)?.file;
+}
+
+/**
+ * Type the exit of a login's resume whose conversation is gone (`RESUME_SESSION_MISSING`).
+ * Claude Code looks a conversation up before it sends anything, so its refusal of this exact id
+ * says that no message went out. The same words also cover a conversation stored twice or out
+ * of reach for now, so no project folder of the store this process ran on may hold it either,
+ * and they must all be there to be looked into: neither a store that is away nor a linked
+ * folder in it proves anything.
+ */
+export function typeMissingClaudeSession(
+  ev: HarnessEvent,
+  { resume_session_id: sid, credential_profile: profile, cwd }: HarnessRunSpec,
+  store: string | undefined,
+): HarnessEvent {
+  if (ev.type !== "completed" || ev.aborted || !ev.payload || !sid || !store) return ev;
+  const { exit_code, stderr_tail, output_drain, dropped_unparsed_lines, termination_unconfirmed } =
+    ev.payload;
+  const stderr = typeof stderr_tail === "string" ? stderr_tail.split(/\r?\n/) : [];
+  const refused = stderr.some(
+    (line) => line.trim() === `No conversation found with session ID: ${sid}`,
+  );
+  const unread = output_drain || dropped_unparsed_lines || termination_unconfirmed;
+  if (!refused || !exit_code || unread) return ev;
+  try {
+    const projects = join(canonicalProfileConfigDir(store), "projects");
+    if (readdirSync(projects, { withFileTypes: true }).some((entry) => entry.isSymbolicLink()))
+      return ev;
+    if (claudeResumeFile(sid, cwd, store, false)) return ev;
+  } catch {
+    return ev; // A store that cannot be read proves no absence.
+  }
+  return {
+    ...ev,
+    credential_route: "vendor_native",
+    ...(profile ? { credential_profile_id: profile.profile_id } : {}),
+    payload: { ...ev.payload, code: RESUME_SESSION_MISSING, native_session_id: sid },
+  };
 }
 
 export const claudeContinuity: HarnessContinuityCapability = {
@@ -268,7 +309,7 @@ const CLAUDE_SESSION_EVIDENCE: NativeSessionFormatEvidence = {
 };
 
 /** Native persistence is owned together with this adapter's resume contract. */
-export const claudePersistence = {
+export const claudeSessionPersistence = {
   continuity: claudeContinuity,
   nativeSessionExport: {
     storeRoot: claudeStoreDir,
@@ -302,10 +343,5 @@ export const claudePersistence = {
           "project files and temporary output a transcript names are not session material and are never followed",
       },
     ],
-  },
-  nativeHomeLifetime: {
-    status: "not_pruned" as const,
-    reason:
-      "The Claude CLI owns transcript expiry; independent pruning of its session sidecars is not proven safe.",
   },
 };

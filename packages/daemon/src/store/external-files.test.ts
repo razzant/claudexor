@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { processTiming } from "@claudexor/util";
 import { EngineStore } from "./store.js";
+import { OwnerGenerations } from "./owner-generations.js";
 import {
   externalWriteFlags,
   linkExternalFile,
@@ -81,6 +82,32 @@ afterEach(() => {
 }, 0);
 
 describeStore("external files (SYNTHESIS_R5 §4.4)", () => {
+  it("names publishing and unowned-file removal without recording a path", async () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => (now += 2));
+    const owners = new OwnerGenerations({
+      mark: () => 1,
+      synced: async () => {},
+    } as unknown as EngineStore);
+    processTiming.roll(1, new Date(0).toISOString());
+    const { path } = writeExternalFile(registry, {
+      dir: root,
+      name: "private-blob",
+      bytes: Buffer.from("private-body"),
+      purpose: "blob_body",
+    });
+    expect(await owners.unlinkWhenUnowned("blob:private", { path, owners: () => false })).toBe(
+      "removed",
+    );
+    expect(existsSync(path)).toBe(false);
+    processTiming.roll(10_000, new Date(10_000).toISOString());
+    const { ioWork, longestDisk } = processTiming.windowSections();
+    expect(ioWork["store.rename"]?.count).toBe(1);
+    expect(ioWork["store.unlink"]?.count).toBe(1);
+    expect(longestDisk.map((s) => s.site)).toEqual(["unowned", "external"]);
+    expect(JSON.stringify(processTiming.windowSections())).not.toContain("private");
+  });
+
   it("translates the Windows write-through bit without relying on POSIX flag exports", () => {
     const original = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...original, value: "win32" });

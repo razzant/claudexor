@@ -31,19 +31,9 @@ export function validateBatteryTaskIdentity({ job, task, taskSchema }) {
   return { valid: true, reason: null, task: parsed.data };
 }
 
-/** The exact payload key set the engine's releaseEnvelope emits for the
- * workspace release marker (#794). A frame carrying precisely these keys —
- * and nothing else — is daemon bookkeeping; any other key set is adapter
- * evidence and faces the full harness validation. */
-const ENGINE_STATUS_FRAME_KEYS = [
-  "type",
-  "source",
-  "phase",
-  "released_attempt_id",
-  "envelope_id",
-  "title",
-  "text",
-];
+// Only the exact workspace notices from continuation-custody.ts lack adapter identity.
+const DIRECTORY_PROGRESS_KEYS = ["type", "source", "phase", "title", "text"];
+const RELEASE_KEYS = [...DIRECTORY_PROGRESS_KEYS, "released_attempt_id", "envelope_id"];
 
 function hasExactKeys(value, keys) {
   return (
@@ -197,19 +187,20 @@ export function validateBatteryRunArtifacts({
         continue;
       }
     }
-    // The workspace release marker carries no adapter fields (#794).
     const engineStatusFrame =
       event.type === "harness.event" &&
       event.payload.type === "status" &&
       event.payload.source === "claudexor" &&
-      event.payload.phase === "workspace.release_started" &&
-      typeof event.payload.released_attempt_id === "string" &&
-      event.payload.released_attempt_id.length > 0 &&
-      typeof event.payload.envelope_id === "string" &&
-      event.payload.envelope_id.length > 0 &&
       typeof event.payload.title === "string" &&
       typeof event.payload.text === "string" &&
-      hasExactKeys(event.payload, ENGINE_STATUS_FRAME_KEYS);
+      ((event.payload.phase === "workspace.release_started" &&
+        isId(event.payload.released_attempt_id) &&
+        isId(event.payload.envelope_id) &&
+        hasExactKeys(event.payload, RELEASE_KEYS)) ||
+        (event.payload.phase === "workspace.directory_preparation" &&
+          event.payload.title.length > 0 &&
+          event.payload.text.length > 0 &&
+          hasExactKeys(event.payload, DIRECTORY_PROGRESS_KEYS)));
     if (
       event.type === "harness.started" ||
       (event.type === "harness.event" && !engineStatusFrame)

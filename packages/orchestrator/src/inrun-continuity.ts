@@ -1,5 +1,5 @@
 /** Shared continuation controller for Agent and Ask. */
-import { acceptedTryOutput } from "@claudexor/core";
+import { acceptedTryOutput, RESUME_SESSION_MISSING } from "@claudexor/core";
 import {
   type HarnessEvent,
   type HarnessRunSpec,
@@ -61,6 +61,7 @@ export class InRunContinuity {
   private acted = false;
   private worked = false; // the attempt's own tries, never a predecessor's
   private nativeRejected = false;
+  private historyRefused = false; // rejected by more than the typed miss of the session itself
   private holderOnly = false;
   private holderRoute: HarnessEvent["credential_route"]; // as the capsule's `started` was stamped
   private holderLimit: LimitEvidenceState | null = null;
@@ -166,6 +167,7 @@ export class InRunContinuity {
         moveThreadCheckpoint(this.deps, this.sessionMemory === "full", move.target.nativeSessionId),
       );
     if (rejected) this.nativeRejected = true;
+    this.historyRefused ||= !!rejected && ev.payload?.["code"] !== RESUME_SESSION_MISSING;
     if (mismatch) {
       this.tryAbort?.abort();
       return mismatch;
@@ -304,7 +306,7 @@ export class InRunContinuity {
     // The exact-mode refusal can wrap the refused resume. The new process must
     // prove the same mode on its own server before it can send the turn.
     const missing = facts.telemetry.missingResume && !this.deps.seed && this.deps.thread;
-    if (missing && !move && !this.nativeRejected && !this.permissionDenied && facts.nativeTry === 0)
+    if (missing && !move && !this.historyRefused && !this.permissionDenied && facts.nativeTry === 0)
       return recoverMissingThread(this.deps, facts);
     const modeRefusal = reasoningModeTerminal(
       facts.runSpec,

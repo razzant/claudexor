@@ -11,7 +11,7 @@ import {
   type WorkspaceKind,
 } from "@claudexor/schema";
 import { newId, redactSecrets } from "@claudexor/util";
-import { snapshotTree } from "@claudexor/workspace";
+import { rawAwareSnapshot } from "@claudexor/workspace";
 import { publishUnverifiedGitCandidate } from "./candidateWorkProduct.js";
 import type { AttemptTelemetry } from "./attemptTelemetry.js";
 import {
@@ -430,7 +430,8 @@ export async function persistFailedInPlaceWorkProduct(input: FailedCandidateOutp
   let postTurnSha = input.postTurnSha;
   if (postTurnSha === undefined) {
     try {
-      postTurnSha = await snapshotTree(input.execRoot);
+      const { projectRoot, paths } = input;
+      postTurnSha = await rawAwareSnapshot(input.execRoot, { projectRoot, owners: [paths.root] });
     } catch {
       postTurnSha = null;
     }

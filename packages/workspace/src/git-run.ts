@@ -18,7 +18,9 @@ export const STAT_TRUST_OFF = ["-c", "core.ignoreStat=false", "-c", "core.fsmoni
 /** A scratch index is always written whole: never as a split index (whose
  * shared part lives in the user's Git directory) and never sparse. It trusts no
  * stat shortcut, and an index copied from the user's carries over neither its
- * monitor state nor its untracked cache (both are dropped as it is read). */
+ * monitor state nor its untracked cache (both are dropped as it is read). It runs
+ * no hook: it is not the user's index, and one that keeps every index as a ref
+ * would name objects that only a scratch directory or the project store holds. */
 export const SCRATCH_INDEX_CONFIG = [
   "-c",
   "core.splitIndex=false",
@@ -27,6 +29,8 @@ export const SCRATCH_INDEX_CONFIG = [
   ...STAT_TRUST_OFF,
   "-c",
   "core.untrackedCache=false",
+  "-c",
+  "core.hooksPath=/dev/null",
 ];
 
 /** A stop whose end was not proven: the direct Git or a descendant may still run. */

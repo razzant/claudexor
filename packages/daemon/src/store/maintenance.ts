@@ -1,3 +1,4 @@
+import { measureWork, processTiming } from "@claudexor/util";
 import { unlinkSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { BlobFiles } from "./blob-files.js";
@@ -15,6 +16,7 @@ import type {
   RunFilesReader,
   RunFilesTarget,
 } from "@claudexor/workspace";
+import type { RepeatedRequestPage, StoredEventCursor } from "./accepted-copies.js";
 import { cleanupUploadPart } from "./uploads.js";
 // Static import: the worker module must be part of this module graph so the
 // single-file daemon bundle embeds it (its self-start is inert on the main thread).
@@ -23,6 +25,7 @@ import "./maintenance-worker.js";
 export interface MaintenanceWorkerData {
   [STORE_WORKER_DATA_KEY]: "maintenance";
   dbPath: string;
+  clock: BigInt64Array;
   hooks?: MaintenanceWorkerHooks;
 }
 
@@ -59,7 +62,8 @@ export type MaintenanceRequest =
       kind: "retention_inventory_step";
       input: RetentionInventorySliceInput;
     }
-  | { id: number; kind: "run_files_step"; read: RunFilesRead; runs: readonly RunFilesTarget[] };
+  | { id: number; kind: "run_files_step"; read: RunFilesRead; runs: readonly RunFilesTarget[] }
+  | { id: number; kind: "repeated_requests_step"; blobsDir: string; after: StoredEventCursor };
 
 export interface IntegrityReport {
   ok: boolean;
@@ -107,6 +111,7 @@ export type MaintenanceResponse =
         | ThreadClosure
         | RetentionInventorySliceResult
         | Array<RunFileRows[RunFilesRead]>
+        | RepeatedRequestPage
         | null;
     }
   | { id: number; ok: false; error: string; code?: "store_corrupt" };
@@ -124,7 +129,7 @@ export interface MaintenanceControllerOptions {
 interface Pending {
   request: MaintenanceRequest;
   resolve: (value: never) => void;
-  reject: (error: Error) => void;
+  reject: (error: unknown) => void;
 }
 
 /**
@@ -144,6 +149,9 @@ export class MaintenanceController {
   private readonly processStartedAt: number;
   private readonly blobs: BlobFiles;
   private worker: Worker | null = null;
+  private readonly clock = new BigInt64Array(
+    new SharedArrayBuffer(2 * BigInt64Array.BYTES_PER_ELEMENT),
+  );
   private readonly queue: Pending[] = [];
   private inFlight: Pending | null = null;
   private nextId = 1;
@@ -200,6 +208,10 @@ export class MaintenanceController {
   /** One bounded page of retained-run files: facts for a retention pass, which decides. */
   readonly runFiles: RunFilesReader = (read, runs, signal) =>
     this.run({ id: 0, kind: "run_files_step", read, runs }, signal);
+
+  /** One bounded page of stored acceptances that repeat a request their command still owns. */
+  readonly repeatedRequests = (after: StoredEventCursor): Promise<RepeatedRequestPage> =>
+    this.run({ id: 0, kind: "repeated_requests_step", blobsDir: this.store.paths.blobs, after });
 
   /** The worker's candidate list for files older than the process start (test seam). */
   sweepCandidates(): Promise<SweepCandidates> {
@@ -299,10 +311,20 @@ export class MaintenanceController {
   }
 
   private pump(): void {
-    if (this.inFlight || this.queue.length === 0 || this.closing) return;
-    const pending = this.queue.shift()!;
-    this.inFlight = pending;
-    this.ensureWorker().postMessage(pending.request);
+    while (!this.inFlight && this.queue.length && !this.closing) {
+      const pending = this.queue.shift()!;
+      this.inFlight = pending;
+      try {
+        const worker = this.ensureWorker();
+        processTiming.trackMaintenance(this.clock, pending.request.kind);
+        worker.postMessage(pending.request);
+      } catch (error) {
+        // Startup or structured clone failed. No reply will release this slot.
+        processTiming.finishMaintenance(this.clock);
+        this.inFlight = null;
+        pending.reject(error);
+      }
+    }
   }
 
   private ensureWorker(): Worker {
@@ -310,6 +332,7 @@ export class MaintenanceController {
     const data: MaintenanceWorkerData = {
       [STORE_WORKER_DATA_KEY]: "maintenance",
       dbPath: this.store.paths.database,
+      clock: this.clock,
       ...(this.options.hooks ? { hooks: this.options.hooks } : {}),
     };
     const worker = new Worker(this.entry, {
@@ -320,6 +343,7 @@ export class MaintenanceController {
     worker.on("message", (response: MaintenanceResponse) => {
       const current = this.inFlight;
       if (!current || current.request.id !== response.id) return;
+      processTiming.finishMaintenance(this.clock);
       this.inFlight = null;
       if (response.ok) current.resolve(response.result as never);
       else {
@@ -327,7 +351,7 @@ export class MaintenanceController {
           response.code === "store_corrupt"
             ? new StoreCorruptError(response.error)
             : new StoreError("store_maintenance_failed", 503, true, response.error);
-        current.reject(this.store.failure(error, "maintenance worker") as Error);
+        current.reject(this.store.failure(error, "maintenance worker"));
       }
       this.pump();
     });
@@ -341,6 +365,7 @@ export class MaintenanceController {
       this.options.log?.(`store maintenance worker error: ${error.message}`);
     });
     worker.on("exit", (code) => {
+      processTiming.finishMaintenance(this.clock);
       if (this.worker !== worker) return;
       this.worker = null;
       if (this.closing) return;
@@ -361,7 +386,7 @@ export class MaintenanceController {
 
 function unlinkTolerant(path: string): void {
   try {
-    unlinkSync(path);
+    measureWork({ operation: "store.unlink", site: "maintenance" }, () => unlinkSync(path));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }

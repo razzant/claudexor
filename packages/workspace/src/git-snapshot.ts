@@ -430,7 +430,10 @@ async function snapshotStatus(
  * changes, silently dropping the user's new-but-unstaged files from the run's
  * base. We instead seed a scratch index from HEAD, `add -A` into it (which
  * respects .gitignore, so run artifacts stay out), and commit-tree the result.
- * `objects`: where the snapshot's objects go instead (a dry run's scratch).
+ * `objects`: where the snapshot's objects go instead (a dry run's scratch), or what
+ * opens that place, asked only for a dirty tree (the project store, `storeSnapshot`).
+ * What HEAD names stays the repository's own then: a partial clone that still lacks some
+ * of it fetches it there, once, and not into a store that would forget it.
  * `exact`: paths the caller decides on, which a clean answer has read by content
  * ({@link snapshotStatus}); a dirty snapshot reads every file anyway.
  * `keep`: paths an accepted raw patch wrote, taken in whatever the ignore rules
@@ -439,7 +442,7 @@ async function snapshotStatus(
  */
 export async function stashCreate(
   repo: string,
-  objects: GitEnv = {},
+  objects: GitEnv | (() => Promise<GitEnv>) = {},
   exact: readonly string[] = [],
   keep: readonly string[] = [],
   signal?: AbortSignal,
@@ -450,23 +453,26 @@ export async function stashCreate(
   // in the OS temp dir, NOT under `<repo>/.git` — in a linked worktree `.git` is
   // a FILE (gitdir pointer), so a scratch path there fails (review #8).
   const scratchDir = mkdtempSync(join(tmpdir(), "claudexor-snapshot-index-"));
-  const tmpIndex = join(scratchDir, "index");
-  const env: Record<string, string> = {
-    ...objects,
-    GIT_INDEX_FILE: tmpIndex,
-    GIT_AUTHOR_NAME: "Claudexor",
-    GIT_AUTHOR_EMAIL: "noreply@claudexor.local",
-    GIT_COMMITTER_NAME: "Claudexor",
-    GIT_COMMITTER_EMAIL: "noreply@claudexor.local",
-  };
+  const lazy = typeof objects === "function";
   let failure: unknown;
   try {
     // NUL form is filename-faithful (newlines, quotes and whitespace are legal
     // path bytes). Runtime is external, so every reported path is user state.
-    const status = await snapshotStatus(repo, objects, scratchDir, exact, signal);
+    const status = await snapshotStatus(repo, lazy ? {} : objects, scratchDir, exact, signal);
     if (status && status.code !== 0)
       throw new WorkspaceError(`snapshot status failed: ${status.stderr.trim()}`);
     if (status && status.stdout.length === 0 && keep.length === 0) return null;
+    const written = lazy ? await objects() : objects;
+    const env: GitEnv = {
+      ...written,
+      GIT_INDEX_FILE: join(scratchDir, "index"),
+      GIT_AUTHOR_NAME: "Claudexor",
+      GIT_AUTHOR_EMAIL: "noreply@claudexor.local",
+      GIT_COMMITTER_NAME: "Claudexor",
+      GIT_COMMITTER_EMAIL: "noreply@claudexor.local",
+    };
+    // The volume the objects land on, which need not be the repository's.
+    const progress = diskProgress(written["GIT_OBJECT_DIRECTORY"] ?? repo);
     const head = await git(repo, ["rev-parse", "HEAD"], undefined, signal);
     if (head.code !== 0)
       throw new WorkspaceError(`snapshot rev-parse HEAD failed: ${head.stderr.trim()}`);
@@ -487,7 +493,7 @@ export async function stashCreate(
     // `add` refuses one without a commit and would freeze one with a commit as
     // a commit link (`:/` keeps the whole-tree scope of the bare add).
     const scope = [":/", ...without];
-    await addSparseNewFiles(repo, env, headSha, scope, diskProgress(repo), signal);
+    await addSparseNewFiles(repo, env, headSha, scope, progress, signal);
     const nested = await untrackedNestedRepositories(repo, env, scope, "snapshot", signal);
     const excludes = nestedRepositoryExcludes(nested);
     const add = await gitObserved(
@@ -501,15 +507,15 @@ export async function stashCreate(
       {
         env,
         label: "add -A (snapshot)",
-        progress: diskProgress(repo),
+        progress,
         allowFailure: true,
         signal,
         // Re-hashing HEAD's files reads silently: bounded by their bytes, not a flat ten minutes.
-        stallMs: proofStallMs(await treeBlobBytes(repo, headSha, env, signal)),
+        stallMs: proofStallMs(await treeBlobBytes(repo, headSha, lazy ? {} : env, signal)),
       },
     );
     if (add.code !== 0) throw new WorkspaceError(`snapshot add -A failed: ${add.stderr.trim()}`);
-    await addKeptPaths(repo, env, keep, excludes, diskProgress(repo), "tree", signal);
+    await addKeptPaths(repo, env, keep, excludes, progress, "tree", signal);
     const writeTree = await gitEnv(
       repo,
       [...SCRATCH_INDEX_CONFIG, "write-tree"],
@@ -558,11 +564,11 @@ export async function stashCreate(
 
 /**
  * Capture the CURRENT working-tree state (tracked + untracked, minus `.claudexor`)
- * as a commit sha — always returns one. Dirty trees become a dangling snapshot
- * commit (via `stashCreate`); a clean tree resolves to HEAD. This is the per-turn
- * diff base for in-place threads: snapshot at turn start, snapshot at turn end,
- * `diffTrees(base, end)` yields exactly that turn's net change (pre-existing dirty
- * state is folded into `base`, so the reviewer never sees prior turns' edits).
+ * as a commit sha of the repository itself — always returns one. Dirty trees become
+ * a dangling snapshot commit there (via `stashCreate`), which nothing removes unless
+ * the caller names it with a ref; a clean tree resolves to HEAD. For what a ref will
+ * keep (a thread's branch) and for a delivery's own Git steps in that repository. The
+ * per-turn snapshots of a live tree go to the project store (`rawAwareSnapshot`).
  * `exact`, `keep` and `without`: as for {@link stashCreate}.
  */
 export async function snapshotTree(

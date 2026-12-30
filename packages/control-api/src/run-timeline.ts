@@ -336,6 +336,10 @@ export function addTimelineEvent(
   window.bytes += size;
 }
 
+function disposalDetail({ cause, root }: Record<string, unknown>): string {
+  return `${stringOrNull(cause) ?? "Unknown cause"}. Files may remain at ${stringOrNull(root) ?? "?"}`;
+}
+
 export function timelineEvents(
   rec: RunDirCarrier,
   events?: Record<string, unknown>[] | TimelineWindow,
@@ -414,11 +418,14 @@ export function timelineEvents(
             errorSummary);
     const stop = preparationStopSummary(payload);
     const interactionId = interaction && stringOrNull(payload["interaction_id"]);
-    const detail = interactionId
-      ? `Interaction ${interactionId}`
-      : stop
-        ? [eventDetail, stop].filter(Boolean).join("\n")
-        : eventDetail;
+    const detail =
+      type === "workspace.settlement_failed" && payload["stage"] === "dispose"
+        ? disposalDetail(payload)
+        : interactionId
+          ? `Interaction ${interactionId}`
+          : stop
+            ? [eventDetail, stop].filter(Boolean).join("\n")
+            : eventDetail;
     // INV-105 disclosure (QA-070): unsupported per-harness knobs the route could
     // not honor ride harness.started as `ignored_settings`. Project them (exact,
     // bounded) so the row renders a visible warning instead of a benign start; a

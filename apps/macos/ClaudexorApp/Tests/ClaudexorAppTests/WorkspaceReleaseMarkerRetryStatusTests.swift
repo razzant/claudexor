@@ -65,6 +65,35 @@ struct WorkspaceReleaseMarkerRetryStatusTests {
         ]))
     }
 
+    @Test func directoryPreparationKeepsSiblingRetryNote() throws {
+        let model = makeModel()
+        var run = runningRun()
+        run.n = 2
+        model.liveTasks = [run]
+        let retry = apiRetryEnvelope(seq: 1)
+        guard case .object(var payload)? = retry.event["payload"] else {
+            Issue.record("Expected an API retry payload")
+            return
+        }
+        payload["attempt_id"] = .string("a01")
+        model.apply(BusEnvelope(seq: retry.seq, kind: retry.kind, event: .object([
+            "type": .string(retry.kind), "payload": .object(payload)
+        ])), to: run.id)
+        model.apply(BusEnvelope(seq: 2, kind: "harness.event", event: .object([
+            "type": .string("harness.event"),
+            "payload": .object([
+                "type": .string("status"),
+                "source": .string("claudexor"),
+                "phase": .string("workspace.directory_preparation"),
+                "title": .string("Directory copy [a02]"),
+                "text": .string("Copying selected entries (2 copied).")
+            ])
+        ])), to: run.id)
+        let afterCopy = try #require(model.liveTasks.first)
+        #expect(afterCopy.retryStatus?.attempt == 2)
+        #expect(afterCopy.retryStatus?.errorCategory == "overloaded")
+    }
+
     @Test func engineReleaseMarkerKeepsSiblingRetryNoteWhileAdapterProgressClearsIt() throws {
         let model = makeModel()
         model.liveTasks = [runningRun()]

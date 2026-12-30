@@ -3,7 +3,7 @@ import { readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import type { GcHold } from "@claudexor/schema";
-import { measureSection } from "@claudexor/util";
+import { measureSection, measureWork } from "@claudexor/util";
 import type { RunFilesReader, RunFilesTarget } from "@claudexor/workspace";
 import { RETIRING } from "./retention-removal.js";
 import { readRuns } from "./retention-run-files.js";
@@ -157,7 +157,8 @@ export async function pruneRunAnchors(input: {
       if (!stat.isFile() || stat.mtimeMs >= input.cutoff) return 0;
       const key = `${stat.dev}:${stat.ino}`;
       const unlinks = input.dryRun ? (input.planned.get(key) ?? 0) : 0;
-      if (!input.dryRun) unlinkSync(path);
+      if (!input.dryRun)
+        measureWork({ operation: "store.unlink", site: "anchor" }, () => unlinkSync(path));
       else input.planned.set(key, unlinks + 1);
       return stat.nlink === unlinks + 1 ? stat.size : 0;
     });

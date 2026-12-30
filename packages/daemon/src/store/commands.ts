@@ -13,6 +13,7 @@ import {
   terminalCommandResult,
   terminalResultMatches,
 } from "../terminal-authority.js";
+import { acceptedCopy } from "./accepted-copies.js";
 import type { BlobFiles } from "./blob-files.js";
 import {
   applyCommandInTx,
@@ -106,7 +107,10 @@ export class SqlCommandStore implements CommandStorePort {
       input.operation ?? "run.create",
       input.clientId,
     );
-    const event = this.events.prepare("command.accepted", { record, ...digests });
+    const event = this.events.prepare(
+      "command.accepted",
+      acceptedCopy(record, digests, prepared.params!),
+    );
     return { input: structuredClone(input), digests, record, prepared, event };
   }
 
@@ -196,7 +200,7 @@ export class SqlCommandStore implements CommandStorePort {
       id: input.id,
       state: "queued",
       params: structuredClone(input.params),
-      createdAt: input.createdAt ?? this.store.now().toISOString(),
+      createdAt: this.store.now().toISOString(),
     };
   }
 
@@ -205,11 +209,8 @@ export class SqlCommandStore implements CommandStorePort {
    * bodies it will own (`BlobFiles.stageBody`), so its same-tick preparation
    * finds them. Best effort; replay, admission and the write stay with `accept`.
    */
-  async stageAcceptance(input: AcceptCommand): Promise<string> {
-    const record = this.acceptanceRecord(input);
-    const accepted = { record, ...commandDigests(this.generation.name, input) };
-    await this.stageBodies(() => [...this.rowBodies(record), eventBody(accepted)]);
-    return record.createdAt;
+  stageAcceptance(input: AcceptCommand): Promise<void> {
+    return this.stageBodies(() => this.rowBodies(this.acceptanceRecord(input)));
   }
 
   /** The `update` twin of `stageAcceptance`, for bodies known before the update. */

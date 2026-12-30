@@ -548,13 +548,15 @@ export const ControlRunResult = z
       .string()
       .nullable()
       .default(null)
-      .describe("Tree SHA before this turn mutated the in-place tree (revert restore target)."),
+      .describe(
+        "Commit of the tree as it was before this turn mutated it in place (revert restore target): HEAD when it was clean; else a snapshot in the engine's own object store for the project, which the repository itself does not hold.",
+      ),
     postTurnSha: z
       .string()
       .nullable()
       .default(null)
       .describe(
-        "Tree SHA right after this turn's mutation; revert refuses if the working tree has diverged from this since.",
+        "Commit of the tree right after this turn's mutation, kept where preTurnSha is; revert refuses if the working tree has diverged from this since.",
       ),
     revertAnchorId: z.string().nullable().default(null).describe("Run-owned revert anchor."),
     /** Revert metadata is available (the turn mutated the live tree in place and

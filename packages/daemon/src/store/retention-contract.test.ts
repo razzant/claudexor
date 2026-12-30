@@ -2,12 +2,15 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import {
   WorkspaceManager,
+  retainForContinuation,
   retainForInspection,
   releaseRetainedEnvelope,
 } from "@claudexor/workspace";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { EnvelopeCustody } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
+import { processTiming } from "@claudexor/util";
 import { BlobFiles } from "./blob-files.js";
 import { applyCommandPruneInTx, SqlCommandPruner } from "./command-prune.js";
 import { applyCommandInTx, prepareCommandRow } from "./command-rows.js";
@@ -62,6 +65,49 @@ async function fixture() {
 }
 
 describe("SQL command retention contract", () => {
+  it("keeps SQL inside pruning and reports the five phases only in the window", async () => {
+    const { store, pruner } = await fixture();
+    store.exec(`INSERT INTO command(id,pid,operation,state,created_at,finished_at,summary,params_sha,kind,response_state)
+      VALUES('p',1,'run.create','succeeded','${OLD}','${OLD}',x'7b7d','sha','product',NULL),
+            ('m',1,'model.operation.create','succeeded','${OLD}','${OLD}',x'7b7d','sha','model','absent');
+      INSERT INTO event VALUES(1,1,'${OLD}','command.updated',x'7b7d',NULL,'c:gone:u',NULL);
+      INSERT INTO upload(id,state,received_bytes,body)
+        VALUES('u','published',1,CAST('{"resourceId":"gone","request":{"purpose":"model"}}' AS BLOB));
+      INSERT INTO start_claim(id,pid,key_digest,operation,request_digest,state,issued_at,updated_at)
+        VALUES('s',1,'key','run.create','digest','open','${OLD}','${OLD}')`);
+    let ms = 0;
+    store.db.function("charge", (cost) => (ms += Number(cost)));
+    for (const [table, cost] of Object.entries({
+      command: "CASE OLD.kind WHEN 'model' THEN 3 ELSE 2 END",
+      upload: 5,
+      event: 7,
+      start_claim: 11,
+    })) {
+      store.exec(
+        `CREATE TEMP TRIGGER bill_${table} AFTER DELETE ON ${table} BEGIN SELECT charge(${cost}); END`,
+      );
+    }
+    processTiming.roll(10000, OLD);
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => ms);
+    try {
+      expect(pruner.pruneHistory(0, MONTH, NOW)).toEqual(["p", "m"]);
+    } finally {
+      clock.mockRestore();
+    }
+    processTiming.roll(10000, new Date(NOW).toISOString());
+    expect(processTiming.windowSections().longest[0]).toMatchObject({
+      operation: "prune.terminal",
+      durationMs: 28,
+      phasesMs: { product: 2, receipts: 3, uploads: 5, events: 7, claims: 11 },
+    });
+    const { work, ioWork } = processTiming.windowSections();
+    expect(work["prune.terminal"]).toEqual({ count: 1, totalMs: 28, maxMs: 28 });
+    expect(JSON.stringify(processTiming.facts())).not.toContain("phasesMs");
+    expect((ioWork["store.sqlite_read"]?.totalMs ?? 0) + ioWork["store.sqlite_exec"]!.totalMs).toBe(
+      28,
+    );
+  });
+
   it("decodes NUL-delimited interaction IDs before pruning their event groups and bodies", async () => {
     const f = await fixture(),
       generation = f.generations[0]!,
@@ -293,10 +339,14 @@ describe("SQL command retention contract", () => {
     expect(f.store.prepare("SELECT count(*) AS n FROM blob").get()).toEqual({ n: 502 });
   });
 
-  it("keeps an expired inspection holder addressable until explicit source release", async () => {
+  /** The oldest of 501 expired commands belongs to a run that still holds its working copy. */
+  async function holdingRun(
+    runId: string,
+    retain: (...args: Parameters<typeof retainForInspection>) => EnvelopeCustody,
+  ) {
     const f = await fixture();
     const repo = join(f.root, "project");
-    const runDir = join(f.root, "run-inspection");
+    const runDir = join(f.root, runId);
     mkdirSync(repo);
     mkdirSync(runDir);
     const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args]);
@@ -312,16 +362,10 @@ describe("SQL command retention contract", () => {
       "base",
     );
     const manager = new WorkspaceManager(repo);
-    const envelope = await manager.create({
-      taskId: "inspection-task",
-      attemptId: "a01",
-      baseRef: "HEAD",
-    });
+    const envelope = await manager.create({ taskId: "task", attemptId: "a01", baseRef: "HEAD" });
     writeFileSync(join(envelope.worktree_path, "kept.txt"), "unique source");
-    const custody = retainForInspection(envelope, { runId: "run-inspection", runDir });
-    cleanup.push(async () => {
-      await releaseRetainedEnvelope(custody);
-    });
+    const custody = retain(envelope, { runId, runDir });
+    cleanup.push(() => releaseRetainedEnvelope(custody));
     const rows = Array.from({ length: 501 }, (_, i) =>
       prepareCommandRow(
         {
@@ -330,7 +374,7 @@ describe("SQL command retention contract", () => {
           params: {},
           createdAt: new Date(Date.parse(OLD) + i).toISOString(),
           finishedAt: OLD,
-          ...(i === 0 ? { runId: "run-inspection", runDir } : {}),
+          ...(i === 0 ? { runId, runDir } : {}),
         },
         { pid: f.generations[0]!.pid, live: true, operation: "run.create", clientId: null },
         (bytes) => f.blobs.prepareBody(bytes),
@@ -339,6 +383,11 @@ describe("SQL command retention contract", () => {
     runMutation(f.store, (tx) => {
       for (const row of rows) applyCommandInTx(tx, row, "accept");
     });
+    return { f, runDir, envelope, custody };
+  }
+
+  it("keeps an expired inspection holder addressable until explicit source release", async () => {
+    const { f, envelope, custody } = await holdingRun("run-inspection", retainForInspection);
     expect(f.pruner.pruneHistory(500, MONTH, NOW)).toEqual(["old-0001"]);
     expect(f.store.prepare("SELECT id FROM command WHERE run_id=?").get("run-inspection")).toEqual({
       id: "old-0000",
@@ -346,6 +395,26 @@ describe("SQL command retention contract", () => {
     expect(readFileSync(join(envelope.worktree_path, "kept.txt"), "utf8")).toBe("unique source");
     await releaseRetainedEnvelope(custody);
     expect(f.pruner.pruneHistory(499, MONTH, NOW)).toEqual(["old-0000"]);
+  });
+
+  it("keeps the command of a run whose copy went by age for as long as the run is there", async () => {
+    const { f, runDir, envelope, custody } = await holdingRun("run-aged", (env, holder) =>
+      retainForContinuation(env, holder, "cancelled"),
+    );
+    expect(f.pruner.pruneHistory(500, MONTH, NOW)).toEqual(["old-0001"]);
+    await releaseRetainedEnvelope(custody, { byAge: true });
+    expect(existsSync(envelope.worktree_path)).toBe(false);
+    expect(f.pruner.pruneHistory(499, MONTH, NOW)).toEqual(["old-0002"]);
+    rmSync(runDir, { recursive: true });
+    expect(f.pruner.pruneHistory(498, MONTH, NOW)).toEqual(["old-0000"]);
+  });
+
+  it("lets the command of a discarded copy go like any other", async () => {
+    const { f, custody } = await holdingRun("run-discarded", (env, holder) =>
+      retainForContinuation(env, holder, "cancelled"),
+    );
+    await releaseRetainedEnvelope(custody);
+    expect(f.pruner.pruneHistory(500, MONTH, NOW)).toEqual(["old-0000"]);
   });
 
   it.each(["run-unreadable", "run-invalid-pointer"])(

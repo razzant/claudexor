@@ -202,7 +202,8 @@ function agyFailureDetail(cause: string, facts: AgyFailureFacts = {}, known?: st
 }
 
 /**
- * Bounded discovery owner for `/model`, `/quota` and the plain `models` listing. The child gets pipe EOF
+ * Bounded owner of short vendor commands: `/model`, `/quota`, the plain `models` listing and the
+ * deletion of named conversations. The child gets pipe EOF
  * and no controlling terminal: POSIX starts a new session; Windows uses
  * DETACHED_PROCESS because CREATE_NO_WINDOW still exposes a windowless
  * CONIN$. Child exit is completion authority; descendant-held pipes receive
@@ -210,7 +211,7 @@ function agyFailureDetail(cause: string, facts: AgyFailureFacts = {}, known?: st
  */
 export async function runAgyPrintCommand(
   bin: string,
-  command: "/model" | "/quota" | "models",
+  command: "/model" | "/quota" | "models" | readonly ["conversations", "clean", ...string[]],
   envPatch: EnvMap,
   options: AgyPrintCommandOptions = {},
 ): Promise<AgyPrintCommandResult> {
@@ -239,7 +240,12 @@ export async function runAgyPrintCommand(
   let child: ChildProcessByStdio<Writable, Readable, Readable>;
   let marker: string | undefined;
   try {
-    const args = command === "models" ? ["models"] : ["-p", command, "--output-format", "json"];
+    const args =
+      typeof command !== "string"
+        ? [...command]
+        : command === "models"
+          ? ["models"]
+          : ["-p", command, "--output-format", "json"];
     // Run-owned: the run's marker in the env places the probe (and its
     // detached group) inside the run's boundary; it is registered below.
     ({ child, marker } = spawnRunOwned<ChildProcessByStdio<Writable, Readable, Readable>>(

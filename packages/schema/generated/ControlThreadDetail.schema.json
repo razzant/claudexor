@@ -523,7 +523,7 @@
                               "null"
                             ],
                             "default": null,
-                            "description": "Tree SHA before this turn mutated the in-place tree (revert restore target)."
+                            "description": "Commit of the tree as it was before this turn mutated it in place (revert restore target): HEAD when it was clean; else a snapshot in the engine's own object store for the project, which the repository itself does not hold."
                           },
                           "postTurnSha": {
                             "type": [
@@ -531,7 +531,7 @@
                               "null"
                             ],
                             "default": null,
-                            "description": "Tree SHA right after this turn's mutation; revert refuses if the working tree has diverged from this since."
+                            "description": "Commit of the tree right after this turn's mutation, kept where preTurnSha is; revert refuses if the working tree has diverged from this since."
                           },
                           "revertAnchorId": {
                             "type": [

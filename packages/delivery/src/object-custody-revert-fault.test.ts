@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +15,10 @@ import { WorkspaceError } from "@claudexor/core";
 import {
   captureWorkingTreeTransient,
   createPairRevertAnchor,
+  createRevertAnchor,
   isolatedCloneAdd,
+  objectStorePath,
+  rawAwareSnapshot,
 } from "@claudexor/workspace";
 import { revertInPlaceFromAnchor, verifyAndDeliver } from "./index.js";
 
@@ -27,9 +38,9 @@ vi.mock("@claudexor/workspace", async (original) => {
       if (afterRevert) throw afterRevert;
       return reverted;
     },
-    snapshotTree: async (...args: Parameters<typeof actual.snapshotTree>) => {
+    stashCreate: async (...args: Parameters<typeof actual.stashCreate>) => {
       if (beforeSnapshot) throw beforeSnapshot;
-      return actual.snapshotTree(...args);
+      return actual.stashCreate(...args);
     },
   };
 });
@@ -53,6 +64,8 @@ const ENV = {
   GIT_COMMITTER_NAME: "t",
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
+/** What a repository holds itself: a partial clone's remote is not asked. */
+const OFFLINE = { ...ENV, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
 const git = (repo: string, args: string[]) =>
   execFileSync("git", ["-C", repo, ...args], { env: ENV })
     .toString("utf8")
@@ -83,6 +96,95 @@ async function applied() {
   expect(delivered.applied).toBe(true);
   return { repo, anchor: await createPairRevertAnchor(repo, delivered.deliveryPair!, repo) };
 }
+
+// The state a revert reads (untracked files included) is written into the project store,
+// where the next prune takes it, never into the user's repository, where nothing would.
+describe("where a revert works", () => {
+  const objects = (repo: string) =>
+    readdirSync(join(repo, ".git", "objects"), { recursive: true }).sort();
+
+  it("writes nothing but the restored files on the user's side", async () => {
+    const f = await applied();
+    writeFileSync(join(f.repo, "untracked.txt"), "the user's, and in no commit\n");
+    // A hook of the user's that keeps every index as a ref: here it would name objects
+    // that only the store holds.
+    const hooks = mkdtempSync(join(tmpdir(), "cx-revert-hooks-"));
+    dirs.push(hooks);
+    const keep = 'KEPT=1 git update-ref refs/backup/index "$(KEPT=1 git write-tree)"';
+    const hook = `#!/bin/sh\n[ -n "$KEPT" ] || ${keep}\n`;
+    writeFileSync(join(hooks, "post-index-change"), hook, { mode: 0o755 });
+    git(f.repo, ["config", "core.hooksPath", hooks]);
+    const refs = git(f.repo, ["for-each-ref"]);
+    const before = objects(f.repo);
+
+    expect(await revertInPlaceFromAnchor(f.repo, f.anchor, f.repo)).toMatchObject({
+      reverted: true,
+    });
+
+    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
+    expect(existsSync(join(f.repo, "untracked.txt"))).toBe(true);
+    expect(objects(f.repo)).toEqual(before);
+    expect(git(f.repo, ["for-each-ref"])).toBe(refs);
+  });
+
+  it("fetches what a partial clone's HEAD lacks into the repository, not into the store", async () => {
+    const origin = mkdtempSync(join(tmpdir(), "cx-revert-origin-"));
+    const clone = join(mkdtempSync(join(tmpdir(), "cx-revert-partial-")), "clone");
+    dirs.push(origin, join(clone, ".."));
+    git(origin, ["init", "-q", "-b", "main"]);
+    for (const dir of ["kept", "far"]) mkdirSync(join(origin, dir));
+    writeFileSync(join(origin, "kept", "a.txt"), "base\n");
+    for (const age of ["older", "newer"]) {
+      writeFileSync(join(origin, "far", "b.txt"), `${age} and far\n`);
+      git(origin, ["add", "-A"]);
+      git(origin, ["commit", "-qm", age]);
+    }
+    for (const key of ["allowFilter", "allowAnySHA1InWant"])
+      git(origin, ["config", `uploadpack.${key}`, "true"]);
+    git(origin, ["clone", "-q", "--no-checkout", "--filter=blob:none", `file://${origin}`, clone]);
+    git(clone, ["sparse-checkout", "set", "--cone", "kept"]);
+    git(clone, ["checkout", "-q", "--detach", "main~1"]);
+    const owners = [mkdtempSync(join(tmpdir(), "cx-revert-partial-run-"))] as const;
+    dirs.push(...owners);
+    const snapshot = () => rawAwareSnapshot(clone, { projectRoot: clone, owners });
+    const before = await snapshot();
+    writeFileSync(join(clone, "kept", "a.txt"), "the turn's\n");
+    const anchor = await createRevertAnchor(clone, before, await snapshot());
+    git(clone, ["checkout", "-q", "main"]);
+    const far = git(clone, ["rev-parse", "HEAD:far/b.txt"]);
+    const holds = (args: string[]) => {
+      try {
+        return Boolean(execFileSync("git", [...args, "cat-file", "-s", far], { env: OFFLINE }));
+      } catch {
+        return false;
+      }
+    };
+    expect(holds(["-C", clone])).toBe(false);
+
+    expect(await revertInPlaceFromAnchor(clone, anchor, clone)).toMatchObject({ reverted: true });
+
+    expect(readFileSync(join(clone, "kept", "a.txt"), "utf8")).toBe("base\n");
+    expect(holds(["-C", clone])).toBe(true);
+    expect(holds([`--git-dir=${objectStorePath(clone)}`])).toBe(false);
+  });
+
+  it("works in the repository itself when the store cannot be used", async () => {
+    const f = await applied();
+    writeFileSync(join(f.repo, "untracked.txt"), "the user's, and in no commit\n");
+    const before = objects(f.repo);
+    // A store that lists alternates is refused before use; the applied pair is also here.
+    const info = join(objectStorePath(f.repo), "objects", "info");
+    mkdirSync(info, { recursive: true });
+    writeFileSync(join(info, "alternates"), "/nowhere\n");
+
+    expect(await revertInPlaceFromAnchor(f.repo, f.anchor, f.repo)).toMatchObject({
+      reverted: true,
+    });
+
+    expect(readFileSync(join(f.repo, "a.txt"), "utf8")).toBe("base\n");
+    expect(objects(f.repo).length).toBeGreaterThan(before.length);
+  });
+});
 
 describe("a revert that throws claims only what it knows", () => {
   it("a fault thrown from inside the revert's write never says nothing was restored", async () => {

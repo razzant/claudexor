@@ -50,8 +50,11 @@ export type {
   TerminalStagingHook,
 } from "./types.js";
 
-/** Who awaits an event's landing: resolved with the event, or given its failure. */
-type Landing = { resolve(event: RunEvent): void; reject(error: unknown): void };
+type Landing = {
+  resolve(event: RunEvent): void;
+  reject(error: unknown): void;
+  bestEffort?: boolean;
+};
 type Written = (event: RunEvent) => void;
 type TerminalHook<T> = (type: TerminalRunEventType, payload: Record<string, unknown>) => T;
 type RefreshFinalMessages = () => FinalMessagesOutcome | undefined;
@@ -193,11 +196,9 @@ export class EventLog {
     return this.emitEvent(type, payload, publish);
   }
 
-  /**
-   * `emit`, settled once the event's line has landed and its `onPersist` accepted it. A queued
-   * log's failure rejects this await alone, never held for the next emit. `written` hears the
-   * line reach the run's file, which replays it even if the sink then fails.
-   */
+  /** Await the line and its `onPersist`. Only this caller hears a landing failure.
+   * `written` signals file replay is possible even if the sink then fails.
+   * To also await close, register a `settled` barrier in the same turn. */
   emitLanded(
     type: Exclude<RunEventType, TerminalRunEventType>,
     payload: Record<string, unknown> = {},
@@ -210,9 +211,8 @@ export class EventLog {
     });
   }
 
-  /** @internal An emit made aside (`appendRunEvent`, `appendRunEventLanded`,
-   * `emitBestEffort`): it leaves a failure held for the run's own lines to them,
-   * and its own failure goes to `landing` alone, never held for the run (#704). */
+  /** @internal An aside leaves held failures for the run. Only unawaited
+   * diagnostics and audits also opt out of held close errors (#704). */
   emitAside(
     type: Exclude<RunEventType, TerminalRunEventType>,
     payload: Record<string, unknown>,
@@ -259,6 +259,7 @@ export class EventLog {
               measureWork("journal.append", () => this.persistEvent(event, publish, written)),
             lost: () => this.lost(),
             aside: landing?.aside === true,
+            bestEffort: landing?.bestEffort,
             waiter: landing && { resolve: () => landing.resolve(event), reject: landing.reject },
           });
         } catch (error) {

@@ -412,12 +412,11 @@ import { ArtifactStore, type RunPaths } from "@claudexor/artifact-store";
 import type { EventLog, TerminalPersistenceHook, TerminalStagingHook } from "@claudexor/event-log";
 import { buildContextPack, writeEvidencePacket } from "@claudexor/context";
 import { RawAdoption, RawPatchLane, correctableRefusal, endsConvergence } from "./rawPatchLane.js";
-import { runRuntimeRoot } from "./run-runtime-root.js";
+import { runRuntimeRoot, runWorkspaceManager } from "./run-runtime-root.js";
 import {
-  WorkspaceManager,
-  rawAwareSnapshot,
   throwIfCancelled,
   type EnsureGitRepositoryResult,
+  type WorkspaceManager,
 } from "@claudexor/workspace";
 import { deliveryEffectsStatement } from "@claudexor/schema";
 import {
@@ -2900,7 +2899,7 @@ export class Orchestrator {
     // git boundary both resolve against it; config/artifacts/contract stay anchored to repoRoot.
     const execRoot = this.execRootOf(input);
     const projectRoot = input.repoRoot;
-    const wsm = new WorkspaceManager(execRoot, { projectRoot, runtimeRoot: runRuntimeRoot(input) });
+    const wsm = runWorkspaceManager(execRoot, input, paths.root);
     const anchors = secretDiff.revertAnchors(execRoot, projectRoot);
 
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
@@ -2941,7 +2940,7 @@ export class Orchestrator {
     // run — revert is simply unavailable then.
     let preTurnSha: string | null = null;
     if (mutatingRun && input.inPlace === true && input.workspaceKind !== "directory") {
-      preTurnSha = await preTurnSnapshot(execRoot, prepSignal(input));
+      preTurnSha = await preTurnSnapshot(wsm, prepSignal(input));
     }
 
     // ContextPack is LAZY: agent/race candidates explore the live tree
@@ -3150,6 +3149,7 @@ export class Orchestrator {
         effectiveWeb = this.discloseWebUpgrade(log, routed, knobs.webPolicy, slot.attemptId);
         envelope = await kept.envelope(wsm, {
           taskId,
+          onDirectoryProgress: custody.directoryProgress(log),
           attemptId: slot.attemptId,
           baseRef: contract.repo.base_ref,
           dirtyPolicy: "snapshot",
@@ -3418,7 +3418,9 @@ export class Orchestrator {
       } catch (err) {
         if (lease) {
           const stop = { ledger, leaseId: lease.lease_id, log, harnessId: adapter.id };
-          if (AC.releaseStoppedPreparation(err, { ...stop, attemptId: slot.attemptId })) return;
+          const failure = AC.attemptErrorAfterStop(err, { ...stop, attemptId: slot.attemptId });
+          if (!failure) return;
+          err = failure.error;
         } else if (input.signal?.aborted) return;
         const failureCost = AC.attemptFailureCost(err, "post-stream-error", 0);
         markCandidateFinalizationFailure(retained.telemetry);
@@ -3753,6 +3755,7 @@ export class Orchestrator {
             );
             envelope = await wsm.create({
               taskId,
+              onDirectoryProgress: custody.directoryProgress(log),
               attemptId: "synth",
               baseRef: contract.repo.base_ref,
               dirtyPolicy: "snapshot",
@@ -3868,11 +3871,13 @@ export class Orchestrator {
             } finally {
               await disposeReviewEnvelopes();
             }
-          } catch (err) {
+          } catch (caught) {
             const leaseId = lease.lease?.lease_id ?? "";
             const stop = { ledger, leaseId, log, harnessId: synthRouted.adapter.id };
-            if (!AC.releaseStoppedPreparation(err, { ...stop, attemptId: "synth" })) {
-              // Not yet in `runs`: the run goes on, so its tries' accounts stay in the history.
+            const failure = AC.attemptErrorAfterStop(caught, { ...stop, attemptId: "synth" });
+            if (failure) {
+              const err = failure.error;
+              // Keep the accounts tried even if synthesis never joined `runs`.
               const recorded = runs.some((run) => run.attemptId === "synth");
               if (!recorded) thrownSynthesis = { poolAttempts: synthTried.snapshot() };
               ledger.settle(leaseId, AC.attemptFailureCost(err, "synthesis-error").settlement);
@@ -4110,7 +4115,7 @@ export class Orchestrator {
                 winner: winnerRun.attemptId,
                 ...(await rawAdoption.publish(winnerRun.attemptId)),
               });
-              postTurnSha = await rawAwareSnapshot(execRoot).catch(() => null);
+              postTurnSha = await wsm.turnSnapshot().catch(() => null);
               revertAnchorId = await anchors.after(winnerRun, applied);
             } else {
               // A write that could not be taken back stays live and revertable (INV-114).
@@ -4495,10 +4500,7 @@ export class Orchestrator {
     // As in runRace, the WorkspaceManager AND the git boundary resolve against the ONE mutated
     // tree: input.executionRoot (the worktree for an isolated thread) or, by default, repoRoot.
     const execRoot = this.execRootOf(input);
-    const wsm = new WorkspaceManager(execRoot, {
-      projectRoot: input.repoRoot,
-      runtimeRoot: runRuntimeRoot(input),
-    });
+    const wsm = runWorkspaceManager(execRoot, input, paths.root);
     const anchors = secretDiff.revertAnchors(execRoot, input.repoRoot);
     const readiness = new ReadinessLedger();
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
@@ -4717,15 +4719,14 @@ export class Orchestrator {
     const observedPaths = new Set<string>();
 
     try {
-      // The contract's ENGINE-COMPUTED effective profile drives the envelope and
-      // every attempt spec (parity with runRace); telemetry must never claim an
-      // access level the envelope did not actually run with.
+      // Envelope, attempts and telemetry use the contract's effective access, as in runRace.
       const convergenceAccess = contract.access.effective_profile;
       if (input.inPlace === true && input.workspaceKind !== "directory") {
-        preTurnSha = await preTurnSnapshot(execRoot, prepSignal(input));
+        preTurnSha = await preTurnSnapshot(wsm, prepSignal(input));
       }
       envelope = await wsm.create({
         taskId,
+        onDirectoryProgress: custody.directoryProgress(log),
         attemptId: "converge",
         baseRef: contract.repo.base_ref,
         dirtyPolicy: "snapshot",
@@ -5862,7 +5863,7 @@ export class Orchestrator {
             break;
           if (
             outcome.telemetry?.turnLimitReached ||
-            (laneRun && outcome.telemetry?.missingResume) ||
+            (laneRun && outcome.telemetry?.missingResume && !outcome.telemetry.resumeSettled) ||
             outcome.telemetry?.billingRefused ||
             outcome.telemetry?.creditContinuationStopped
           )

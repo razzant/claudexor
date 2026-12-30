@@ -53,6 +53,7 @@ export {
 export * from "./git-observed.js";
 export * from "./git-result.js";
 export * from "./object-store.js";
+export { overProjectStore, type StoreOver } from "./object-store-snapshot.js";
 export * from "./object-compose.js";
 export * from "./object-materialize.js";
 export * from "./object-saved-files.js";

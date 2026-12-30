@@ -15,15 +15,18 @@ import { repositoryObjectFormat } from "./git-result.js";
 import { assertProjectObjectFormat } from "./object-store.js";
 import { ensureHarnessHomeAsync } from "./harness-home.js";
 import { createDirectoryEnvelope } from "./directory-workspace.js";
+import { DirectoryProgress, type DirectoryMessage } from "./directory-progress.js";
 import type { RunContentIndex } from "./content-index.js";
 import { fileSpaceFailure } from "./file-copy.js";
 import { processStartTime } from "./envelope-recovery.js";
 import { liveEnvelopeCustody, writeEnvelopeCustodyAsync } from "./envelope-custody.js";
 import { snapshotLegacyDirectoryBaseline } from "./plain-diff.js";
+import { storeSnapshot } from "./object-store-snapshot.js";
 import { rawAcceptedPaths, rawAwareSnapshot, transferRawRecords } from "./raw-patch.js";
 import { ensureClaudeBridge, writeBridgeCreatedMarker } from "./claude-bridge.js";
 import {
   afterScopeSettled,
+  PreparationCancelled,
   scopeMarkerOf,
   throwIfCancelled,
   unconfirmedTerminationOf,
@@ -35,7 +38,7 @@ import {
 } from "./envelope-preparation.js";
 import { writeAtomicAsync } from "./preparation-hold.js";
 import { preparationUnderWay } from "./preparation-release.js";
-import { isolatedCloneAdd, isGitRepo, revParse, statusPorcelain, stashCreate } from "./git.js";
+import { isolatedCloneAdd, isGitRepo, revParse, statusPorcelain } from "./git.js";
 
 export interface CreateEnvelopeOptions {
   taskId: string;
@@ -63,6 +66,8 @@ export interface CreateEnvelopeOptions {
    * Git child is stopped (`PreparationStopped`); its Git children join the scope the
    * signal carries (`withScopeMarker`). */
   signal?: AbortSignal;
+  /** Progress and cleanup of an isolated directory copy, before any harness starts. */
+  onDirectoryProgress?: (attemptId: string, envelopeId: string, message: DirectoryMessage) => void;
   /** Set by the run's manager: a directory baseline shares the run's immutable bytes. */
   contentIndex?: RunContentIndex;
 }
@@ -80,6 +85,8 @@ export interface CreateEnvelopeOptions {
 export async function prepareEnvelope(input: {
   repoRoot: string;
   projectRoot: string | undefined;
+  /** The run the envelope is made for: its directory keeps the base snapshot too. */
+  runDir?: string;
   base: string;
   opts: CreateEnvelopeOptions;
 }): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
@@ -99,11 +106,11 @@ export async function prepareEnvelope(input: {
     )
     .catch((error: unknown) => {
       if ((error as NodeJS.ErrnoException)?.code === "EEXIST")
-        throw new WorkspaceError(
+        error = new WorkspaceError(
           `workspace envelope already exists for ${opts.taskId}/${opts.attemptId}`,
           { cause: error },
         );
-      throw directorySpaceFailure(opts, error);
+      throw preparationFailure(opts, error);
     });
   // Under way until this call returns: an operator's confirmation never takes it.
   const done = preparationUnderWay(base);
@@ -118,16 +125,25 @@ async function prepareOrKeep(
   input: Parameters<typeof prepareEnvelope>[0],
 ): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
   const { base, opts } = input;
+  let progress: DirectoryProgress | undefined;
   try {
-    const prepared = await prepareAt(input);
+    const envelopeId = newId("env");
+    const report = opts.onDirectoryProgress;
+    if (report && !opts.inPlace && opts.workspaceKind === "directory")
+      progress = new DirectoryProgress(
+        (message) => report(opts.attemptId, envelopeId, message),
+        opts.signal,
+      );
+    const prepared = await prepareAt(input, envelopeId, progress);
     // Handed over: the preparation is complete (a failed write fails it).
     await updateEnvelopePreparationAsync(base, (facts) =>
       facts ? { ...facts, preparing: false } : null,
     );
+    if (!opts.inPlace && opts.workspaceKind === "directory") throwIfCancelled(opts.signal);
     return prepared;
   } catch (thrown) {
     // Before the removal below, so its cleanup facts join the typed refusal.
-    const error = directorySpaceFailure(opts, thrown);
+    const error = preparationFailure(opts, thrown);
     const isolated = !opts.inPlace && opts.workspaceKind !== "directory";
     // An isolated base whose stopped Git (or what it started) may still run is
     // kept with that fact, never removed under it nor reused (its path is
@@ -158,17 +174,20 @@ async function prepareOrKeep(
     // has no scope census: there the removal attempt itself is all that can tell.
     if (isolated && scopeMarkerOf(opts.signal) && process.platform !== "win32")
       throw await releaseFailedScopedBase(base, opts.signal, error);
-    throw await discardUnstartedEnvelope(base, error);
+    throw await discardUnstartedEnvelope(base, error, progress);
+  } finally {
+    progress?.dispose();
   }
 }
 
-/** A directory workspace's preparation that ran out of room, at any step (its
- * base, owner.json, the scoped home, the copies), is the typed space refusal; its
- * cause keeps the system's code. Git preparations keep their own errors. */
-function directorySpaceFailure(opts: CreateEnvelopeOptions, error: unknown): unknown {
-  return opts.workspaceKind === "directory"
-    ? fileSpaceFailure(error, "directory preparation")
-    : error;
+/** Decide before cleanup. A stopped copy releases its lease even if the same
+ * step failed. Keep that failure for the attempt, including metadata writes. */
+function preparationFailure(opts: CreateEnvelopeOptions, error: unknown): unknown {
+  if (opts.workspaceKind !== "directory") return error;
+  const failure = fileSpaceFailure(error, "directory preparation");
+  if (opts.inPlace || !opts.signal?.aborted || failure instanceof PreparationCancelled)
+    return failure;
+  return Object.assign(new PreparationCancelled(opts.signal.reason), { cause: failure });
 }
 
 /**
@@ -198,15 +217,18 @@ async function releaseFailedScopedBase(
   return Object.assign(error as object, { heldBase: base });
 }
 
-async function prepareAt(input: {
-  repoRoot: string;
-  projectRoot: string | undefined;
-  base: string;
-  opts: CreateEnvelopeOptions;
-}): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
-  const { repoRoot, projectRoot, base, opts } = input;
+async function prepareAt(
+  input: Parameters<typeof prepareEnvelope>[0],
+  envelopeId: string,
+  progress?: DirectoryProgress,
+): Promise<{ envelope: WorkspaceEnvelope; bridgeCreated: boolean }> {
+  const { repoRoot, base, opts } = input;
+  const projectRoot = input.projectRoot ?? repoRoot;
+  // Who keeps the base snapshot: the envelope, which a continuation can carry past its
+  // run, and the run, so what does not change between runs is stored once.
+  const runDir = input.runDir ?? opts.custody?.runDir;
+  const owners: [string, ...string[]] = [base, ...(runDir ? [runDir] : [])];
   const signal = opts.signal;
-  const envelopeId = newId("env");
   const workspaceMode = opts.inPlace ? "in_place" : "isolated";
   // Liveness marker for crash GC, written whole once the base exists and before
   // the scoped home (#704): the sweeper must never dispose an envelope whose
@@ -232,6 +254,7 @@ async function prepareAt(input: {
   if (opts.workspaceKind === "directory") {
     const envelope = await createDirectoryEnvelope({
       ...opts,
+      progress,
       sourceRoot: repoRoot,
       envelopeRoot: base,
       envelopeId,
@@ -249,17 +272,20 @@ async function prepareAt(input: {
   if (opts.inPlace) {
     const gitRepo = await isGitRepo(repoRoot, signal);
     // Read-only execution gets a scoped HOME but no write-oriented prep:
-    // no dangling Git snapshot, copied baseline, diff/capture, or later
-    // delivery. The native adapter policy owns the promised read-only mode.
+    // no Git snapshot, copied baseline, diff/capture, or later delivery. The
+    // native adapter policy owns the promised read-only mode.
     const readOnly = opts.accessProfile === "readonly";
     // One project keeps one object format: refused before the turn, not at its capture.
-    if (!readOnly && gitRepo && projectRoot && projectRoot !== repoRoot)
+    if (!readOnly && gitRepo && projectRoot !== repoRoot)
       await assertProjectObjectFormat(
         projectRoot,
         await repositoryObjectFormat(repoRoot, undefined, signal),
         signal,
       );
-    const baseSha = !readOnly && gitRepo ? await rawAwareSnapshot(repoRoot, signal) : null;
+    const baseSha =
+      !readOnly && gitRepo
+        ? await rawAwareSnapshot(repoRoot, { projectRoot, owners }, signal)
+        : null;
     throwIfCancelled(signal);
     if (!readOnly && !gitRepo) snapshotLegacyDirectoryBaseline(repoRoot, base);
     const envelope = WorkspaceEnvelopeSchema.parse({
@@ -297,25 +323,23 @@ async function prepareAt(input: {
   // A snapshot base holds what an accepted raw patch left in this tree: status
   // cannot show an ignored one, and the next candidate would start without it (#594).
   const keep = dirtyPolicy === "snapshot" ? await rawAcceptedPaths(repoRoot, baseRef, signal) : [];
+  let stored = false;
   if (dirty || keep.length > 0) {
-    // snapshot: a stash-create commit becomes the base SHA without touching
-    // the live tree. (The include/stash aliases and the untested `copy`
-    // variant were retired in the v0.15 triage.)
-    const snap = await stashCreate(repoRoot, {}, [], keep, signal);
-    if (snap) baseSha = snap;
+    // snapshot: a stash-create commit becomes the base SHA without touching the live
+    // tree or its repository: the clone needs the store for it, so without the store
+    // the run ends here. (The include/stash aliases and the untested `copy` variant
+    // were retired in the v0.15 triage.)
+    const snapshot = await storeSnapshot(repoRoot, { projectRoot, owners }, { keep, signal });
+    if (snapshot) ({ commit: baseSha, stored } = snapshot);
   }
 
   const path = join(base, "tree");
   const branch = `claudexor/${opts.taskId}/${opts.attemptId}`;
-  // D2: a dirty base's own closure enters the project store BEFORE the clone,
-  // whose second alternate is that store (never the user repo's).
-  const storeObjects = await isolatedBaseCustody(
-    repoRoot,
-    projectRoot ?? repoRoot,
-    baseSha,
-    [base, ...(opts.custody ? [opts.custody.runDir] : [])],
-    signal,
-  );
+  // D2: a base no ref of the user is sure to keep is in the project store BEFORE the
+  // clone, whose second alternate is that store (never the user repo's): the snapshot
+  // above, else what the repository itself holds (a thread branch's base).
+  const held = stored ? null : baseSha;
+  const storeObjects = await isolatedBaseCustody(repoRoot, projectRoot, held, owners, signal);
   await isolatedCloneAdd(repoRoot, path, branch, baseSha, storeObjects, signal);
   throwIfCancelled(signal);
   await writeTextAsync(join(base, "private-clone-v1"), "private Git authority\n");

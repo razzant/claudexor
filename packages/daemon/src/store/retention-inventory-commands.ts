@@ -85,12 +85,16 @@ export interface InventoryCommandRow {
   state: string;
   finishedAt: string | null;
   continue_from: string | null;
+  delegated_from: string | null;
   created_at: string;
   params_sha: string;
 }
 
 export interface InventoryCommandSink {
-  addReference: (id: string | null | undefined) => void;
+  /** `ended`: named only as what a finished run went on from. */
+  addReference: (id: string | null | undefined, ended?: boolean) => void;
+  /** A run that went on from another or was delegated by it. */
+  addLink: (id: string, source: string) => void;
   addAlias: (id: string, runId: string) => void;
   addRecord: (entry: InventoryCommandRecord) => void;
   setActive: (id: string, active: boolean) => void;
@@ -101,7 +105,7 @@ export interface InventoryCommandSink {
 }
 
 export const INVENTORY_COMMAND_COLUMNS =
-  "id,pid,kind,operation,scope_root,run_id AS runId,run_dir AS runDir,state,finished_at AS finishedAt,continue_from,created_at,params_sha";
+  "id,pid,kind,operation,scope_root,run_id AS runId,run_dir AS runDir,state,finished_at AS finishedAt,continue_from,delegated_from,created_at,params_sha";
 
 export const INVENTORY_LIVE_PRODUCT_FIRST_SQL = `SELECT rowid AS retention_rowid,${INVENTORY_COMMAND_COLUMNS}
   FROM command INDEXED BY command_list
@@ -220,7 +224,7 @@ export function evaluateInventoryCommandRow(
           : readContinuationSources(row.runDir, { strict: true });
         if (terminal) memoSet(context.memo.continuationsByRunDir, row.runDir, sources);
       }
-      for (const source of sources) sink.addReference(source.runId);
+      for (const source of sources) sink.addReference(source.runId, terminal);
     }
     let params = context.memo.paramsBySha.get(row.params_sha);
     if (!params) {
@@ -238,8 +242,10 @@ export function evaluateInventoryCommandRow(
       params.planRef?.runId,
       params.planRunId,
     ]) {
-      sink.addReference(ref);
+      sink.addReference(ref, terminal);
     }
+    for (const source of [row.continue_from, row.delegated_from])
+      if (source) sink.addLink(row.id, source);
     if (row.runId !== null) {
       sink.addAlias(row.id, row.runId);
       sink.addRecord({

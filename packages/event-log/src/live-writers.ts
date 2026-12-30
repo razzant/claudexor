@@ -49,7 +49,7 @@ export function readRunEvents(path: string): { events: RunEvent[]; malformed: nu
 }
 
 /** A landing nobody hears: an out-of-band append that is best-effort. */
-const unheard = { resolve: () => undefined, reject: () => undefined };
+const unheard = { bestEffort: true, resolve: () => undefined, reject: () => undefined };
 
 /**
  * Append an out-of-band event (e.g. a control-api audit record) into a run's

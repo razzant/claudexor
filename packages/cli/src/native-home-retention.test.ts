@@ -137,7 +137,7 @@ function recordedNative(
     sql.store,
   );
 }
-it("protects archived SQL sessions, retained run capsules and resumable pins, and prunes an idle disabled home", async () => {
+it("protects archived SQL sessions, young runs' capsules and resumable pins, and prunes an idle disabled home", async () => {
   const repo = join(root, "repo");
   mkdirSync(repo);
   const project = sql.graph.projects.register({
@@ -155,6 +155,7 @@ it("protects archived SQL sessions, retained run capsules and resumable pins, an
   const held = seed(1);
   const heldRun = seed(2);
   capsule(2);
+  command(2, "succeeded");
   const pinned = seed(3);
   const final = join(new ArtifactStore(repo).runsDir(), "stopped", "final", "resumable.yaml");
   mkdirSync(dirname(final), { recursive: true });
@@ -173,6 +174,15 @@ it("protects archived SQL sessions, retained run capsules and resumable pins, an
       }),
     ),
   );
+  const commands = sql.graph.commands.current();
+  commands.accept({
+    id: "stopped",
+    params: { prompt: "Work" },
+    idempotencyKey: "stopped",
+    clientId: "fixture",
+  });
+  const finishedAt = new Date().toISOString();
+  commands.update("stopped", { state: "cancelled", runId: "stopped", finishedAt });
   const discard = seed(4);
   const gc = native();
   expect(
@@ -298,7 +308,7 @@ it("integrates native cleanup with GC even without opt-in and discloses it only 
 });
 it("declares unsupported vendor contracts instead of guessing database ownership", () => {
   const adapters = buildRegistry({ includeFakes: false });
-  for (const name of ["claude", "cursor", "agy", "opencode", "copilot"]) {
+  for (const name of ["cursor", "opencode", "copilot"]) {
     const adapter = adapters.get(name);
     expect(adapter, name).toBeDefined();
     expect(adapter!.nativeHomeLifetime).toMatchObject({
@@ -306,6 +316,30 @@ it("declares unsupported vendor contracts instead of guessing database ownership
       reason: expect.stringMatching(/contract|expiry/),
     });
   }
+});
+
+it("leaves the person's own vendor home alone, without a hold or an error", async () => {
+  const adapter = buildRegistry({ includeFakes: false }).get("agy")!;
+  const lifetime = adapter.nativeHomeLifetime!;
+  if (lifetime.status !== "managed") throw new Error("missing native owner");
+  const prune = vi.fn(lifetime.prune);
+  adapter.nativeHomeLifetime = { ...lifetime, prune };
+  const result = await createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => false,
+    registry: () => new Map([["agy", adapter]]),
+    profiles: () => [],
+  })(request());
+  expect(result).toMatchObject({ errors: [], holds: [], heldHomes: 0, truncated: false });
+  expect(result.reports).toMatchObject([
+    {
+      harness_id: "agy",
+      home: null,
+      status: "not_pruned",
+      reason: expect.stringContaining("own vendor home"),
+    },
+  ]);
+  expect(prune).not.toHaveBeenCalled();
 });
 
 it("completes with zero holds using the production default native registry and no projects", async () => {
@@ -543,11 +577,11 @@ it("preserves native hold history when cancelled as native evaluation starts", a
   });
   await run({ dry_run: false });
   const first = readLastRetention(sql.store)!;
-  expect(first.held).toEqual({ roots: 1, native_homes: 1 });
-  expect(first.holds.map((hold) => hold.class).sort()).toEqual([
-    "missing_partition",
-    "native_home_veto",
-  ]);
+  // The engine's own default homes of Codex and of Claude.
+  expect(first.held).toEqual({ roots: 1, native_homes: 2 });
+  expect(new Set(first.holds.map((hold) => hold.class))).toEqual(
+    new Set(["missing_partition", "native_home_veto"]),
+  );
   cancel = true;
   const interrupted = await run({ dry_run: false, native_home_report: true });
   await drain;
@@ -600,7 +634,14 @@ it("prunes under unrelated thread metadata writes and unbound queued work", asyn
 function runDir(n: number) {
   return join(new ArtifactStore(join(root, "unregistered")).runsDir(), `run-${n}`);
 }
-function command(n: number, state: "running" | "succeeded" | "failed", extra = {}) {
+const threadPid = (threadId: string) =>
+  (sql.store.prepare("SELECT pid FROM thread WHERE id=?").get(threadId) as { pid: number }).pid;
+function command(
+  n: number,
+  state: "running" | "succeeded" | "failed" | "cancelled",
+  extra = {},
+  end = { finishedAt: new Date().toISOString() },
+) {
   const commands = sql.graph.commands.current();
   commands.accept({
     id: `command-${n}`,
@@ -612,9 +653,115 @@ function command(n: number, state: "running" | "succeeded" | "failed", extra = {
     state,
     runId: `run-${n}`,
     runDir: runDir(n),
-    ...(state === "running" ? {} : { finishedAt: new Date().toISOString() }),
+    ...(state === "running" ? {} : end),
   });
 }
+it("tidies the homes once all of them are pruned, counts what that gave back and names a failure", async () => {
+  const adapter = createCodexAdapter();
+  const lifetime = adapter.nativeHomeLifetime!;
+  if (lifetime.status !== "managed") throw new Error("missing native owner");
+  const steps: string[] = [];
+  const prune = (input: Parameters<typeof lifetime.prune>[0]) => {
+    steps.push("prune");
+    return lifetime.prune(input);
+  };
+  const tidy = async (home: string) => {
+    steps.push("tidy");
+    if (home === profile().isolation_locator) throw new Error("unreadable index");
+    return { freedBytes: 5, more: true };
+  };
+  const gc = createNativeHomeRetention({
+    threads: sql.graph.threads,
+    isBusy: () => false,
+    registry: () =>
+      new Map([["codex", { ...adapter, nativeHomeLifetime: { ...lifetime, prune, tidy } }]]),
+    profiles: () => [profile()],
+  });
+  await gc(request(true));
+  expect(steps.splice(0)).toEqual(["prune", "prune"]);
+  const result = await gc(request());
+  expect(steps).toEqual(["prune", "prune", "tidy", "tidy"]);
+  expect(result).toMatchObject({ freedBytes: 5, truncated: true });
+  expect(result.errors).toEqual([expect.stringContaining("unreadable index")]);
+  expect(result.reports.map((report) => [report.freed_bytes, report.truncated])).toEqual([
+    [5, true],
+    [0, false],
+  ]);
+});
+
+/** A chat whose only turn is `run-<n>`. */
+function chat(n: number) {
+  const thread = sql.graph.threads.createThread({ title: "Open", workspace: "in_place" });
+  const [run_id, created_at] = [`run-${n}`, past.finishedAt];
+  const turn = { id: "t", thread_id: thread.id, ordinal: 1, run_id, created_at };
+  sql.store.transaction(() =>
+    sql.store
+      .prepare(
+        "INSERT INTO turn(id,pid,thread_id,ordinal,run_id,created_at,prompt_sha,body) VALUES('t',?,?,1,?,?,'p',?)",
+      )
+      .run(threadPid(thread.id), thread.id, run_id, created_at, Buffer.from(JSON.stringify(turn))),
+  );
+}
+const past = { finishedAt: "2020-01-02T00:00:00.000Z" };
+it("lets a finished run past the window go without its conversation, unless a chat or a later run has it", async () => {
+  const rollouts = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => seed(n));
+  for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9]) capsule(n);
+  command(1, "succeeded", {}, past); // nothing else names it
+  command(2, "succeeded"); // inside the window
+  command(3, "cancelled", {}, past); // the next one went on from it
+  command(4, "running", { continueFrom: "run-3" });
+  command(5, "succeeded", {}, past); // a turn of a chat
+  command(6, "failed", {}, past); // a chain that ended as a whole
+  command(7, "succeeded", { continueFrom: "run-6" }, past);
+  command(8, "succeeded", { delegatedFromRunId: "run-5" }, past); // the chat's own child
+  command(9, "succeeded", { continueFrom: "run-8" }, past); // and what went on from it
+  chat(5);
+  const result = await native()(request());
+  expect(result.errors).toEqual([]);
+  const kept = [false, true, true, true, true, false, false, true, true];
+  expect(rollouts.map(existsSync)).toEqual(kept);
+});
+
+it("keeps what hangs on a chat through a whole pass, however many runs came after it", async () => {
+  writeFileSync(
+    join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
+    "retention:\n  keep_last_runs_per_project: 0\n",
+  );
+  const rollouts = [1, 5, 8, 9].map((n) => seed(n, undefined, defaultNativeCodexHome()));
+  for (const n of [1, 5, 8, 9]) capsule(n);
+  command(1, "succeeded", {}, past);
+  command(5, "succeeded", {}, past);
+  command(8, "succeeded", { delegatedFromRunId: "run-5" }, past);
+  command(9, "succeeded", { continueFrom: "run-8" }, past);
+  chat(5);
+  const receipt = await recordedNative()({ dry_run: false });
+  expect(receipt.deleted_runs.map((run) => run.run_id)).toEqual(["run-1"]);
+  expect(rollouts.map(existsSync)).toEqual([false, true, true, true]);
+});
+
+it("keeps a finished run's conversation for a vendor whose adapter cannot tell that it is gone", async () => {
+  const adapter = createCodexAdapter();
+  const lifetime = adapter.nativeHomeLifetime!;
+  if (lifetime.status !== "managed") throw new Error("missing native owner");
+  const named: string[][] = [];
+  const prune = vi.fn(async (input: Parameters<typeof lifetime.prune>[0]) => {
+    named.push([...input.protectedSessionIds]);
+    return lifetime.prune(input);
+  });
+  capsule(1);
+  command(1, "succeeded", {}, { finishedAt: "2020-01-02T00:00:00.000Z" });
+  for (const continuity of [adapter.continuity, undefined]) {
+    const subject = { ...adapter, continuity, nativeHomeLifetime: { ...lifetime, prune } };
+    await createNativeHomeRetention({
+      threads: sql.graph.threads,
+      isBusy: () => false,
+      registry: () => new Map([["codex", subject]]),
+      profiles: () => [],
+    })(request());
+  }
+  expect(named).toEqual([[], [id(1)]]);
+});
+
 it("prunes unrelated cold rollouts while active output and a queued continuation chain stay protected", async () => {
   const held = [seed(1), seed(2), seed(3)];
   for (const n of [1, 2, 3]) capsule(n);

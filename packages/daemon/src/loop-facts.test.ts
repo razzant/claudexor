@@ -1,8 +1,9 @@
 import { performance } from "node:perf_hooks";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
+import { processTiming } from "@claudexor/util";
 import { DaemonLoopFacts } from "@claudexor/schema";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   isDelayedLoopWindow,
   LOOP_STALL_THRESHOLD_MS,
@@ -26,6 +27,40 @@ function blockLoop(ms: number): void {
 }
 
 describe("LoopFactsWindow", () => {
+  it("reports only this thread's user and system delta, and never bridges a missing sample", () => {
+    const read = vi
+      .spyOn(process, "threadCpuUsage")
+      .mockReturnValueOnce({ user: 100_000, system: 40_000 })
+      .mockReturnValueOnce({ user: 101_000, system: 40_234 })
+      .mockImplementationOnce(() => {
+        throw new Error("unavailable");
+      })
+      .mockReturnValue({ user: 110_000, system: 45_000 });
+    try {
+      const window = new LoopFactsWindow();
+      stops.push(() => window.close());
+      for (const expected of [1.234, null, null, 0]) {
+        expect(window.roll()).not.toHaveProperty("threadCpuMs");
+        expect(window.threadCpuMs).toBe(expected);
+      }
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it("reports null when the runtime has no thread CPU clock", () => {
+    const original = process.threadCpuUsage;
+    try {
+      Reflect.deleteProperty(process, "threadCpuUsage");
+      const window = new LoopFactsWindow();
+      stops.push(() => window.close());
+      window.roll();
+      expect(window.threadCpuMs).toBeNull();
+    } finally {
+      process.threadCpuUsage = original;
+    }
+  });
+
   it("reports a stall in the window it happened in, then starts the next window from zero", async () => {
     const window = new LoopFactsWindow();
     stops.push(() => window.close());
@@ -63,6 +98,48 @@ describe("LoopFactsWindow", () => {
 });
 
 describe("startLoopFacts / loopFacts", () => {
+  it("cuts maintenance at the loop boundary even if collecting facts takes longer", () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let now = 1n;
+    const read = vi.spyOn(process.hrtime, "bigint").mockImplementation(() => now);
+    const before = new BigInt64Array(new SharedArrayBuffer(16));
+    const after = new BigInt64Array(new SharedArrayBuffer(16));
+    const stop = startLoopFacts(10);
+    const cpu = vi.spyOn(process, "threadCpuUsage").mockImplementation(() => {
+      now += 1_000_000n; // by the time sampling finishes, both stamps are visible
+      return { user: 1, system: 1 };
+    });
+    try {
+      processTiming.trackMaintenance(before, "integrity_check");
+      processTiming.trackMaintenance(after, "thread_closure");
+      now += 10_000_000n;
+      before.set([2_000_001n, now - 1n]);
+      after.set([1_000_001n, now + 1n]);
+      vi.advanceTimersByTime(10);
+      expect(loopFacts()?.windowMs).toBe(10);
+      expect(processTiming.windowSections()).toMatchObject({
+        longestMaintenance: { kind: "integrity_check", durationMs: 8 },
+        activeMaintenance: { kind: "thread_closure", ageMs: 9 },
+      });
+      now += 9_000_000n;
+      vi.advanceTimersByTime(10);
+      expect(processTiming.windowSections()).toMatchObject({
+        longestMaintenance: { kind: "thread_closure", durationMs: 9 },
+        activeMaintenance: null,
+      });
+      processTiming.finishMaintenance(after); // reply delivered after both closes
+      vi.advanceTimersByTime(10);
+      expect(processTiming.windowSections().longestMaintenance).toBeNull();
+    } finally {
+      processTiming.finishMaintenance(before);
+      processTiming.finishMaintenance(after);
+      stop();
+      cpu.mockRestore();
+      read.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("is null until a window completes, serves the last window, and stops cleanly", async () => {
     expect(loopFacts()).toBeNull();
     const stop = startLoopFacts(20);

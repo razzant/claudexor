@@ -29,6 +29,10 @@ export type NativeHomeLifetime =
   | {
       status: "managed";
       preserves: string;
-      home(env: EnvMap): string;
+      /** Null where the route uses the person's own vendor home, which the engine never prunes. */
+      home(env: EnvMap): string | null;
       prune(input: NativeHomeRetentionInput): Promise<NativeHomeRetentionResult>;
+      /** Shrink what the vendor only derives from its conversations. A pass asks once every home is
+       * pruned: this needs no proof of ownership and may take minutes. `more`: a later pass goes on. */
+      tidy?(home: string, signal?: AbortSignal): Promise<{ freedBytes: number; more: boolean }>;
     };

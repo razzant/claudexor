@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { canonicalIsolationLocator } from "@claudexor/core";
-import { ensureCanonicalPrivateDirectory, redactSecrets } from "@claudexor/util";
+import { ensureCanonicalPrivateDirectory, measureWork, redactSecrets } from "@claudexor/util";
 
 const SECURITY_BINARY = "/usr/bin/security";
 const SECURITY_TIMEOUT_MS = 5_000;
@@ -217,12 +217,14 @@ function securityEnv(home: string): NodeJS.ProcessEnv {
 
 function defaultSecurityRunner(args: readonly string[], env: NodeJS.ProcessEnv): AgySecurityResult {
   try {
-    execFileSync(SECURITY_BINARY, [...args], {
-      env,
-      stdio: "ignore",
-      timeout: SECURITY_TIMEOUT_MS,
-      windowsHide: true,
-    });
+    measureWork({ operation: "process.sync", site: "keychain" }, () =>
+      execFileSync(SECURITY_BINARY, [...args], {
+        env,
+        stdio: "ignore",
+        timeout: SECURITY_TIMEOUT_MS,
+        windowsHide: true,
+      }),
+    );
     return { status: 0 };
   } catch (error) {
     const status =

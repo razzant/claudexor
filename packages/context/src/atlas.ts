@@ -12,6 +12,7 @@ import type { ContextFileRef, OmissionEntry, ScopeAtlasEntry } from "@claudexor/
 import { runCapture } from "@claudexor/core";
 import {
   errorCode,
+  measureWork,
   sensitiveResourcePolicy,
   sha256,
   type SymlinkTargetKind,
@@ -110,7 +111,7 @@ async function listFiles(repoRoot: string): Promise<string[]> {
   } catch {
     /* not a git repo or git missing — fall back to walk */
   }
-  return walk(repoRoot, repoRoot);
+  return measureWork("file.walk", () => walk(repoRoot, repoRoot));
 }
 
 function walk(root: string, dir: string, seenDirs: Set<string> = new Set()): string[] {
@@ -199,6 +200,20 @@ export async function buildScopeAtlas(
   const tokenLimit = opts.tokenLimit ?? 200_000;
 
   const files = new Set(opts.files ?? (await listFiles(repoRoot)));
+  return measureWork("file.walk", () =>
+    inspectPaths(repoRoot, files, exclude, include, mandatorySet, maxFileBytes, tokenLimit),
+  );
+}
+
+function inspectPaths(
+  repoRoot: string,
+  files: Set<string>,
+  exclude: string[],
+  include: string[],
+  mandatorySet: Set<string>,
+  maxFileBytes: number,
+  tokenLimit: number,
+): AtlasResult {
   const atlas: ScopeAtlasEntry[] = [];
   const candidates: { rel: string; bytes: number; mandatory: boolean }[] = [];
 

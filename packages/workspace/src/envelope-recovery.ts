@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { WorkspaceError } from "@claudexor/core";
 import type { WorkspaceEnvelope } from "@claudexor/schema";
-import { oneShotRuntimeDir, userConfigDir } from "@claudexor/util";
+import { measureWork, oneShotRuntimeDir, userConfigDir } from "@claudexor/util";
 
 export interface EnvelopeRecoveryRecord {
   envelopeId: string;
@@ -55,9 +55,11 @@ export function processStartTime(pid: number): string | null {
   if (pid === process.pid && ownStartTime !== undefined) return ownStartTime;
   let out: string | null;
   try {
-    out = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-      encoding: "utf8",
-    }).trim();
+    out = measureWork({ operation: "process.sync", site: "startTime" }, () =>
+      execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+        encoding: "utf8",
+      }),
+    ).trim();
   } catch {
     out = null;
   }

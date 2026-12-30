@@ -1,6 +1,6 @@
 import type { HarnessContinuityCapability } from "./adapter.js";
 
-/** A completed try whose resume RPC was refused before dispatch and whose resolved
+/** A completed try whose resume was refused before dispatch and whose resolved
  * store provably lacks the requested native_session_id. Neither fact alone suffices. */
 export const RESUME_SESSION_MISSING = "resume_session_missing";
 

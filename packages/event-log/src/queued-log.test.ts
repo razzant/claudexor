@@ -164,6 +164,24 @@ function failAfter(limit: number, error: Error) {
   });
 }
 
+/** Finish the real write and fail only the first close of this journal. */
+function failFirstClose(path: string) {
+  const error = Object.assign(new Error("close failed"), { code: "EIO" });
+  const closed = vi.fn().mockRejectedValueOnce(error);
+  vi.spyOn(promises, "open").mockImplementation(async (...args) => {
+    const handle = await realOpen(...args);
+    if (String(args[0]) === path) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        await closed();
+      };
+    }
+    return handle;
+  });
+  return { error, closed };
+}
+
 async function until(label: string, predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (!predicate()) {
@@ -674,6 +692,77 @@ describe("a queued EventLog", () => {
       type: "run.completed",
     });
     expect(unhandled).toEqual([]);
+  });
+
+  it.each(["harness.started", "harness.completed"] as const)(
+    "keeps a best-effort batch's close failure out of the next %s",
+    async (type) => {
+      const { path } = runDir();
+      const log = queuedLog(path);
+      const { closed } = failFirstClose(path);
+      emitBestEffort(log, "harness.event", { phase: "workspace.directory_preparation" });
+      await orderedAppender.drained(path);
+      expect(closed).toHaveBeenCalledOnce();
+      log.emit(type);
+      await orderedAppender.settled(path);
+      expect(onDisk(path)).toEqual([
+        [1, "harness.event"],
+        [2, type],
+      ]);
+      expect(log.readAll().eventLoss).toBeUndefined();
+    },
+  );
+
+  it("holds a mixed batch's close failure for the next producer", async () => {
+    const { path } = runDir();
+    const log = queuedLog(path);
+    const { error, closed } = failFirstClose(path);
+    emitBestEffort(log, "harness.event", {});
+    log.emit("harness.started");
+    await orderedAppender.drained(path);
+    expect(closed).toHaveBeenCalledOnce();
+    expect(onDisk(path)).toEqual([
+      [1, "harness.event"],
+      [2, "harness.started"],
+    ]);
+    expect(() => log.emit("harness.completed")).toThrow(error);
+    await expect(orderedAppender.settled(path)).resolves.toBeUndefined();
+  });
+
+  it("reports a best-effort batch's close failure to a covering barrier", async () => {
+    const { path } = runDir();
+    const log = queuedLog(path);
+    const { error } = failFirstClose(path);
+    emitBestEffort(log, "harness.event", {});
+    await expect(orderedAppender.settled(path)).rejects.toBe(error);
+    await expect(log.emitLanded("harness.started")).resolves.toMatchObject({ seq: 2 });
+  });
+
+  it("drops an unobserved close failure for a live control audit", async () => {
+    const { path } = runDir();
+    const log = queuedLog(path);
+    const { closed } = failFirstClose(path);
+    appendRunEvent(path, "run-1", "task-1", "control.applied");
+    await orderedAppender.drained(path);
+    expect(closed).toHaveBeenCalledOnce();
+    await expect(log.emitLanded("harness.started")).resolves.toMatchObject({ seq: 2 });
+  });
+
+  it("still holds a live message's close failure even though it was made aside", async () => {
+    const { path } = runDir();
+    const log = queuedLog(path);
+    const { error } = failFirstClose(path);
+    await appendRunEventLanded(path, "run-1", "task-1", "message.accepted");
+    await expect(log.emitLanded("harness.started")).rejects.toBe(error);
+  });
+
+  it("records event loss when a best-effort write fails before landing", async () => {
+    const { path } = runDir();
+    const log = queuedLog(path);
+    failAfter(0, new Error("write failed"));
+    emitBestEffort(log, "harness.event", {});
+    await orderedAppender.drained(path);
+    expect(log.readAll()).toMatchObject({ events: [], eventLoss: true });
   });
 
   it("consumes no seq for a failed write, failing the lines queued behind it", async () => {

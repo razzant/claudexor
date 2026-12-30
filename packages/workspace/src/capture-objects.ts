@@ -1,8 +1,11 @@
 import { existsSync, lstatSync } from "node:fs";
 import { readdir, stat as fileStat } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { measureWork } from "@claudexor/util";
 import { gitObserved } from "./git-observed.js";
 import { repositoryObjectFormat, storeBoundaryCommit, treeOf } from "./git-result.js";
+import { throwIfCancelled } from "./git-run.js";
 import {
   assertProjectObjectFormat,
   objectStorePath,
@@ -96,6 +99,9 @@ export function objectDirectoryProgress(objectsDir: string): () => Promise<numbe
   };
 }
 
+/** Reading sizes gives the event loop a turn, and a stop its chance, this often. */
+const SIZED_PER_TURN = 256;
+
 /**
  * Free-space preflight BEFORE a capture writes anything (owner decision
  * 29.10 17:10): the scratch object directory will hold at most the bytes of the
@@ -106,21 +112,38 @@ export async function preflightCaptureSpace(
   repo: string,
   scratchDir: string,
   env: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<number> {
   const status = await gitObserved(
     repo,
     ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
-    { env, label: "status (space preflight)", allowFailure: true },
+    { env, label: "status (space preflight)", allowFailure: true, signal },
   );
   if (status.code !== 0) return 0;
   const top = (
     await gitObserved(repo, ["rev-parse", "--show-toplevel"], {
       env,
       label: "rev-parse --show-toplevel",
+      signal,
     })
   ).stdout.trim();
+  const entries = status.stdout.split("\0");
   let bytes = 0;
-  for (const entry of status.stdout.split("\0")) {
+  for (let start = 0; start < entries.length; start += SIZED_PER_TURN) {
+    if (start > 0) {
+      await nextTurn();
+      throwIfCancelled(signal);
+    }
+    const portion = entries.slice(start, start + SIZED_PER_TURN);
+    bytes += measureWork("file.walk", () => changedFileBytes(top, portion));
+  }
+  assertSpaceFor(scratchDir, bytes, "capture");
+  return bytes;
+}
+
+function changedFileBytes(top: string, entries: readonly string[]): number {
+  let bytes = 0;
+  for (const entry of entries) {
     if (entry.length < 4 || entry[1] === "D" || entry[0] === "D") continue;
     try {
       const stat = lstatSync(join(top, entry.slice(3)));
@@ -129,20 +152,21 @@ export async function preflightCaptureSpace(
       // Vanished meanwhile: it adds nothing to write.
     }
   }
-  assertSpaceFor(scratchDir, bytes, "capture");
   return bytes;
 }
 
 /**
- * D2 for an isolated envelope: when its base is a Claudexor dirty snapshot (no
- * user ref keeps it), retain the snapshot's own closure beyond its parent in
- * the project store before the clone exists. Returns the store's object
- * directory for the clone's second alternate.
+ * D2 for an isolated envelope: when its base is a Claudexor dirty snapshot that `repo`
+ * itself holds (a thread branch's base, one made while the store could not be opened), retain
+ * the snapshot's own closure beyond its parent in the project store before the clone
+ * exists. Null when the store has the base already (`storeSnapshot`): `repo` is then not
+ * asked about it, which in a partial clone would ask its remote. Returns the store's
+ * object directory for the clone's second alternate.
  */
 export async function isolatedBaseCustody(
   repo: string,
   projectRoot: string,
-  baseSha: string,
+  baseSha: string | null,
   owners: [string, ...string[]],
   signal?: AbortSignal,
 ): Promise<string | undefined> {
@@ -150,7 +174,7 @@ export async function isolatedBaseCustody(
   // One project keeps one object format: its store never becomes a foreign clone's alternate.
   if (projectRoot !== repo) await assertProjectObjectFormat(projectRoot, await format(), signal);
   const boundary = await storeBoundaryCommit(repo, baseSha, undefined, signal);
-  if (boundary && boundary !== baseSha) {
+  if (baseSha && boundary && boundary !== baseSha) {
     const retained = await retainInObjectStore({
       projectRoot,
       source: await repositoryEndpoint(repo, signal),

@@ -25,11 +25,12 @@ import {
   revParse,
   snapshotTree,
 } from "./git.js";
-import { revertWorkingTreePatch, revertWorkingTreeTo } from "./revert.js";
+import { revertWorkingTreePatch } from "./revert.js";
 import { statusPorcelainMeaningful } from "./artifact-paths.js";
 import { createRevertAnchor, readRevertPair } from "./anchor-store.js";
 import { treeOf } from "./git-result.js";
-import { importIntoRepository } from "./object-store.js";
+import { gitEnv } from "./git-run.js";
+import { importIntoRepository, objectStorePath } from "./object-store.js";
 import { holdsObject } from "../test-support/git.js";
 import { branchExists, expectRegistered, registrations } from "../test-support/worktree-state.js";
 import { revertDeliveryPair } from "./object-revert.js";
@@ -64,7 +65,12 @@ function applyToFreshClone(repo: string, diff: string) {
   return clone;
 }
 
-describe("revertWorkingTreeTo", () => {
+/** Reads a repository together with its project store, where a live turn's snapshots are. */
+const overStore = (project: string) => ({
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: join(objectStorePath(project), "objects"),
+});
+
+describe("revertWorkingTreePatch", () => {
   it("restores tracked bytes, reports turn additions including quoted names, and refuses later edits", async () => {
     const repo = reapMk(join(tmpdir(), "claudexor-revert-"));
     await git(repo, ["init", "-b", "main"]);
@@ -82,6 +88,7 @@ describe("revertWorkingTreeTo", () => {
     writeFileSync(join(repo, "keep.ts"), "MUTATED by the turn\n");
     addTurnFiles();
     const postTurn = await snapshotTree(repo);
+    const patch = (await git(repo, ["diff", "--binary", preTurn, postTurn])).stdout;
 
     // A later user edit outside the turn-owned patch (including staged index
     // state) must survive the scoped reverse apply byte-for-byte.
@@ -91,8 +98,8 @@ describe("revertWorkingTreeTo", () => {
     const indexPath = isAbsolute(indexRel) ? indexRel : resolve(repo, indexRel);
     const indexBefore = readFileSync(indexPath);
 
-    // Happy path: turn-owned hunks still equal postTurn -> restore only them.
-    const r1 = await revertWorkingTreeTo(repo, preTurn, postTurn);
+    // Happy path: turn-owned hunks still equal the postimage -> restore only them.
+    const r1 = await revertWorkingTreePatch(repo, patch);
     expect(r1.reverted).toBe(true);
     expect(r1.removed.sort()).toEqual(["added.ts", special]);
     expect(readFileSync(join(repo, "keep.ts"), "utf8")).toBe("original\n");
@@ -104,7 +111,7 @@ describe("revertWorkingTreeTo", () => {
     // Restore both postimages so only the later edit to keep.ts can block the reverse.
     addTurnFiles();
     writeFileSync(join(repo, "keep.ts"), "edited again after the turn\n");
-    const r2 = await revertWorkingTreeTo(repo, preTurn, postTurn);
+    const r2 = await revertWorkingTreePatch(repo, patch);
     expect(r2.reverted).toBe(false);
     expect(r2.reason).toMatch(/postimage no longer matches|user edits/);
     // W3: the producer classifies the refusal with a typed code (consumed by
@@ -566,15 +573,23 @@ describe("WorkspaceManager", () => {
       const earlier = ".claudexor-artifacts/env-0123456789ab";
       put(earlier, "kept.pdf");
       const runtimeRoot = reapMk(join(tmpdir(), "claudexor-artifact-turn-"));
-      const mgr = new WorkspaceManager(project, { runtimeRoot });
+      const runDir = reapMk(join(tmpdir(), "claudexor-artifact-run-"));
+      const mgr = new WorkspaceManager(project, { runtimeRoot, runDir });
       const env = await mgr.create({ taskId: "t-turn", attemptId: "a01", inPlace: true });
       const before = env.base_sha!;
       mgr.ensureArtifactDirectory(env);
       const own = mgr.ownedArtifactRelativeDirectory(env)!;
       put(own, "report.pdf");
       put(own, ".gitignore");
-      expect(await treeOf(repo, await mgr.turnSnapshot())).toBe(await treeOf(repo, before));
+      const store = overStore(project);
+      expect(await treeOf(repo, await mgr.turnSnapshot(), store)).toBe(
+        await treeOf(repo, before, store),
+      );
       expect(await mgr.diff(env)).toBe("");
+
+      // Without a run nothing would ever let the snapshot go.
+      const runless = new WorkspaceManager(project, { runtimeRoot });
+      await expect(runless.turnSnapshot()).rejects.toThrow("the run that keeps it");
 
       // Another run's folder, and the same path below another folder, belong to the project.
       put(earlier, "added.txt");
@@ -582,7 +597,7 @@ describe("WorkspaceManager", () => {
       const added = [`${earlier}/added.txt`, `nested/${own}/added.txt`];
       const changed = added.map((path) => posix.join(at, path));
       const turn = await mgr.turnSnapshot();
-      const listed = await git(repo, ["diff", "--name-only", before, turn]);
+      const listed = await gitEnv(repo, ["diff", "--name-only", before, turn], store);
       expect(listed.stdout.trim().split("\n")).toEqual(changed);
       expect(summarizeDiffPaths(await mgr.diff(env)).paths).toEqual(changed);
       await mgr.dispose(env);
@@ -597,7 +612,8 @@ describe("WorkspaceManager", () => {
       await git(repo, ["add", "-A"]);
       const author = ["-c", "user.email=t@t.dev", "-c", "user.name=Test"];
       await git(repo, [...author, "commit", "-m", "ignore the artifact folder"]);
-      const mgr = new WorkspaceManager(repo);
+      const runDir = reapMk(join(tmpdir(), "claudexor-artifact-run-"));
+      const mgr = new WorkspaceManager(repo, { runDir });
       const inPlace = mode === "in place";
       const env = await mgr.create({ taskId: "t-ignored", attemptId: "a01", inPlace });
       writeFileSync(join(mgr.ensureArtifactDirectory(env), "report.pdf"), "%PDF");
@@ -607,7 +623,8 @@ describe("WorkspaceManager", () => {
       expect(summarizeDiffPaths(await mgr.diff(env)).paths).toEqual(["work.txt"]);
       if (inPlace) {
         const turn = await mgr.turnSnapshot();
-        const listed = await git(repo, ["diff", "--name-only", env.base_sha!, turn]);
+        const range = ["diff", "--name-only", env.base_sha!, turn];
+        const listed = await gitEnv(repo, range, overStore(repo));
         expect(listed.stdout).toBe("work.txt\n");
       }
       await mgr.dispose(env);

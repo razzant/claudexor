@@ -34,12 +34,17 @@ const rounded = (value: number) => Math.round(value * 1_000) / 1_000;
 /**
  * Measured facts of one delayed loop window. `worstSyncInWindow` lists the
  * three longest labeled synchronous sections of that window and `work` the time
- * of its eight largest classes of work; the two overlap and neither is complete.
+ * of its eight largest classes. I/O can overlap both. Only class totals
+ * of at least one millisecond reach the log.
  * The window updates only if the event loop returns to its timer.
  * Unobserved measurements stay null.
  */
-export function loopStallMessage(facts: DaemonLoopFacts, expectedMs: number): string {
-  const { longest, work } = processTiming.windowSections();
+export function loopStallMessage(
+  facts: DaemonLoopFacts,
+  expectedMs: number,
+  threadCpuMs: number | null,
+): string {
+  const { longest, ...sections } = processTiming.windowSections(1);
   const { rss, heapUsed } = process.memoryUsage();
   return `loop window delayed ${JSON.stringify({
     expectedMs,
@@ -48,10 +53,11 @@ export function loopStallMessage(facts: DaemonLoopFacts, expectedMs: number): st
     windowEndedAt: facts.windowEndedAt,
     delay: facts.delay,
     utilization: facts.utilization,
+    threadCpuMs,
     gc: facts.gc,
     memory: { rssBytes: rss, heapUsedBytes: heapUsed },
     worstSyncInWindow: longest,
-    work,
+    ...sections,
   })}`;
 }
 

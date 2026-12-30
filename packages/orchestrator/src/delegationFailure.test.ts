@@ -1,10 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
+import { revertInPlaceFromAnchor } from "@claudexor/delivery";
 import { EventLog } from "@claudexor/event-log";
 import { projectRuntimeDir, sha256 } from "@claudexor/util";
+import { WorkspaceManager } from "@claudexor/workspace";
+import { git } from "../../workspace/test-support/git.js";
 import type { CandidateRun } from "./candidateEvidence.js";
 import { createAttemptTelemetry } from "./attemptTelemetry.js";
 import {
@@ -65,6 +68,59 @@ describe("uncaptured in-place receipt", () => {
     expect(receipt).not.toContain("exact_patch_object");
     expect(receipt).toContain(`patch_sha256: ${sha256(diff)}`);
     expect(receipt).toContain("apply_state: applied_review_blocked");
+  });
+
+  it("without a post-turn snapshot takes its own beside the pre-turn one, never in the user's repository", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "claudexor-failed-live-snapshot-"));
+    dirs.push(repo, projectRuntimeDir(repo));
+    git(repo, ["init", "-q", "-b", "main"]);
+    writeFileSync(join(repo, "file.txt"), "committed\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-qm", "base"]);
+    writeFileSync(join(repo, "file.txt"), "the user's edit\n");
+    const objects = () => readdirSync(join(repo, ".git", "objects"), { recursive: true }).sort();
+    const before = objects();
+    const store = new ArtifactStore(repo);
+    const paths = store.createRun("run-failed-snapshot");
+    const log = new EventLog(paths.eventsPath, "run-failed-snapshot", "task-failed-snapshot");
+    onTestFinished(() => log.dispose());
+    const preTurnSha = await new WorkspaceManager(repo, { runDir: paths.root }).turnSnapshot();
+    writeFileSync(join(repo, "file.txt"), "the turn's\n");
+
+    await persistFailedInPlaceWorkProduct({
+      live: true,
+      run: {
+        attemptId: "a01",
+        harnessId: "claude",
+        label: "Candidate A",
+        diff: "diff --git a/file.txt b/file.txt\n",
+        gates: [],
+        cost: 0,
+        errored: true,
+        costEstimated: false,
+        errors: ["delegation belt tool failed after injection"],
+        telemetry: createAttemptTelemetry("auto", false),
+      },
+      store,
+      log,
+      paths,
+      execRoot: repo,
+      projectRoot: repo,
+      preTurnSha,
+      taskId: "task-failed-snapshot",
+      mode: "agent",
+      kind: "patch",
+    });
+
+    const { meta } = store.readYaml<{ meta: Record<string, string> }>(
+      join(paths.finalDir, "work_product.yaml"),
+    )!;
+    expect(meta["post_turn_sha"]).toMatch(/^[0-9a-f]{40}$/);
+    expect(objects()).toEqual(before);
+    expect(await revertInPlaceFromAnchor(repo, meta["revert_anchor_id"]!)).toMatchObject({
+      reverted: true,
+    });
+    expect(readFileSync(join(repo, "file.txt"), "utf8")).toBe("the user's edit\n");
   });
 });
 

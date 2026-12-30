@@ -350,8 +350,9 @@ Git-ignored evidence never enters `patch.diff`), never applies the workspace to
 the project (Thread Apply refuses `thread_workspace_caller_owned`), and never
 resets, cleans, or deletes it; purge removes only Claudexor's lane state and
 keeps the binding as history. The snapshot is written with a scratch index
-into the workspace's own object store; the workspace's HEAD, index, refs, and
-stash are not changed. `/produced`, revert, continuation, and the Run Again
+into the project object store ([Design constraints](#design-constraints) name the
+exceptions); the workspace's HEAD, index, refs, and stash are not changed, and its
+object database takes nothing of the snapshot. `/produced`, revert, continuation, and the Run Again
 draft all read the recorded `execution.workspaceRoot` and never fall back to
 `scope.root`. Run summaries project that address as `executionRoot` beside the
 stable `project.root` (the project root for every other project run, null
@@ -3173,50 +3174,65 @@ bundle with a reason, `skipped` = single report).
 
 #### Directory execution
 
-Explicit `execution.workspaceKind: directory` keeps the ordinary Agent pipeline
-and its requested strategy. `execution.isolation: live` operates directly in the
-actual execution folder; `envelope` materializes the entire selected `scopePaths`
-in the existing workspace namespace. Stable `scope.root` remains the project
-identity. No directory path initializes Git or creates a mandatory full-tree
-baseline copy. A direct footprint records selected preimage hashes and later
-output bytes; typed observed file changes may add outputs whose preimages are
-unknown. An empty or partial direct observation never proves `noChanges: true`.
-The CLI exposes these fields as `--workspace-kind directory`, repeatable
-`--scope-path <relative-path>`, and `--in-place` for live execution. An omitted
-footprint selects no existing inputs; `--scope-path .` explicitly selects the
-whole folder. A selected path may be absent at preparation and become a new
-output. Selection controls copied inputs and capture coverage, not the native
-harness's filesystem permissions. Before an isolated copy's first executor starts,
-the run records `workspace.prepared` once per copy (`WorkspacePreparedPayload`,
-read from the copy's own selected-input baseline, never a second source scan):
-the resolution root, the selected paths, the copied file, directory and
-symbolic-link counts, and the selected paths not found there. Its text names
-every selected and missing path, JSON-quoted and unclipped, because no other
-record names an absent selection. The snapshot timeline row and the CLI line are
-a warning when nothing was copied or a selected path was not found, and
-informational otherwise. For a run on the local engine, the macOS turn card shows
-the same title, text and severity as an engine notice in the turn's transcript
-(neither model text nor a tool row), from the live or replayed event and, for a
-restored or re-attached run whose stream resumes after the snapshot, from that
-snapshot's timeline row; one block per copy, pinned to the server wording by a
-generated parity fixture. A remote (SSH) run's card shows the same receipt from
-the remote run stream and the remote run-detail load, held per location and run
-id so a local run and remote runs with the same id never show each other's
-transcript; remote runs still keep no executor transcript. Each remote run holds
-only these bounded receipts, so that store grows with the remote runs visited and
-is released when the location is torn down, with no per-run eviction. The receipt row says "Input warning" while collapsed; the notice is
-not executor output, so a failed turn without output keeps its reason card. It
-keeps the transcript's existing per-block and per-row bounds with the pointer to
-`events.jsonl`, and a receipt that no longer fits the window is counted once as an
-earlier block not shown; a copied empty directory or link is present,
-never missing, and a missing path is reported as possible new output, not an
-error or a refusal. Each executor prompt in that copy carries the same fact,
-worded for the copy's creation. Live directory work records no such event.
-The warning that an earlier run may still have a process in the folder
-(`workspace.previous_run_unconfirmed`) is the same kind of notice, local and remote, once
-per run; its collapsed row says "Previous run warning". Thread history rows carry neither
-notice, so the card of a settled turn has them only if the app followed the run live or
-has loaded its details since; the run's own timeline and CLI `follow` have them.
+`execution.workspaceKind: directory` keeps the Agent strategy and `scope.root`.
+It never initializes Git or requires a full-tree copy. With `--workspace-kind directory`,
+repeat `--scope-path <relative-path>` per input, omit for none or use
+`--scope-path .` for all. Selection limits inputs and capture. Native permissions
+apply. Live writes record selected preimage hashes and output bytes. Observed
+changes can add outputs with unknown preimages. Empty or partial observations
+cannot prove `noChanges: true`.
+
+Direct work in the source folder (`execution.isolation: live`, `--in-place`) has no copy timer.
+Each isolated `envelope`, including best-of with `--in-place`, uses the project's
+or one-shot runtime `workspaces/<task>/<attempt>/tree`. It saves the `scopePaths`
+baseline, copies it without per-file flushes and rechecks the source.
+Power loss can leave inspection copies incomplete. Direct `retainForContinuation*`
+calls do not flush working files. An isolated `continueFrom` run prepares a fresh copy.
+
+Starting 5 s after attempt directory creation, then every 30 s, the timeline and
+CLI `follow` show best-effort `harness.event` statuses from `claudexor`
+(`phase: workspace.directory_preparation`) with slot, stage and scan or copy
+counts. Unfinished preparation reports cleanup start and outcome immediately,
+without deletion counts. On failure, `workspace.settlement_failed` names the
+cause and directory even if Stop came just after the handoff marker.
+
+Stop skips new entries and waits for current I/O and cleanup. On failure,
+the engine checks for Stop just before removing the attempt directory.
+Stop received by this check, even during cleanup of a partly copied file, releases
+the isolated copy's unused reservation. A later Stop leaves settlement unchanged.
+If closing or deleting that file fails, that error replaces the write error.
+
+Candidates record preparation errors in `harness.completed` and `attempt.yaml`
+even on Stop. Synthesis records the error only in the event. A primary candidate
+refusal with `ENOSPC` is also in `failure.yaml` and normally in the summary,
+which Delegate or a journal error during finalization can replace. A stopped
+child can lose its error records if the parent times out and closes the child's
+budget during cleanup. With `--attempts` or `--until-clean`, preparation
+precedes all attempts and can report cancellation alone.
+
+Before execution, each copy emits `workspace.prepared` from its baseline.
+`WorkspacePreparedPayload` gives the resolution root, file, directory and symlink
+counts and all selected and missing paths, JSON-quoted and unclipped in text.
+Only this record identifies missing inputs. The timeline and CLI warn on empty
+copies or missing paths and report other copies as info. A copied empty directory
+or link counts as present. A missing path may become new output. Each executor
+prompt carries the notice as of copy creation. Live work omits it.
+
+The local macOS turn card shows the same title, text and severity as an engine
+notice, one block per copy, pinned by a generated parity fixture. Live and
+replayed events supply it, or the snapshot timeline row on restore or reattach
+when streaming resumes after the snapshot. Remote (SSH) cards use the remote
+stream and run details. They store only bounded receipts by location and run ID,
+so identical IDs cannot mix transcripts. Remote runs have no executor transcript.
+Receipts accumulate per visited run until location teardown, without eviction.
+The collapsed warning says "Input warning". Engine notices leave the reason
+card intact on failed turns without output. Transcript block and row bounds
+apply, with an `events.jsonl` pointer. Each overflow counts once as an earlier
+hidden block. The same local and remote notice mechanism shows
+`workspace.previous_run_unconfirmed` once per run ("Previous run warning") if
+an earlier process may remain. Thread history rows omit both notices. Settled
+cards show them only after live follow or detail load. Both remain in the
+run timeline and CLI `follow`.
 
 Read-only live directory Agents keep the source root and existing harness HOME
 selection, but skip write-oriented input inventory, baseline hashing and output
@@ -3302,10 +3318,10 @@ typed cause is not kept on the decision, so a copy that ran out of room still
 blocks like failed checks: the advice is to free the room first, then accept the
 risk for that exact result, after which Apply rebuilds and rechecks the copy (it
 refuses while the copy still cannot be made, and an unproven copy is never
-authorized). A refused publication's record offers the kept copy, never an apply. A strategy whose workspace could not be prepared
-for want of room ends `capture_refused` in phase `workspace`; for a directory
-workspace every step counts (its base, `owner.json`, the scoped home, the copies),
-with the system's code as `causeCode` and the cleanup's facts.
+authorized). A refused publication offers the kept copy for inspection only.
+Without Stop, insufficient space to prepare a workspace ends the strategy
+with `capture_refused` in phase `workspace`. For directories this covers the base,
+`owner.json`, scoped home and copies, with the system's `causeCode` and cleanup facts.
 
 A directory delivery that runs out of room answers the public receipt's typed
 `refusal` (`space_insufficient`, the path it stopped at), `appliedPaths` (writes it
@@ -3656,7 +3672,9 @@ the operator's HOME and take from the lane only what lets Ask and Plan resume th
 session (`laneConfigEnv`): its `CLAUDE_CONFIG_DIR` for a Claude key or token, with or
 without a profile, and its chats for a Cursor account. An in-run account hop replaces
 that too. Missing Claude transcripts on those routes cause thread hydration instead
-of a dead `--resume`. Best-of and other disposable candidates keep their
+of a dead `--resume`. On a config-directory login Claude Code's own refusal decides
+(see [missing Claude chat](#claude-missing-chat)).
+Best-of and other disposable candidates keep their
 per-attempt envelope homes. Read-only Deep Scan scouts also use temporary homes
 and do not take a scoped key or token session from the lane. A missing profile
 ID by itself identifies neither the store nor the credential.
@@ -4882,22 +4900,49 @@ An admitted continuation whose predecessor record or run directory disappears
 before execution fails with `continuation_predecessor_unavailable` (404, not
 retryable), before orchestrator or harness startup. It never becomes a fresh run.
 
-The authenticated read-only `GET /v2/daemon/status` exposes daemon health and
-current memory facts (heap used/limit, RSS, external bytes, effective heap args),
-plus the first normal-admission snapshot. It is also available in recovery-only
-mode, where admission memory is null until normal admission has opened. Sampling
-does not force GC or materialize retained commands; total job count comes from
-SQL and active/queued counts come from the existing live runner lifecycle.
-`claudexor daemon status` shows the last completed `loop` window (initially
-null) with p50/p99/max delay (`monitorEventLoopDelay`, 10 ms sampling, idle
-p50 near 10 ms), `eventLoopUtilization` busy share and GC pauses (count, total,
-longest). A late timer extends the ten-second `windowMs`. A blocked timer leaves
-it stale. Maximum delay or late close ≥1 s records `loop_stall` with current
-RSS and heap used in bytes. `worstSyncInWindow` names the three longest labeled
-sections of that same window (the lifetime top 32 of `worstSync` stops taking
-one-second sections after the first bad hour) and `work` the time of its eight
-largest classes of work. The two overlap and neither is complete, so the rest of the
-busy share is not a measured remainder. Timing alone cannot identify a cause.
+Authenticated `GET /v2/daemon/status` reports current heap usage and limit, RSS,
+external bytes, heap arguments and the first normal-admission memory snapshot
+(null until admission opens). It works in recovery-only mode. Sampling forces
+no GC and loads no retained commands. SQL supplies the job count, the scheduler
+the live counts. The last completed ten-second `loop` window (initially null)
+reports delay p50/p99/max (10 ms sampling, idle p50 near 10 ms), busy share
+and GC pauses (count, total and maximum). A blocked timer leaves it stale and
+extends `windowMs`. The first window starts when the daemon arms the timer.
+
+A maximum delay or late close ≥1 s logs `loop_stall` with these facts, RSS,
+heap used and main-thread user plus system CPU (`threadCpuMs`, null if
+unavailable). Low CPU can reflect scheduling, paging or a wait. Log-only details:
+
+- Codex keeps two independent maxima, each null without a sample ≥1 ms.
+  Both use fixed names (`other` for unlisted methods or item types, null for
+  absent item type). `fileChanges` gives the length of the `changes` array
+  on a fileChange item, otherwise null.
+- `longestCodexMessage` times synchronous JSON parsing through dispatch or
+  failure, including nested work. It gives UTF-8 bytes without framing and
+  elapsed `phasesMs` for stages reached. Parsing includes validation. Initial
+  `autoReview` precedes `approvals`. Replies use `rpc` and the pending method
+  if known. After `quota`, `notification` groups root handling (including
+  root-only review), steering and enqueueing. `checkedFilePaths` counts file
+  approval checks attempted, including move destinations and the first
+  refused path (zero if none, null outside file requests). `quotaWindows`
+  counts windows mapped on arrival (zero for credits alone, null if skipped
+  or interrupted).
+- `longestCodexMapping` times shared root and subagent event conversion,
+  excluding queue wait and delivery. The Codex `run.stream` total includes
+  arrivals and conversions of any duration, counting each section separately.
+- Store maintenance reports kind and age of the oldest active request
+  (`activeMaintenance`) and kind and duration of the longest completion
+  (`longestMaintenance`). Each completion counts once, on reply, exit or
+  the first loop close that sees its end stamp at or before the loop's
+  monotonic cutoff. Missing samples are null. Worker stamps cover non-SQL
+  work too, excluding queue and reply transit. Exit without an end stamp
+  contributes no duration.
+- `worstSyncInWindow` lists the three longest labeled spans. `longestDisk`
+  lists up to three removal, rename or fsync calls by duration, site and
+  completion time. The log keeps the eight largest `work` totals and separate
+  `ioWork` totals, omitting classes below 1 ms and their disk samples. The
+  write counts toward the next window. Samples overlap and cannot account
+  for all busy time.
 
 The root owner writes JSON stages and `[time] message` lines to `claudexord.log`
 (16 KiB per record, 256 KiB per generation). Opens check parent privacy, owner,
@@ -4935,29 +4980,35 @@ so clients can parse status from engines that report those synchronous spans.
 `retention.candidate` and `prune.terminal` name the synchronous
 work that stays on the main thread by design ([Main thread and disk waits](#main-thread-and-disk-waits)).
 Detail and summary report worker queue/projection wall time in `bulk`.
-The `work` array in `timing` records count, total milliseconds and the longest
-section for each class, over the process lifetime and the last completed window.
-`control.handler` includes request entry, synchronous body decoding and parsing,
-handler value loads and response sends. `run.stream` records vendor frame parsing
-and translation by harness, including ACP updates and raw API completion handling.
-`journal.append` covers synchronous event appends through the regular, landed
-and aside interfaces. A queued append counts a second section when the durable write
-lands and its persistence and live-reader callbacks run. `store.commit` measures store commits, `catalog.read`
-measures catalog parsing, `process.launch` measures child launch and identity
-capture (plus parsing the output of a Codex login probe), and `retention.inventory`,
-`retention.candidate`, and `prune.terminal` measure main-thread retention
-reconciliation (with the lane and empty-directory sweeps, anchor objects and the
-recheck before a native session file goes), candidate checks, and command pruning. Each section subtracts
-the time spent in nested sections. Work resuming after an `await` counts only
-when another measured section starts. Work outside the sections is unattributed.
-The counters live in memory.
+For each instrumented class, `timing.work` reports lifetime and last-window
+counts, sums (`totalMs`) and longest sections (`maxMs`). Each section keeps
+its I/O time but excludes nested work, including separately reported COMMIT.
+After an await, only a new section counts. Classes cover control handlers,
+vendor frames and raw completions by harness, journal appends and landing
+callbacks, catalog parsing, child launch (lookup and identity capture),
+Codex login output parsing, inventory, candidates and pruning.
+In `worstSyncInWindow`, several spans can describe the same pause. Command
+pruning splits full elapsed time (including SQL and COMMIT) into `phasesMs`.
+Upload binding steps carry only the `uploads` phase label.
+
+The log's `ioWork` covers selected sites. `totalMs` sums calls and `maxMs`
+times one call or step. The SQLite method determines the class.
+`store.sqlite_read` counts get, all and each iterator step (iterate, next,
+return) separately. `store.sqlite_exec` covers prepare misses, exec, rollback
+and `run` even with `RETURNING`. `store.unlink`, `store.rename`
+and `file.fsync` time removal attempts, renames and flushes. `process.sync`
+names the longest synchronous probe or child call by `site`, including group
+identity reads on Darwin and Windows. `file.walk` includes metadata checks,
+reads and hashing within measured scans. Disk waits can occur without fsync.
+`store.external_write` appears only among longest spans.
+
 Scope persistence measures synchronous serialization, not its asynchronous file writes. These
 samples may overlap and do not identify the cause of a delay. A `store.external_write`
-sample that enters the list is also written to the daemon log with its purpose
-(`blob_body`, `terminal_receipt`, `terminal_log`, `import`), byte count and its
-split between metadata calls before the write, the `O_DSYNC` open/write/close,
-and the publishing rename; the status schema is unchanged. `store.commit`
-also exposes lifetime `p50_ms`/`p99_ms` using the same histogram precision.
+sample gets a separate log line only when it enters the lifetime `worstSync`
+list of 32 spans. The line reports purpose (`blob_body`, `terminal_receipt`,
+`terminal_log`, `import`), byte count and the available timings for metadata,
+`O_DSYNC` open/write/close and publication. The status schema is unchanged.
+`store.commit` also exposes lifetime `p50_ms`/`p99_ms` using the same histogram precision.
 Older engines omit the new optional fields. The catalog still points to the
 same `ControlDaemonStatus` response schema.
 No memory, loop, timing or store measurements impose automatic admission thresholds.
@@ -5510,11 +5561,29 @@ not retry automatically.
   account or Ask model. A lost send reply stops recovery for inspection.
   After disconnect, continuation or repair requires a confirmed start and
   that turn's own work. Ask cannot replay it on a fallback model.
-  Plan, single-try runs and Auto without a named account stop and retire
-  only that binding for the next turn. So does the Windows tree-proof
-  limitation alone, with no observed survivors and the warning intact.
+  Single-try runs and Auto without a named account stop and retire only
+  that binding for the next turn. So does Plan, and in a pool the next
+  planner then gets the request. The Windows tree-proof limitation alone,
+  with no observed survivors and the warning intact, stops them all.
   Solo Plan keeps the last planner's guidance even when an earlier planner
   missed required web evidence. Other cleanup uncertainty prevents recovery.
+- <a id="claude-missing-chat"></a>**Missing Claude chat.** Unless told otherwise,
+  Claude Code deletes a conversation that was idle for 30 days. On a
+  config-directory login its `--resume` then exits 1 before any request, with
+  `No conversation found with session ID: <id>`. The same words cover a
+  conversation stored twice or out of reach for now. So the adapter reports
+  `resume_session_missing` only when a fully read exit refused exactly the
+  requested id, that account's `projects` folder is there without a link in
+  it, and no project folder holds the transcript. Any other refusal fails the
+  try as before: this recovery leaves the binding alone, though in Ask a
+  fallback model, where one is set, may still answer in a new session. A moved
+  project needs none of this: Claude Code finds the only transcript of an id in
+  any project of the store.
+  The [recovery](#codex-missing-chat) is the same but for one thing. Claude Code
+  takes the message with its launch, so there is no separate send to watch: the
+  new session follows the ordinary rules of a first try. It can be retried, move
+  to another account or, in Ask, use the fallback model, each time with the
+  whole-thread packet. A PDF in the refused message was not sent either.
 - `POST /v2/threads/:id/trash` moves a thread into recoverable trash for 30 days
   (`trashedAt`, `purgeAfter`); a trashed thread refuses edits and new turns, and
   a turn already running finishes normally. `restore` returns it to its
@@ -6527,6 +6596,16 @@ receipts remain retained; model event copies leave with their settled command
 receipts 24 hours after post-settlement completion (after the 30-day pickup
 window if unacknowledged).
 
+An acceptance is streamed as `command.accepted`: its record without the request, plus
+`paramsSha256` and `paramsBytes`. The command accepted in the same transaction holds the
+exact request for its run, Exact Retry and every addressed read, and leaves together with
+this copy, so the store keeps each request once; a started run states it in
+`context/task.yaml`. `run.created` and the live-message receipts name their text the same way.
+A stream-only reader therefore no longer sees the request. An acceptance stored by an earlier
+engine can still carry the whole `record.params` and neither field, and one cursor can return
+the shorter form after an upgrade, so a reader takes both forms. The digest identifies the
+request and fetches nothing: a client that needs its own record of what it sent keeps one.
+
 Each connection replays and tails its partition in bounded keyset pages owned by
 the store: at most 256 rows and 1 MiB of stored payload per page, sized from the
 inline row length or a referenced body's recorded size before any body is read.
@@ -6617,20 +6696,21 @@ own deadlines still end it. The reviewer's deadline is a whole-review limit and 
 running.
 
 Failures are reported per line. When a batch write fails, each append whose bytes
-all reached the file has landed; the others fail, together with every append queued
+all reached the file has landed. The others fail, together with every append queued
 behind them, and nothing is retried, because later bytes would follow a hole or a
 torn line. A torn start of a line stays in the file and the next line follows it, so
-the two read as one malformed line, as after a torn synchronous append. A close that
-fails after every byte was written fails no landing; it goes to every barrier in
-flight that covers the batch, else the file holds it. A failure goes to the caller
-awaiting that landing alone; with no such caller, to every barrier in flight that
-covers it; with neither, the file holds it, and the next append or barrier for that
-file consumes it once. An append made aside (an out-of-band writer through a live
-writer, below) neither consumes nor throws a held failure. A failure never poisons
-later appends or barriers and never becomes an unhandled rejection. The barriers
-wait for the appends made before them:
-`settled(path)`, `settledUnder(dir)` (every file under a directory) and
-`settledAll()` (daemon stop), and each rejects with a failure nobody awaited.
+the two read as one malformed line, as after a torn synchronous append.
+
+If close fails after all bytes were written, every line lands and every active
+barrier covering the batch receives the error. Without one, the file holds the
+error unless every line was best-effort.
+
+A landing failure goes to its waiter alone, else to every covering barrier in
+flight. With neither, the file holds it. The next ordinary append or barrier for
+that file consumes a held error once. An aside leaves it untouched. Failures
+never poison later calls or become unhandled rejections. The barriers
+`settled(path)`, `settledUnder(dir)` (files under a directory) and `settledAll()`
+(daemon stop) wait for earlier appends and reject on errors reported to them.
 `drained` neither consumes nor reports a failure and never rejects.
 
 **Pool write gate.** Upload part writes, ordered appends and the lane lifecycle
@@ -6700,12 +6780,11 @@ through a live writer (`appendRunEvent` for a control audit, `appendRunEventLand
 for a live-message row) are made aside: they neither consume nor throw a failure held
 for the run, which the run still hears. A live message hears its own rows' failures
 through their awaited landings; a control audit's own landing failure is dropped, as
-its catch-all drops a thrown one, so an audit never changes control behavior. A run's
-own best-effort lines are made aside the same way (`emitBestEffort`): the auth-switch
-marker, the retained output's `output.ready` and its status line, custody's
-`workspace.settlement_failed` and the disclosure of a discarded answer
-(`interaction.answer_discarded`). Each leaves a failure held for the run's other lines
-to them, and its own landing failure is dropped, as its catch-all drops a thrown one.
+its catch-all drops a thrown one. The run uses the same best-effort policy for
+auth switches, retained output (`output.ready` and status), directory preparation
+and release progress, `workspace.settlement_failed` and `interaction.answer_discarded`.
+Only these `emitBestEffort` lines and live control audits are best-effort on close.
+Awaited live messages remain required.
 `interaction.answered`, `interaction.timeout`, `interaction.withdrawn` and
 `output.ready` reach the SQL ledger when they land; the terminal's drain covers
 `output.ready`.
@@ -6799,19 +6878,15 @@ process run one after another. Between the object's rename and the target's link
 object has one link, as an unused one has, so a retention pass skips an object while a
 publication of it is in flight in this process. Keeping an unfinished run's envelope for
 continuation at the run end awaits its auth strip, its disk-use walk (one listing or
-entry at a time), its custody record and the run's pointer. Deletes go through
-`removeTree`: depth first, one entry at a time, each
-removed with `fs.promises.rm` (keeping the retries a caller had); the envelope
-root's own entries go last and `owner.json` (`released.json` for an orphan the
-startup sweep released) last of all, so a crash mid-delete
-leaves an envelope the startup sweeper still recognizes. One entry at a time is the
-synchronous removal's order moved off the thread, not a tuning number. Envelope
-disposal (orphans included), the discard of an envelope whose clone failed, the
-delivery verifier's clone, transient capture scratch, Codex's temporary homes and a
-read-only lane's scoped home use it. Disposal prunes its task directory with a
-non-recursive `rmdir`, which removes it only while it is empty, so sibling
-envelopes survive. If a prune removes the task directory before `create` makes
-its attempt directory, `create` retries both steps.
+entry at a time), its custody record and the run's pointer. The depth-first
+`removeTree` awaits each `fs.promises.rm` with the caller's retries, preserving
+synchronous order without filling the libuv pool with sibling deletes.
+Root entries go last, with `owner.json`
+(`released.json` for released orphans) alone at the end for crash recovery.
+Envelope disposal, failed clones, delivery verifier clones, transient capture
+scratch, temporary Codex homes and read-only lane homes use this order. Disposal
+prunes an empty task directory with non-recursive `rmdir`, preserving siblings.
+If pruning races a new attempt, `create` retries both directory creations.
 `registerChildProcess` returns its synchronous identity capture and the spawn
 sites reuse it, so the identity helper runs once per spawned child; the signal path
 still reads the leader's identity fresh. The Git watchdog's progress probe
@@ -6831,27 +6906,22 @@ bounded writer, which rotates with synchronous calls) and, for the parts of a
 retention pass whose check and removal are one step (lanes, empty directories, anchor
 objects, the final recheck of a run), `retention.inventory` and `retention.candidate`.
 
-**Not covered yet.** These synchronous sites run on paths whose count grows with
-work and are not converted or labeled: resolving and inspecting each spawned
-child's program on `PATH` (about 22 synchronous calls per child, in
-`core/src/runtime-env.ts`, `npm-launch.ts` and `executable-inspection.ts`; a cache is
-a follow-up); making a read-only lane's scoped home (`readOnlyHomeEnv`: a temporary
-directory and the harness home's directories; its callers include synchronous
-factories); `isolatedCloneAdd`'s alternates append and shallow-clone copy at lane
-start; the removal of an in-place envelope's artifact directory on dispose
-(`removeDirectory` of `ArtifactOwnership`); the listing of an envelope's Browser folder
-and its marker, rewritten when an attempt starts and when its files are saved
-(`openOwnedFolder`, `closeOwnedFolder`); produced files copied after an attempt's
-capture (`persistCandidateOutputs`) and linked at the run root
-(`publishWinnerOutputs`); a reviewer's `metadata.json` rewritten per usage event,
-whose totals change each time (labeled `file.write_text`); the run's directory stubs
-(`createRun` of `ArtifactStore`) and a reviewer's artifact directory and empty files
-(`createReviewerArtifactContext`, its writes labeled `file.write_text`); and
-retention of a source whose capture was refused (`preserveCaptureSource`) or that
-holds an unsaved file (`unsavedOutputHold`), which measures its disk use; the unlink of a
-content-named blob, which stays in its owner check's section; and the first finalize of
-an upload after a restart, which reads the whole part to hash it. Also, on
-any harness, the engine reads the last 64 KiB for a terminal's `asked_user`
+**Measured scans.** `file.walk` includes PATH search, explicit program paths,
+launcher checks, session discovery, context inventory, the Browser output folder
+(`openOwnedFolder`, `closeOwnedFolder`), capture size estimates and Codex
+retention checks. Child lookup and inspection cost about 22 synchronous
+calls per child. Caching is deferred.
+
+**Not covered yet.** Other synchronous sites scale with the work and mostly
+lack labels. They include a read-only lane's temporary home (`readOnlyHomeEnv`),
+the alternates append and shallow-clone copy in `isolatedCloneAdd`, in-place
+artifact removal (`removeDirectory` of `ArtifactOwnership`),
+Browser marker updates, output copies and links (`persistCandidateOutputs`,
+`publishWinnerOutputs`), run and reviewer directory creation (`createRun` of `ArtifactStore`,
+`createReviewerArtifactContext`), per-usage rewrites of reviewer `metadata.json`
+(text writes carry `file.write_text`), measuring disk use after capture refusal
+or an unsaved output, and hashing a whole upload part at first finalize after
+restart. On any harness, the engine reads the last 64 KiB for a terminal's `asked_user`
 and `unaccepted_move` flags. When the respective flag is false and no marker
 contradicts it, the engine skips the full scan. Otherwise `threadReversalCorrections`
 reads the log synchronously for a reversal. Question lookup uses `eventRowsWith`,
@@ -7218,7 +7288,7 @@ unknown entries remain untouched and counted in `kept_unknown`. `held.native_hom
 counts vetoed homes only. Absence is `last: null`. An unreadable stored summary
 also returns `last: null` with a diagnostic shown by `gc --last`; it cannot prevent
 the next pass from replacing the record. Engines predating this read surface have no GET operation. New POST
-hold/truncation fields and `deleted_lanes` require `retention_report`, requested by a lockstep CLI;
+hold/truncation fields, `deleted_lanes`, `released_copies` and `kept_copies` require `retention_report`, requested by a lockstep CLI;
 GET omits `last_completed_at` and `failed_or_held_streak` unless its query includes
 `retention_report=true`, which `gc --last` sends only when CLI and daemon versions match.
 Older receipts parse with zero/empty defaults. It deletes ONLY terminal, unreferenced, non-actionable trees past
@@ -7342,17 +7412,27 @@ finished (or would-be-finished) purges; like `data_root_unrecognized` both are
 opt-in (`trash_purge_report`, sent only by a lockstep CLI), the startup pass
 requests them for its log line, and `claudexor gc` prints them.
 NATIVE HOME RETENTION uses each adapter's `nativeHomeLifetime` contract. The
-same pass applies the run-age window (30 days by default) to Codex rollout files
-under its owned default home and every registered config-dir profile, including
+same pass applies the run-age window (30 days by default) to Codex rollout files,
+Claude sessions and Antigravity conversations under the engine's owned default home
+(Antigravity has none) and every registered config-dir profile, including
 disabled profiles. A full reference inventory precedes deletion: all non-purged
-SQL thread sessions across retained generations, every retained attempt's typed
-session capsule, and every retained run's typed resumable record protect their
-native session IDs across all homes of that harness. Archived threads and pinned
+SQL thread sessions across retained generations protect their native session IDs
+across all homes of that harness, and so do the typed session capsules and resumable
+record of every run that is unfinished, ended inside the window, or is named by a chat, a
+waiting question or unfinished work (`openRunIds`), with those of the runs it went on
+from. A chat also keeps all that is linked to its runs by continuation or delegation, in
+both directions, because its export follows the same links. A run past the window that is
+continued while the pass is under way may still lose its conversation and then starts from
+its record, and so does work that waits longer for its limit than the window lasts. A finished run past the window that nothing like that names is a record: its answer,
+result and journal stay as long as the run does, its conversation does not, and who
+continues it gets a new session told from that record. Where the adapter has no
+`continuity` (Antigravity) it could not tell that a conversation is gone, so there every
+retained run keeps its own. Archived threads and pinned
 account continuations retain that protection. Missing artifacts have no reference;
 malformed or unreadable references, linked artifact directories, unavailable
 project bindings, pending recovery, a command in an unrecognized state, or active/unconfirmed setup work prevent
 native pruning. Running work whose run directory is not bound yet holds nothing:
-its predecessors are referenced without a run directory, every retained run's
+its predecessors are referenced without a run directory, so their
 capsules and resumables are read, and a session younger than the age window is kept. SQL rows and filesystem inventory yield to admission. Active and
 queued product work protects its named sessions and continuation sources, without
 holding unrelated cold sessions. The pass rereads changed SQL owners and each active
@@ -7367,8 +7447,10 @@ identifies a new reference, the pass is truncated. An imported file may already
 have supplied its header under another name. The next pass takes the ID as an
 initial reference. Each unlink synchronously rechecks setup, references and file
 identity. An unreadable owner keeps the remaining files and the receipt includes
-completed deletions. A retained run can retain its session even after it no longer
-needs resume.
+completed deletions. A run inside the window can retain its session even after it no longer
+needs resume. Capsules, resumables and thread rows name the latest try of an attempt:
+the session of an earlier try or of a reviewer, which only a run journal names, goes
+after the window for every vendor, and a later export of its thread names the gap.
 
 Codex can unlink only one-ID `sessions/YYYY/MM/DD/rollout-…-<uuid>.jsonl`
 files and their `.zst` forms. For group age and the pre-unlink file check,
@@ -7400,12 +7482,53 @@ header. In-place header rewrites, changes with indistinguishable directory metad
 published between their directory check and unlink can escape detection. The
 same race applies while recording the parent directory's metadata after unlink.
 Each pass removes at most 500 native files and promptly continues when capped.
-Credentials, configuration, SQLite logs/indexes, archived sessions, unknown
-filenames/layouts and symlinks remain untouched. Codex SQLite reclamation
-is **not pruned: no proven independent row/file lifetime contract**. Claude is
-**not pruned: its CLI owns transcript expiry and the engine has no independent
-sidecar deletion proof**. Cursor, Agy and OpenCode are **not pruned: their native
-session/index relationships have no proven independent pruning contract**. ACP is
+Credentials, configuration, SQLite state and logs, archived sessions, unknown
+filenames/layouts and symlinks remain untouched. One SQLite file is not a store of its
+own: `thread_history_1.sqlite` is Codex's index of its conversations for paging, computed
+from the rollout files, and Codex never removes a conversation from it, not even one whose
+files are gone. Once every home is pruned, the pass (`tidy`) removes from it the rows of every
+conversation that has no file left in `sessions` or `archived_sessions`: one transaction to
+a conversation with the four deletes of Codex's own `thread/delete`, then the freed pages,
+2 MiB at a time. SQLite's locks carry this beside a running Codex, and what is alive keeps
+its rows. A conversation is removed whole or not at all: one whose file comes back from
+another account is indexed anew by Codex, without a hole. The work runs on a thread of its
+own that rests after each conversation as long as it worked, at most ten minutes for a home in
+one pass, and ends early while a reader still needs the write-ahead log; an index left unfinished marks the pass
+truncated and the next one goes on. A stop does not
+wait for that thread. `freed_bytes` takes what the files are shorter afterwards, never less
+than nothing; a preview does not estimate it. An index below 1 MiB, one of another schema
+(another name) and one the pass cannot read stay, the last with an error. Codex's other SQLite files are **not pruned: no proven
+independent row/file lifetime contract**.
+
+Antigravity conversations in a named profile HOME follow the same window and the same
+reference inventory, through the vendor's own `agy conversations clean --yes <id…>` (CLI
+1.5.19 or newer; an older one keeps the home and says so). A conversation is as young as
+the last write to its database, its log or anything in its `brain/<id>` folder. Up to 50
+ids go in one call; each is looked at just before it, and a fresh reference proof follows
+with no await before the call. The vendor passes over a conversation that a process has
+open; one that is written and closed again during the call itself is not seen. It removes
+the database with its index entry, and those of the conversation's sub-agents, and leaves
+`brain/<id>`; the engine removes that folder only after a call that finished and only where
+the database is gone. After a call that failed or was stopped those folders are left and
+the receipt names them; no pass collects them later. Without a named profile the CLI runs
+in the person's own HOME, which the engine never prunes.
+
+Claude sessions in the owned default home and every config-dir profile follow the same
+window and inventory. A session is `projects/<folder>/<id>.jsonl` with the `<id>/` folder
+beside it, in every working folder's directory that holds the id, and is as young as the
+last write to any of them. After a fresh reference proof every file of it is looked at once
+more and its transcripts are unlinked in one synchronous step; the folders follow. A session
+with an unsettled or unreadable record of a move between accounts stays. Memory, plugins,
+settings and names of any other form stay. The CLI's own daily sweep (30 days unless the
+account's own settings say otherwise) runs beside it; it takes the small files kept by
+session id elsewhere, and because it sees idle time only it can also remove a session that a
+thread still names. The engine never passes it a shorter period.
+
+In both, a link or anything but a plain directory on the way from the home to the store holds
+that home: it could lead to the person's own conversations. What cannot be read stays and is
+an error of the receipt, which counts every removal as it happens. Cursor and OpenCode are
+**not pruned: their native session/index
+relationships have no proven independent pruning contract**. ACP is
 **not pruned: the protocol supplies no vendor-independent native storage contract**.
 The adapter is the owner of those declarations; the engine never guesses a format.
 
@@ -7458,14 +7581,31 @@ appear there.
 Route-scoped auth that Claudexor
 itself seeds in that home (the Codex API-key `auth.json`, the Claude Keychain
 bridge link) is removed when it is kept; the adapters re-create it on the next
-spawn. Nothing removes a kept envelope automatically: a successor adopting it
-(custody moves, the tree is never deleted), applying the run's result, or the
-`discard` decision releases it, and disk retention keeps a run tree that holds
-one. Discard releases the kept tree; a later accepted continuation starts from
-the project base. Command pruning also exempts retained holders and successor commands
-while their predecessor record remains in the kept set, preserving the
-continuation handle and its single-successor claim across retained-event pruning.
-After a predecessor is pruned, its successor becomes eligible on a later pass.
+spawn. A kept envelope ends when a successor adopts it (custody moves, the tree is
+never deleted), when the run's result is applied, or with the `discard` decision;
+disk retention keeps a run tree that holds one. Once it has been kept for
+`runs_max_age_days`, the retention pass also releases one proven to hold nothing
+beyond its checkout: no Git object of its own, loose or packed after the clone, and a
+tree unchanged against its base by the check that decided to keep it. Where the
+project's Git objects it borrows are gone, with the folder or without it, Git cannot
+make that comparison, and a tree still at its base commit, with no changed and no new
+file, is enough; a staged rename, copy or deletion does not show there, and it holds no
+content of its own. The `CLAUDE.md` bridge the engine wrote (INV-113) is no work here while
+it has the engine's bytes; at the end of a run it still counts as a change, which also keeps
+a copy whose work is only in a stash. The scoped home goes with the tree unexamined, a vendor
+session kept in it included. A copy that holds work, one Git cannot judge in either way,
+one kept for inspection, and one whose run is live or named by a retained command or
+thread stay. The receipt lists each release in `released_copies` and counts the others
+past the window that nothing names in `kept_copies`, by reason; a copy with work may
+wait for long, so these counts are informational, not holds. The release comes after the
+runs are judged, so the run of a released copy follows the ordinary window from the next
+pass on, and a preview names what the pass itself does. A stop ends the removal, and the
+sweep of the next start finishes it. Once the kept tree is released, a later accepted
+continuation starts from the project base. Command pruning also exempts retained holders
+and successor commands while their predecessor record remains in the kept set,
+preserving the continuation handle and its single-successor claim across retained-event
+pruning. A run whose copy went by age alone is exempt for as long as its directory is
+there: its `final/retained-envelope.json` stays and then names nothing. After a predecessor is pruned, its successor becomes eligible on a later pass.
 The crash sweep never treats a kept envelope as an orphan (its auth is
 stripped again, and a missing holder pointer is rebuilt from authoritative
 custody); an envelope whose holder died mid-attempt with a changed tree or a
@@ -8006,12 +8146,11 @@ kept only for cold import and an independent frozen copy kept for tests.
   Bodies up to 64 KiB live inline in the `blob` table; larger bodies are
   content-addressed files under the resource store, present in the same tick
   as the owning transaction. Where the bytes are known at an asynchronous
-  boundary before that synchronous owner (an enqueued command and its accepted
-  event, a returned run result and its updated event, a thread turn prompt, a
-  deferred draft after its capture, and a promoted draft's successor command and
-  its accepted event after validation, under the job id and creation time the
-  promotion then uses), the file is first written off the request
-  thread: the same `O_DSYNC` temp on the libuv pool, hard-linked into place only
+  boundary before that synchronous owner (an enqueued command, a returned run
+  result and its updated event, a thread turn prompt, a deferred draft after its
+  capture, and a promoted draft's successor command after validation), the file
+  is first written off the request thread: the same `O_DSYNC` temp on the libuv
+  pool, hard-linked into place only
   while absent, the file itself not registered. Staged writes create no
   directory; before the first one the store creates its body directory on the
   request thread and registers each new level with the flusher, as a
@@ -8226,7 +8365,8 @@ kept only for cold import and an independent frozen copy kept for tests.
   read-only connection, never the flusher's thread — runs the integrity check
   after admission and on request, exports a consistent snapshot copy, serves
   thread-closure snapshots, bounded `retention_inventory_step` retention
-  inventory slices and bounded `run_files_step` pages of kept runs' files, and
+  inventory slices, bounded `run_files_step` pages of kept runs' files and bounded
+  `repeated_requests_step` pages of whole requests stored twice, and
   enumerates orphan candidates (blob files, temp files and upload parts older
   than the process start that no row in its snapshot owns); every removal is
   decided on the request thread by one rule: the main thread records the
@@ -8236,6 +8376,19 @@ kept only for cold import and an independent frozen copy kept for tests.
   upload part, whose name nobody can take again, on the pool).
   `EngineStore` owns this generation map; blob helpers, obligation completion
   and maintenance share it automatically, including when constructed separately.
+- Earlier engines and a legacy import wrote the whole request into the stream copy of
+  its acceptance as well. After the integrity check and the orphan sweep of a start, the
+  worker walks the events stored outside their row (`event_payload`) and proves, one page
+  at a time, that such a copy repeats the request: the copy's own params, encoded again,
+  have the digest the command holds, and the command's body reads back whole. The main
+  thread then replaces the rows of a page in one write, same sequences and times, and the
+  released files go by the rule above; two seconds of rest between pages leave that thread to
+  its requests. A copy that is unreadable, differs, or has no command stays whole. A
+  replaced copy leaves the walked index, so a walk that a stop interrupts resumes at the next
+  start, and after a finished one a start reads only the events still stored outside their
+  row; one log line states what was freed and kept. A recovery export that meets the walk can
+  miss a body its snapshot still names and answers a retryable refusal, as it does beside a
+  prune; the first walk of a large store takes hours, and an export may have to wait for its end.
 - Retention applies the existing fold verdicts as SQL retire/slot/group/drop
   operations. Slot and group deletions name the partial indexes `event_slot`
   and `event_group`, so each is an addressed `(pid, key)` lookup whose cost
@@ -8307,8 +8460,8 @@ Typed refusals of the core: `engine_runtime_unsupported`,
 `store_schema_unsupported`, `store_flush_unavailable`, `store_full` (ENOSPC
 or SQLITE_FULL), `store_corrupt`, `store_busy` (the busy timeout is a fuse;
 hitting it is the `busy_waits` fact). The store workers travel inside the
-single-file daemon bundle: the bundle is their worker entry and the embedded
-worker modules self-start on `workerData`, while the daemon's direct-entry
+single-file daemon bundle, as the bulk worker and the Codex index worker do: the bundle is
+their worker entry and the embedded worker modules self-start on `workerData`, while the daemon's direct-entry
 check ignores worker threads.
 
 #### Legacy import and recovery
@@ -9295,7 +9448,9 @@ fence (Bible INV-113); an unlisted mutation path is a release blocker:
    machinery for Git-backed turns): a pre-turn snapshot is taken at turn/run start and a
    post-turn snapshot at turn end (the per-turn diff base, so prior dirty state
    is never attributed to the turn; a turn whose complete final capture found no
-   change has no revert target and takes none), and the server-owned `revert_run` decision
+   change has no revert target and takes none), both kept in the project object
+   store for as long as the run is, not in the user's repository
+   ([Design constraints](#design-constraints) name the exceptions), and the server-owned `revert_run` decision
    uses an external content-addressed pre/post anchor (overlapping later user
    edits are refused, below). Explicit directory execution records its selected
    footprint and observed effects instead; it does not promise a whole-tree
@@ -9355,11 +9510,18 @@ fence (Bible INV-113); an unlisted mutation path is a release blocker:
    immutable external anchor its run recorded (`revert_anchor_id`; object and
    patch anchors share one id space under `<project runtime>/anchors/objects`).
    An object anchor (`<hex>.pair`: the pre tree T and post tree M of an
-   in-place turn's snapshots, or of a delivery or adoption) imports its trees
-   first, then reverts on that pair by item 1's composition with roles (base
+   in-place turn's snapshots, or of a delivery or adoption) is reverted on that
+   pair by item 1's composition with roles (base
    M, target the current tree S, candidate T) and the same materialization, so
-   later changes outside the delivery survive. S reads the pair's paths by
-   content, never from the index's stat cache: a delivered file whose old mtime
+   later changes outside the delivery survive. Git reads and writes objects in
+   the project object store meanwhile, the repository's own being its alternate:
+   an in-place turn's T and M are only there, and S, untracked files included,
+   and the composition go there unowned, for the next prune, so the restored
+   files are all that a revert writes on the user's side (in a partial clone also
+   what its HEAD lacks, fetched as its own Git would). A store that cannot be
+   opened leaves the revert to the repository, T and M imported first. S reads
+   the pair's paths by content, never from the index's stat cache: a delivered
+   file whose old mtime
    came back is still reverted, a later edit of that shape is an overlap the
    revert refuses, and only a file that truly holds T is an already-reverted
    no-op. A snapshot leaves ignored files
@@ -12411,8 +12573,13 @@ code touching one of these areas must honor it or change it explicitly here.
   refs but not its shallow boundary, so the clone also gets the source's own
   `shallow` file, located by `git rev-parse --git-path shallow`; history reads there
   stop at that boundary instead of failing on parents the clone does not hold. These
-  clones list the store as a second alternate, and a dirty isolated base enters the
-  store before the clone, so it resolves after the user's prune. A clone whose
+  clones list the store as a second alternate, and a dirty isolated base is in the
+  store before the clone, so it resolves whatever the user prunes. Git writes no
+  object it finds in an alternate, so a commit made in such a clone can name a file
+  that the store holds for something else: another run that made or saw it, or a
+  revert's reading of the tree, which nothing owns. The clone's own result is
+  complete, but that commit loses the file if the store lets it go (that run is
+  retired, the revert's hour is over) while the clone lives (#910). A clone whose
   checkout leaves files absent because none of its object directories holds their
   content is refused, never used: an envelope before its run, a verify before any
   write. Git's transport copy of a shallow source must read everything HEAD, the
@@ -12428,13 +12595,17 @@ code touching one of these areas must honor it or change it explicitly here.
   from live root records (a dry run counts the runs it would retire as dead
   too), yields to a live import (pending records against a prune lock), gives
   the event loop a turn every 2,048 loose objects it walks, and
-  never prunes objects younger than one hour. A root record appears whole by one
+  never prunes objects younger than one hour. Past that hour it also removes a pack
+  that an interrupted Git was still streaming a big file into
+  (`objects/pack/tmp_*`), and a pack goes with all that Git put beside it (a fetched
+  one's `.promisor` and `.rev`). A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole
   and unreadable still refuses pruning, and an owner whose presence cannot be
   told (only ENOENT and ENOTDIR say it is gone) keeps its objects. A control
   directory (root or pending records) that cannot be searched is never read as
-  empty: the prune and a replay's look for its kept pair fail loudly instead. Whatever mounts the store as an alternate
-  (a capture, `apply/check`, a copy of saved files) holds a pending record while
+  empty: the prune and a replay's look for its kept pair fail loudly instead. Whatever mounts the store
+  (a capture, `apply/check` and a copy of saved files as an alternate; a snapshot, a
+  revert anchor and a revert as Git's object directory) holds a pending record while
   it does. A record its holder cannot remove when done (a directory that refuses the
   unlink) is not released: it stays and only delays pruning, while the holder's
   answer and the rest of its cleanup stand. A pending record names its
@@ -12527,6 +12698,47 @@ code touching one of these areas must honor it or change it explicitly here.
   Capture and review scratch removal awaits each child operation before returning
   or failing, so a failed recursive removal cannot keep deleting into a later capture.
   No truncated exact Git patch is delivered. Cursor NDJSON frames remain uncapped.
+- A snapshot of a dirty tree that no ref of the user names is kept in the project
+  object store, never in the user's repository, where nothing would remove it: a
+  live turn's state before and after it, and the dirty base of an envelope, in
+  place or isolated, untracked files included. Git runs in the user's worktree
+  with the store as its object directory and the repository's own database as a
+  read-only alternate; never the other way round, because Git writes no object it
+  finds in an alternate, and the repository would then depend on the store. What
+  the snapshot needs beyond its parent commit is completed in the store (an object
+  only the repository held is hard-linked where the filesystem can) and verified
+  there, so the user's own `git gc` takes nothing from a run. What the HEAD of a
+  partial clone still lacks is fetched into the repository, as its own Git would,
+  while whether a repository holds an object is never asked of its remote (Git
+  2.45 or newer); and Git's automatic maintenance, which ends such a fetch and
+  drops what no ref reaches, is switched off for every Git that writes into the
+  store. No hook of the user runs for a private index, there or in a capture: one
+  that keeps every index as a ref would leave the user a ref to an object only the
+  store or a scratch directory holds. The project's filters run as ever. A clean tree
+  is its HEAD and opens no store.
+  The run directory owns the run's snapshots: it exists before the first, and they
+  are read after the envelope is gone. An envelope owns its base as well, since a
+  continuation can carry it past its run. An untracked file that does not change
+  is therefore stored once for all the runs that saw it, and goes with the last of
+  them by the ordinary run retention. A run that starts during a prune waits for
+  it, as every import does.
+  Where a snapshot goes is decided once, when the store is opened for it. A store
+  can be impossible to open: an unusable one, a prune that does not end, another
+  volume without room for the whole dirty state, whatever of it the store holds
+  already. A live turn then leaves its snapshot in the user's repository as a
+  dangling commit and goes on; if it changed something, it still needs the store for
+  its capture, whose refusal names the cause. An isolated run ends there with nothing
+  written, for its clone needs the store. Once the store is open, a step that fails
+  (Git's time limit, a filter, a file that cannot be read) fails the snapshot: the
+  tree is never read a second time into the repository, where the whole state would
+  stay after all, and where what the user changed meanwhile would become part of the
+  turn. What reads a snapshot looks in both places, so the ids that older runs
+  recorded there stay readable. Four things of a run are still written into the user's repository, and
+  nothing removes them but the user's own Git: the base and the watermarks of a
+  thread's worktree (the thread's branch names the newest); what a delivery reads and
+  imports (apply, adoption, a thread's apply: the result with its base, and the state
+  of a dirty target); the trees of an accepted raw patch, whether or not its result is
+  adopted; and a live turn's snapshots when the store could not be opened.
 - Isolated-thread worktrees are pinned by persistent `claudexor/thread-*`
   branches. The stored SHA is a checked cache; successful apply advances the
   branch, and explicit trash/restore/purge owns its retention lifecycle.

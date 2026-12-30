@@ -28,11 +28,10 @@ interface EnqueueDeps {
   publish(record: JobRecord): void;
 }
 
-/** A job id, and the creation time its staged bodies carry, fixed before staging; the start
- * claim the acceptance must consume (razzant/ouroboros#5147), as its caller named it. */
+/** The job id its reservation is prepared under; the start claim the acceptance must
+ * consume (razzant/ouroboros#5147), as its caller named it. */
 interface AcceptanceStamp {
   id: string;
-  createdAt?: string;
   startClaim?: string;
 }
 
@@ -112,7 +111,6 @@ function acceptance(
       // Resolved defaults belong to accepted execution, never the wire digest.
       idempotencyParams: original ?? request,
       operation,
-      ...(stamp.createdAt ? { createdAt: stamp.createdAt } : {}),
       ...(stamp.startClaim === undefined ? {} : { startClaim: stamp.startClaim }),
     },
   };
@@ -135,8 +133,7 @@ export interface CommitReservation {
 
 /**
  * Stage an acceptance's large bodies off the request thread, then enqueue
- * synchronously exactly as `enqueueCommand` does, with the same job id and the
- * creation time those bodies carry. Staging is a dry run of the same plan; a
+ * synchronously exactly as `enqueueCommand` does. Staging is a dry run of the same plan; a
  * replay, Stop, refusal or any staging failure is left to the synchronous
  * enqueue, which decides and reports as before.
  */
@@ -158,7 +155,7 @@ export async function enqueueStaged(
       const { request, key, client, original, operation } = plan;
       const staged = acceptance(deps.commands, request, key, client, original, operation, stamp);
       await deps.reservation?.prepare(stamp.id, staged.input.params);
-      stamp.createdAt = await staged.store.stageAcceptance?.(staged.input);
+      await staged.store.stageAcceptance?.(staged.input);
     }
   } catch {
     // The synchronous enqueue below decides and reports.
