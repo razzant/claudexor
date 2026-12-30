@@ -3150,6 +3150,7 @@ export class Orchestrator {
         effectiveWeb = this.discloseWebUpgrade(log, routed, knobs.webPolicy, slot.attemptId);
         envelope = await kept.envelope(wsm, {
           taskId,
+          onDirectoryProgress: custody.directoryProgress(log),
           attemptId: slot.attemptId,
           baseRef: contract.repo.base_ref,
           dirtyPolicy: "snapshot",
@@ -3418,11 +3419,13 @@ export class Orchestrator {
       } catch (err) {
         if (lease) {
           const stop = { ledger, leaseId: lease.lease_id, log, harnessId: adapter.id };
-          if (AC.releaseStoppedPreparation(err, { ...stop, attemptId: slot.attemptId })) return;
+          const failure = AC.attemptErrorAfterStop(err, { ...stop, attemptId: slot.attemptId });
+          if (!failure) return;
+          err = failure.error;
         } else if (input.signal?.aborted) return;
         const failureCost = AC.attemptFailureCost(err, "post-stream-error", 0);
         markCandidateFinalizationFailure(retained.telemetry);
-        if (lease) ledger.settle(lease.lease_id, failureCost.settlement);
+        if (lease?.state === "reserved") ledger.settle(lease.lease_id, failureCost.settlement);
         const message = safeErrorMessage(err);
         const declared = declaredFailure(err);
         const infraPhase: "workspace" | "harness" =
@@ -3753,6 +3756,7 @@ export class Orchestrator {
             );
             envelope = await wsm.create({
               taskId,
+              onDirectoryProgress: custody.directoryProgress(log),
               attemptId: "synth",
               baseRef: contract.repo.base_ref,
               dirtyPolicy: "snapshot",
@@ -3868,14 +3872,17 @@ export class Orchestrator {
             } finally {
               await disposeReviewEnvelopes();
             }
-          } catch (err) {
+          } catch (caught) {
             const leaseId = lease.lease?.lease_id ?? "";
             const stop = { ledger, leaseId, log, harnessId: synthRouted.adapter.id };
-            if (!AC.releaseStoppedPreparation(err, { ...stop, attemptId: "synth" })) {
-              // Not yet in `runs`: the run goes on, so its tries' accounts stay in the history.
+            const failure = AC.attemptErrorAfterStop(caught, { ...stop, attemptId: "synth" });
+            if (failure) {
+              const err = failure.error;
+              // Keep the accounts tried even if synthesis never joined `runs`.
               const recorded = runs.some((run) => run.attemptId === "synth");
               if (!recorded) thrownSynthesis = { poolAttempts: synthTried.snapshot() };
-              ledger.settle(leaseId, AC.attemptFailureCost(err, "synthesis-error").settlement);
+              if (lease.lease?.state === "reserved")
+                ledger.settle(leaseId, AC.attemptFailureCost(err, "synthesis-error").settlement);
               // Handoff clears the envelope before review; a recorded synthesis still ran.
               const phase = envelope || recorded ? "harness" : "workspace";
               log.emit(
@@ -4717,15 +4724,14 @@ export class Orchestrator {
     const observedPaths = new Set<string>();
 
     try {
-      // The contract's ENGINE-COMPUTED effective profile drives the envelope and
-      // every attempt spec (parity with runRace); telemetry must never claim an
-      // access level the envelope did not actually run with.
+      // Envelope, attempts and telemetry use the contract's effective access, as in runRace.
       const convergenceAccess = contract.access.effective_profile;
       if (input.inPlace === true && input.workspaceKind !== "directory") {
         preTurnSha = await preTurnSnapshot(execRoot, prepSignal(input));
       }
       envelope = await wsm.create({
         taskId,
+        onDirectoryProgress: custody.directoryProgress(log),
         attemptId: "converge",
         baseRef: contract.repo.base_ref,
         dirtyPolicy: "snapshot",

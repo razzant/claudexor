@@ -8,11 +8,14 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { basename, join, sep } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname, join, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "@claudexor/artifact-store";
+import { BudgetLedger } from "@claudexor/budget";
 import type { HarnessAdapter } from "@claudexor/core";
 import { EventLog, readRunEvents } from "@claudexor/event-log";
 import { createFakeHarness } from "@claudexor/harness-fake";
@@ -33,6 +36,7 @@ import {
   prepareDirectoryReview,
   savedDirectoryDelivery,
 } from "./directoryCandidate.js";
+import { DelegationBudgetAuthority } from "./delegationBudgetAuthority.js";
 import { Orchestrator, type RunInput } from "./orchestrator.js";
 
 // #783: the run's final files name the attempt's captured blobs a second time
@@ -43,6 +47,7 @@ const posix = process.platform !== "win32";
 const dirs: string[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
+  syncBuiltinESMExports();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
 const temp = (prefix: string) => {
@@ -725,6 +730,194 @@ describe("one capture of an attempt's bytes", () => {
   });
 });
 
+describe("Stop with a directory preparation error", () => {
+  const cases = [
+    "single",
+    "synthesis",
+    "earlier refusal",
+    "both",
+    "Delegate",
+    "Delegate drain failure",
+    "cleanup",
+    "in-place",
+  ] as const;
+
+  function failBaselineWrite(stop: AbortController, scenario: (typeof cases)[number]) {
+    const target = scenario === "synthesis" ? "synth" : "a01";
+    const both = scenario === "both";
+    const earlier = scenario === "earlier refusal";
+    const live = scenario === "in-place";
+    let base = "";
+    let resume!: () => void;
+    const other = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    // Hold the first write until the other candidate has already failed capture,
+    // or both writes are in flight. No timing assumptions about either copy.
+    const { writeFile, rm } = fs;
+    const fault = (code: string, id: string) =>
+      Object.assign(new Error(`${code} on ${id}`), { code });
+    let arrivals = 0;
+    vi.spyOn(fs, "writeFile").mockImplementation(async (path, ...args) => {
+      if (basename(String(path)) !== "directory-baseline.json") return writeFile(path, ...args);
+      const id = basename(dirname(String(path)));
+      if (id !== target && !both) return writeFile(path, ...args);
+      base = dirname(String(path));
+      if (both && ++arrivals === 2) resume();
+      if (both || earlier) await other;
+      stop.abort();
+      throw fault(live ? "EIO" : "ENOSPC", id);
+    });
+    if (scenario === "cleanup")
+      vi.spyOn(fs, "rm").mockImplementation(async (path, options) => {
+        if (String(path) === join(base, "tree")) throw fault("EBUSY", "cleanup");
+        return rm(path, options);
+      });
+    if (earlier) {
+      const capture = WorkspaceManager.prototype.captureFiles;
+      vi.spyOn(WorkspaceManager.prototype, "captureFiles").mockImplementation(async function (
+        this: WorkspaceManager,
+        ...args
+      ) {
+        if (args[1].endsWith(join("attempts", "a02"))) throw fault("EDQUOT", "a02");
+        return capture.apply(this, args);
+      });
+    }
+    syncBuiltinESMExports();
+    return { resume, getBase: () => base, target, both, earlier, live };
+  }
+
+  it.each(cases)("preserves the error for %s", async (scenario) => {
+    const reserve = vi.spyOn(BudgetLedger.prototype, "reserve");
+    const stop = new AbortController();
+    const synth = scenario === "synthesis";
+    const delegate = scenario.startsWith("Delegate");
+    const { resume, getBase, target, both, earlier, live } = failBaselineWrite(stop, scenario);
+    const adapter = createFakeHarness("fake-implement");
+    const authority = new DelegationBudgetAuthority();
+    const drain = vi.spyOn(authority, "waitForChildren");
+    if (scenario === "Delegate drain failure")
+      drain.mockRejectedValueOnce(new Error("drain failed"));
+    const result = await new Orchestrator({
+      registry: new Map([[adapter.id, adapter]]),
+      reviewers: [],
+      delegationBudgetAuthority: authority,
+      runtimeConcurrencyCaps: RuntimeConcurrencyCaps.parse({ max_parallel_candidates: 2 }),
+    }).run({
+      repoRoot: project(),
+      prompt: "Write the file",
+      harnesses: [adapter.id],
+      workspaceKind: "directory",
+      scopePaths: ["input.txt"],
+      signal: stop.signal,
+      inPlace: live,
+      ...(synth || earlier || both ? { n: 2 } : { review: false }),
+      ...(synth ? { synthesis: "always" as const } : {}),
+      ...(delegate
+        ? {
+            delegate,
+            delegationBelt: {
+              name: "claudexor",
+              command: process.execPath,
+              args: ["/cli", "mcp", "serve-belt"],
+              env: { CLAUDEXOR_DELEGATION_DEPTH: "0" },
+              required: true,
+            },
+          }
+        : {}),
+      onEventPersist(event) {
+        if (earlier && event.type === "harness.completed" && event.payload["attempt_id"] === "a02")
+          resume();
+      },
+    });
+    if (delegate) expect(drain).toHaveBeenCalled();
+    const { runDir, summary: returned } = result;
+    const { failure, summary, facts } = terminal(runDir);
+    const log = readRunEvents(join(runDir, "events.jsonl")).events;
+    const last = log.at(-1);
+    const leases: Record<string, string> = {};
+    for (const { type, value } of reserve.mock.results)
+      if (type === "return" && value.lease?.attempt_id)
+        leases[value.lease.attempt_id] = value.lease.state;
+    const completions = log.filter((e) => e.type === "harness.completed").map((e) => e.payload);
+    const attempt = (id: string) =>
+      new ArtifactStore(runDir).readYaml<{ errors: string[] }>(
+        join(runDir, "attempts", id, "attempt.yaml"),
+      );
+    const outcome = { lifecycle: "cancelled", reason: "user_cancelled" };
+    expect(facts.outcome).toMatchObject(outcome);
+    expect(last).toMatchObject({ type: "run.failed", payload: outcome });
+    expect(summary).toContain("Lifecycle: cancelled");
+    expect(returned).toContain("run cancelled");
+    if (synth) {
+      expect(completions.slice(0, 2)).toMatchObject([{ status: "success" }, { status: "success" }]);
+      expect(leases).toMatchObject({ a01: "settled", a02: "settled" });
+      expect(attempt("synth")).toBeNull();
+    }
+    if (earlier) {
+      expect(leases.a02).toBe("settled");
+      expect(completions[0]).toMatchObject({
+        attempt_id: "a02",
+        error: expect.stringContaining("EDQUOT on a02"),
+      });
+      expect(attempt("a02")).toMatchObject({
+        capture_refusal: { disposition: "retained", failure: { causeCode: "EDQUOT" } },
+      });
+    }
+    for (const id of both ? ["a01", "a02"] : [target]) {
+      const detail = (live ? "EIO" : "ENOSPC") + " on " + id;
+      const completed = completions.filter((e) => e["attempt_id"] === id);
+      expect(completed).toMatchObject([
+        { status: "failed", phase: "workspace", error: expect.stringContaining(detail) },
+      ]);
+      if (!synth)
+        expect(attempt(id)).toMatchObject({ phase: "workspace", errors: [completed[0]!.error] });
+      expect(leases[id]).toBe(live ? "settled" : "cancelled");
+    }
+    if (live || synth) {
+      expect(failure).toBeNull();
+      expect(last?.payload["failure_ref"]).toBeUndefined();
+      return;
+    }
+    expect(failure).toMatchObject({
+      category: "cancelled",
+      phase: "workspace",
+      attemptId: "a01",
+      captureFailure: { causeCode: "ENOSPC" },
+    });
+    if (!delegate) {
+      expect(last?.payload["failure_ref"]).toBe("final/failure.yaml");
+      expect(summary).toContain("ENOSPC on a01");
+      expect(returned).toContain("ENOSPC on a01");
+    }
+    if (scenario === "cleanup") {
+      const base = getBase();
+      expect(
+        log.find((event) => event.type === "workspace.settlement_failed")?.payload,
+      ).toMatchObject({
+        attempt_id: "a01",
+        root: base,
+        stage: "dispose",
+        cause: "EBUSY on cleanup",
+      });
+      expect(failure?.captureFailure?.cleanup).toMatchObject({ code: "EBUSY" });
+      expect(failure?.nextActions).toContain(
+        "Inspect Claudexor temporary state: private scratch cleanup failed",
+      );
+      for (const text of [
+        summary,
+        returned,
+        failure?.safeMessage,
+        completions[0]?.["error"],
+        attempt("a01")?.["errors"]?.[0],
+      ]) {
+        expect(text).toContain(base);
+        expect(text).toContain("EBUSY");
+      }
+    }
+  });
+});
+
 describe("a typed space cause at the other boundaries", () => {
   it.each([
     ["one candidate", {}],
@@ -755,6 +948,41 @@ describe("a typed space cause at the other boundaries", () => {
       expect(summary).toContain("- Phase: workspace");
     },
   );
+
+  it("reports ENOSPC when Stop coincides with a directory copy write", async () => {
+    const reserve = vi.spyOn(BudgetLedger.prototype, "reserve");
+    const stop = new AbortController();
+    vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);
+    const { open } = fs;
+    vi.spyOn(fs, "open").mockImplementation(async (path, flags, mode) => {
+      const handle = await open(path, flags, mode);
+      if (flags === "wx" && String(path).endsWith(join(sep, "tree", "input.txt")))
+        vi.spyOn(handle, "write").mockImplementationOnce(async () => {
+          stop.abort();
+          throw Object.assign(new Error("ENOSPC: no space left"), { code: "ENOSPC" });
+        });
+      return handle;
+    });
+    syncBuiltinESMExports();
+    const result = await start(author(vi.fn()), { signal: stop.signal });
+    const { facts, failure, summary, events } = terminal(result.runDir);
+    expect(events).not.toContain("harness.started");
+    expect(facts.outcome).toMatchObject({ lifecycle: "cancelled", reason: "user_cancelled" });
+    expect(failure).toMatchObject({
+      category: "cancelled",
+      phase: "workspace",
+      attemptId: "a01",
+      captureFailure: { code: "capture_space_insufficient", causeCode: "ENOSPC" },
+    });
+    expect(failedEvent(result.runDir)?.["failure_ref"]).toBe("final/failure.yaml");
+    expect(summary).toContain("ENOSPC");
+    expect(result.summary).toContain("ENOSPC");
+    expect(reserve.mock.results).toMatchObject([
+      { type: "return", value: { lease: { attempt_id: "a01", state: "cancelled" } } },
+    ]);
+    expect(events).not.toContain("budget.cash");
+    expect(result.spendUsd).toBe(0);
+  });
 
   it("keeps the typed cause of an attempt whose capture was refused when cancelled", async () => {
     vi.spyOn(fileCopyHost, "clone").mockResolvedValue(false);

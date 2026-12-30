@@ -3175,50 +3175,65 @@ bundle with a reason, `skipped` = single report).
 
 #### Directory execution
 
-Explicit `execution.workspaceKind: directory` keeps the ordinary Agent pipeline
-and its requested strategy. `execution.isolation: live` operates directly in the
-actual execution folder; `envelope` materializes the entire selected `scopePaths`
-in the existing workspace namespace. Stable `scope.root` remains the project
-identity. No directory path initializes Git or creates a mandatory full-tree
-baseline copy. A direct footprint records selected preimage hashes and later
-output bytes; typed observed file changes may add outputs whose preimages are
-unknown. An empty or partial direct observation never proves `noChanges: true`.
-The CLI exposes these fields as `--workspace-kind directory`, repeatable
-`--scope-path <relative-path>`, and `--in-place` for live execution. An omitted
-footprint selects no existing inputs; `--scope-path .` explicitly selects the
-whole folder. A selected path may be absent at preparation and become a new
-output. Selection controls copied inputs and capture coverage, not the native
-harness's filesystem permissions. Before an isolated copy's first executor starts,
-the run records `workspace.prepared` once per copy (`WorkspacePreparedPayload`,
-read from the copy's own selected-input baseline, never a second source scan):
-the resolution root, the selected paths, the copied file, directory and
-symbolic-link counts, and the selected paths not found there. Its text names
-every selected and missing path, JSON-quoted and unclipped, because no other
-record names an absent selection. The snapshot timeline row and the CLI line are
-a warning when nothing was copied or a selected path was not found, and
-informational otherwise. For a run on the local engine, the macOS turn card shows
-the same title, text and severity as an engine notice in the turn's transcript
-(neither model text nor a tool row), from the live or replayed event and, for a
-restored or re-attached run whose stream resumes after the snapshot, from that
-snapshot's timeline row; one block per copy, pinned to the server wording by a
-generated parity fixture. A remote (SSH) run's card shows the same receipt from
-the remote run stream and the remote run-detail load, held per location and run
-id so a local run and remote runs with the same id never show each other's
-transcript; remote runs still keep no executor transcript. Each remote run holds
-only these bounded receipts, so that store grows with the remote runs visited and
-is released when the location is torn down, with no per-run eviction. The receipt row says "Input warning" while collapsed; the notice is
-not executor output, so a failed turn without output keeps its reason card. It
-keeps the transcript's existing per-block and per-row bounds with the pointer to
-`events.jsonl`, and a receipt that no longer fits the window is counted once as an
-earlier block not shown; a copied empty directory or link is present,
-never missing, and a missing path is reported as possible new output, not an
-error or a refusal. Each executor prompt in that copy carries the same fact,
-worded for the copy's creation. Live directory work records no such event.
-The warning that an earlier run may still have a process in the folder
-(`workspace.previous_run_unconfirmed`) is the same kind of notice, local and remote, once
-per run; its collapsed row says "Previous run warning". Thread history rows carry neither
-notice, so the card of a settled turn has them only if the app followed the run live or
-has loaded its details since; the run's own timeline and CLI `follow` have them.
+`execution.workspaceKind: directory` keeps the Agent strategy and `scope.root`.
+It never initializes Git or requires a full-tree copy. With `--workspace-kind directory`,
+repeat `--scope-path <relative-path>` per input, omit for none or use
+`--scope-path .` for all. Selection limits inputs and capture. Native permissions
+apply. Live writes record selected preimage hashes and output bytes. Observed
+changes can add outputs with unknown preimages. Empty or partial observations
+cannot prove `noChanges: true`.
+
+Direct work in the source folder (`execution.isolation: live`, `--in-place`) has no copy timer.
+Each isolated `envelope`, including best-of with `--in-place`, uses the project's
+or one-shot runtime `workspaces/<task>/<attempt>/tree`. It saves the `scopePaths`
+baseline, copies it without per-file flushes and rechecks the source.
+Power loss can leave inspection copies incomplete. Direct `retainForContinuation*`
+calls do not flush working files. An isolated `continueFrom` run prepares a fresh copy.
+
+Starting 5 s after attempt directory creation, then every 30 s, the timeline and
+CLI `follow` show best-effort `harness.event` statuses from `claudexor`
+(`phase: workspace.directory_preparation`) with slot, stage and scan or copy
+counts. Unfinished preparation reports cleanup start and outcome immediately,
+without deletion counts. On failure, `workspace.settlement_failed` names the
+cause and directory even if Stop came just after the handoff marker.
+
+Stop skips new entries and waits for current I/O and cleanup. On failure,
+the engine checks for Stop just before removing the attempt directory.
+Stop received by this check, even during cleanup of a partly copied file, releases
+the isolated copy's unused reservation. A later Stop leaves settlement unchanged.
+If closing or deleting that file fails, that error replaces the write error.
+
+Candidates record preparation errors in `harness.completed` and `attempt.yaml`
+even on Stop. Synthesis records the error only in the event. A primary candidate
+refusal with `ENOSPC` is also in `failure.yaml` and normally in the summary,
+which Delegate or a journal error during finalization can replace. A stopped
+child can lose its error records if the parent times out and closes the child's
+budget during cleanup. With `--attempts` or `--until-clean`, preparation
+precedes all attempts and can report cancellation alone.
+
+Before execution, each copy emits `workspace.prepared` from its baseline.
+`WorkspacePreparedPayload` gives the resolution root, file, directory and symlink
+counts and all selected and missing paths, JSON-quoted and unclipped in text.
+Only this record identifies missing inputs. The timeline and CLI warn on empty
+copies or missing paths and report other copies as info. A copied empty directory
+or link counts as present. A missing path may become new output. Each executor
+prompt carries the notice as of copy creation. Live work omits it.
+
+The local macOS turn card shows the same title, text and severity as an engine
+notice, one block per copy, pinned by a generated parity fixture. Live and
+replayed events supply it, or the snapshot timeline row on restore or reattach
+when streaming resumes after the snapshot. Remote (SSH) cards use the remote
+stream and run details. They store only bounded receipts by location and run ID,
+so identical IDs cannot mix transcripts. Remote runs have no executor transcript.
+Receipts accumulate per visited run until location teardown, without eviction.
+The collapsed warning says "Input warning". Engine notices leave the reason
+card intact on failed turns without output. Transcript block and row bounds
+apply, with an `events.jsonl` pointer. Each overflow counts once as an earlier
+hidden block. The same local and remote notice mechanism shows
+`workspace.previous_run_unconfirmed` once per run ("Previous run warning") if
+an earlier process may remain. Thread history rows omit both notices. Settled
+cards show them only after live follow or detail load. Both remain in the
+run timeline and CLI `follow`.
 
 Read-only live directory Agents keep the source root and existing harness HOME
 selection, but skip write-oriented input inventory, baseline hashing and output
@@ -3304,10 +3319,10 @@ typed cause is not kept on the decision, so a copy that ran out of room still
 blocks like failed checks: the advice is to free the room first, then accept the
 risk for that exact result, after which Apply rebuilds and rechecks the copy (it
 refuses while the copy still cannot be made, and an unproven copy is never
-authorized). A refused publication's record offers the kept copy, never an apply. A strategy whose workspace could not be prepared
-for want of room ends `capture_refused` in phase `workspace`; for a directory
-workspace every step counts (its base, `owner.json`, the scoped home, the copies),
-with the system's code as `causeCode` and the cleanup's facts.
+authorized). A refused publication offers the kept copy for inspection only.
+Without Stop, insufficient space to prepare a workspace ends the strategy
+with `capture_refused` in phase `workspace`. For directories this covers the base,
+`owner.json`, scoped home and copies, with the system's `causeCode` and cleanup facts.
 
 A directory delivery that runs out of room answers the public receipt's typed
 `refusal` (`space_insufficient`, the path it stopped at), `appliedPaths` (writes it
@@ -6677,20 +6692,21 @@ own deadlines still end it. The reviewer's deadline is a whole-review limit and 
 running.
 
 Failures are reported per line. When a batch write fails, each append whose bytes
-all reached the file has landed; the others fail, together with every append queued
+all reached the file has landed. The others fail, together with every append queued
 behind them, and nothing is retried, because later bytes would follow a hole or a
 torn line. A torn start of a line stays in the file and the next line follows it, so
-the two read as one malformed line, as after a torn synchronous append. A close that
-fails after every byte was written fails no landing; it goes to every barrier in
-flight that covers the batch, else the file holds it. A failure goes to the caller
-awaiting that landing alone; with no such caller, to every barrier in flight that
-covers it; with neither, the file holds it, and the next append or barrier for that
-file consumes it once. An append made aside (an out-of-band writer through a live
-writer, below) neither consumes nor throws a held failure. A failure never poisons
-later appends or barriers and never becomes an unhandled rejection. The barriers
-wait for the appends made before them:
-`settled(path)`, `settledUnder(dir)` (every file under a directory) and
-`settledAll()` (daemon stop), and each rejects with a failure nobody awaited.
+the two read as one malformed line, as after a torn synchronous append.
+
+If close fails after all bytes were written, every line lands and every active
+barrier covering the batch receives the error. Without one, the file holds the
+error unless every line was best-effort.
+
+A landing failure goes to its waiter alone, else to every covering barrier in
+flight. With neither, the file holds it. The next ordinary append or barrier for
+that file consumes a held error once. An aside leaves it untouched. Failures
+never poison later calls or become unhandled rejections. The barriers
+`settled(path)`, `settledUnder(dir)` (files under a directory) and `settledAll()`
+(daemon stop) wait for earlier appends and reject on errors reported to them.
 `drained` neither consumes nor reports a failure and never rejects.
 
 **Pool write gate.** Upload part writes, ordered appends and the lane lifecycle
@@ -6760,12 +6776,11 @@ through a live writer (`appendRunEvent` for a control audit, `appendRunEventLand
 for a live-message row) are made aside: they neither consume nor throw a failure held
 for the run, which the run still hears. A live message hears its own rows' failures
 through their awaited landings; a control audit's own landing failure is dropped, as
-its catch-all drops a thrown one, so an audit never changes control behavior. A run's
-own best-effort lines are made aside the same way (`emitBestEffort`): the auth-switch
-marker, the retained output's `output.ready` and its status line, custody's
-`workspace.settlement_failed` and the disclosure of a discarded answer
-(`interaction.answer_discarded`). Each leaves a failure held for the run's other lines
-to them, and its own landing failure is dropped, as its catch-all drops a thrown one.
+its catch-all drops a thrown one. The run uses the same best-effort policy for
+auth switches, retained output (`output.ready` and status), directory preparation
+and release progress, `workspace.settlement_failed` and `interaction.answer_discarded`.
+Only these `emitBestEffort` lines and live control audits are best-effort on close.
+Awaited live messages remain required.
 `interaction.answered`, `interaction.timeout`, `interaction.withdrawn` and
 `output.ready` reach the SQL ledger when they land; the terminal's drain covers
 `output.ready`.
@@ -6859,19 +6874,15 @@ process run one after another. Between the object's rename and the target's link
 object has one link, as an unused one has, so a retention pass skips an object while a
 publication of it is in flight in this process. Keeping an unfinished run's envelope for
 continuation at the run end awaits its auth strip, its disk-use walk (one listing or
-entry at a time), its custody record and the run's pointer. Deletes go through
-`removeTree`: depth first, one entry at a time, each
-removed with `fs.promises.rm` (keeping the retries a caller had); the envelope
-root's own entries go last and `owner.json` (`released.json` for an orphan the
-startup sweep released) last of all, so a crash mid-delete
-leaves an envelope the startup sweeper still recognizes. One entry at a time is the
-synchronous removal's order moved off the thread, not a tuning number. Envelope
-disposal (orphans included), the discard of an envelope whose clone failed, the
-delivery verifier's clone, transient capture scratch, Codex's temporary homes and a
-read-only lane's scoped home use it. Disposal prunes its task directory with a
-non-recursive `rmdir`, which removes it only while it is empty, so sibling
-envelopes survive. If a prune removes the task directory before `create` makes
-its attempt directory, `create` retries both steps.
+entry at a time), its custody record and the run's pointer. The depth-first
+`removeTree` awaits each `fs.promises.rm` with the caller's retries, preserving
+synchronous order without filling the libuv pool with sibling deletes.
+Root entries go last, with `owner.json`
+(`released.json` for released orphans) alone at the end for crash recovery.
+Envelope disposal, failed clones, delivery verifier clones, transient capture
+scratch, temporary Codex homes and read-only lane homes use this order. Disposal
+prunes an empty task directory with non-recursive `rmdir`, preserving siblings.
+If pruning races a new attempt, `create` retries both directory creations.
 `registerChildProcess` returns its synchronous identity capture and the spawn
 sites reuse it, so the identity helper runs once per spawned child; the signal path
 still reads the leader's identity fresh. The Git watchdog's progress probe
