@@ -33,6 +33,7 @@ import type { PreparationQuietRead } from "./preparation-hold.js";
 import {
   missingObjects,
   packIndexObjectIds,
+  storeHoldsObject,
   transferObjects,
   type ObjectEndpoint,
   type TransferResult,
@@ -484,16 +485,33 @@ export async function pruneObjectStore(input: {
       ]),
     ];
     const absentRoots = new Set(await missingObjects(endpoint, roots));
+
+    // A missing root the store actually holds means the lookup failed, not the
+    // root: yield instead of pruning from a partial root set.
+    for (const oid of absentRoots) {
+      if (storeHoldsObject(endpoint, oid)) return { freedBytes: 0, yielded: true };
+    }
     const starts = roots.filter((oid) => !absentRoots.has(oid));
     const live = new Set<string>();
     if (starts.length > 0) {
       // On stdin: a busy project's roots outgrow a command line (32K characters on Windows).
       const listed = await gitObserved(
         store,
-        ["rev-list", "--objects", "--no-walk", "--missing=allow-any", "--stdin"],
+        ["rev-list", "--objects", "--no-walk", "--missing=print", "--stdin"],
         { env: endpoint.env, input: `${starts.join("\n")}\n`, label: "rev-list reachable" },
       );
-      for (const line of listed.stdout.split("\n")) if (line) live.add(line.split(" ")[0]!);
+      // With --missing=print, a "?" line names an object the walk could not
+      // read. One the store actually holds proves the walk is incomplete.
+      for (const line of listed.stdout.split("\n")) {
+        if (!line) continue;
+        if (line.startsWith("?")) {
+          if (storeHoldsObject(endpoint, line.slice(1).trim())) {
+            return { freedBytes: 0, yielded: true };
+          }
+          continue;
+        }
+        live.add(line.split(" ")[0]!);
+      }
     }
     const cutoff = Date.now() - input.graceMs;
     let freedBytes = 0;

@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { publishedPid } from "../../core/src/test-support/process-fixtures.js";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -197,6 +198,90 @@ describe("project object store (rev 12/14 D)", () => {
     expect(pass.yielded).toBe(true);
     endPendingRoots(pending);
     pass = await pruneObjectStore({ store, graceMs: 60_000, objectFormat: "sha1" });
+    expect(pass.yielded).toBe(false);
+    expect(pass.freedBytes).toBeGreaterThan(0);
+    const env = storeEnv(store);
+    expect(git(store, ["cat-file", "-t", live.tree], env)).toBe("tree");
+    expect(holdsObject(store, dead.tree, env)).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "yields without deleting anything when a lookup fails during the walk (#916)",
+    async () => {
+      const repo = userRepo();
+      const head = git(repo, ["rev-parse", "HEAD"]);
+      const boundary = { commit: head, tree: git(repo, ["rev-parse", "HEAD^{tree}"]) };
+      const live = scratchCapture(repo, { "live.txt": "keep me\n" });
+      const dead = scratchCapture(repo, { "dead.txt": "drop me\n" });
+      const liveOwner = mkdtempSync(join(tmpdir(), "claudexor-store-owner-"));
+      const deadOwner = mkdtempSync(join(tmpdir(), "claudexor-store-owner-"));
+      dirs.push(liveOwner, deadOwner);
+      for (const [capture, owner] of [
+        [live, liveOwner],
+        [dead, deadOwner],
+      ] as const)
+        await retainInObjectStore({
+          projectRoot: repo,
+          source: capture.source,
+          roots: [capture.tree],
+          boundary,
+          objectFormat: "sha1",
+          owner,
+        });
+      rmSync(deadOwner, { recursive: true, force: true });
+      const store = objectStorePath(repo);
+      const env = storeEnv(store);
+      const blob = git(store, ["rev-parse", live.tree + ":live.txt"], env);
+      const old = new Date(Date.now() - 3_600_000);
+      const objects = join(store, "objects");
+      for (const fan of readdirSync(objects).filter((entry) => /^[0-9a-f]{2}$/.test(entry)))
+        for (const name of readdirSync(join(objects, fan)))
+          utimesSync(join(objects, fan, name), old, old);
+      const fan = join(objects, blob.slice(0, 2));
+      chmodSync(fan, 0o000);
+      let pass: Awaited<ReturnType<typeof pruneObjectStore>>;
+      try {
+        pass = await pruneObjectStore({ store, graceMs: 60_000, objectFormat: "sha1" });
+      } finally {
+        chmodSync(fan, 0o755);
+      }
+      expect(pass.yielded).toBe(true);
+      expect(pass.freedBytes).toBe(0);
+      expect(holdsObject(store, blob, env)).toBe(true);
+      expect(holdsObject(store, live.tree, env)).toBe(true);
+      expect(holdsObject(store, dead.tree, env)).toBe(true);
+    },
+  );
+
+  it("prunes old garbage without yielding when the walk reports an object only the user repository holds (#916)", async () => {
+    const repo = userRepo();
+    const head = git(repo, ["rev-parse", "HEAD"]);
+    const boundary = { commit: head, tree: git(repo, ["rev-parse", "HEAD^{tree}"]) };
+    const live = scratchCapture(repo, { "live.txt": "keep me\n" });
+    const dead = scratchCapture(repo, { "dead.txt": "drop me\n" });
+    const liveOwner = mkdtempSync(join(tmpdir(), "claudexor-store-owner-"));
+    const deadOwner = mkdtempSync(join(tmpdir(), "claudexor-store-owner-"));
+    dirs.push(liveOwner, deadOwner);
+    for (const [capture, owner] of [
+      [live, liveOwner],
+      [dead, deadOwner],
+    ] as const)
+      await retainInObjectStore({
+        projectRoot: repo,
+        source: capture.source,
+        roots: [capture.tree],
+        boundary,
+        objectFormat: "sha1",
+        owner,
+      });
+    rmSync(deadOwner, { recursive: true, force: true });
+    const store = objectStorePath(repo);
+    const old = new Date(Date.now() - 3_600_000);
+    const objects = join(store, "objects");
+    for (const fan of readdirSync(objects).filter((entry) => /^[0-9a-f]{2}$/.test(entry)))
+      for (const name of readdirSync(join(objects, fan)))
+        utimesSync(join(objects, fan, name), old, old);
+    const pass = await pruneObjectStore({ store, graceMs: 60_000, objectFormat: "sha1" });
     expect(pass.yielded).toBe(false);
     expect(pass.freedBytes).toBeGreaterThan(0);
     const env = storeEnv(store);

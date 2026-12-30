@@ -12592,7 +12592,7 @@ code touching one of these areas must honor it or change it explicitly here.
   from live root records (a dry run counts the runs it would retire as dead
   too), yields to a live import (pending records against a prune lock), gives
   the event loop a turn every 2,048 loose objects it walks, and
-  never prunes objects younger than one hour. Past that hour it also removes a pack
+  never prunes objects younger than one hour. When the walk reports an object missing that the store actually holds, the prune yields and deletes nothing. Past that hour it also removes a pack
   that an interrupted Git was still streaming a big file into
   (`objects/pack/tmp_*`), and a pack goes with all that Git put beside it (a fetched
   one's `.promisor` and `.rev`). A root record appears whole by one

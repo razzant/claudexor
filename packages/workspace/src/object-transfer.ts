@@ -17,6 +17,7 @@ import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileSink, gitObserved, GitOperationError } from "./git-observed.js";
+import { existsStrict } from "./fs-presence.js";
 import {
   removeAfterDirectGit,
   scopeMarkerOf,
@@ -206,6 +207,30 @@ export async function missingObjects(
     .split("\n")
     .filter((line) => line.endsWith(" missing"))
     .map((line) => line.slice(0, -" missing".length));
+}
+
+/** True when the store actually holds an oid (loose or in a pack), even though alookup just reported it missing. Fail-closed: any read failure other than amissing pack directory counts as held, so an incomplete walk aborts the pruneinstead of deleting a live object. */
+export function storeHoldsObject(endpoint: ObjectEndpoint, oid: string): boolean {
+  try {
+    if (existsStrict(looseObjectPath(endpoint.objectsDir, oid))) return true;
+    const packDir = join(endpoint.objectsDir, "pack");
+    let entries: string[];
+    try {
+      entries = readdirSync(packDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      return true;
+    }
+    const hashLength: 20 | 32 = oid.length === 64 ? 32 : 20;
+    for (const entry of entries) {
+      if (!entry.endsWith(".idx")) continue;
+      if (packIndexObjectIds(join(packDir, entry), hashLength).includes(oid)) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /** Refuse before writing when the destination cannot hold what is about to be
