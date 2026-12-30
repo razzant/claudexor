@@ -299,13 +299,15 @@ architecture reference. For a caller this means:
   `valuationUsd` is null unless every model reports a list-price basis.
 - A cut and resumed reply returns `incomplete` without a message. The stream
   cannot tell a continuation from a fresh answer. You decide whether to retry.
-- When the CLI reports `connection_failed` or `no_response` without an HTTP
-  status, read the symptom in `problem.context.apiError`. Both `problem.code`
-  and `problem.context.failure.cause` are `transport_unknown`. A connection failure
-  may also give `problem.context.errorCode` (`ECONNRESET`, `ENOTFOUND` or
-  `ECONNREFUSED`). Both return no message and `retryable: false`. The outcome is
-  `unknown` or, after generation started, `incomplete`. Zero reported usage and
-  no visible retries still leave delivery uncertain.
+- The `apiError` field in `problem.context` identifies `connection_failed` or
+  `no_response` only on a complete, non-cancelled stream with one terminal API
+  error and a null or absent HTTP status. More specific outcomes such as a
+  content refusal take precedence. For either symptom, `problem.code` and
+  `failure.cause` are `transport_unknown`. A connection failure may add `errorCode` in
+  the same context (`ECONNRESET`, `ENOTFOUND` or `ECONNREFUSED`). Both return
+  no message and `retryable: false`. The outcome is `unknown` or, after generation
+  started, `incomplete`. Even with zero reported usage and no visible retries, delivery
+  remains uncertain.
 - A conversation that is too long returns `context_overflow` (`failure.cause`
   `context_overflow`, scope `request`), so shorten it before the next
   operation; `terminalReason` tells the two refusals apart. `blocking_limit` is

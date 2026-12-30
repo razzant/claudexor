@@ -9,6 +9,8 @@ const request = ModelCallRequest.parse({
   messages: [{ role: "user", content: "Say hello." }],
 });
 const turn = { session_id: "test", user_message_uuids: ["turn"] };
+const resultSentinel = "fixture-result-marker";
+const stderrSentinel = "fixture-stderr-marker";
 const network = { connection: "network", connection_code: "ENOTFOUND" };
 const notice = {
   ...turn,
@@ -28,7 +30,7 @@ const end = {
   terminal_reason: "api_error",
   api_error: "connection_failed",
   stop_reason: "stop_sequence",
-  result: "Fixture text: ECONNRESET",
+  result: `${resultSentinel} ECONNRESET`,
   duration_api_ms: 0,
   usage: {
     input_tokens: 0,
@@ -61,23 +63,19 @@ function run(frames: readonly unknown[], { cancelled = false, stdoutEnded = true
       signal: null,
       stdout: Buffer.from(frames.map((frame) => JSON.stringify(frame) + "\n").join("")),
       stdoutEnded,
-      stderr: "No response from API. ECONNREFUSED",
+      stderr: `${stderrSentinel} No response from API. ECONNREFUSED`,
     },
   });
 }
 
 describe("raw Claude transport failures", () => {
-  it.each([
-    ["connection_failed", "Claude Code reported a connection failure."],
-    ["no_response", "Claude Code received no response from the API."],
-  ])("names %s from the result alone even without retries or usage", (apiError, message) => {
+  it.each(["connection_failed", "no_response"])("keeps %s diagnostics private", (apiError) => {
     const result = run([{ ...end, api_error: apiError }]);
     expect(result).toMatchObject({
       outcome: "unknown",
       message: null,
       problem: {
         code: "transport_unknown",
-        message,
         retryable: false,
         context: {
           apiError,
@@ -85,6 +83,9 @@ describe("raw Claude transport failures", () => {
         },
       },
     });
+    const serialized = JSON.stringify(result.problem);
+    expect(serialized).not.toContain(resultSentinel);
+    expect(serialized).not.toContain(stderrSentinel);
     expect(result.problem?.context).not.toHaveProperty("requestDelivery");
     expect(result.problem?.context).not.toHaveProperty("generationStarted");
     expect(result.problem?.context).not.toHaveProperty("errorCode");
