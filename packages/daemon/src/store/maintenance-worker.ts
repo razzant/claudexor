@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { isMainThread, parentPort, workerData, type MessagePort } from "node:worker_threads";
 import { readRunFilesPage } from "@claudexor/workspace";
+import { readRepeatedRequests } from "./accepted-copies.js";
 import { BLOB_OWNER_PREDICATE } from "./blob-files.js";
 import { mapStoreError, sqlitePrimaryCode, StoreCorruptError } from "./errors.js";
 import { STORE_WORKER_DATA_KEY } from "./flusher-protocol.js";
@@ -176,6 +177,7 @@ export async function runMaintenanceWorker(
   const inventoryMemo = createRetentionInventoryMemo();
   port.on("message", (request: MaintenanceRequest) => {
     let response: MaintenanceResponse;
+    Atomics.store(data.clock, 0, process.hrtime.bigint());
     try {
       switch (request.kind) {
         case "integrity_check":
@@ -208,6 +210,18 @@ export async function runMaintenanceWorker(
             result: readRunFilesPage(request.read, request.runs, SLICE_BUDGET_MS),
           };
           break;
+        case "repeated_requests_step":
+          response = {
+            id: request.id,
+            ok: true,
+            result: readRepeatedRequests(
+              { prepare },
+              request.blobsDir,
+              request.after,
+              SLICE_BUDGET_MS,
+            ),
+          };
+          break;
       }
     } catch (error) {
       const mapped = mapStoreError(error, "maintenance worker");
@@ -217,6 +231,8 @@ export async function runMaintenanceWorker(
         error: error instanceof Error ? error.message : String(error),
         ...(mapped instanceof StoreCorruptError ? { code: "store_corrupt" as const } : {}),
       };
+    } finally {
+      Atomics.store(data.clock, 1, process.hrtime.bigint());
     }
     port.postMessage(response);
   });

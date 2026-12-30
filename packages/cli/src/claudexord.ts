@@ -369,7 +369,7 @@ export async function main(): Promise<void> {
           .integrityCheck()
           .then(async (result) => {
             if (result.ok && admission.snapshot() === "normal")
-              await value.maintenance.sweepOrphans();
+              await value.reclaimAfterStartup(abort.signal);
           })
           .catch((error) => log(`store maintenance: ${String(error)}`));
         log(`startup admission: normal product admission open (${processMemoryFields()})`);

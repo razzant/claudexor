@@ -19,6 +19,8 @@ export interface AppendLanding {
    * routed through it): a failure the file holds is left for the producer,
    * neither thrown here nor consumed. */
   aside?: boolean;
+  /** A batch of only best-effort lines leaves no close error for a later caller. */
+  bestEffort?: boolean;
 }
 
 interface QueuedAppend {
@@ -91,8 +93,8 @@ interface WriteOutcome {
  * close that fails after every byte was written fails no landing: write
  * accepted every byte, as an inline append's does, so the batch has landed;
  * the close failure goes to every barrier in flight that covers the batch,
- * else the file holds it the same way. A failure never poisons later appends
- * or barriers and never becomes an unhandled rejection.
+ * else the file holds it unless every append was best-effort. A failure never
+ * poisons later appends or barriers and never becomes an unhandled rejection.
  */
 class OrderedAppender {
   private readonly files = new Map<string, AppendFile>();
@@ -217,8 +219,7 @@ class OrderedAppender {
         end += batch[whole]!.bytes;
         if (end > outcome.written) break;
       }
-      // A close failure is the batch's own: the barriers that cover the batch
-      // hear it before it lands (landing resolves them); else it is held after.
+      // Report close errors before landing resolves the covering barriers.
       const closing = outcome.closeFailure;
       const heard =
         closing !== undefined &&
@@ -229,7 +230,8 @@ class OrderedAppender {
       // that are missing or torn.
       if (outcome.failure)
         this.lose(file, [...batch.slice(whole), ...file.queue.splice(0)], outcome.failure.error);
-      else if (closing && !heard) this.hold(file, closing.error);
+      else if (closing && !heard && batch.some((line) => !line.landing?.bestEffort))
+        this.hold(file, closing.error);
     }
     file.writing = false;
     this.forgetIdle(file);

@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
+import { processTiming } from "@claudexor/util";
 import { DaemonLoopFacts } from "@claudexor/schema";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -97,6 +98,48 @@ describe("LoopFactsWindow", () => {
 });
 
 describe("startLoopFacts / loopFacts", () => {
+  it("cuts maintenance at the loop boundary even if collecting facts takes longer", () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let now = 1n;
+    const read = vi.spyOn(process.hrtime, "bigint").mockImplementation(() => now);
+    const before = new BigInt64Array(new SharedArrayBuffer(16));
+    const after = new BigInt64Array(new SharedArrayBuffer(16));
+    const stop = startLoopFacts(10);
+    const cpu = vi.spyOn(process, "threadCpuUsage").mockImplementation(() => {
+      now += 1_000_000n; // by the time sampling finishes, both stamps are visible
+      return { user: 1, system: 1 };
+    });
+    try {
+      processTiming.trackMaintenance(before, "integrity_check");
+      processTiming.trackMaintenance(after, "thread_closure");
+      now += 10_000_000n;
+      before.set([2_000_001n, now - 1n]);
+      after.set([1_000_001n, now + 1n]);
+      vi.advanceTimersByTime(10);
+      expect(loopFacts()?.windowMs).toBe(10);
+      expect(processTiming.windowSections()).toMatchObject({
+        longestMaintenance: { kind: "integrity_check", durationMs: 8 },
+        activeMaintenance: { kind: "thread_closure", ageMs: 9 },
+      });
+      now += 9_000_000n;
+      vi.advanceTimersByTime(10);
+      expect(processTiming.windowSections()).toMatchObject({
+        longestMaintenance: { kind: "thread_closure", durationMs: 9 },
+        activeMaintenance: null,
+      });
+      processTiming.finishMaintenance(after); // reply delivered after both closes
+      vi.advanceTimersByTime(10);
+      expect(processTiming.windowSections().longestMaintenance).toBeNull();
+    } finally {
+      processTiming.finishMaintenance(before);
+      processTiming.finishMaintenance(after);
+      stop();
+      cpu.mockRestore();
+      read.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("is null until a window completes, serves the last window, and stops cleanly", async () => {
     expect(loopFacts()).toBeNull();
     const stop = startLoopFacts(20);

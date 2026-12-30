@@ -226,6 +226,8 @@ export async function handleMaintenanceRoute(
           truncated: _truncated,
           effects: _effects,
           deleted_lanes: _deletedLanes,
+          released_copies: _releasedCopies,
+          kept_copies: _keptCopies,
           ...legacy
         } = parsed;
         ctx.json(res, 200, legacy);

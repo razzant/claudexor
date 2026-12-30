@@ -1,7 +1,9 @@
 /** Ordinary Claude attempts must keep their dispatch and conversation behavior. */
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, promises, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
+import { RESUME_SESSION_MISSING } from "@claudexor/core";
 import { EventLog, readRunEvents } from "@claudexor/event-log";
 import { parse } from "yaml";
 import {
@@ -135,6 +137,33 @@ it("fix8 budget stop clears the served account and model's earlier refusal", asy
   expect(o.resumable?.["carriers"]).toEqual(["native", "native_moved"]);
   expect([...marks]).toEqual(["a/m2"]);
 });
+
+it.each([
+  { also: "nothing else", frames: [], goes: ["a", null] },
+  { also: "an API 400", frames: [{ type: "error", payload: { api_error_status: 400 } }] },
+] as const)(
+  "a missing session, which also rejects the resume, starts a new one unless a history was refused too ($also)",
+  async ({ frames, ...expected }) => {
+    const o = await run({
+      ...fixture(),
+      input: boundInput,
+      script: function* (ctx) {
+        if (!ctx.resume) return yield* finish(ctx);
+        for (const frame of frames) yield ctx.emit({ ...frame, error: "fixture refusal" });
+        yield ctx.emit({ type: "error", error: "result subtype: error_during_execution" });
+        yield complete(ctx, 1, {
+          code: RESUME_SESSION_MISSING,
+          native_session_id: ctx.resume,
+          harness_reported_error: true,
+          stderr_tail: `No conversation found with session ID: ${randomUUID()}`,
+        });
+      },
+    });
+    const goes = "goes" in expected ? [expected.goes] : [];
+    expect(dispatches(o)).toEqual([["a", SID], ...goes]);
+    expect(o.result.lifecycle).toBe(goes.length ? "succeeded" : "failed");
+  },
+);
 
 it("fix8 ordinary fresh Continue publishes its new native thread binding", async () => {
   const f = {

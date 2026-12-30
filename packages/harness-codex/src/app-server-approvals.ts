@@ -21,10 +21,13 @@ import {
   type JsonObject,
 } from "./app-server-protocol.js";
 
-const FILE_APPROVAL = "item/fileChange/requestApproval";
+export const FILE_APPROVAL = "item/fileChange/requestApproval";
 const COMMAND_APPROVAL = "item/commandExecution/requestApproval";
 const MCP_ELICITATION = "mcpServer/elicitation/request";
 const MAX_REVIEW_CHARS = 32_000;
+
+type FileChange = { path: string; kind: { type: unknown; move_path?: string }; diff: string };
+type ReviewAction = { changes: FileChange[] } | { command: string; cwd: string };
 
 interface ApprovalDependencies {
   spec: HarnessRunSpec;
@@ -40,9 +43,8 @@ interface ApprovalDependencies {
  * Register without awaiting the answer: turn/start may itself wait on approval. */
 export class CodexApprovals {
   private readonly channel;
-  private readonly items = new Map<string, JsonObject>();
-  /** Review length of an item too large to cache, so its refusal names the size. */
-  private readonly oversized = new Map<string, number>();
+  /** Keep only the review length for an oversized action. */
+  private readonly items = new Map<string, ReviewAction | number>();
   private readonly seen = new Set<number | string>();
   private readonly pending = new Map<number | string, AbortController>();
   private readonly eventRequests = new WeakMap<JsonObject, InteractionRequest>();
@@ -54,7 +56,7 @@ export class CodexApprovals {
     this.channel = interactionChannelFromSpec(deps.spec);
   }
 
-  observe(frame: JsonObject): boolean {
+  observe(frame: JsonObject, checks?: { checkedFilePaths: number }): boolean {
     const method = frame["method"];
     const id = frame["id"];
     const params = asObject(frame["params"]);
@@ -161,7 +163,7 @@ export class CodexApprovals {
           "Codex reused a server request id",
         );
       this.seen.add(id);
-      const details = this.reviewDetails(method, params);
+      const details = this.live() ? this.reviewDetails(method, params, checks) : null;
       if (!this.live() || typeof details !== "string")
         refuseCodexServerRequest(
           frame,
@@ -222,18 +224,18 @@ export class CodexApprovals {
       if (typeof item?.["id"] === "string") {
         const key = JSON.stringify([params?.["turnId"], item["id"]]);
         this.items.delete(key);
-        this.oversized.delete(key);
+        const { spec } = this.deps;
+        if (!this.channel || spec.access === "readonly" || !this.live()) return false;
         // Cache only reviewable changes, never an unbounded transcript/tool output.
         const action =
           item["type"] === "fileChange"
-            ? fileChanges(item["changes"], this.deps.spec)
-            : item["type"] === "commandExecution"
-              ? commandDetails(item, this.deps.spec)
+            ? fileChanges(item["changes"])
+            : item["type"] === "commandExecution" && spec.access === "full"
+              ? commandDetails(item, spec)
               : null;
         if (action) {
           const review = reviewText(action);
-          if (typeof review === "string") this.items.set(key, action);
-          else this.oversized.set(key, review);
+          this.items.set(key, typeof review === "string" ? action : review);
         }
       }
     }
@@ -281,11 +283,14 @@ export class CodexApprovals {
   private releaseAll(): void {
     for (const id of this.pending.keys()) this.release(id);
     this.items.clear();
-    this.oversized.clear();
   }
 
   /** The review text, the length of one too large to review, or null when unreviewable. */
-  private reviewDetails(method: string, params: JsonObject | null): string | number | null {
+  private reviewDetails(
+    method: string,
+    params: JsonObject | null,
+    checks?: { checkedFilePaths: number },
+  ): string | number | null {
     if (
       !params ||
       params["threadId"] !== this.deps.threadId() ||
@@ -311,29 +316,45 @@ export class CodexApprovals {
     )
       return null;
     const key = JSON.stringify([params["turnId"], params["itemId"]]);
-    const item = this.items.get(key);
-    const oversized = this.oversized.get(key) ?? null;
-    let action: JsonObject;
+    const stored = this.items.get(key);
+    const item = typeof stored === "number" ? undefined : stored;
+    const oversized = typeof stored === "number" ? stored : null;
+    let action: ReviewAction;
     if (method === FILE_APPROVAL) {
       if (params["grantRoot"] != null) return null;
-      if (!item?.["changes"]) return oversized;
+      if (!item || !("changes" in item)) return oversized;
       action = item;
     } else {
       if (params["kind"] != null && params["kind"] !== "command") return null;
+      const cached = item && "command" in item ? item : undefined;
       const command = commandDetails(
-        { command: params["command"] ?? item?.["command"], cwd: params["cwd"] ?? item?.["cwd"] },
+        { command: params["command"] ?? cached?.command, cwd: params["cwd"] ?? cached?.cwd },
         this.deps.spec,
       );
       if (!command) return oversized;
       action = command;
     }
-    return reviewText({
+    const review = reviewText({
       method,
       workspace: this.deps.spec.cwd,
       environmentId: params["environmentId"] ?? null,
       reason: params["reason"] ?? null,
       ...action,
     });
+    // The request may never arrive, or its reason alone may put it over the limit.
+    // Resolve both ends of every move against the live roots just before offering.
+    if (typeof review === "string" && "changes" in action) {
+      const { cwd, auxiliary_writable_roots } = this.deps.spec;
+      for (const { path, kind } of action.changes) {
+        if (checks) checks.checkedFilePaths++;
+        if (!reviewPath(path, cwd, auxiliary_writable_roots)) return null;
+        if (kind.move_path != null) {
+          if (checks) checks.checkedFilePaths++;
+          if (!reviewPath(kind.move_path, cwd, auxiliary_writable_roots)) return null;
+        }
+      }
+    }
+    return review;
   }
 
   private async answer(
@@ -415,35 +436,27 @@ function reviewText(value: JsonObject): string | number {
 /** The run's reviewable surface: its cwd plus the auxiliary roots it was granted. */
 type ReviewScope = Pick<HarnessRunSpec, "cwd" | "auxiliary_writable_roots">;
 
-function fileChanges(value: unknown, scope: ReviewScope): JsonObject | null {
+function fileChanges(value: unknown): ReviewAction | null {
   if (!Array.isArray(value) || !value.length) return null;
-  const changes: JsonObject[] = [];
+  const changes: FileChange[] = [];
   for (const raw of value) {
     const change = asObject(raw);
     const kind = asObject(change?.["kind"]);
+    const move = kind?.["move_path"];
     if (
       !change ||
       typeof change["path"] !== "string" ||
       !change["path"] ||
       typeof change["diff"] !== "string" ||
+      (move != null && typeof move !== "string") ||
       !["add", "delete", "update"].includes(String(kind?.["type"]))
-    )
-      return null;
-    const paths = [change["path"], kind?.["move_path"]];
-    if (
-      paths.some(
-        (path) =>
-          path != null &&
-          (typeof path !== "string" ||
-            !reviewPath(path, scope.cwd, scope.auxiliary_writable_roots)),
-      )
     )
       return null;
     changes.push({
       path: change["path"],
       kind: {
         type: kind!["type"],
-        ...(kind?.["move_path"] != null ? { move_path: kind["move_path"] } : {}),
+        ...(move != null ? { move_path: move } : {}),
       },
       diff: change["diff"],
     });
@@ -451,7 +464,7 @@ function fileChanges(value: unknown, scope: ReviewScope): JsonObject | null {
   return { changes };
 }
 
-function commandDetails(value: JsonObject, scope: ReviewScope): JsonObject | null {
+function commandDetails(value: JsonObject, scope: ReviewScope): ReviewAction | null {
   const command = value["command"];
   const directory = value["cwd"];
   return typeof command === "string" &&

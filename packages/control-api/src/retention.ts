@@ -31,6 +31,7 @@ import { treeReclaimableBytes } from "./retention-bytes.js";
 import { ageStampOf, recordKeepReason, runKeepReason } from "./retention-candidates.js";
 import { retentionDeferral } from "./retention-anchors.js";
 import { readRuns } from "./retention-run-files.js";
+import { releaseUntouchedCopies } from "./retention-kept-copies.js";
 import { sweepProjectRuntimeArtifacts } from "./retention-runtime-cleanup.js";
 import { scanDataRootUnrecognized, type DataRootMode } from "./retention-data-root.js";
 import {
@@ -485,6 +486,14 @@ export async function runRetentionPass(
   freedBytes += runtimeCleanup.freedBytes;
   effectsUnknown ||= runtimeCleanup.effectsUnknown;
 
+  // Last: nothing above may see a copy gone that a preview still sees. Its run is judged without
+  // it by the next pass.
+  const copies = await releaseUntouchedCopies({
+    ...{ projects, records: recordsById, referenced, cutoff: runCutoff, dryRun, errors },
+    ...{ signal: deps.signal, deferred, refreshProof, proofCurrent },
+  });
+  for (const copy of copies.released_copies) freedBytes += copy.freed_bytes;
+
   if (truncated) {
     deps.onTruncated?.();
     deps.onBatchTruncated?.();
@@ -546,6 +555,7 @@ export async function runRetentionPass(
     holds,
     truncated: truncated || invalidated || deps.signal?.aborted === true,
     deleted_reviews: deletedReviews,
+    ...copies,
     freed_bytes: freedBytes,
     ...(effectsUnknown ? { effects: "unknown" } : {}),
     errors,

@@ -249,7 +249,12 @@ describe("soft run time limit reached notification", () => {
 });
 
 describe("timelineEvents classifies a workspace settlement failure (#411f)", () => {
-  it("is a warning row whose cause is not mistaken for a run error", () => {
+  it.each([
+    ["dispose", "EBUSY: resource busy. Files may remain at /kept/tree"],
+    ["custody", null],
+    ["retain", null],
+    ["resumable", null],
+  ])("adds the cause and path only for disposal (stage %s)", (stage, detail) => {
     const rows = timelineEvents({}, [
       {
         type: "workspace.settlement_failed",
@@ -257,7 +262,7 @@ describe("timelineEvents classifies a workspace settlement failure (#411f)", () 
           attempt_id: "a01",
           envelope_id: "env-1",
           root: "/kept/tree",
-          stage: "dispose",
+          stage,
           cause: "EBUSY: resource busy",
         },
       },
@@ -265,6 +270,7 @@ describe("timelineEvents classifies a workspace settlement failure (#411f)", () 
     expect(rows).toHaveLength(1);
     expect(rows[0]!.severity).toBe("warning");
     expect(rows[0]!.attemptId).toBe("a01");
+    expect(rows[0]!.detail).toBe(detail);
   });
 });
 

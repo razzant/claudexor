@@ -1,5 +1,7 @@
 import { rmSync } from "node:fs";
 import { removeTree } from "@claudexor/util";
+import type { DirectoryProgress } from "./directory-progress.js";
+import { PreparationCancelled } from "./git-run.js";
 
 /**
  * Keep a cleanup fault beside the outcome it followed, never in its place: a
@@ -55,14 +57,25 @@ export async function withDisposableScratch<T>(
  * the outcome and says so: the fault is noted beside it and named after its message.
  * Resolves to what to throw.
  */
-export async function discardUnstartedEnvelope(base: string, refusal: unknown): Promise<unknown> {
+export async function discardUnstartedEnvelope(
+  base: string,
+  refusal: unknown,
+  progress?: DirectoryProgress,
+): Promise<unknown> {
+  progress?.cleanup();
   try {
     await removeTree(base, { lastEntry: "owner.json" });
+    progress?.send("Cleanup finished.");
   } catch (fault) {
-    noteCleanupFault(refusal, fault);
-    if (refusal instanceof Error) {
-      const why = fault instanceof Error ? fault.message : String(fault);
-      refusal.message = `${refusal.message}; its never-started envelope ${base} could not be removed: ${why}`;
+    progress?.send({ base, error: fault });
+    const why = fault instanceof Error ? fault.message : String(fault);
+    // The caller sees the stop and the attempt records the concurrent failure.
+    for (const error of refusal instanceof PreparationCancelled
+      ? [refusal, refusal.cause]
+      : [refusal]) {
+      noteCleanupFault(error, fault);
+      if (error instanceof Error)
+        error.message = `${error.message}; its never-started envelope ${base} could not be removed: ${why}`;
     }
   }
   return refusal;

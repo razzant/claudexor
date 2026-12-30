@@ -39,9 +39,11 @@ export function createCommandReferenceAccumulator(
   store: EngineStore,
   retained: (pid: number) => boolean,
   referencedRunIds = new Set<string>(),
+  openRunIds = new Set<string>(),
 ) {
   const memo = getStoreInventoryMemo(store);
   const aliases = new Map<string, string>();
+  const links: Array<[string, string]> = [];
   const records: DiskRetentionReferences["records"] = [];
   const byRun = new Map<string, StoredRunRecord>();
   const active = new Set<string>();
@@ -50,11 +52,12 @@ export function createCommandReferenceAccumulator(
   const uncertainNativeOwners = new Map<string, InventoryUncertainOwner>();
   const unsettledDeliveries = new Map<string, UnsettledDeliveryHold>();
 
-  const add = (id: string | null | undefined) => {
-    if (!id) return;
-    referencedRunIds.add(id);
-    const runId = aliases.get(id);
-    if (runId) referencedRunIds.add(runId);
+  const add = (id: string | null | undefined, ended = false) => {
+    for (const name of [id, id && aliases.get(id)]) {
+      if (!name) continue;
+      referencedRunIds.add(name);
+      if (!ended) openRunIds.add(name);
+    }
   };
 
   const addRecord = (incoming: InventoryCommandRecord) => {
@@ -87,11 +90,38 @@ export function createCommandReferenceAccumulator(
     }
   };
 
+  /** An open chat keeps all that a thread export reaches from it, the runs as well as their
+   * conversations: the export follows these links both ways (`readThreadClosure`), and one that
+   * is gone makes it partial. */
+  const openLinked = () => {
+    const linked = new Map<string, string[]>();
+    const link = (from: string, to: string) => {
+      const known = linked.get(from);
+      if (known) known.push(to);
+      else linked.set(from, [to]);
+    };
+    for (const pair of links) {
+      const [id, source] = pair.map((name) => aliases.get(name) ?? name) as [string, string];
+      link(id, source);
+      link(source, id);
+    }
+    const pending = [...openRunIds];
+    for (let id = pending.pop(); id !== undefined; id = pending.pop())
+      for (const next of linked.get(id) ?? []) {
+        if (openRunIds.has(next)) continue;
+        add(next);
+        pending.push(next);
+      }
+  };
+
   const sink = {
     addReference: add,
+    addLink: (id: string, source: string) => {
+      links.push([id, source]);
+    },
     addAlias: (id: string, runId: string) => {
       aliases.set(id, runId);
-      if (referencedRunIds.has(id)) add(runId);
+      if (referencedRunIds.has(id)) add(runId, !openRunIds.has(id));
     },
     addRecord,
     setActive: (id: string, isActive: boolean) => {
@@ -130,6 +160,8 @@ export function createCommandReferenceAccumulator(
     ingestSlice(slice: {
       aliases: ReadonlyArray<[string, string]>;
       referencedRunIds: readonly string[];
+      endedReferences: readonly string[];
+      links: ReadonlyArray<[string, string]>;
       records: readonly InventoryCommandRecord[];
       activeCommandIds: readonly string[];
       nativeRunDirs: readonly string[];
@@ -145,6 +177,8 @@ export function createCommandReferenceAccumulator(
       }
       for (const [id, runId] of slice.aliases) aliases.set(id, runId);
       for (const ref of slice.referencedRunIds) add(ref);
+      for (const ref of slice.endedReferences) add(ref, true);
+      for (const link of slice.links) links.push(link);
       for (const entry of slice.records) addRecord(entry);
       for (const id of slice.activeCommandIds) active.add(id);
       for (const dir of slice.nativeRunDirs) nativeRunDirs.add(dir);
@@ -154,7 +188,8 @@ export function createCommandReferenceAccumulator(
     },
     finalizeOrder() {
       records.sort((a, b) => byRun.get(a.runId)!.firstRowid - byRun.get(b.runId)!.firstRowid);
-      for (const id of [...referencedRunIds]) add(id);
+      for (const id of [...referencedRunIds]) add(id, !openRunIds.has(id));
+      openLinked();
     },
     nativeReferenceError: () =>
       [...uncertainNativeOwners.values()]

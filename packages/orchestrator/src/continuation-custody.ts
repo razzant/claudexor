@@ -227,17 +227,40 @@ export async function releaseEnvelope(
   await wsm.dispose(env, onReleaseStarted);
 }
 
+/** A copy has a slot but no adapter attempt yet. Only a failed removal
+ * needs the envelope identity and the path of the entire unfinished base. */
+export function directoryProgress(
+  log: EventLog,
+): NonNullable<CreateEnvelopeOptions["onDirectoryProgress"]> {
+  return (slot, id, message) => {
+    if (typeof message !== "string")
+      return settlementFailed(
+        log,
+        { id, attempt_id: slot, base: message.base },
+        "dispose",
+        message.error,
+      );
+    emitBestEffort(log, "harness.event", {
+      type: "status",
+      source: "claudexor",
+      phase: "workspace.directory_preparation",
+      title: `Directory copy [${slot}]`,
+      text: message,
+    });
+  };
+}
+
 type SettlementStage = "custody" | "dispose" | "retain" | "resumable";
 
 /**
- * One typed diagnostic for a settlement failure, emitted before the deferred
- * terminal is published (MCP run detail carries no timeline). It never changes
+ * One typed diagnostic for a settlement failure, including disposal before
+ * handoff (MCP run detail carries no timeline). It never changes
  * the outcome: its own failure is ignored, and the original error keeps its path.
  * Made aside, it never takes another line's held failure from the run (#704).
  */
 function settlementFailed(
   log: EventLog | undefined,
-  env: WorkspaceEnvelope,
+  env: WorkspaceEnvelope | { id: string; attempt_id: string; base: string },
   stage: SettlementStage,
   error: unknown,
 ): void {
@@ -246,7 +269,7 @@ function settlementFailed(
       emitBestEffort(log, "workspace.settlement_failed", {
         attempt_id: env.attempt_id,
         envelope_id: env.id,
-        root: env.worktree_path,
+        root: "base" in env ? env.base : env.worktree_path,
         stage,
         cause: safeErrorMessage(error),
       });

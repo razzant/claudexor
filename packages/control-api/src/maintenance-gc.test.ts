@@ -8,6 +8,8 @@ const report = {
   held: { roots: 1, native_homes: 0 },
   holds: [{ class: "missing_partition", count: 1, example: "project A" }],
   deleted_lanes: 2,
+  released_copies: [{ run_id: "run-old", project_root: "/project", freed_bytes: 1 }],
+  kept_copies: [{ reason: "work", count: 1, example: "run-edited: /copy" }],
   truncated: true,
   effects: "unknown",
 };
@@ -96,6 +98,8 @@ it.each([undefined, false, true])(
           truncated: true,
           effects: true,
           deleted_lanes: true,
+          released_copies: true,
+          kept_copies: true,
         }).safeParse(body).success,
       ).toBe(true);
     }

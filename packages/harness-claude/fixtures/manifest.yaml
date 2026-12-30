@@ -269,6 +269,15 @@ fixtures:
     cli_version: "2.1.358"
     recorded_at: "2026-12-24"
     sanitized: "ids, paths, bundled agents and plugins"
+  # The unmodified CLI in an isolated state with a dummy key and a loopback
+  # provider, given `--resume` with the id of a session whose transcript was
+  # deleted (stream-json input and output). This frame is its whole stdout. The CLI
+  # also prints the sentence of `errors` on stderr, exits 1 and sends no request.
+  signals/resume-target-not-found-2.1.358.jsonl:
+    source: recorded
+    cli_version: "2.1.358"
+    recorded_at: "2026-12-29"
+    sanitized: "ids"
   # SYNTHETIC — to be replaced at the next paid smoke that trips a real
   # auto-compaction. A cheap live compact_boundary was not reachable (a
   # single-exchange -p run cannot be compacted; stuffing context to the

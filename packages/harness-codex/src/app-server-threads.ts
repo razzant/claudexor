@@ -5,11 +5,11 @@ import {
   asObject,
   CodexRpcError,
   CodexServerRequestRefusal,
-  codexAppServerEvents,
   codexRequestRefusal,
   errorText,
   type JsonObject,
 } from "./app-server-protocol.js";
+import { mapQueuedCodexEvents } from "./app-server-frame.js";
 import { codexNativeWarningEvents, isCodexNativeWarningMethod } from "./app-server-warnings.js";
 import { CODEX_INVALID_REQUEST } from "./missing-capability.js";
 import { parseCodexEvent, parseCodexStderrFailure, type CodexParseState } from "./parse.js";
@@ -242,7 +242,7 @@ export class CodexSubagentThreads {
       this.states.set(threadId, state);
     }
     if (typeof method === "string" && SUBAGENT_LIFECYCLE_METHODS.has(method)) return [];
-    const mapped = codexAppServerEvents(notification, sessionId, state);
+    const mapped = mapQueuedCodexEvents(notification, sessionId, state);
     if (!mapped) return null;
     const turnId = params?.["turnId"];
     const tag: JsonObject = {

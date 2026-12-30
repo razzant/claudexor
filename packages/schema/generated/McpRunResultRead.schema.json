@@ -2820,7 +2820,7 @@
                 "cause"
               ],
               "additionalProperties": false,
-              "description": "An isolated envelope kept for continuation: continue it with continueFrom, or release it with the discard decision."
+              "description": "An isolated envelope kept for continuation: continue it with continueFrom, or release it with the discard decision. One without changes of its own is released after the run retention window."
             },
             {
               "type": "null"

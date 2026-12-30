@@ -73,8 +73,9 @@ describe("large bodies are written off the request thread before their synchrono
     const record = await status();
     expect((record.params as { prompt: string }).prompt).toBe(prompt);
     expect((record.result as { output: string }).output).toBe(output);
-    // Params, the accepted event, the result and the updated event: all staged.
-    expect(f.bodies().length).toBeGreaterThanOrEqual(4);
+    // Params, the result and the updated event: all staged. The accepted event names its
+    // params, so it is no body of its own.
+    expect(f.bodies().length).toBeGreaterThanOrEqual(3);
     expect(f.bodies().every((write) => write.written === false)).toBe(true);
   });
 
@@ -153,9 +154,9 @@ describe("large bodies are written off the request thread before their synchrono
       idempotencyKey: "draft",
     })) as { draft: { state: string } };
     expect(result.draft, JSON.stringify(result.draft)).toMatchObject({ state: "dispatched" });
-    // The draft, then the successor's parameters and its acceptance record.
+    // The draft, then the successor's parameters; its acceptance record names them.
     const writes = f.bodies().slice(before);
-    expect(writes.length).toBeGreaterThanOrEqual(3);
+    expect(writes.length).toBeGreaterThanOrEqual(2);
     expect(writes.every((write) => write.written === false)).toBe(true);
   });
 

@@ -107,6 +107,19 @@ describe("gcCommand data_root_report capability negotiation", () => {
     expect(out).toContain("would finish 1 purge(s) whose cleanup failed earlier: th-0");
   });
 
+  it("prints the working copies a pass released and the old ones it kept", async () => {
+    mocks.ensureDaemon.mockResolvedValue({ addr, engine: engine(CLAUDEXOR_VERSION) });
+    const released = { run_id: "run-old", project_root: "/project", freed_bytes: 3 * 1024 * 1024 };
+    const kept = { reason: "work", count: 2, example: "run-edited: /copy" };
+    mocks.controlApiFetch.mockResolvedValue(
+      Response.json({ ...RECEIPT, released_copies: [released], kept_copies: [kept] }),
+    );
+    expect(await gcCommand(parseArgs(["gc"]), false)).toBe(0);
+    const out = stdoutSpy.mock.calls.map((call: unknown[]) => String(call[0])).join("");
+    expect(out).toContain("released 1 untouched working copy of stopped runs, 3.0 MiB");
+    expect(out).toContain("old working copies kept, with work in them: 2; run-edited: /copy");
+  });
+
   it("prints no trash line when the receipt omits the opt-in field", async () => {
     mocks.ensureDaemon.mockResolvedValue({
       addr,

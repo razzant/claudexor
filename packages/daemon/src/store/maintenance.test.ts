@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readRunFiles } from "@claudexor/workspace";
+import { processTiming } from "@claudexor/util";
 import { BlobFiles, sha256Hex } from "./blob-files.js";
 import { MaintenanceController } from "./maintenance.js";
 import { Obligations } from "./obligations.js";
@@ -52,6 +53,7 @@ afterEachClosed(async () => {
 });
 async function openStore(
   manualTick = false,
+  closureBarrier?: SharedArrayBuffer,
 ): Promise<{ store: EngineStore; maintenance: MaintenanceController; blobs: BlobFiles }> {
   const store = await EngineStore.open({
     daemonDir: join(root, "daemon"),
@@ -64,6 +66,7 @@ async function openStore(
     workerEntry: builtWorkerEntry("maintenance-worker.js"),
     processStartedAt: Date.now(),
     blobs,
+    hooks: { closureBarrier },
   });
   controllers.push(maintenance);
   return { store, maintenance, blobs };
@@ -119,6 +122,72 @@ const rowTotals = (store: EngineStore) =>
   );
 
 describeStore("maintenance worker (SYNTHESIS_R5 §6.5, §7 p.6; R5_AMENDMENTS A4, C2, C10)", () => {
+  it("times an active read on the worker even after its caller leaves", async () => {
+    const barrier = new SharedArrayBuffer(8);
+    const slots = new Int32Array(barrier);
+    const { maintenance } = await openStore(false, barrier);
+    const abort = new AbortController();
+    processTiming.roll(null, null);
+    const read = maintenance.threadClosure("private-thread", abort.signal);
+    try {
+      await vi.waitUntil(() => Atomics.load(slots, 0) === 1, { timeout: 5000 });
+      abort.abort(new Error("left"));
+      await expect(read).rejects.toThrow("left");
+      processTiming.roll(10_000, "blocked");
+      const facts = processTiming.windowSections();
+      expect(facts.activeMaintenance?.kind).toBe("thread_closure");
+      expect(facts.activeMaintenance!.ageMs).toBeGreaterThanOrEqual(0);
+      expect(JSON.stringify(facts)).not.toContain("private-thread");
+    } finally {
+      Atomics.store(slots, 1, 1);
+      Atomics.notify(slots, 1);
+    }
+    await vi.waitUntil(() => {
+      processTiming.roll(10_000, "released");
+      return processTiming.windowSections().longestMaintenance?.kind === "thread_closure";
+    });
+    expect(processTiming.windowSections().activeMaintenance).toBeNull();
+  });
+
+  it("forgets a worker that exits after starting but before publishing an end", async () => {
+    const { store } = await openStore();
+    const entry = join(root, "unfinished.mjs");
+    writeFileSync(
+      entry,
+      `
+      import { parentPort, workerData } from "node:worker_threads";
+      parentPort.once("message", () => {
+        Atomics.store(workerData.clock, 0, process.hrtime.bigint());
+        parentPort.close();
+      });
+    `,
+    );
+    const worker = new MaintenanceController(store, { workerEntry: entry });
+    controllers.push(worker);
+    processTiming.roll(null, null);
+    await expect(worker.threadClosure("missing")).rejects.toMatchObject({
+      code: "store_maintenance_unavailable",
+    });
+    processTiming.roll(10_000, "exited");
+    expect(processTiming.windowSections()).toMatchObject({
+      longestMaintenance: null,
+      activeMaintenance: null,
+    });
+  });
+
+  it("rejects an uncloneable queued page and hands the slot to the next read", async () => {
+    const { maintenance } = await openStore();
+    const uncloneable = new Proxy([{ dir: root }], {});
+    const first = maintenance.threadClosure("missing");
+    const failed = maintenance.runFiles("keep", uncloneable);
+    const last = maintenance.integrityCheck();
+    await expect(failed).rejects.toMatchObject({ name: "DataCloneError" });
+    expect(await first).toBeNull();
+    expect((await last).ok).toBe(true);
+    processTiming.roll(10_000, "recovered");
+    expect(processTiming.windowSections().activeMaintenance).toBeNull();
+  });
+
   it("runs integrity_check on its own connection and records the fact", async () => {
     const { store, maintenance } = await openStore();
     seedRows(store, 200);

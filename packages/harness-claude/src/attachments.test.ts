@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AnswerAssembly, CONTINUITY_IDENTITY_MISMATCH_CODE, runCliHarness } from "@claudexor/core";
+import {
+  AnswerAssembly,
+  CONTINUITY_IDENTITY_MISMATCH_CODE,
+  RESUME_SESSION_MISSING,
+  runCliHarness,
+} from "@claudexor/core";
 import { HarnessEvent, HarnessRunSpec, type Attachment } from "@claudexor/schema";
 import { describe, expect, it, vi } from "vitest";
 import { CLAUDE_PDF_INPUT } from "./capability-profile.js";
-import { createClaudeAdapter } from "./index.js";
+import { createClaudeAdapter, defaultNativeClaudeConfigDir } from "./index.js";
 
 async function collect(events: AsyncIterable<HarnessEvent>): Promise<HarnessEvent[]> {
   const out: HarnessEvent[] = [];
@@ -595,6 +600,26 @@ describe("Claude native PDF attachment turns", () => {
               ],
         );
         expect(refusalsOf(events)).toHaveLength(mismatch.length);
+      }),
+  );
+
+  it.each([true, false])(
+    "a PDF for a conversation Claude Code cannot find is surely unsent only if none is stored (%s)",
+    async (stored) =>
+      fixture(async (state) => {
+        const project = join(defaultNativeClaudeConfigDir(), "projects", "former-folder");
+        mkdirSync(project, { recursive: true });
+        const transcript = join(project, "previous-turn.jsonl");
+        if (stored) writeFileSync(transcript, "{}\n");
+        const recorded = "../fixtures/signals/resume-target-not-found-2.1.358.jsonl";
+        const lost = JSON.parse(readFileSync(new URL(recorded, import.meta.url), "utf8")) as Frame;
+        const events = await play(state, () => [lost], 1, true, {
+          stderr_tail: "No conversation found with session ID: previous-turn",
+        });
+        rmSync(transcript, { force: true });
+        const code = events.at(-1)?.payload?.["code"];
+        expect(code).toBe(stored ? undefined : RESUME_SESSION_MISSING);
+        expect(refusalsOf(events)).toMatchObject(stored ? [{ kind: "delivery_unknown" }] : []);
       }),
   );
 

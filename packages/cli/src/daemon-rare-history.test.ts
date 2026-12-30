@@ -309,6 +309,7 @@ describe("daemon log writer and rare history (#688, #707)", () => {
     let now = 0;
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(process.hrtime, "bigint").mockImplementation(() => BigInt(now) * 1_000_000n);
     const flush = (ms: number) =>
       measureWork({ operation: "file.fsync", site: "directory" }, () => (now += ms));
     flush(5000);
@@ -325,11 +326,33 @@ describe("daemon log writer and rare history (#688, #707)", () => {
     });
     try {
       flush(2);
+      processTiming.recordCodexMessage(7, () => ({
+        method: "item/started",
+        itemType: "fileChange",
+        bytes: 180,
+        fileChanges: 1,
+        checkedFilePaths: null,
+        quotaWindows: null,
+        phasesMs: { parse: 1, approvals: 6 },
+      }));
+      processTiming.recordCodexMapping(9, () => ({
+        method: "item/completed",
+        itemType: "fileChange",
+        fileChanges: 13,
+      }));
+      const clock = new BigInt64Array(new SharedArrayBuffer(16));
+      processTiming.trackMaintenance(clock, "thread_closure");
+      clock.set([1n, 12_000_001n]);
+      processTiming.finishMaintenance(clock);
       now += 11000;
       vi.advanceTimersByTime(10000);
       const row = JSON.parse(text(rareHistoryPath(path)));
       expect(row.stage).toBe("loop_stall");
       expect(JSON.parse(row.message.slice("loop window delayed ".length))).toMatchObject({
+        longestCodexMessage: { method: "item/started", durationMs: 7, fileChanges: 1 },
+        longestCodexMapping: { method: "item/completed", durationMs: 9, fileChanges: 13 },
+        longestMaintenance: { kind: "thread_closure", durationMs: 12 },
+        activeMaintenance: null,
         ioWork: { "file.fsync": { count: 1, totalMs: 2, maxMs: 2 } },
         longestDisk: [{ site: "directory", durationMs: 2 }],
         worstSyncInWindow: [],

@@ -1,5 +1,11 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { measureWork, processTiming } from "@claudexor/util";
-import { holdsRetainedSources, retainedEnvelopeOfRun } from "@claudexor/workspace";
+import {
+  RETAINED_ENVELOPE_POINTER,
+  holdsRetainedSources,
+  retainedEnvelopeOfRun,
+} from "@claudexor/workspace";
 import type { BlobFiles } from "./blob-files.js";
 import { deleteTargetIdempotencyInTx } from "./idempotency.js";
 import { requireTransaction, runMutation, type SqlWriteContext } from "./mutation.js";
@@ -203,7 +209,9 @@ export class SqlCommandPruner {
                   this.options.log?.(
                     `command retention kept ${candidate.id}: retained sources of run ${candidate.runId} are unreadable: ${error instanceof Error ? error.message : String(error)}`,
                   ),
-                ))
+                ) ||
+                // Its copy went by age alone: the run can be continued while it is there.
+                existsSync(join(candidate.runDir, RETAINED_ENVELOPE_POINTER)))
             ),
         });
         const productIds = selection.victims.map((row) => row.id);

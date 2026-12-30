@@ -114,7 +114,7 @@ export {
   createClaudeModelAdapter,
   reclaimClaudeModelScratch,
 } from "./model.js";
-import { claudePersistence } from "./continuity.js";
+import { claudePersistence } from "./native-home-retention.js";
 import { claudeStartupVersion } from "./vendor-cli-version.js";
 
 export const CLAUDE_PROVIDER_ENV_DENYLIST = PROVIDER_SECRET_ENV.filter(
@@ -327,7 +327,7 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
       });
     },
     doctor: (spec) => claudeDoctor(spec, runtime, claudeNativeEnv),
-    ...claudePersistence,
+    ...claudePersistence(),
 
     run: (spec) => runClaude(spec, runtime, live),
     runWithContext: (spec, context) => runClaude(spec, runtime, live, context),

@@ -12,6 +12,8 @@ type TurnRow = Body & { thread_id: string };
  * Protection only grows during a pass; release is recognized by the next pass. */
 export class RetentionReferenceReader {
   readonly runs = new Set<string>();
+  /** Named by more than a finished run, and what is linked to those. */
+  readonly openRuns = new Set<string>();
   readonly sessions = new Map<string, Set<string>>();
   readonly roots = new Set<string>();
   /** Lane directories are named by globally unique thread id, independent of
@@ -25,7 +27,9 @@ export class RetentionReferenceReader {
   ) {}
 
   add = (id: string | null | undefined) => {
-    if (id) this.runs.add(id);
+    if (!id) return;
+    this.runs.add(id);
+    this.openRuns.add(id);
   };
 
   thread(row: ThreadRow): Thread | undefined {

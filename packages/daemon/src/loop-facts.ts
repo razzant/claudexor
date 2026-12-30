@@ -46,23 +46,21 @@ export class LoopFactsWindow {
       this.gc.maxMs = Math.max(this.gc.maxMs, entry.duration);
     }
   });
-  private startedAt = performance.now();
   private utilization: EventLoopUtilization = performance.eventLoopUtilization();
   private cpuUs = threadCpuUs();
   threadCpuMs: number | null = null;
 
-  constructor() {
+  constructor(private startedAt = process.hrtime.bigint()) {
     this.delay.enable();
     this.observer.observe({ entryTypes: ["gc"] });
   }
 
-  roll(): DaemonLoopFacts {
-    const now = performance.now();
+  roll(now = process.hrtime.bigint()): DaemonLoopFacts {
     const utilization = performance.eventLoopUtilization();
     const cpuUs = threadCpuUs();
     const samples = this.delay.count;
     const facts: DaemonLoopFacts = {
-      windowMs: Math.round((now - this.startedAt) * 1_000) / 1_000,
+      windowMs: ms(Number(now - this.startedAt)),
       windowEndedAt: new Date().toISOString(),
       // An empty histogram reports placeholder percentiles; no sample is no fact.
       delay:
@@ -131,14 +129,17 @@ export function startLoopFacts(
   onWindow?: (facts: DaemonLoopFacts, threadCpuMs: number | null) => void,
 ): () => void {
   if (running) return () => {};
-  processTiming.roll(null, null); // Drop work done before the loop timer was armed.
-  const window = new LoopFactsWindow();
+  const start = process.hrtime.bigint();
+  processTiming.roll(null, null, start); // Drop work done before the loop timer was armed.
+  const window = new LoopFactsWindow(start);
   const state = {
     window,
     last: null as DaemonLoopFacts | null,
     timer: setInterval(() => {
-      state.last = window.roll();
-      processTiming.roll(state.last.windowMs, state.last.windowEndedAt);
+      // Worker stamps may advance while the main thread collects the histogram.
+      const end = process.hrtime.bigint();
+      state.last = window.roll(end);
+      processTiming.roll(state.last.windowMs, state.last.windowEndedAt, end);
       try {
         onWindow?.(state.last, window.threadCpuMs);
       } catch {
