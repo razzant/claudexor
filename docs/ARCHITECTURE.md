@@ -12592,10 +12592,16 @@ code touching one of these areas must honor it or change it explicitly here.
   from live root records (a dry run counts the runs it would retire as dead
   too), yields to a live import (pending records against a prune lock), gives
   the event loop a turn every 2,048 loose objects it walks, and
-  never prunes objects younger than one hour. When the walk reports an object missing that the store actually holds, the prune yields and deletes nothing. Past that hour it also removes a pack
+  never prunes objects younger than one hour. Past that hour it also removes a pack
   that an interrupted Git was still streaming a big file into
   (`objects/pack/tmp_*`), and a pack goes with all that Git put beside it (a fetched
-  one's `.promisor` and `.rev`). A root record appears whole by one
+  one's `.promisor` and `.rev`). Git's walk reports as missing both what only the
+  user's repository holds and what it failed to read, so the prune looks for each
+  missed object in the store's own directories and pack indexes (an index whose pack
+  is gone, as a removal cut short leaves it, holds nothing). A match, a failed directory
+  or index read, or a read error from the walk makes the prune yield without deleting
+  objects. An invalid index detected in this check fails the pass before the sweep.
+  A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole
   and unreadable still refuses pruning, and an owner whose presence cannot be
   told (only ENOENT and ENOTDIR say it is gone) keeps its objects. A control
