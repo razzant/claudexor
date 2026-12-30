@@ -4,14 +4,17 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { snapshotTree } from "./git-snapshot.js";
+import { preflightCaptureSpace } from "./capture-objects.js";
+import { worktreeTopLevel } from "./object-revert.js";
 
 // #535 R14 A1: the snapshot's clean check is `git status`, which trusts the index's
 // stat cache. With `core.checkStat=minimal` and `core.trustctime=false` an edit that
@@ -65,6 +68,70 @@ function hiddenEdit(repo: string, bytes: string) {
   writeFileSync(join(repo, "f.txt"), bytes);
   utimesSync(join(repo, "f.txt"), Y2000, Y2000);
 }
+
+describe("worktree lookup for capture and Revert", () => {
+  function configured() {
+    const repo = repository();
+    const top = join(repo, "work");
+    mkdirSync(top);
+    git(repo, "config", "core.worktree", top);
+    writeFileSync(join(top, "f.txt"), "in the worktree\n");
+    writeFileSync(join(top, "g.txt"), "g\n");
+    expect(git(repo, "rev-parse", "--show-cdup")).toBe(realpathSync(top).split(sep).join("/"));
+    return { repo, top };
+  }
+
+  it("resolves core.worktree from outside it for delivery", async () => {
+    const { repo, top } = configured();
+    expect(await worktreeTopLevel(repo)).toBe(realpathSync(top).split(sep).join("/"));
+  });
+
+  it("counts the changed bytes in core.worktree", async () => {
+    const { repo } = configured();
+    expect(await preflightCaptureSpace(repo, repo, {})).toBe("in the worktree\n".length);
+  });
+
+  it("takes a full snapshot of core.worktree from outside it", async () => {
+    const { repo } = configured();
+    const snap = await snapshotTree(repo);
+    expect(git(repo, "show", `${snap}:f.txt`)).toBe("in the worktree");
+    expect(git(repo, "show", `${snap}:g.txt`)).toBe("g");
+  });
+
+  it("includes kept paths from core.worktree", async () => {
+    const { repo, top } = configured();
+    writeFileSync(join(repo, ".git", "info", "exclude"), "*.log\n");
+    writeFileSync(join(top, "kept.log"), "kept\n");
+    const snap = await snapshotTree(repo, [], ["kept.log"]);
+    expect(git(repo, "ls-tree", "-r", "--name-only", snap)).toContain("kept.log");
+    expect(git(repo, "show", `${snap}:kept.log`)).toBe("kept");
+  });
+
+  it("takes a sparse snapshot of core.worktree", async () => {
+    const { repo } = configured();
+    git(repo, "config", "core.sparseCheckout", "true");
+    writeFileSync(join(repo, ".git", "info", "sparse-checkout"), "/f.txt\n/g.txt\n");
+    const snap = await snapshotTree(repo);
+    expect(git(repo, "show", `${snap}:f.txt`)).toBe("in the worktree");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "reads sizes and index marks from the linked worktree ending in a space",
+    async () => {
+      const repo = repository();
+      const linked = repo + " ";
+      git(repo, "worktree", "add", "--detach", linked, "HEAD");
+      dirs.push(linked);
+      const edit = "longer edit\n";
+      writeFileSync(join(linked, "f.txt"), edit);
+      expect.soft(await preflightCaptureSpace(linked, repo, {})).toBe(edit.length);
+      git(linked, "update-index", "--assume-unchanged", "f.txt");
+      expect(userStatus(linked)).toBe("");
+      const snap = await snapshotTree(linked);
+      expect(git(linked, "show", `${snap}:f.txt`)).toBe("longer edit");
+    },
+  );
+});
 
 describe("a snapshot reads the paths its caller decides on by content", () => {
   it("an edit that kept a file's size and mtime is seen there", async () => {

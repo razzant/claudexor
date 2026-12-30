@@ -43,7 +43,7 @@ export function formatRunResult(result: unknown): string {
     const objectResult = r["objectResult"] as Record<string, unknown> | null | undefined;
     if (objectResult?.["patchView"] === "unavailable")
       trailer.push(
-        `result: kept exactly as Git objects (${String(objectResult["digest"])}); no patch view (${String(objectResult["reason"])}, ${String(objectResult["changedFiles"] ?? "?")} changed files) — it can still be applied and reverted`,
+        `result: kept exactly as Git objects (${String(objectResult["digest"])}); no patch view (${String(objectResult["reason"])}, ${String(objectResult["changedFiles"] ?? "?")} changed files)`,
       );
     if (!summary && trailer.length === 0) {
       if (!Object.hasOwn(r, "finalMessages")) return JSON.stringify(result);

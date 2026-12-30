@@ -343,5 +343,5 @@ export async function worktreeTopLevel(repo: string): Promise<string> {
     await gitObserved(repo, ["rev-parse", "--show-toplevel"], {
       label: "rev-parse --show-toplevel",
     })
-  ).stdout.trim();
+  ).stdout.replace(/\n$/, "");
 }

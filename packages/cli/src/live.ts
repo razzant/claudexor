@@ -8,7 +8,7 @@ import {
   RunOutcomeFacts as RunOutcomeFactsSchema,
   attachmentReadWarning,
   continuityLabel,
-  isPreviousRunUnconfirmed,
+  isWorkspaceWarning,
   laneSwitchedFromPayload,
   outcomeExitCode,
   processExitCode,
@@ -108,7 +108,7 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
         typeof p["text"] === "string"
       )
         return truncate(`${p["title"]} · ${p["text"]}`, 300);
-      if (isPreviousRunUnconfirmed(p)) return `WARNING: ${String(p["text"])}`;
+      if (isWorkspaceWarning(p)) return `WARNING: ${String(p["text"])}`;
       if (
         sub === "status" &&
         detail?.["auth_status_stale"] === true &&

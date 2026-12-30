@@ -31,9 +31,13 @@ export function validateBatteryTaskIdentity({ job, task, taskSchema }) {
   return { valid: true, reason: null, task: parsed.data };
 }
 
-// Only the exact workspace notices from continuation-custody.ts lack adapter identity.
-const DIRECTORY_PROGRESS_KEYS = ["type", "source", "phase", "title", "text"];
-const RELEASE_KEYS = [...DIRECTORY_PROGRESS_KEYS, "released_attempt_id", "envelope_id"];
+const WORKSPACE_NOTICE_PHASES = new Set([
+  "workspace.directory_preparation",
+  "workspace.previous_run_unconfirmed",
+  "workspace.revert_unavailable",
+]);
+const WORKSPACE_NOTICE_KEYS = ["type", "source", "phase", "title", "text"];
+const RELEASE_KEYS = [...WORKSPACE_NOTICE_KEYS, "released_attempt_id", "envelope_id"];
 
 function hasExactKeys(value, keys) {
   return (
@@ -197,10 +201,10 @@ export function validateBatteryRunArtifacts({
         isId(event.payload.released_attempt_id) &&
         isId(event.payload.envelope_id) &&
         hasExactKeys(event.payload, RELEASE_KEYS)) ||
-        (event.payload.phase === "workspace.directory_preparation" &&
+        (WORKSPACE_NOTICE_PHASES.has(event.payload.phase) &&
           event.payload.title.length > 0 &&
           event.payload.text.length > 0 &&
-          hasExactKeys(event.payload, DIRECTORY_PROGRESS_KEYS)));
+          hasExactKeys(event.payload, WORKSPACE_NOTICE_KEYS)));
     if (
       event.type === "harness.started" ||
       (event.type === "harness.event" && !engineStatusFrame)

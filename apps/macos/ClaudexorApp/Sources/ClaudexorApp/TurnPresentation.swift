@@ -172,16 +172,14 @@ enum TurnPresentation {
         blocks.contains { if case .notice = $0 { false } else { true } }
     }
 
-    /// "Input warning" on the receipt row when an engine receipt warns (e.g. an
-    /// isolated copy with nothing copied or a selected path not found), and
-    /// "Previous run warning" when an earlier run may still have a process in the
-    /// folder, so a collapsed or restored turn still says so; the text is one click away.
+    /// A collapsed receipt names each kind of warning. Expanding it shows the reasons.
     static func noticeSummary(blocks: [TranscriptBlock]) -> String? {
         let warnings = blocks.filter { if case .notice(_, let notice) = $0 { notice.warning } else { false } }
-        let inputs = warnings.filter { $0.id != TranscriptNotice.previousRunId }.count
+        let inputs = warnings.filter { TranscriptNotice.workspaceWarnings[$0.id] == nil }.count
         let parts = [
-            inputs < warnings.count ? "Previous run warning" : nil,
+            warnings.contains { $0.id == TranscriptNotice.previousRunId } ? "Previous run warning" : nil,
             inputs == 0 ? nil : inputs == 1 ? "Input warning" : "\(inputs) input warnings",
+            warnings.contains { $0.id == TranscriptNotice.revertId } ? "Revert unavailable" : nil,
         ].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

@@ -119,7 +119,7 @@ export async function preflightCaptureSpace(
       env,
       label: "rev-parse --show-toplevel",
     })
-  ).stdout.trim();
+  ).stdout.replace(/\n$/, "");
   const bytes = measureWork("file.walk", () => changedFileBytes(top, status.stdout));
   assertSpaceFor(scratchDir, bytes, "capture");
   return bytes;

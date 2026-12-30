@@ -112,13 +112,11 @@ which path ran, not whether that operation succeeded. An isolated-envelope
 deliverable remains diagnostic and cannot be auto-adopted. If an explicitly
 Git-backed in-place lane already changed the live tree, the failure first emits a durable
 `adopted:true`, `applied_review_blocked` WorkProduct with pre/post snapshots and
-a revert anchor, then emits the failed terminal; this records unavoidable live
-bytes honestly without treating them as reviewed success. Direct directory
-effects instead use the [file-result contract](#directory-execution), with no
-unproved revert anchor. Secret-like output takes no exception on this path:
-the live bytes stay where the harness wrote them, and the WorkProduct, its
-exact result (with its patch view when one renders) and its revert anchor are
-recorded as for any other turn (see
+a revert anchor when available, then emits the failed terminal. Direct directory
+effects use the [file-result contract](#directory-execution), with no unproved
+revert anchor. Secret-like output follows the same rules. The live bytes stay
+where the harness wrote them. The WorkProduct, exact result, any rendered
+patch view and any revert anchor are recorded as for other turns (see
 [Exact working content](#exact-working-content)). The one
 remaining capture-time refusal is a capture that could not observe the changes
 at all; it is recorded as `capture_refused` with `applied_review_blocked` and no
@@ -9440,15 +9438,15 @@ fence (Bible INV-113); an unlisted mutation path is a release blocker:
    same shape) executes directly in the live project tree. A delegated run
    that records `execution.workspaceRoot` (every delegated thread turn, and
    every new mutating one-shot) executes in that caller-owned tree and never
-   mutates the project tree. Fences (the same
-   machinery for Git-backed turns): a pre-turn snapshot is taken at turn/run start and a
-   post-turn snapshot at turn end (the per-turn diff base, so prior dirty state
-   is never attributed to the turn; a turn whose complete final capture found no
-   change has no revert target and takes none), and the server-owned `revert_run` decision
-   uses an external content-addressed pre/post anchor (overlapping later user
-   edits are refused, below). Explicit directory execution records its selected
-   footprint and observed effects instead; it does not promise a whole-tree
-   baseline or full rollback.
+   mutates the project tree. Git turns snapshot the repository before execution
+   to preserve prior dirty state and again after execution, skipping the second
+   snapshot when the final capture proves nothing changed.
+   Before saving a subfolder's Revert point, check each change (both ends of
+   moves) against the folder prefix including its slash. Other spellings must
+   match by directory identity without following links. Outside changes, missing
+   snapshots or an inconclusive check skip the point and queue a warning.
+   Directory execution records selected files and observed effects without a
+   whole-tree baseline or full rollback.
 3. **Best-of winner adoption** — a best-of-N thread race runs candidates in
    isolated envelopes and applies the winner's result to the execution tree only
    on a fully verified `success`; `ungated`, `review_not_run`, blocked,
@@ -10348,8 +10346,8 @@ so it cannot advertise the previous attempt's anchor. Revert uses the recorded
 execution root rather than a thread's later location or the stable project root.
 Multiple unselected candidates retain separate patch links, without a winner.
 Non-success Git evidence cannot be applied and follows ordinary age/reference
-retention rather than an unfinishable pending-apply hold. A live run's Revert remains
-available while that evidence is retained; a non-purged thread reference preserves it.
+retention. A saved Revert point lives as long as that evidence. A non-purged
+thread reference preserves it.
 
 WorkReport envelope (D-16): on a `work_report_transport: constrained` route the
 engine COMPILES a transport ENVELOPE `{ work_report, output }` that wraps any
@@ -12490,8 +12488,8 @@ code touching one of these areas must honor it or change it explicitly here.
   one changed line in a 110 MiB file estimates about 275 MiB, and a pure rename
   of a very large file is estimated as a delete plus an add (capture runs no
   rename detection), so it gets no view either. This is a
-  disclosed limitation: such a result stays exact, verifiable, deliverable and
-  revertable, and `pr` refuses it typed (`pr_unrendered_result`) before any
+  disclosed limitation. Verification, delivery and Revert use the saved objects
+  when available. `pr` refuses it typed (`pr_unrendered_result`) before any
   scan; scanning such a result for `pr` is a follow-up. There is never an empty or descriptor `patch.diff`: the
   artifact route answers 413 `patch_view_unavailable` (a result record it
   cannot read for any cause but absence is an error, never a 404, which clients

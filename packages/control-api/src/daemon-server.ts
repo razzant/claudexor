@@ -1199,14 +1199,14 @@ export class DaemonControlApiServer {
               operation: "run.decision.revert",
               request: { runId: rec.runId ?? rec.id, body },
               work: async () => {
-                // Server-owned revert of an in-place turn's live mutation. Restores the
-                // tree to the recorded pre-turn snapshot, refusing if the user edited since.
+                // Undo the recorded changes unless they conflict with later edits.
                 const result = controlRunResult(rec);
                 if (!result.revertable || !result.revertAnchorId) {
-                  throw Object.assign(
-                    new Error("this run produced no revertable in-place change"),
-                    { status: 409 },
-                  );
+                  const message =
+                    result.applyState === "reverted"
+                      ? "This run was already reverted"
+                      : "Revert is unavailable for this run. Check the run details or claudexor follow <run_id> for a warning.";
+                  throw Object.assign(new Error(message), { status: 409 });
                 }
                 // A delegated run's live tree is its recorded caller-owned
                 // address; it never falls back to the stable project identity.

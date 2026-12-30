@@ -1,8 +1,4 @@
-import {
-  commandOutcomeUnconfirmed,
-  FallbackReason,
-  isPreviousRunUnconfirmed,
-} from "@claudexor/schema";
+import { commandOutcomeUnconfirmed, FallbackReason, isWorkspaceWarning } from "@claudexor/schema";
 
 const WARNING_EVENT_TYPES = new Set([
   "route.fallback.started",
@@ -49,8 +45,7 @@ export function timelineSeverity(
     )
       return "warning";
   }
-  // #888: an earlier run's process may still be changing this run's folder.
-  if (type === "harness.event" && isPreviousRunUnconfirmed(payload)) return "warning";
+  if (type === "harness.event" && isWorkspaceWarning(payload)) return "warning";
   if (WARNING_EVENT_TYPES.has(type)) return "warning";
   return "info";
 }

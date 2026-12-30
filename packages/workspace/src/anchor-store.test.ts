@@ -2,25 +2,31 @@ import { execFileSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { dirname, join, sep } from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GIT_OBJECTS_V1, type GitDeliveryPair } from "@claudexor/schema";
 import { projectRuntimeDir } from "@claudexor/util";
 import {
   createPairRevertAnchor,
   createPairRevertAnchorOrNull,
+  createTurnRevertAnchorOrNull,
   readRevertPair,
 } from "./anchor-store.js";
+import { snapshotTree } from "./git-snapshot.js";
 import { ensureObjectStore, objectStorePath } from "./object-store.js";
 
 // #535 round 9: a pair anchor is published only with its objects kept. A call
@@ -89,6 +95,189 @@ const refusingStore = async (repo: string) => {
   const { store } = await ensureObjectStore(repo, "sha1");
   writeFileSync(join(store, "objects", "info", "alternates"), `${join(repo, ".git", "objects")}\n`);
 };
+
+describe("an in-place turn's Revert warning", () => {
+  it("does not infer the worktree root from an empty prefix outside core.worktree", async () => {
+    const { repo, pair } = delivered();
+    const top = join(repo, "work");
+    mkdirSync(top);
+    git(repo, ["config", "core.worktree", top]);
+    expect(git(repo, ["rev-parse", "--show-prefix"])).toBe("");
+    expect(git(repo, ["rev-parse", "--is-inside-work-tree"])).toBe("false");
+    const warnings: string[] = [];
+    const turn = (dir: string, pre: string | null) =>
+      createTurnRevertAnchorOrNull(dir, pre, "HEAD", repo, (s) => warnings.push(s));
+    expect(await turn(repo, pair.pre_commit)).toBeNull();
+    expect(await turn(repo, "missing-tree")).toBeNull();
+    expect(await turn(repo, null)).toBeNull();
+    expect(warnings).toEqual([
+      expect.stringContaining("could not verify"),
+      expect.stringContaining("could not verify"),
+      expect.stringContaining("missing"),
+    ]);
+    expect(await turn(top, pair.pre_commit)).not.toBeNull();
+    expect(warnings).toHaveLength(3);
+  });
+
+  it("warns without throwing when Git cannot locate the worktree", async () => {
+    const { repo, pair } = delivered();
+    const warnings: string[] = [];
+    const turn = (pre: string | null) =>
+      createTurnRevertAnchorOrNull(join(repo, "gone"), pre, "HEAD", repo, (s) => warnings.push(s));
+    expect(await turn(pair.pre_commit)).toBeNull();
+    expect(await turn(null)).toBeNull();
+    expect(warnings).toEqual([
+      expect.stringContaining("could not verify"),
+      expect.stringContaining("missing"),
+    ]);
+  });
+
+  it.each([null, "missing-tree"])(
+    "reports failed snapshots (%s) only below the root",
+    async (bad) => {
+      const { repo, pair } = delivered();
+      const folder = join(repo, "sub");
+      mkdirSync(folder);
+      for (const dir of [repo, folder]) {
+        const warnings: string[] = [];
+        const turn = (pre: string | null, post: string | null) =>
+          createTurnRevertAnchorOrNull(dir, pre, post, dir, (reason) => warnings.push(reason));
+        expect(await turn(bad, pair.pre_commit)).toBeNull();
+        expect(await turn(pair.pre_commit, bad)).toBeNull();
+        expect(warnings).toHaveLength(dir === repo ? 0 : 2);
+      }
+    },
+  );
+
+  it("recognizes the same directory under the spelling stored by Git", async ({ skip }) => {
+    const { repo } = delivered();
+    const folder = join(repo, "App");
+    mkdirSync(folder);
+    if (!existsSync(join(repo, "app"))) skip();
+    writeFileSync(join(folder, "file"), "new");
+    const post = await snapshotTree(folder);
+    renameSync(folder, join(repo, "app"));
+    const id = await createTurnRevertAnchorOrNull(
+      join(repo, "app"),
+      git(repo, ["rev-parse", "HEAD"]),
+      post,
+      repo,
+    );
+    expect(id).not.toBeNull();
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a sibling edit when the project path ends in a symlink followed by ..",
+    async () => {
+      const { repo } = delivered();
+      mkdirSync(join(repo, "app", "child"), { recursive: true });
+      mkdirSync(join(repo, "other"));
+      const link = join(repo, "other", "link");
+      symlinkSync("../app/child", link);
+      const folder = `${link}/..`; // join(link, "..") would collapse to other before Git sees it.
+      expect(git(folder, ["rev-parse", "--show-prefix"])).toBe("app/");
+      const before = await snapshotTree(folder);
+      writeFileSync(join(repo, "app", "file"), "local");
+      writeFileSync(join(repo, "other", "note"), "outside");
+      const after = await snapshotTree(folder);
+      expect(git(repo, ["diff-tree", "-r", "--name-only", before, after])).toBe(
+        "app/file\nother/note",
+      );
+      const warnings: string[] = [];
+      const id = await createTurnRevertAnchorOrNull(folder, before, after, repo, (s) =>
+        warnings.push(s),
+      );
+      expect.soft(id).toBeNull();
+      expect(warnings).toEqual([expect.stringContaining('"other/note"')]);
+    },
+  );
+
+  it("rejects a sibling whose name matches a lossy realpath", async ({ onTestFinished }) => {
+    const { repo } = delivered();
+    const folder = join(repo, "project");
+    const sibling = join(repo, "\uFFFD");
+    mkdirSync(folder);
+    mkdirSync(sibling);
+    const before = await snapshotTree(folder);
+    writeFileSync(join(sibling, "note"), "outside");
+    const after = await snapshotTree(folder);
+
+    // Simulate a physical name the host filesystem may not support, in both native encodings.
+    const physical = Buffer.concat([Buffer.from(repo + sep), Buffer.of(0xff)]);
+    const native = realpathSync.native;
+    const lookup = vi.spyOn(realpathSync, "native").mockImplementation((path, options) => {
+      const result = native(path, options);
+      if (path !== folder) return result;
+      return Buffer.isBuffer(result) ? physical : physical.toString();
+    });
+    onTestFinished(() => lookup.mockRestore());
+    const warnings: string[] = [];
+    const id = await createTurnRevertAnchorOrNull(folder, before, after, repo, (s) =>
+      warnings.push(s),
+    );
+    expect.soft(id).toBeNull();
+    expect(warnings).toEqual([expect.stringContaining("could not verify")]);
+  });
+
+  it.runIf(process.platform === "linux")(
+    "keeps only the byte-exact local edit through a link to a non-UTF-8 folder",
+    async () => {
+      const { repo } = delivered();
+      // Global ignore rules must not hide the files compared below.
+      execFileSync("git", ["-C", repo, "config", "core.excludesFile", "/dev/null"], { env: ENV });
+      const physical = Buffer.concat([Buffer.from(repo + "/"), Buffer.of(0xff)]);
+      const folder = join(repo, "link");
+      const sibling = join(repo, "\uFFFD");
+      mkdirSync(physical);
+      symlinkSync(physical, folder);
+      mkdirSync(sibling);
+      const prefix = execFileSync("git", ["-C", folder, "rev-parse", "--show-prefix"], {
+        env: ENV,
+      });
+      expect(prefix).toEqual(Buffer.from("\xff/\n", "latin1"));
+      const before = await snapshotTree(folder);
+      writeFileSync(join(sibling, "note"), "outside");
+      const middle = await snapshotTree(folder);
+      writeFileSync(join(folder, "file"), "local");
+      const after = await snapshotTree(folder);
+      const names = (a: string, b: string) =>
+        execFileSync("git", ["-C", repo, "diff-tree", "-r", "--name-only", "-z", a, b], {
+          env: ENV,
+        });
+      expect(names(before, middle)).toEqual(Buffer.from("\uFFFD/note\0"));
+      expect(names(middle, after)).toEqual(Buffer.from("\xff/file\0", "latin1"));
+
+      const warnings: string[] = [];
+      const turn = (a: string, b: string) =>
+        createTurnRevertAnchorOrNull(folder, a, b, repo, (s) => warnings.push(s));
+      expect.soft(await turn(before, middle)).toBeNull();
+      expect(warnings).toEqual([expect.stringContaining("could not verify")]);
+      expect(await turn(middle, after)).toMatch(/^sha256:/);
+      expect(warnings).toHaveLength(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "does not follow a parent symlink into the project",
+    async () => {
+      const { repo } = delivered();
+      const before = await snapshotTree(repo);
+      const old = join(repo, "old");
+      mkdirSync(join(old, "sub"), { recursive: true });
+      writeFileSync(join(old, "sub", "file"), "new");
+      const after = await snapshotTree(repo);
+      const moved = join(repo, "moved");
+      renameSync(old, moved);
+      symlinkSync(moved, old);
+      const warnings: string[] = [];
+      const id = await createTurnRevertAnchorOrNull(join(moved, "sub"), before, after, repo, (s) =>
+        warnings.push(s),
+      );
+      expect(id).toBeNull();
+      expect(warnings[0]).toMatch(/could not verify/);
+    },
+  );
+});
 
 describe("a pair revert anchor", () => {
   it("whose objects could not be kept is not left behind", async () => {

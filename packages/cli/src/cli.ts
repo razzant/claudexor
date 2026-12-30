@@ -1136,7 +1136,7 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
       if (objectResult?.patchView === "unavailable") {
         // #535: an exact result too large to render as one patch is still deliverable.
         print(
-          `result: kept exactly as Git objects (${objectResult.digest}); no patch view (${objectResult.reason}, estimated ${objectResult.estimatedBytes ?? "?"} bytes) — apply and revert still work`,
+          `result: kept exactly as Git objects (${objectResult.digest}); no patch view (${objectResult.reason}, estimated ${objectResult.estimatedBytes ?? "?"} bytes)`,
         );
         const changes = CaptureChangeInventory.safeParse(
           (workProduct as { meta?: Record<string, unknown> } | null)?.meta?.["change_inventory"],

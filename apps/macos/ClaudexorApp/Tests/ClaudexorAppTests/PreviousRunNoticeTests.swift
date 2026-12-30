@@ -15,12 +15,14 @@ struct PreviousRunNoticeTests {
             let row: TimelineEvent
         }
         let previousRun: Case
+        let revert: Case
     }
 
-    private static func fixture() throws -> Fixture.Case {
+    private static func fixture(revert: Bool = false) throws -> Fixture.Case {
         let url = try #require(
             Bundle.module.url(forResource: "workspace-prepared-parity", withExtension: "json"))
-        return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url)).previousRun
+        let rows = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
+        return revert ? rows.revert : rows.previousRun
     }
 
     private static let runId = "run-next"
@@ -109,6 +111,40 @@ struct PreviousRunNoticeTests {
         #expect(model.transcriptBlocks(Self.runId).map(\.id) == [TranscriptNotice.previousRunId, "msg-3"])
         let remoteBlocks = model.transcript(Self.runId, at: remote)?.blocks ?? []
         #expect(remoteBlocks.map(\.id) == [TranscriptNotice.previousRunId])
+    }
+
+    @Test func revertClosesLiveAndRestoredTurnsEvenWhenTheSnapshotLeadsTheReplay() throws {
+        let start = try Self.fixture()
+        let end = try Self.fixture(revert: true)
+        #expect(end.row.severity == "warning")
+        for remotely in [false, true] {
+            for snapshotFirst in [false, true] {
+                let (model, remote) = Self.model()
+                let location: ExecutionLocationID = remotely ? remote : .local
+                let rows = [start.row, end.row]
+                if snapshotFirst {
+                    model.foldTimelineNotices(Self.runId, rows, at: location)
+                    let ids = model.transcript(Self.runId, at: location)?.blocks.map(\.id)
+                    #expect(ids == [TranscriptNotice.previousRunId, TranscriptNotice.revertId])
+                }
+                Self.apply(Self.envelope(start.event, seq: 1), to: model, at: location)
+                Self.apply(Self.message("Work", seq: 2), to: model, at: location)
+                let closing = Self.envelope(end.event, seq: 3)
+                Self.apply(closing, to: model, at: location)
+                let live = model.transcript(Self.runId, at: location)?.blocks ?? []
+                let activity = remotely ? [] : ["msg-2"]
+                #expect(live.map(\.id) == [TranscriptNotice.previousRunId] + activity + [TranscriptNotice.revertId])
+                #expect(TurnPresentation.noticeSummary(blocks: live) == "Previous run warning · Revert unavailable")
+                guard case .notice(_, let notice)? = live.last else {
+                    Issue.record("missing closing notice")
+                    continue
+                }
+                #expect(notice.warning && notice.text == end.row.detail && notice.title == end.row.title)
+                Self.apply(closing, to: model, at: location)
+                model.foldTimelineNotices(Self.runId, rows, at: location)
+                #expect(model.transcript(Self.runId, at: location)?.blocks == live)
+            }
+        }
     }
 
     @Test func itStandsBesideAnInputWarning() throws {

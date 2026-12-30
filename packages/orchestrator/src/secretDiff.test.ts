@@ -314,7 +314,7 @@ describe("work-product summary lines (#535 composed with #555)", () => {
     expect(lines).toEqual([
       filesLine,
       `- Result: kept exactly as Git objects (sha256:${"c".repeat(64)}); too large to show as one patch` +
-        " (estimated 300000000 bytes, view limit 268435456). It can still be verified, applied and reverted.",
+        " (estimated 300000000 bytes, view limit 268435456). Verification, Apply and Revert use the saved objects when available.",
       "  Largest changed files (inventory, not exact, not a patch): 1 changed, 1 not listed",
     ]);
   });

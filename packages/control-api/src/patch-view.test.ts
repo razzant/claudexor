@@ -83,7 +83,9 @@ describe("the patch artifact of a result through the artifact read", () => {
     });
     if (response.kind === "error" && reason === "render_failed") {
       expect(response.body.error).not.toContain("too large");
-      expect(response.body.error).toContain("can still be applied, verified and reverted");
+      expect(response.body.error).toContain(
+        "supports verification, Apply and Revert when available",
+      );
     }
   });
 

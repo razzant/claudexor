@@ -2901,7 +2901,7 @@ export class Orchestrator {
     const execRoot = this.execRootOf(input);
     const projectRoot = input.repoRoot;
     const wsm = new WorkspaceManager(execRoot, { projectRoot, runtimeRoot: runRuntimeRoot(input) });
-    const anchors = secretDiff.revertAnchors(execRoot, projectRoot);
+    const anchors = secretDiff.revertAnchors(execRoot, projectRoot, log);
 
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
     log.emit("task.contract.created", { task_contract_hash: hashJson(contract) });
@@ -4146,7 +4146,7 @@ export class Orchestrator {
             raceDeliveryReceipt || directoryDeliveryReceipt ? "final/delivery_receipt.yaml" : null,
         });
         if (inPlaceWinner && requestedSingleCandidate && adopted === true) {
-          revertAnchorId = await anchors.turn(preTurnSha, postTurnSha);
+          revertAnchorId = await anchors.turn(winnerRun, preTurnSha, postTurnSha);
         }
         const capturedNoGitChange = capturedNoGitChangeValue(winnerRun);
         await store.writeYamlAsync(join(paths.finalDir, "work_product.yaml"), {
@@ -4505,7 +4505,7 @@ export class Orchestrator {
       projectRoot: input.repoRoot,
       runtimeRoot: runRuntimeRoot(input),
     });
-    const anchors = secretDiff.revertAnchors(execRoot, input.repoRoot);
+    const anchors = secretDiff.revertAnchors(execRoot, input.repoRoot, log);
     const readiness = new ReadinessLedger();
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
 
@@ -5363,7 +5363,7 @@ export class Orchestrator {
         const patchSha256 = savedPatch.patchSha256;
         // Honest apply-state (parity with runRace single-candidate in-place): a
         // convergence run with inPlace mutated the live tree directly across its
-        // attempts, so it is "applied" even when review blocked (Revert offered).
+        // attempts, so it is "applied" even when review blocked.
         const convHasDiff = secretDiff.hasCandidateChanges(lastRun);
         const convAdopted: boolean | null = input.inPlace === true && convHasDiff ? true : null;
         const convApplyState: "not_applied" | "applied" | "applied_review_blocked" | "reverted" =
@@ -5373,7 +5373,7 @@ export class Orchestrator {
               : "applied_review_blocked"
             : "not_applied";
         const revertAnchorId =
-          convAdopted === true ? await anchors.turn(preTurnSha, lastPostTurnSha) : null;
+          convAdopted === true ? await anchors.turn(lastRun, preTurnSha, lastPostTurnSha) : null;
         const capturedNoGitChange = capturedNoGitChangeValue(lastRun);
         await store.writeYamlAsync(join(paths.finalDir, "work_product.yaml"), {
           id: newId("wp"),

@@ -127,8 +127,7 @@ enum ArtifactFetchError {
             switch status {
             case 409: return .notRenderable("\(path): \(sensitiveRefusalMessage(body: body))")
             case 413:
-                // #535: an exact result too large to render as one patch is a typed
-                // absence of the VIEW (it stays applyable and revertable).
+                // #535: a missing patch view can still have an exact result.
                 if let unrendered = unrenderedPatchMessage(body: body) { return .notRenderable(unrendered) }
                 return .notRenderable("\(path): Too large to preview here — open it from the run folder.")
             default: return offline(path: path)
@@ -173,7 +172,7 @@ enum ArtifactFetchError {
         let lead = decoded.reason == "render_failed"
             ? "The patch for these changes could not be rendered"
             : "These changes are too large to show as one patch"
-        return "\(lead) (\(files)kept exactly). Apply and Revert still work; open the run folder to inspect the files."
+        return "\(lead) (\(files)kept exactly)."
     }
 
     static func sensitiveRefusalMessage(body: String) -> String {

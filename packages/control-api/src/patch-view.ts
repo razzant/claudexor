@@ -53,7 +53,7 @@ export function unrenderedPatchView(
         parsed.data.reason === "render_failed"
           ? "this result's patch view could not be rendered"
           : "this result is too large to render as one patch"
-      }; it is kept exactly as Git objects and can still be applied, verified and reverted`,
+      }; it is kept exactly as Git objects and supports verification, Apply and Revert when available`,
       code: "patch_view_unavailable",
       ...parsed.data,
       ...(holder?.["change_inventory"] ? { inventory: holder["change_inventory"] } : {}),

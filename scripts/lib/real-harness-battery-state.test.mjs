@@ -27,7 +27,9 @@ import {
   McpRunHandleResult,
   McpRunToolResult,
   outcomeExitCode,
+  previousRunUnconfirmed,
   requiredActionsFor,
+  revertUnavailable,
   ReviewFinding,
   RunEvent,
   RunParticipant,
@@ -2126,14 +2128,24 @@ test("battery evidence rejects malformed and alien telemetry", () => {
   }
 });
 
-test("only exact directory preparation status frames may omit adapter identity", () => {
-  const frame = {
-    type: "status",
-    source: "claudexor",
-    phase: "workspace.directory_preparation",
-    title: "Directory copy [a02]",
-    text: "Copying selected entries (2 copied).",
-  };
+test.each([
+  [
+    "workspace.directory_preparation",
+    {
+      type: "status",
+      source: "claudexor",
+      phase: "workspace.directory_preparation",
+      title: "Directory copy [a02]",
+      text: "Copying selected entries (2 copied).",
+    },
+  ],
+  ["workspace.previous_run_unconfirmed", previousRunUnconfirmed(["run-a"])],
+  ["workspace.revert_unavailable", revertUnavailable("A required Git snapshot is missing.")],
+])("only exact %s status frames may omit adapter identity", (phase, frame) => {
+  expect(frame.phase).toBe(phase);
+  if (phase === "workspace.previous_run_unconfirmed")
+    expect(frame.title).toBe("Previous run not confirmed stopped");
+  if (phase === "workspace.revert_unavailable") expect(frame.title).toBe("Revert unavailable");
   const check = (patch) =>
     checkBatteryJournal({ ...batteryHarnessEvent(), payload: { ...frame, ...patch } });
   expect(check({})).toMatchObject({ valid: true, reason: null });
@@ -2141,6 +2153,8 @@ test("only exact directory preparation status frames may omit adapter identity",
     { type: "message" },
     { source: "adapter" },
     { phase: "workspace.release_started" },
+    { phase: "workspace.unknown" },
+    { extra: true },
     { title: undefined },
     { text: undefined },
     { title: 1 },

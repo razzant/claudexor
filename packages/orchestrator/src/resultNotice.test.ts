@@ -32,6 +32,8 @@ describe("what a result with no patch view says about why", () => {
     const summary = resultSummaryLines(run);
     expect(summary).toContain("its patch view could not be rendered");
     expect(summary).not.toContain("too large");
-    expect(summary).toContain("It can still be verified, applied and reverted.");
+    expect(summary).toContain(
+      "Verification, Apply and Revert use the saved objects when available.",
+    );
   });
 });

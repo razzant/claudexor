@@ -1,10 +1,7 @@
 import Foundation
 
-/// An engine-authored line in a turn's transcript: never model speech and
-/// never a tool call. Two events produce it, both before the executor starts:
-/// `workspace.prepared` (#563), what an isolated directory copy was prepared
-/// with, and the engine's status that an earlier run may still have a process
-/// in this run's folder (#888).
+/// Engine receipts in the transcript. Workspace preparation and earlier-run
+/// warnings precede execution. Revert availability is known only at the end.
 public struct TranscriptNotice: Sendable, Equatable {
     public var title: String
     public var text: String
@@ -29,13 +26,19 @@ public struct TranscriptNotice: Sendable, Equatable {
     /// The title the server timeline gives that warning's row.
     public static let previousRunTitle = "Previous run not confirmed stopped"
 
-    /// That warning from the engine's own `status` payload, recognized by its
-    /// typed source and phase. Nil for every other harness event.
-    public static func previousRun(_ payload: JSONValue?) -> TranscriptNotice? {
+    public static let revertId = "workspace.revert_unavailable"
+    public static let workspaceWarnings = [previousRunId: previousRunTitle, revertId: "Revert unavailable"]
+
+    public static func workspaceWarning(_ payload: JSONValue?) -> (id: String, notice: TranscriptNotice)? {
         guard payload?["type"]?.stringValue == "status", payload?["source"]?.stringValue == "claudexor",
-              payload?["phase"]?.stringValue == previousRunId, let text = payload?["text"]?.stringValue
-        else { return nil }
-        return TranscriptNotice(title: previousRunTitle, text: text, warning: true)
+              let id = payload?["phase"]?.stringValue, let title = workspaceWarnings[id],
+              let text = payload?["text"]?.stringValue else { return nil }
+        return (id, TranscriptNotice(title: title, text: text, warning: true))
+    }
+
+    public static func previousRun(_ payload: JSONValue?) -> TranscriptNotice? {
+        guard let item = workspaceWarning(payload), item.id == previousRunId else { return nil }
+        return item.notice
     }
 
     /// The `workspace.prepared` payload worded as the server timeline words it

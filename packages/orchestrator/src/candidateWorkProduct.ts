@@ -3,9 +3,8 @@ import type { ArtifactStore, RunPaths } from "@claudexor/artifact-store";
 import type { EventLog } from "@claudexor/event-log";
 import type { ModeKind, RunOutcomeFacts } from "@claudexor/schema";
 import { newId } from "@claudexor/util";
-import { createRevertAnchorOrNull } from "@claudexor/workspace";
 import { hasCandidateChanges, type CandidateRun } from "./candidateEvidence.js";
-import { persistFinalPatch } from "./secretDiff.js";
+import { persistFinalPatch, revertAnchors } from "./secretDiff.js";
 
 /** Publish captured Git work without accepting it or performing another mutation. */
 export async function publishUnverifiedGitCandidate(input: {
@@ -26,11 +25,10 @@ export async function publishUnverifiedGitCandidate(input: {
 }): Promise<void> {
   if (!hasCandidateChanges(input.run) || input.run.captureRefusal) return;
   const revertAnchorId = input.live
-    ? await createRevertAnchorOrNull(
-        input.execRoot,
+    ? await revertAnchors(input.execRoot, input.projectRoot, input.log).turn(
+        input.run,
         input.preTurnSha,
         input.postTurnSha,
-        input.projectRoot,
       )
     : null;
   const applyState = input.live ? "applied_review_blocked" : "not_applied";

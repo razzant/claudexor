@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isPreviousRunUnconfirmed, previousRunUnconfirmed } from "./previous-run-unconfirmed.js";
+import {
+  isPreviousRunUnconfirmed,
+  isWorkspaceWarning,
+  previousRunUnconfirmed,
+  revertUnavailable,
+} from "./index.js";
 
 describe("the warning about an earlier run in this folder (#888)", () => {
   it("names the runs, at most five of them", () => {
@@ -17,13 +22,21 @@ describe("the warning about an earlier run in this folder (#888)", () => {
 
   it("is told by its typed fields, never by its words", () => {
     const status = previousRunUnconfirmed(["run-a"]);
-    expect(isPreviousRunUnconfirmed({ ...status, title: "x", text: "y" })).toBe(true);
+    expect(isWorkspaceWarning({ ...status, title: "x", text: "y" })).toBe(true);
     for (const other of [
       { ...status, source: "codex" },
       { ...status, type: "message" },
       { ...status, phase: "workspace.release_started" },
       { type: "status", title: status.title, text: status.text },
     ])
-      expect(isPreviousRunUnconfirmed(other)).toBe(false);
+      expect(isWorkspaceWarning(other)).toBe(false);
+  });
+
+  it("keeps the public previous-run predicate specific to that warning", () => {
+    const previous = previousRunUnconfirmed(["run-a"]);
+    expect(isPreviousRunUnconfirmed(previous)).toBe(true);
+    expect(isPreviousRunUnconfirmed({ ...previous, source: "adapter" })).toBe(false);
+    expect(isPreviousRunUnconfirmed({ ...previous, type: "message" })).toBe(false);
+    expect(isPreviousRunUnconfirmed(revertUnavailable("missing snapshot"))).toBe(false);
   });
 });

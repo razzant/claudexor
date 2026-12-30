@@ -157,8 +157,8 @@ public struct TranscriptReducer: Sendable {
                       let speech = payload["speech"]?["key"]?.stringValue {
                 streams[StreamKey(payload)]?.abandon(speech)
             }
-            if let warning = TranscriptNotice.previousRun(payload) {
-                return applyNotice(id: TranscriptNotice.previousRunId, warning)
+            if let item = TranscriptNotice.workspaceWarning(payload) {
+                return applyNotice(id: item.id, item.notice)
             }
             return applyRefinement(payload)
         case "thinking":
@@ -167,14 +167,14 @@ public struct TranscriptReducer: Sendable {
             let stream = StreamKey(payload)
             let fragment = Self.isFragment(payload)
             defer { openThinkingStream = fragment ? stream : nil }
-            if case .thinking(let id, let prev, _) = blocks.last {
+            if case .thinking(let id, let prev, _) = lastActivity {
                 // Keep the TAIL of an overlong merge: the live feed shows the
                 // newest reasoning; the cut is counted, never silent. A fragment
                 // of the same stream continues its words: no separator is
                 // written inside model prose.
                 let bounded = boundTail(fragment && openThinkingStream == stream ? prev + text : prev + "\n" + text)
                 textChars += bounded.count - prev.count
-                blocks[blocks.count - 1] = .thinking(id: id, text: bounded,
+                blocks[activityEnd - 1] = .thinking(id: id, text: bounded,
                                                      seconds: segmentSeconds(until: eventAt))
                 enforceBudget()
             } else {
@@ -235,11 +235,11 @@ public struct TranscriptReducer: Sendable {
             // full flush EVEN across an intervening tool block (confirm #1).
             if Self.isFragment(payload) {
                 if stream.finalized { return false }
-                if let sid = stream.streamingMessageId, blocks.last?.id == sid,
-                   case .message(let id, let prev) = blocks.last {
+                if let sid = stream.streamingMessageId, lastActivity?.id == sid,
+                   case .message(let id, let prev) = lastActivity {
                     let bounded = boundHead(prev + text)
                     textChars += bounded.count - prev.count
-                    blocks[blocks.count - 1] = .message(id: id, text: bounded)
+                    blocks[activityEnd - 1] = .message(id: id, text: bounded)
                     enforceBudget()
                 } else {
                     let id = "msg-\(seqKey)"
@@ -287,7 +287,8 @@ public struct TranscriptReducer: Sendable {
             )
             let id = "tool-\(seqKey)"
             append(.tool(id: id, block))
-            let idx = blocks.count - 1, stream = StreamKey(payload)
+            guard activityEnd > 0 else { return true }
+            let idx = activityEnd - 1, stream = StreamKey(payload)
             if let useId = tool?["use_id"]?.stringValue { openToolByUseId[ToolKey(stream: stream, id: useId)] = idx }
             else if let name = tool?["name"]?.stringValue, name.count <= toolFieldCap { openIdlessToolsByName[ToolKey(stream: stream, id: name), default: []].append(idx) }
             return true
@@ -327,7 +328,7 @@ public struct TranscriptReducer: Sendable {
                 var block = boundedTool(name: name ?? "tool", kind: tool?["kind"]?.stringValue, target: tool?["target"]?.stringValue, status: status, detail: detail, exitCode: exit)
                 block.commandOutcome = outcome
                 append(.tool(id: "tool-\(seqKey)", block))
-                if let useId, outcome?.state == .backgrounded { handoffToolIndexByUseId[ToolKey(stream: stream, id: useId)] = blocks.count - 1 }
+                if let useId, outcome?.state == .backgrounded, activityEnd > 0 { handoffToolIndexByUseId[ToolKey(stream: stream, id: useId)] = activityEnd - 1 }
             }
             return true
         default:
@@ -379,13 +380,16 @@ public struct TranscriptReducer: Sendable {
         let block = TranscriptBlock.notice(id: id, TranscriptNotice(
             title: bound(notice.title, cap: toolFieldCap, keepTail: false),
             text: boundHead(notice.text), warning: notice.warning))
-        guard atStart, !blocks.isEmpty else {
+        if id == TranscriptNotice.revertId {
+            blocks.append(block)
+        } else if atStart, !blocks.isEmpty {
+            blocks.insert(block, at: 0)
+            shiftToolIndices { $0 + 1 }
+        } else {
             append(block)
             return true
         }
-        blocks.insert(block, at: 0)
         textChars += chars(of: block)
-        shiftToolIndices { $0 + 1 }
         enforceBudget()
         return true
     }
@@ -498,6 +502,10 @@ public struct TranscriptReducer: Sendable {
         shiftToolIndices { $0 > i ? $0 - 1 : $0 }
     }
 
+    // A snapshot can restore the closing notice before replay reaches the executor's messages.
+    private var activityEnd: Int { blocks.count - (blocks.last?.id == TranscriptNotice.revertId ? 1 : 0) }
+    private var lastActivity: TranscriptBlock? { activityEnd > 0 ? blocks[activityEnd - 1] : nil }
+
     private mutating func append(_ block: TranscriptBlock) {
         // Anything but a thinking-merge CLOSES the open reasoning segment: the
         // next thinking event starts a new segment (and a new timer). Any
@@ -512,7 +520,7 @@ public struct TranscriptReducer: Sendable {
         if case .message = block {} else {
             for key in streams.keys { streams[key]?.streamingMessageId = nil }
         }
-        blocks.append(block)
+        blocks.insert(block, at: activityEnd)
         textChars += chars(of: block)
         enforceBudget()
     }

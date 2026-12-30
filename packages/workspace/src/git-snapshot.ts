@@ -9,7 +9,7 @@ import {
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   CAPTURE_BUFFER_BUDGET_BYTES,
   CaptureOutputExceeded,
@@ -33,8 +33,8 @@ import { outsideSparseCheckout, sparsePatternsApply } from "./object-sparse.js";
 
 type GitEnv = Record<string, string>;
 
-/** The worktree top and `cwd`'s prefix below it. `--show-cdup` is only `../` steps, so no
- * worktree path, whatever its spelling, is parsed. */
+/** Inside the worktree, Git prints only ../ steps before the prefix.
+ * Outside a configured worktree it prints its full path and an empty prefix. */
 async function worktreeTop(
   cwd: string,
   env: GitEnv,
@@ -46,6 +46,8 @@ async function worktreeTop(
     label: `rev-parse (${label})`,
     signal,
   });
+  if (isAbsolute(stdout) && stdout.endsWith("\n\n"))
+    return { top: stdout.slice(0, -2), prefix: "" };
   const lineEnd = stdout.indexOf("\n");
   return {
     top: join(realpathSync(cwd), stdout.slice(0, lineEnd)),
@@ -66,6 +68,15 @@ async function gitNulNames(
   args: string[],
   options: { env: Record<string, string | null>; label: string; signal?: AbortSignal },
 ): Promise<string[]> {
+  return decodeNulNames(await gitOutputBytes(cwd, args, options), options.label);
+}
+
+/** Bounded Git output before any path decoding. */
+export async function gitOutputBytes(
+  cwd: string,
+  args: string[],
+  options: { env?: Record<string, string | null>; label: string; signal?: AbortSignal },
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let bytes = 0;
   await gitObserved(cwd, args, {
@@ -81,7 +92,7 @@ async function gitNulNames(
       end: () => "",
     },
   });
-  return decodeNulNames(Buffer.concat(chunks), options.label);
+  return Buffer.concat(chunks);
 }
 
 /** Split raw NUL-delimited stdout into path names, decoding each one strictly.
@@ -357,7 +368,7 @@ async function snapshotStatus(
   const env: GitEnv = { ...objects, GIT_OPTIONAL_LOCKS: "0" };
   const top = await gitEnv(repo, ["rev-parse", "--show-toplevel"], env, undefined, signal);
   if (top.code !== 0) throw new WorkspaceError(`snapshot top level failed: ${top.stderr.trim()}`);
-  const root = top.stdout.trim();
+  const root = top.stdout.replace(/\n$/, "");
   const marked = await markedEntries(root, env, new Set(exact), signal);
   // A parent that became a file (ENOTDIR) means the marked file is not there.
   const compared: string[] = [];
