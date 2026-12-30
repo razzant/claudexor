@@ -4271,35 +4271,36 @@ structured-output carrier, whose fixed schema does not enforce each function's
 own parameters: the adapter checks the top-level shape, declared function names,
 object arguments and required properties, derives deterministic call ids and
 refuses `strict: true` on an offered function as `unsupported_parameter`. It
-completes on `tool_use`, `end_turn` or `stop_sequence` and is withheld without
-one of them. A compaction boundary makes the answer incomplete; a subsequent
-typed failure takes precedence over `context_overflow`. That code also types a
-conversation refused by size: `terminal_reason: "prompt_too_long"` (the
-provider's HTTP 400), or `"blocking_limit"` (the CLI's own check) together with
-`api_error: "prompt_too_long"`, since the terminal name alone proves no size.
-The CLI's own check does not count the system prompt. It comes before the next
-request, whatever the launch sent earlier: an attempt that broke mid-stream is
-resent without an `api_retry` frame, and an announced compaction may have sent a
-summary request.
-`blocking_limit` is therefore `not_started` only if the one result itself states
-zero for every input and output count and an empty `modelUsage`, and the stream
-shows no response, retry, compaction, unreadable line or cut. `usage` is the
-CLI's top-level count, with input, cache-read and cache-write tokens summed
-into `input_tokens`. It can span several requests and omit auxiliary work
-listed only in `modelUsage`. Cost provenance states the responses,
-retries and resume turns the CLI reported (a request it repeated without
-reporting is not counted), the last response's input and distinct responding
-models when they differ. `total_cost_usd` is an estimated valuation only if all
-reported `modelUsage` rows give `costBasis: list`. Cash is unknown. A launch that
-never started is `transport_not_delivered` with no generation; an API error or a
-missing result after any output is `incomplete` with generation `started`, never
-retryable. A failed retry without output, an announced compaction, a truncated
-capture, conflicting results or a result that counts tokens cannot establish that no
-generation started. Tokens are counted by any input above zero in `usage`, cache
-writes of either lifetime included, or by any token in a `modelUsage` row; those rows
-total the session, and a raw step is all of its session. A content refusal read in
-full (`stop_reason: "refusal"`) is no API error: it is `failed` under its own code
-and never retryable, whatever its result counts. Remote URLs, non-`auto` image
+completes only on `tool_use`, `end_turn` or `stop_sequence`. A compaction boundary
+gives `incomplete` with `context_overflow` unless `apiFailureProblem` identifies
+a subsequent failure. Size refusals also give `context_overflow` for
+`terminal_reason: "prompt_too_long"` (HTTP 400) or `"blocking_limit"` paired
+with `api_error: "prompt_too_long"`. The CLI's size check excludes the system
+prompt and covers only the next request. A mid-stream break can trigger a resend
+without an `api_retry` frame, and compaction may send a summary request.
+`blocking_limit` therefore requires one intact result with explicit zero input
+and output counts, empty `modelUsage` and no response, retry, compaction or
+unreadable line to establish `not_started`.
+
+The adapter sums the CLI's top-level input, cache reads and writes into
+`usage.input_tokens`. Usage can span requests and omit helpers listed only in `modelUsage`.
+Cost provenance gives disclosed responses, retries and resumes, the last input
+and distinct responding models when they differ. `total_cost_usd` estimates
+value only if all `modelUsage` rows give `costBasis: list`. Cash stays unknown.
+
+Only a CLI launch that never started proves `transport_not_delivered`. After
+refusals, compaction, integrity and turn checks, a non-cancelled `is_error: true`
+result with `terminal_reason: "api_error"`, absent or null `api_error_status`
+and a [known transport symptom](INTEGRATIONS.md#claude-code-model-source) gives
+`transport_unknown`. Only an immediately preceding synthetic root error for the
+same session and single user message can supply a network code.
+An API error or missing result after output is `incomplete` with generation
+`started`, never retryable. A failed retry, announced compaction, cut capture,
+conflicting results or counted tokens preclude a finding of `not_started`.
+Any positive input in `usage` (including either cache write lifetime) or token
+in a `modelUsage` row counts. A raw step owns its whole session. A fully read
+content refusal (`stop_reason: "refusal"`) is `failed` under its own code and
+never retryable, whatever its result counts. Remote URLs, non-`auto` image
 detail, any file but an [inline PDF](INTEGRATIONS.md#claude-code-model-source) in a
 user or tool message, other part types and images outside the CLI's declared types
 and limits are typed `unsupported_input`, never stripped;

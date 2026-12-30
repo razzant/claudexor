@@ -23,7 +23,12 @@ import {
   type Generation,
   type ParsedStream,
 } from "./model-frames.js";
-import { apiFailureProblem, claudeRateLimitObservations, problem } from "./model-failure.js";
+import {
+  apiFailureProblem,
+  claudeRateLimitObservations,
+  failedResultProblem,
+  problem,
+} from "./model-failure.js";
 import { firstInput, statedLimits } from "./model-limits.js";
 import { checkClaudeToolReply } from "./model-prompt.js";
 import { answeredModel, respondingModels } from "./model-verdict.js";
@@ -469,26 +474,10 @@ export function mapClaudeRun(args: {
     );
   }
   if (failedResult) {
-    // No API status says the request was refused before generating.
+    const progress = generation === "started" ? "started" : "unknown";
     return fail(
-      generation === "started" ? "incomplete" : "unknown",
-      problem(
-        cancelled ? "cancelled" : "provider_failed",
-        cancelled
-          ? "The Claude model call was cancelled; Claude Code reported a failed result."
-          : "Claude Code reported a failed result.",
-        {
-          ...(typeof frame.subtype === "string" ? { nativeSubtype: frame.subtype } : {}),
-          ...(typeof frame.terminal_reason === "string"
-            ? { terminalReason: frame.terminal_reason }
-            : {}),
-          failure: {
-            cause: "unknown",
-            scope: "unknown",
-            generation: generation === "started" ? "started" : "unknown",
-          },
-        },
-      ),
+      failedOutcome(progress),
+      failedResultProblem(frame, stream.connectionCode, progress, cancelled),
     );
   }
   if (violation) return lockdownBroken();
