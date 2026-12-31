@@ -2,8 +2,15 @@ import { describe, expect, it } from "vitest";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ArtifactStore } from "@claudexor/artifact-store";
-import { RunFailure, type HarnessEvent } from "@claudexor/schema";
-import { RESET, limit, run, seedSession, tempStoreRoot } from "./inrun-continuity.test-support.js";
+import { RunFailure, type HarnessEvent, type QuotaSnapshot } from "@claudexor/schema";
+import {
+  RESET,
+  UNPINNED,
+  limit,
+  run,
+  seedSession,
+  tempStoreRoot,
+} from "./inrun-continuity.test-support.js";
 
 /**
  * #558 / #414 through the real orchestrator, the in-run continuation owner and
@@ -58,6 +65,76 @@ const failureOf = (o: Awaited<ReturnType<typeof run>>) =>
   );
 
 describe("typed usage refusal: never a same-account retry (#558)", () => {
+  it.each(["a", null])(
+    "keeps the pool undated when the registry only saw a different spent window (profile=%s)",
+    async (profileId) => {
+      const snapshots: QuotaSnapshot[] = [];
+      const reset = new Date(Date.now() + 3_600_000).toISOString();
+      const o = await run({
+        mode: "agent",
+        profiles: profileId ? [profileId] : [],
+        snapshots,
+        script: function* ({ emit }) {
+          yield emit({ type: "started", payload: { native_session_id: "sid-usage" } });
+          // A poll lands during the try. The registry has yet to ingest the refusal.
+          snapshots.push({
+            subject: {
+              harness: "fake",
+              credential_route: "vendor_native",
+              plan_label: null,
+              subject_id: profileId,
+            },
+            source: "codex_app_server",
+            observed_at: new Date().toISOString(),
+            freshness: "fresh",
+            constraints: [
+              {
+                id: "primary",
+                label: "5 hour",
+                used_ratio: 1,
+                window_seconds: 18_000,
+                resets_at: reset,
+                cooldown_until: null,
+              },
+            ],
+          });
+          yield* appServerFailure(emit, CREDITS, REFUSAL);
+        },
+      });
+      expect(o.spawns.map((s) => s.profile)).toEqual([profileId ?? UNPINNED]);
+      const event = o.events.find((e) => e.type === "route.profile.rotation_exhausted");
+      expect.soft(event?.payload).toMatchObject({
+        from_profile_id: profileId,
+        reason: "vendor_limit_rejected",
+        candidates: profileId
+          ? [
+              {
+                profile_id: profileId,
+                rejected: "current",
+                resets_at: null,
+                cooldown: { reopening: "unknown", resets_at: null },
+                headroom: null,
+              },
+            ]
+          : [],
+      });
+      const failure = failureOf(o);
+      expect.soft(failure).toMatchObject({
+        code: "credential_pool_exhausted",
+        category: "harness_unavailable",
+        resetsAt: null,
+        vendorFailure: CREDITS,
+      });
+      expect.soft(failure.safeMessage).not.toMatch(/earliest pool reset|active quota limit/);
+      expect(o.resumable).toMatchObject({
+        cause: "pool_exhausted",
+        limitCode: "credential_pool_exhausted",
+        resetsAt: null,
+        limitEvidence: "unspecified",
+      });
+    },
+  );
+
   it("before progress under limit_action fail: one try, no fresh same-account replays", async () => {
     const o = await run({
       mode: "agent",

@@ -22,6 +22,7 @@ import {
   withVendorCredentialObservation,
 } from "./credential-profiles.js";
 import {
+  claudeQuotaFamilyScope,
   GlobalConfig,
   HarnessRunSpec as HarnessRunSpecSchema,
   type QuotaSnapshot,
@@ -1217,15 +1218,35 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     usage.observed_at = new Date(now).toISOString();
     usage.constraints[0]!.resets_at = early;
     // The bare default route has no family until Claude resolves it.
-    const opus = snap("a", null);
-    opus.source = "claude_rate_limit_event";
-    opus.observed_at = usage.observed_at;
-    Object.assign(opus.constraints[0]!, {
-      id: "seven_day_opus",
-      applies_to_models: ["opus"],
-      applies_to_model_prefixes: ["claude-opus-"],
-      cooldown_until: reset,
-    });
+    const family = { ...claudeQuotaFamilyScope("Opus"), resets_at: reset };
+    const opus: QuotaSnapshot = {
+      ...usage,
+      source: "claude_rate_limit_event",
+      constraints: [
+        {
+          ...family,
+          id: "seven_day_opus",
+          label: "7 day (Opus)",
+          used_ratio: 1,
+          window_seconds: 604_800,
+          cooldown_until: null,
+        },
+      ],
+    };
+    const cooldown: QuotaSnapshot = {
+      ...usage,
+      source: "claude_api_retry",
+      constraints: [
+        {
+          ...family,
+          id: "cooldown:seven_day_opus",
+          label: "Cooldown",
+          used_ratio: null,
+          window_seconds: null,
+          cooldown_until: reset,
+        },
+      ],
+    };
     const probe = vi.fn(async (profile: CredentialProfile) => ({
       profile_id: profile.profile_id,
       harness_id: profile.harness_id,
@@ -1237,7 +1258,7 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     const events: Array<Record<string, unknown>> = [];
     const out = await rotateSpecOnTypedLimit({
       ...base,
-      quotaSnapshots: () => [usage, opus],
+      quotaSnapshots: () => [usage, opus, cooldown],
       lastLimit: { resetsAt: reset, retryDelayMs: null, constraintId: "seven_day_opus" },
       probeReadyProfiles: (observed) =>
         readyProfilesForRotation({
@@ -1277,7 +1298,8 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     ["stream only", 0, 3, 3, "unavailable"],
     ["before ingestion", 0.95, 3, 3, "quota"],
     ["undated limit", 0.95, null, null, "quota"],
-    ["unknown reopening", 0.95, null, null, "unavailable"],
+    ["unknown reopening", 0.95, "unknown", null, "unavailable"],
+    ["unknown reopening over a spent window", 1, "unknown", null, "unavailable"],
     ["applicable block", 1, 3, 1, "quota"],
     ["dead login", 0.95, 3, null, "auth"],
     ["full reserve", 0.95, 3, null, null],
@@ -1300,9 +1322,9 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
             : policy,
         quotaSnapshots: () => [usage],
         lastLimit: {
-          resetsAt: at(hours),
+          resetsAt: hours === "unknown" ? null : at(hours),
           retryDelayMs: null,
-          reopening: name === "unknown reopening" ? "unknown" : null,
+          reopening: hours === "unknown" ? "unknown" : null,
         },
         probeReadyProfiles: async () => ready(),
         probeCurrentSubject: async () => (name === "dead login" ? unusableA : null),

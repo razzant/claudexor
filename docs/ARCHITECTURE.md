@@ -2262,13 +2262,13 @@ the atomic snapshot, whose admission read comes from the same refresh cycle as
 its response and cursor) and model-operation account selection use the same
 admission projection, so `next_up` never names a row run admission refuses; the
 quota display, the Accounts cards and refresh demand keep aggregate freshness.
-A refusal's window, usage and recheck time describe one controlling limit: the
-applicable provider block, else the current try's typed limit, else the breaching
-window (a provider-spent one first). An undated limit gives no reset, and usage
-observed on a different window is omitted rather than attached. Within one
-snapshot a block names the window that owns its earliest release, with that
-window's kind. The release is a recheck instant, not a promise that the whole
-account is ready then. A typed usage refusal with no reopening time (#558) is
+A refusal reports one limit's window, usage and recheck time. An active,
+applicable `reopening: "unknown"` in the registry or current try takes priority.
+Otherwise use the registry's provider block, then the try's typed limit, then
+the breaching window (provider-spent first). Omit other windows' usage and
+leave undated limits without a reset. Within a snapshot the earliest release
+determines the window and its kind. Recheck then, as other windows may still
+block the account. A typed usage refusal with no reopening time (#558) is
 not known to be a window a timer reopens: Codex's one code also covers a
 workspace out of credits. It enters the existing reactive cooldown under the
 engine-owned identity `cooldown:reopening_unknown` with no measured usage

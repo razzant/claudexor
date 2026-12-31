@@ -114,7 +114,7 @@ export function preflightDefaultSubject(args: {
         profileId: null,
         reason: "profile_headroom_preflight",
         candidates,
-        subjectLimit: { resets_at: block.resets_at },
+        subjectLimit: block,
       });
     }
     return null;

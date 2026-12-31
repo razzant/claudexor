@@ -146,6 +146,10 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
         unusable: dead ? { code: dead.code, source: dead.source } : null,
       };
       const limit = poolMemberLimit(row, current ? args.subjectLimit : null);
+      // Keep the current refusal on the event too. Another window's usage
+      // and release would give this account a conflicting date.
+      if (current && limit?.block?.reopening === "unknown")
+        return { ...row, headroom: null, cooldown: limit.block, resets_at: limit.resets_at };
       return { ...row, resets_at: limit?.resets_at ?? null };
     });
 }

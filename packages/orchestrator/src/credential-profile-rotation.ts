@@ -19,6 +19,7 @@ import { stampCredentialProfileSelection } from "@claudexor/core";
 import {
   credentialPoolExhausted,
   poolMemberEvidence,
+  poolProviderLimit,
   profileQuotaBlock,
 } from "./credential-cooldown.js";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
@@ -42,7 +43,7 @@ import {
 import { nextEligibleProfile } from "./next-eligible-profile.js";
 import { emitRotationExhausted } from "./rotation-exhaustion.js";
 export { emitRotationExhausted, nextEligibleProfile };
-export { rotationRetryEligible, type RotationEvidence } from "./rotation-predicate.js";
+export { rotationRetryEligible } from "./rotation-predicate.js";
 
 export interface ProfilePolicy {
   limit_action: "auto" | "fail" | "ask" | "rotate";
@@ -314,14 +315,15 @@ function decideReactiveRotation(args: ReactiveRotationArgs) {
       args.currentProfile === null
         ? profileQuotaBlock(args.snapshots, args.harnessId, null, "local_session", args.model)
         : null;
-    const subjectLimit =
-      defaultBlock ??
-      (args.evidence.sawTypedLimit
+    const subjectLimit = poolProviderLimit(
+      defaultBlock,
+      args.evidence.sawTypedLimit
         ? {
             resets_at: args.lastLimit?.resetsAt ?? null,
             reopening: args.lastLimit?.reopening ?? undefined,
           }
-        : null);
+        : null,
+    );
     const candidates = emitRotationExhausted({
       current: args.currentProfile,
       harnessId: args.harnessId,

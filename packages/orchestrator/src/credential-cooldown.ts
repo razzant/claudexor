@@ -386,16 +386,27 @@ export function quotaRefusalResetsAt(
   return block ? block.resets_at : (breach?.resets_at ?? null);
 }
 
-/** A try can report a limit before the registry sees it, or on a family the
- * default route cannot match. It controls the recheck in the absence of a
- * registry block. A stream date alone does not prove a quota cause. */
+/** A try can report a refusal before the registry sees it, or on a family
+ * the default route cannot match. An explicit unknown reopening from either
+ * source rules out a reset. Otherwise the applicable registry block leads. */
+export function poolProviderLimit(
+  registry: PoolExhaustionCandidate["cooldown"],
+  stream: PoolExhaustionCandidate["cooldown"],
+) {
+  if (registry?.reopening === "unknown") return registry;
+  if (stream?.reopening === "unknown") return stream;
+  return registry ?? stream;
+}
+
+/** A stream date alone does not prove a quota cause. */
 export function poolMemberLimit(
   row: PoolExhaustionCandidate,
   stream: PoolExhaustionCandidate["cooldown"] = null,
 ) {
-  const block = row.cooldown ?? stream;
+  const block = poolProviderLimit(row.cooldown, stream);
   if (row.unusable || (!block && !row.headroom)) return null;
   return {
+    block,
     resets_at: quotaRefusalResetsAt(row.headroom, block),
     quota:
       !!(row.headroom || row.cooldown) &&
@@ -418,16 +429,12 @@ const earliestReset = (limits: Array<string | null>) =>
  * the machine reads `code` and `resetsAt`, which the run terminal lifts onto
  * `final/failure.yaml` verbatim.
  *
- * `resetsAt` folds the EARLIEST known reset WITHIN the pool — the first
- * instant any member reopens — including the current/default subject's own
- * observed limit (see `poolMemberLimit`). Omit it for a dead credential or a 100%
- * weekly reserve because a reset cannot release either. This reverses the
- * ACROSS-CANDIDATES rule (`unanimousDeclaredFailure` keeps the LATEST reset:
- * every slot must reopen); here ONE reopened member is enough to retry. Same
- * honesty rule as there: a limit-evidenced member with an UNKNOWN reset makes
- * the pool's reset unknown — a partial answer is worse than none — while
- * members rejected without limit evidence (e.g. structurally dead) never
- * poison the fold.
+ * `resetsAt` is the earliest time to recheck any member, including the
+ * current or default subject. Other windows may still block that account.
+ * One available member suffices, whereas `unanimousDeclaredFailure` takes
+ * the latest reset across required slots. Any member with a limit but no
+ * known reset leaves the pool undated. Skip members without limit evidence,
+ * dead credentials and full weekly reserves.
  */
 export function credentialPoolExhausted(args: {
   harnessId: string;
@@ -449,16 +456,18 @@ export function credentialPoolExhausted(args: {
   const candidates = args.candidates.toSorted((a, b) => compareId(a.profile_id, b.profile_id));
   const subjectRow = candidates.find((c) => c.profile_id === args.profileId);
   const limits: Array<string | null> = [];
+  const causes = new Set<string>();
   // Only a rowless subject contributes separately. A full reserve or a dead
   // login must never regain a reset through the try's stream.
-  if (!subjectRow && args.subjectLimit && !args.subjectUnusable)
+  if (!subjectRow && args.subjectLimit && !args.subjectUnusable) {
     limits.push(quotaRefusalResetsAt(null, args.subjectLimit));
+    if (args.subjectLimit.reopening === "unknown") causes.add("unavailable");
+  }
   const subject = args.profileId ? `profile "${args.profileId}"` : "the default credentials";
   // Compact typed causes, not a claim inferred from "pool exhausted" prose.
   // Disabled/model-incompatible rows cannot become usable by quota or login.
   const signIns: SignInAccount[] = [];
   const quotaLimits: Array<string | null> = [];
-  const causes = new Set<string>();
   for (const candidate of candidates) {
     if (!poolCauseRow(candidate)) continue;
     const unusable = (candidate === subjectRow && args.subjectUnusable) || candidate.unusable;
