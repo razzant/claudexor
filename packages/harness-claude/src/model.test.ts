@@ -2911,7 +2911,12 @@ describe("createClaudeModelAdapter", () => {
     expect(ctx.onDispatch).toHaveBeenCalledTimes(1);
     expect(h.calls).toHaveLength(1);
     expect(result.failureEvidence?.bodyBase64).toBe(stdout.toString("base64"));
-    expect(result.cost.provenance.join(" ")).toContain("0 provider responses, 4 API retries");
+    const noticeText = "fixture-synthetic-notice-marker";
+    expect(stdout.includes(noticeText)).toBe(true);
+    expect(JSON.stringify(result.problem)).not.toContain(noticeText);
+    const provenance = result.cost.provenance.join(" ");
+    expect(provenance).toMatch(/\b0 provider responses\b/);
+    expect(provenance).toMatch(/\b4 API retries\b/);
     expect(result).toMatchObject({
       outcome: "unknown",
       message: null,

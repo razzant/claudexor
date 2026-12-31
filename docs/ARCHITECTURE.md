@@ -4271,9 +4271,11 @@ structured-output carrier, whose fixed schema does not enforce each function's
 own parameters: the adapter checks the top-level shape, declared function names,
 object arguments and required properties, derives deterministic call ids and
 refuses `strict: true` on an offered function as `unsupported_parameter`. It
-completes only on `tool_use`, `end_turn` or `stop_sequence`. A compaction boundary
-gives `incomplete` with `context_overflow` unless `apiFailureProblem` identifies
-a subsequent failure. Size refusals also give `context_overflow` for
+completes only on `tool_use`, `end_turn` or `stop_sequence`. For managed logins,
+a missing `result` frame gives `cancelled` or `provider_failed` even after
+compaction. With a `result` frame, a compaction boundary gives `incomplete` with
+`context_overflow` unless `apiFailureProblem` identifies a subsequent failure.
+Size refusals also give `context_overflow` for
 `terminal_reason: "prompt_too_long"` (HTTP 400) or `"blocking_limit"` paired
 with `api_error: "prompt_too_long"`. The CLI's size check excludes the system
 prompt and covers only the next request. A mid-stream break can trigger a resend
