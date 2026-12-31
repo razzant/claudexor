@@ -5373,19 +5373,25 @@ visibility, not a permanent roster. Reads add no execution or approval authority
 
 Endpoint semantics beyond the inventory:
 
-The control API, model operations and harness maintenance run inside the
-daemon process and reach its RPC dispatcher in process (`DaemonLocalClient`):
-there is no socket round trip and no transport timer, so a busy event loop makes
-such a call slow rather than failed. Params, results and problems keep the
-socket's JSON value semantics, and both transports rebuild problems through one
-projection. Socket clients (the CLI, the stdio bridges, runtime replacement and
-the startup transport proof, which dials the socket itself) keep the ten-second
-transport bound: a timeout answers `503 daemon_busy`; connection failures, closed
-sockets and invalid responses answer `503 daemon_unavailable`. Both are retryable
-and preserve an unknown mutation outcome. Daemon-authored refusals keep their
-status, code, safe context and required actions through RPC and HTTP, including
-continuation chain heads. Request validation remains a typed 400; transport does
-not retry automatically.
+Control, model calls and harness maintenance share the RPC dispatcher via
+`DaemonLocalClient` without socket or timer. Loop stalls delay replies. Both
+transports use JSON and preserve status, code, safe context (including
+continuation heads) and actions. Validation returns typed 400. CLI, stdio,
+runtime replacement and startup proof use sockets. RPC timeout (default 10s)
+gives `503 daemon_busy`, connection failure, closure or invalid reply
+`503 daemon_unavailable`. Both allow retry. A lost reply leaves a write
+unconfirmed. The transport never resends it.
+
+Read-only discovery rechecks a closed socket once. A bare 503 or refusal
+with uncertain ownership means busy. `stopping: true` or `daemon_stopping`
+confirms shutdown. After a socket reply (even `store_busy`), only explicit
+`daemon start` can replace a departed owner. Catalog reads share one
+connection. Login checks only reattach.
+
+The daemon clears its pointer before listening, publishes it atomically and
+confirms loopback over the socket. Engines 6.11 and 6.12 omit the address and
+write in place. Public health cannot prevent bearer delivery to a reused port.
+Corrupt or unreadable pointers retain `control_pointer_invalid` and the path.
 
 - `POST /v2/runs` with `continueFrom: <runId>` continues a terminal run of this
   daemon — stopped, limited, cancelled, interrupted or finished — as a new
@@ -6382,9 +6388,9 @@ questions remain), or `unverified` (no parseable block) — and every surface
 consumes the projection; nothing re-parses plan text. Answers are ordinary
 turns in the same conversation, not a separate session identity.
 
-The open questions themselves ride the SAME projection: `ControlRunDetail`
-carries `planQuestions` (the parsed `PlanQuestion[]`) beside `planReadiness`,
-from one artifact read — so surfaces RENDER questions without re-parsing.
+`ControlRunDetail` carries `planQuestions` and `planReadiness` from one artifact
+read. The CLI uses one validated snapshot per turn for both and for council
+membership. Without that snapshot it ends the interview.
 Every parsed question accepts the operator's own words as a complete answer;
 single/multi options are suggestions rather than a forced closed vocabulary.
 The interactive CLI (a TTY plan turn on a thread) offers to answer inline
@@ -6761,13 +6767,20 @@ stale; consumers refetch the authoritative summary rather than reading state
 off the event. `revision` is monotonic per thread so duplicate or replayed
 pings can be dropped.
 
-A QUEUED job's per-run stream does not 404: `GET /v2/runs/:id/events` opens the
-SSE response immediately, heartbeats while the job waits for a slot, and binds
-to the run directory when it materializes (it re-reads the job after a
-post-commit notice for it, not on every poll) — a client can subscribe at
-enqueue time and never race the scheduler. `claudexor follow` rides the same contract
-with bounded reconnects (`Last-Event-ID` resume) and exits 1 with "stream
-lost" when the stream ends without a terminal event.
+`GET /v2/runs/:id/events` opens at enqueue, heartbeats until binding and
+rereads the job on post-commit notice. `follow` resumes via `Last-Event-ID`
+and exits 1 after five failed reconnects. Only failed discovery or refusal
+of all connections proves the GET unsent. A different terminal ID needs socket
+confirmation. Text reflects lifecycle corrections. `follow --json` writes one
+event per line. Discovery errors precede the stream and can span several lines.
+Text launch commands print the bound run ID before streaming. The REPL skips
+this line. Launches check one detail per turn for run and known job IDs,
+lifecycle consistency and receipt invariants (including run and task IDs).
+Invalid data exits 1. Missing or still-active detail leaves exit to observed
+facts or lifecycle. A terminal conflict without a receipt keeps observed
+status but valid HTTP facts decide exit, including the work-state veto.
+Neither case offers questions or Apply. Only successful turns can prompt again.
+For matching states only missing `work_state` carries over (detail, socket, stream).
 
 `GET /v2/runs/:id/events/:seq` (query `offset`, `limit`) reads one bounded part
 (at most 64 KiB, never splitting a character) of one event in exactly the line
@@ -7139,8 +7152,9 @@ historical identity retrospectively: file timestamps are not process identity
 (a clock correction can reverse their ordering). Their recovery requires the
 independently established operator evidence described under
 [Legacy PID-only writer records](#legacy-pid-only-writer-records); neither age
-nor timestamp ordering authorizes automatic quarantine. Legacy inspection does
-not launch the Windows birth helper. Recorded identities use its existing
+nor timestamp ordering authorizes automatic quarantine. Direct legacy inspection
+skips PowerShell. Windows discovery uses the asynchronous birth reader even for
+PID-only records and rechecks the generation. The helper retains its
 30-second bound. Canary cleanup allows two such reads plus overhead for its
 lease probe and adds that allowance to its `daemon stop` budget, because the
 stop makes the same inspection before its shutdown request.
@@ -7180,11 +7194,19 @@ runtime's identity or serving mode, and every other startup failure still exit
 nonzero. The current global generation must be ready;
 a logically damaged project generation stays isolated while healthy projects
 serve. Physical corruption closes product admission for the whole store.
-Recovery access overrides `CLAUDEXOR_NO_CONTROL_API=1` when needed. A successful
-explicit recovery rebinds the existing SQL/quota/setup owners and re-runs the
-same admission completion in process. The handshake retains `servingMode`;
-the app waits in its existing Connecting flow during import/recovery and does
-not launch a fallback daemon.
+`daemon start` and standalone `ensureDaemon` allow 20s to attach, 90s overall
+for launch, `pending` or recovery. External attach gets 10s. Windows identity
+checks can outlast attachment (30s helper within the overall deadline).
+A missing address gets 10s within budget or the rest of an explicit launch.
+Caller cancellation wins, then child exit unless another socket PID or live
+lease proves a winner. Polling reserves up to 50ms to schedule the last probe.
+Silence preserves the last `recovery_only` handshake. A changed or lost
+address or token, partial write, negative reply or proven absence invalidates
+it until a new handshake. Standalone actions require normal admission.
+A null endpoint disables Control only in normal mode. Recovery can override
+`CLAUDEXOR_NO_CONTROL_API=1`, rebind SQL/quota/setup and complete admission
+in process. During import or recovery the app tracks handshake `servingMode`
+in Connecting without fallback.
 
 SQLite checkpoints, retained-row pruning and the existing maintenance worker
 replace writable journal compaction; their ownership and durability are defined
@@ -8179,12 +8201,10 @@ recovery and cleanup of a seeded-credential home until a startup finds it gone.
 
 A second daemon refuses to start while a live daemon
 holds the socket — checked BEFORE crash GC so a racing start can never reap
-the live daemon's children. `claudexor daemon rotate-token` rotates the local
-auth token (refused while the daemon is live; takes effect on next start),
-and on POSIX the daemon best-effort chmods the socket 0600 — a chmod failure
-on exotic filesystems is tolerated at startup (the win32 named pipe is not a
-filesystem entry, so no chmod applies there; the bearer token remains the auth
-gate on every platform).
+the live daemon's children. `claudexor daemon rotate-token` refuses live or
+uncertain owners. The new token takes effect on the next start. A concurrent
+start can read the old token before replacement. POSIX socket chmod 0600 is
+best-effort. Windows pipes have no filesystem mode. All require the bearer.
 
 #### Legacy PID-only writer records
 
@@ -11031,10 +11051,10 @@ as the exact validated value from `final/run_facts.yaml`; it is null while the
 run is active and for legacy runs without the receipt. Terminal CLI JSON and
 JSON-stream output project that same run-detail value, while artifact-only
 `claudexor inspect --json` reads the canonical file directly. None of these
-surfaces reconstructs shared terminal facts. A malformed HTTP 200 is not a
-legacy/missing detail: the CLI validates the response against `ControlRunDetail`
-and raises a typed retryable service problem; MCP/ACP keep the terminal handle
-and expose a secret-redacted typed detail problem. `summary.webEvidence` and
+surfaces reconstructs shared terminal facts. For an invalid HTTP 200 after
+acceptance the CLI reports a typed failure with `retryable: false`. Retry
+the read with `claudexor follow`. Never resubmit the run. MCP/ACP retain the
+handle and report a redacted detail problem. `summary.webEvidence` and
 tool-error rollups are projections of the engine-owned
 `final/telemetry.yaml` (the orchestrator is the single evidence owner); runs
 that predate that artifact report `available: false` instead of recomputed
@@ -12428,11 +12448,11 @@ code touching one of these areas must honor it or change it explicitly here.
   `message`, never a secret echoed back, never empty stdout under `--json`);
   a typed `ControlProblem` from the daemon is preserved intact, with any
   localized git/tool stderr demoted to a bounded `context` evidence field. The
-  run-verb SUCCESS envelope (`{runId, runDir, status, ...}`) is byte-stable and
-  does NOT flow through the projector. Binary/opaque success payloads stay one
-  object too: `project outputs <id> <path> --json` returns the bytes as base64
-  inside `{ok:true, path, encoding:"base64", byteLength, content}` rather than
-  streaming raw bytes onto the JSON stdout. `claudexor <cmd> --help` resolves
+  separate run success envelope keeps `runId`, `runDir` and `status`. It adds
+  `outcomeFacts` when available for that status and `streamIncomplete: true`
+  on stream loss or damage. For binary output, `project outputs <id> <path> --json`
+  returns one object with base64 bytes inside
+  `{ok:true, path, encoding:"base64", byteLength, content}`. `claudexor <cmd> --help` resolves
   the command first and prints that command's scoped usage (a typo'd verb with
   `--help` is a usage error, exit 2), never the global help at exit 0.
 - `--json-stream` is the separate NDJSON machine surface on canonical run

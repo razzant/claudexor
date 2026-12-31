@@ -14,13 +14,15 @@ export function accountResourceTools(runner: RunnerFn): McpTool[] {
       profile_id: { type: "string", minLength: 1 },
     },
   };
-  const handler = (mode: string) => async (args: Record<string, unknown>) => {
-    const result = await runner({ ...args, mode });
-    return {
-      text: formatRunResult(result),
-      structured: (result && typeof result === "object" ? result : {}) as Record<string, unknown>,
+  const handler =
+    (mode: string): McpTool["handler"] =>
+    async (args, ctx) => {
+      const result = await runner({ ...args, mode }, ctx);
+      return {
+        text: formatRunResult(result),
+        structured: (result && typeof result === "object" ? result : {}) as Record<string, unknown>,
+      };
     };
-  };
   return [
     {
       name: "claudexor_account_resources",

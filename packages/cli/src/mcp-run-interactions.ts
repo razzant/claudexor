@@ -49,21 +49,28 @@ export async function answerInteraction(
   input: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const interactionId = String(input["interactionId"] ?? "");
-  if (!interactionId) throw new Error("interactionId is required");
+  if (!interactionId)
+    throw new CliError("usage", "interactionId is required", { code: "invalid_argument" });
   const res = await controlApiFetch(
     addr,
     `/runs/${encodeURIComponent(runId)}/interactions/${encodeURIComponent(interactionId)}/answer`,
     {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ answers: input["answers"] }),
     },
   );
   const body: unknown = await res.json().catch(() => ({}));
   if (res.ok) {
-    const receipt = ControlInteractionAnswerResponse.parse(body);
+    const receipt = ControlInteractionAnswerResponse.safeParse(body).data;
+    if (!receipt || receipt.accepted !== (receipt.status === "delivered"))
+      throw new CliError("operational", "Missing answer confirmation", {
+        code: "invalid_service_response",
+      });
+    if (receipt.status !== "delivered") throw refusal(receipt.status, receipt.message);
     return {
-      summary: `answer ${receipt.status === "delivered" ? "accepted by Claudexor" : receipt.status} for interaction ${interactionId}`,
+      summary: `answer accepted by Claudexor for interaction ${interactionId}`,
       runId,
       interactionId,
       ...receipt,
@@ -71,16 +78,23 @@ export async function answerInteraction(
   }
   // The daemon answers refusals as problems; their typed answer status rides in context.
   const problem = ControlProblem.safeParse(body);
-  const status = problem.success
-    ? ControlInteractionAnswerResponse.shape.status.safeParse(problem.data.context["status"])
-    : null;
-  if (problem.success && status?.success && status.data !== "delivered") {
-    throw new CliError("operational", problem.data.message || `interaction ${status.data}`, {
-      code: status.data,
+  if (!problem.success)
+    throw new CliError("operational", "Invalid answer response", {
+      code: "invalid_service_response",
+    });
+  const status = ControlInteractionAnswerResponse.shape.status.safeParse(
+    problem.data.context["status"],
+  );
+  if (status.success && status.data !== "delivered")
+    throw refusal(status.data, problem.data.message);
+  throw controlProblemError(res.status, body, `interaction answer failed (HTTP ${res.status})`);
+
+  function refusal(status: keyof typeof ANSWER_REFUSAL_ACTIONS, message?: string) {
+    return new CliError("operational", message || `interaction ${status}`, {
+      code: status,
       retryable: false,
-      requiredActions: [ANSWER_REFUSAL_ACTIONS[status.data]],
-      context: { runId, interactionId, status: status.data },
+      requiredActions: [ANSWER_REFUSAL_ACTIONS[status]],
+      context: { runId, interactionId, status },
     });
   }
-  throw controlProblemError(res.status, body, `interaction answer failed (HTTP ${res.status})`);
 }

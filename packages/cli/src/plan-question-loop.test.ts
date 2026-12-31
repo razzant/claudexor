@@ -42,6 +42,10 @@ const multi = q({
   ],
 });
 const text = q({ id: "notes", kind: "text", prompt: "Any constraints?", allow_text: true });
+const detail = {
+  planReadiness: { state: "needs_answers", questionCount: 1 },
+  planQuestions: [single],
+};
 
 /** A scripted IO answering each prompt in sequence. */
 function scriptedIo(answers: string[]): PlanAnswerIo {
@@ -115,12 +119,6 @@ it.each([0, 1.25])(
     vi.spyOn(process, "stdin", "get").mockReturnValue({ isTTY: true } as typeof process.stdin);
     const fetchFixture = vi.fn(async (url: string, init: RequestInit) => {
       const path = new URL(url).pathname;
-      if (path === "/v2/runs/plan-a") {
-        return Response.json({
-          planReadiness: { state: "needs_answers", questionCount: 1 },
-          planQuestions: [single],
-        });
-      }
       if (path === "/v2/operations") {
         return Response.json({ protocolMajor: CONTROL_PROTOCOL_MAJOR, operations: [] });
       }
@@ -130,15 +128,20 @@ it.each([0, 1.25])(
       throw new Error(`Unexpected fixture address ${path}`);
     });
     vi.stubGlobal("fetch", fetchFixture);
-    const client = { status: vi.fn().mockResolvedValue({ state: "failed" }) };
-    await runPlanQuestionLoop({
+    const client = { status: vi.fn().mockResolvedValue({ id: "job", state: "failed" }) };
+    const printed = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const result = await runPlanQuestionLoop({
       client: client as never,
       addr,
       threadId: "thread-a",
       runId: "plan-a",
-      interactive: true,
+      detail,
       paidBudget: { kind: "finite", maxUsd },
     });
+    const text = printed.mock.calls.flat().join("");
+    expect(text).toContain("job: job");
+    expect(text).not.toContain("claudexor inspect");
+    expect(result?.out).toMatchObject({ jobId: "job", status: "failed" });
     const posts = fetchFixture.mock.calls.filter(([, init]) => init.method === "POST");
     expect(posts).toHaveLength(1);
     const body = JSON.parse(String(posts[0]?.[1].body));
@@ -154,3 +157,49 @@ it.each([0, 1.25])(
     );
   },
 );
+
+it("a broken follow-up detail directs the reader to the accepted answer turn", async () => {
+  vi.spyOn(process, "stdin", "get").mockReturnValue({ isTTY: true } as typeof process.stdin);
+  const fetch = vi.fn(async (url: string) => {
+    switch (new URL(url).pathname) {
+      case "/v2/threads/thread-a/turns":
+        return Response.json(
+          { jobId: "job-b", runId: "plan-b", runDir: "/fixture/plan-b" },
+          { status: 202 },
+        );
+      case "/v2/runs/plan-b/events":
+        return new Response(
+          'data: {"run_id":"plan-b","type":"run.completed","payload":{"lifecycle":"succeeded"}}\n\nevent: end\ndata: {}\n\n',
+        );
+      case "/v2/runs/plan-b":
+        return Response.json(
+          {
+            code: "store_busy",
+            message: "busy",
+            retryable: true,
+            requiredActions: ["Check storage."],
+          },
+          { status: 503 },
+        );
+      default:
+        throw new Error("unexpected request");
+    }
+  });
+  vi.stubGlobal("fetch", fetch);
+  await expect(
+    runPlanQuestionLoop({
+      client: { status: async () => ({ state: "running" }) } as never,
+      addr: { baseUrl: "http://fixture.invalid", token: "synthetic" },
+      threadId: "thread-a",
+      runId: "plan-a",
+      detail,
+      paidBudget: { kind: "finite", maxUsd: 0 },
+    }),
+  ).rejects.toMatchObject({
+    code: "store_busy",
+    retryable: false,
+    context: { jobId: "job-b", runId: "plan-b" },
+    requiredActions: [expect.stringContaining("claudexor follow plan-b"), "Check storage."],
+  });
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith("/turns"))).toHaveLength(1);
+});

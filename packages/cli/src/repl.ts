@@ -6,6 +6,8 @@ import { cliCreditApproval } from "./account-credits-client.js";
 import { creditAdmissionLines, creditAttempts } from "./account-credits-output.js";
 import { controlApiFetch, type ControlApiAddress, followRun } from "./live.js";
 import { ensureDaemon } from "./daemon-run.js";
+import { humanJobFailure, runStartError } from "./run-start-acceptance.js";
+import { CliError, withAcceptedReceipt } from "./cli-error.js";
 import { fetchCliRunDetail } from "./run-detail-fetch.js";
 
 // Rendered from the command registry (REPL_COMMANDS) — the same one owner
@@ -67,9 +69,7 @@ export async function runRepl(repoRoot: string): Promise<number> {
     const { addr } = await ensureDaemon();
     return runDaemonRepl(repoRoot, addr);
   } catch (err) {
-    process.stderr.write(
-      `claudexor: could not start the daemon (${err instanceof Error ? err.message : String(err)})\n`,
-    );
+    process.stderr.write(`claudexor: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
   }
 }
@@ -84,6 +84,7 @@ async function runDaemonRepl(repoRoot: string, addr: ControlApiAddress): Promise
     });
     const text = await res.text();
     const json = text ? JSON.parse(text) : {};
+    if (!res.ok && path.endsWith("/turns")) throw humanJobFailure(runStartError(res.status, json));
     if (!res.ok)
       throw new Error(typeof json?.error === "string" ? json.error : `HTTP ${res.status}`);
     return json;
@@ -198,6 +199,7 @@ async function runDaemonRepl(repoRoot: string, addr: ControlApiAddress): Promise
       rl.prompt();
       continue;
     }
+    let acceptedId: string | undefined;
     try {
       const active = await ensureThread();
       const creditApproval = await cliCreditApproval(addr);
@@ -211,22 +213,35 @@ async function runDaemonRepl(repoRoot: string, addr: ControlApiAddress): Promise
         // Live-stream the turn through the shared follow pipeline (replay +
         // push + interactive question answering). Pause our readline so the
         // two stdin consumers never fight.
+        acceptedId = String(started.runId);
         rl.pause();
         try {
-          await followRun(String(started.runId), false);
+          await followRun(acceptedId, false, addr);
         } finally {
           rl.resume();
         }
         if (creditApproval) {
-          const detail = await fetchCliRunDetail(addr, String(started.runId), true);
+          const detail = await fetchCliRunDetail(addr, acceptedId, true);
           for (const line of creditAdmissionLines(creditAttempts(detail)))
             process.stdout.write(`${line}\n`);
         }
       } else {
         process.stdout.write(`turn queued: ${JSON.stringify(started)}\n`);
+        if (started.jobId)
+          process.stdout.write(`Check it with \`claudexor follow ${started.jobId}\`.\n`);
       }
     } catch (err) {
-      process.stdout.write(`turn failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      if (acceptedId)
+        process.stdout.write(`${withAcceptedReceipt(err, { runId: acceptedId }).message}\n`);
+      else if (
+        err instanceof CliError &&
+        err.context?.jobId &&
+        !err.context.state &&
+        (err.code === "run_observation_lost" || err.code === "http_500")
+      )
+        process.stdout.write(`${err.message}\n`);
+      else
+        process.stdout.write(`turn failed: ${err instanceof Error ? err.message : String(err)}\n`);
     }
     rl.prompt();
   }

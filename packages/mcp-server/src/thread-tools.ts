@@ -11,7 +11,7 @@ import { attachmentRefsSchema } from "./attachment-ref-schema.js";
 import { auxiliaryWritableRootsSchema } from "./run-execution-schema.js";
 import { formatRunResult } from "./run-result-format.js";
 import { inlineJsonSchemaRefs } from "./inline-json-schema-refs.js";
-import type { McpTool, McpToolOutput, RunnerFn } from "./index.js";
+import type { McpTool, McpToolContext, McpToolOutput, RunnerFn } from "./index.js";
 
 // Every member is an object; the explicit root type keeps 2025-era hosts from
 // receiving the handle wrapped as {result: ...}.
@@ -98,9 +98,10 @@ export function threadTools(runner: RunnerFn): McpTool[] {
   const callThreadTool = async (
     args: Record<string, unknown>,
     mode: "__thread_create" | "__thread_turn" | "__thread_read",
+    ctx: McpToolContext,
   ): Promise<McpToolOutput> => {
     try {
-      const result = await runner({ ...args, mode });
+      const result = await runner({ ...args, mode }, ctx);
       return {
         text: formatRunResult(result),
         structured: (result && typeof result === "object" ? result : {}) as Record<string, unknown>,
@@ -117,7 +118,7 @@ export function threadTools(runner: RunnerFn): McpTool[] {
         "Create a persistent Claudexor thread bound to a project and optional strict account profile. Creation starts no model. Write turns default to editing the project directory directly (in_place); choose workspace=isolated to use a persistent thread worktree created on the first write turn, then thread Apply to merge changes into the project. workspace=delegated with workspaceRoot binds every turn to that caller-owned directory under delegated authority (persistent, never applied to the project). Use claudexor_thread_turn to start work in it.",
       inputSchema: threadCreateSchema,
       annotations: { readOnlyHint: false, destructiveHint: false },
-      handler: async (args) => callThreadTool(args, "__thread_create"),
+      handler: async (args, ctx) => callThreadTool(args, "__thread_create", ctx),
     },
     {
       name: "claudexor_thread_turn",
@@ -126,7 +127,7 @@ export function threadTools(runner: RunnerFn): McpTool[] {
       inputSchema: threadTurnSchema,
       outputSchema: threadTurnResultSchema,
       annotations: { readOnlyHint: false, destructiveHint: false },
-      handler: async (args) => callThreadTool(args, "__thread_turn"),
+      handler: async (args, ctx) => callThreadTool(args, "__thread_turn", ctx),
     },
     {
       name: "claudexor_thread_read",
@@ -139,7 +140,7 @@ export function threadTools(runner: RunnerFn): McpTool[] {
         required: ["threadId"],
       },
       annotations: { readOnlyHint: true },
-      handler: async (args) => callThreadTool(args, "__thread_read"),
+      handler: async (args, ctx) => callThreadTool(args, "__thread_read", ctx),
     },
   ];
 }

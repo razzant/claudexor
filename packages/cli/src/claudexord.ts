@@ -126,6 +126,8 @@ export async function main(): Promise<void> {
         runtimeConcurrencyCaps: caps,
         runDeadlines: runDeadlineOptions(daemonDir()),
         servingMode: admission.snapshot,
+        controlEndpoint: () =>
+          address ? `http://${address.host}:${address.port}` : control ? "pending" : null,
         storeFacts: () => storage!.facts(),
         delegationAuthority: delegation.authority,
         runtimeIdentity: { version: identity.version, buildSha: identity.sha },
@@ -246,7 +248,7 @@ export async function main(): Promise<void> {
       return setup.current().credentialMutationOpen(...args);
     });
     let address: { host: string; port: number } | null = null;
-    let controlStarting: Promise<void> | null = null;
+    let controlStarting: Promise<void> | undefined;
     const makeControl = () =>
       new DaemonControlApiServer({
         token,
@@ -259,8 +261,8 @@ export async function main(): Promise<void> {
         services,
         ...sqlReads.sqlControlReadSources(graph, () => storage.storeId()),
       });
-    const bindTransport = () =>
-      bindRecoveryTransport({
+    const bindTransport = async () => {
+      address = await bindRecoveryTransport({
         server,
         control,
         requested: () => shutdown!.requested(),
@@ -268,16 +270,14 @@ export async function main(): Promise<void> {
         logPath: logPath(),
         socketPath,
       });
+    };
     async function ensureRecoveryControl(): Promise<void> {
       if (shutdown?.requested()) return;
-      if (controlStarting) return controlStarting;
-      if (control) return;
+      if (control) return controlStarting;
       control = makeControl();
       log("recovery-required SQL state overrides CLAUDEXOR_NO_CONTROL_API=1 for recovery access");
-      controlStarting = bindTransport().then((value) => {
-        address = value;
-      });
-      await controlStarting;
+      controlStarting = bindTransport();
+      return controlStarting;
     }
     const importing =
       !existsSync(join(daemonDir(), "engine.sqlite")) && existsSync(join(daemonDir(), "journal"));
@@ -316,7 +316,7 @@ export async function main(): Promise<void> {
       beginShutdown: (reason) => shutdown!.beginShutdown(reason),
       scopeCapture: daemonRunScopeIndex(),
     });
-    address = await bindTransport();
+    await bindTransport();
     listening = !shutdown.requested();
     async function completeAdmission(): Promise<void> {
       if (admissionFlight) return admissionFlight;

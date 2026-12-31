@@ -22,14 +22,8 @@ export function journalRecoveryTools(
         required: ["action", "partition"],
       },
       annotations: { readOnlyHint: true, idempotentHint: true },
-      handler: async (args) =>
-        output(
-          await runner({
-            mode: "__journal_recovery",
-            action: args?.action,
-            partition: args?.partition,
-          }),
-        ),
+      handler: async ({ action, partition } = {}, ctx) =>
+        output(await runner({ mode: "__journal_recovery", action, partition }, ctx)),
     },
     {
       name: "claudexor_quarantine_journal",
@@ -46,16 +40,8 @@ export function journalRecoveryTools(
         required: ["partition", "expectedFingerprint", "confirmation"],
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-      handler: async (args) =>
-        output(
-          await runner({
-            mode: "__journal_recovery",
-            action: "quarantine",
-            partition: args?.partition,
-            expectedFingerprint: args?.expectedFingerprint,
-            confirmation: args?.confirmation,
-          }),
-        ),
+      handler: async (args, ctx) =>
+        output(await runner({ ...args, mode: "__journal_recovery", action: "quarantine" }, ctx)),
     },
   ];
 }

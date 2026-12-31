@@ -20,15 +20,15 @@ import * as daemonLaunch from "./daemon-launch.js";
 import { daemonCommand } from "./ops-commands.js";
 import { parseArgs } from "./args.js";
 import { ENGINE_STOP_REMEDY, observedEngineSkew, recordEngineSkew } from "./engine-skew.js";
+import { DAEMON_CONTROL_API_FRESH_START_TAIL_MS } from "./daemon-probe.js";
+import { mergeDaemonRunOutcome, projectRunOutcomeFacts } from "./daemon-outcome.js";
 import {
-  DAEMON_CONTROL_API_FRESH_START_TAIL_MS,
   DAEMON_START_READY_TIMEOUT_MS,
   connectDaemonIfRunning,
   daemonOutcomeSummary,
   ensureDaemon,
   enqueueAndAwait,
   exitCodeForState,
-  mergeDaemonRunOutcome,
   waitForDaemonReady,
 } from "./daemon-run.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
@@ -116,6 +116,49 @@ describe("daemonOutcomeSummary (P2: a reason on every non-clean daemon terminal,
       }),
     });
     expect(summary).toContain(`run succeeded (${reason})`);
+  });
+});
+
+describe("terminal source priority", () => {
+  const status = "succeeded";
+  const completed = { state: "completed", source: "validated" } as const;
+  const streamed = makeOutcomeFacts(status, {
+    work_state: { state: "needs_input", source: "validated" },
+    review: "approved",
+  });
+  const started = { jobId: "job", runId: "run", runDir: "/run", status };
+  const final = { id: started.jobId, runId: started.runId, state: status };
+
+  it("uses the latest socket facts and fills only missing work state in order", () => {
+    const facts = makeOutcomeFacts(status, { checks: "failed" });
+    const earlier = makeOutcomeFacts(status, { work_state: completed, review: "blocked" });
+    const out = mergeDaemonRunOutcome(
+      { ...started, outcomeFacts: earlier },
+      { ...final, result: { facts } },
+      streamed,
+    );
+    expect(out.outcomeFacts).toEqual({ ...facts, work_state: completed });
+    const fromStream = mergeDaemonRunOutcome(started, { ...final, result: { facts } }, streamed);
+    expect(fromStream.outcomeFacts).toEqual({ ...facts, work_state: streamed.work_state });
+    const detail = makeOutcomeFacts(status, { work_state: completed });
+    const summary = { ...final, outcomeFacts: detail };
+    expect(projectRunOutcomeFacts({ summary }, fromStream)).toEqual(detail);
+  });
+
+  it("never borrows facts from another run or lifecycle", () => {
+    const out = { ...started, outcomeFacts: streamed };
+    const summary = { ...final, outcomeFacts: makeOutcomeFacts(status, { work_state: completed }) };
+    for (const other of [
+      { ...summary, runId: "other" },
+      { ...summary, state: "failed" },
+      { ...summary, outcomeFacts: makeOutcomeFacts("failed") },
+    ])
+      expect(projectRunOutcomeFacts({ summary: other }, out)).toEqual(streamed);
+    const facts = makeOutcomeFacts("failed");
+    expect(
+      mergeDaemonRunOutcome(out, { ...final, state: "failed", result: { facts } }, streamed)
+        .outcomeFacts,
+    ).toEqual(facts);
   });
 });
 
@@ -223,6 +266,8 @@ describe("enqueueAndAwait typed ControlProblem transport", () => {
       );
       await expect(failed).rejects.toBeInstanceOf(CliError);
       await expect(failed).rejects.toMatchObject({
+        retryable: false,
+        message: expect.stringContaining("claudexor follow job-accepted"),
         context: { jobId: "job-accepted", taskGroupId: group, storeId: store },
       });
       expect(client.status).toHaveBeenCalledTimes(failure === "start times out" ? 0 : 1);
@@ -535,6 +580,7 @@ describe("absence vs refusal discrimination (#93)", () => {
       const api = await fakeControlApi(NORMAL_200);
       httpServer = api.server;
       const launch = vi.spyOn(daemonLaunch, "launchDetachedDaemon").mockImplementation(() => {
+        daemonApi.ensureToken();
         writeFileSync(
           join(dir, "daemon", "control-api.json"),
           JSON.stringify({ host: "127.0.0.1", port: api.port }),
@@ -546,7 +592,7 @@ describe("absence vs refusal discrimination (#93)", () => {
           pid: null,
           failure: () => null,
           waitForFailure: () => new Promise(() => {}),
-          markReady: () => {},
+          closeCapture: () => {},
           callerError: () => new CliError("operational", "fixture failed"),
         };
       });
@@ -556,21 +602,21 @@ describe("absence vs refusal discrimination (#93)", () => {
     },
   );
 
-  it("waits a bounded ten seconds for Control after the socket answers", async () => {
+  it("caps address publication on an already running legacy daemon at ten seconds", async () => {
     expect(DAEMON_CONTROL_API_FRESH_START_TAIL_MS).toBe(10_000);
     expect(DAEMON_CONTROL_API_FRESH_START_TAIL_MS).toBeLessThan(DAEMON_START_READY_TIMEOUT_MS);
     vi.useFakeTimers();
     vi.spyOn(daemonApi.DaemonClient.prototype, "health").mockResolvedValue({ ok: true });
+    daemonApi.ensureToken();
     let failure: unknown;
     const pending = ensureDaemon().catch((error: unknown) => {
       failure = error;
     });
     await vi.advanceTimersByTimeAsync(9_999);
     expect(failure).toBeUndefined();
-    // The pointer is polled every 150 ms.
-    await vi.advanceTimersByTimeAsync(150);
+    await vi.advanceTimersByTimeAsync(1);
     expect(failure).toBeInstanceOf(Error);
-    expect((failure as Error).message).toContain("control API is not reachable");
+    expect((failure as Error).message).toContain("Control API address is missing");
     await pending;
   });
 
@@ -592,7 +638,7 @@ describe("absence vs refusal discrimination (#93)", () => {
     expect(await pending).toBeNull();
   });
 
-  it("connectDaemonIfRunning: healthz connect-refused is null and clears the skew record", async () => {
+  it("reports a live daemon's refused Control endpoint and clears the skew record", async () => {
     // Live socket, but the control-api pointer names a port nobody listens on.
     const probe = await fakeControlApi(TYPED_426);
     const deadPort = probe.port;
@@ -600,7 +646,10 @@ describe("absence vs refusal discrimination (#93)", () => {
     socketServer = await fakeDaemonSocket(process.env.CLAUDEXOR_DAEMON_SOCK as string);
     writeDaemonFixture(deadPort);
     recordEngineSkew({ daemonVersion: "9.9.9", cliVersion: CLAUDEXOR_VERSION });
-    expect(await connectDaemonIfRunning()).toBeNull();
+    await expect(connectDaemonIfRunning()).rejects.toMatchObject({
+      code: "daemon_unavailable",
+      retryable: true,
+    });
     expect(observedEngineSkew()).toBeNull();
   });
 
@@ -622,15 +671,18 @@ describe("absence vs refusal discrimination (#93)", () => {
     expect(problem.message).not.toContain("{corrupt-not-json");
   });
 
-  it("connectDaemonIfRunning: an EMPTY pointer (mid-write race window) stays absence", async () => {
-    // The daemon's pointer write has an open-truncate→write window; a reader
+  it("reports an empty Control pointer as retryable when the socket answered", async () => {
+    // An older daemon's pointer write has an open-truncate→write window; a reader
     // racing it sees zero bytes and must keep polling, not fail loud.
     socketServer = await fakeDaemonSocket(process.env.CLAUDEXOR_DAEMON_SOCK as string);
     const daemonDir = join(dir, "daemon");
     mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(daemonDir, "token"), "tkn-93\n", { mode: 0o600 });
     writeFileSync(join(daemonDir, "control-api.json"), "", { mode: 0o600 });
-    expect(await connectDaemonIfRunning()).toBeNull();
+    await expect(connectDaemonIfRunning()).rejects.toMatchObject({
+      code: "daemon_unavailable",
+      retryable: true,
+    });
   });
 
   it("connectDaemonIfRunning: a typed handshake refusal PROPAGATES instead of reading as 'not running'", async () => {
@@ -647,11 +699,9 @@ describe("absence vs refusal discrimination (#93)", () => {
     expect((err as CliError).requiredActions).toContain(ENGINE_STOP_REMEDY);
   });
 
-  it("connectDaemonIfRunning: a typed daemon_stopping handshake refusal reads as ABSENCE (R2)", async () => {
-    // Healthz answered ok, then the daemon began stopping before the handshake
-    // landed: a MATCHING daemon's typed daemon_stopping is absence-in-progress
-    // (the same stopping-as-absence semantics as the 503 health case, R1
-    // C-C3b) — null, no throw, no mismatch advisory, skew record cleared.
+  it("preserves daemon_stopping without a mismatch remedy or a replacement (#93 R2)", async () => {
+    // The daemon closed admission between health and handshake. It can still own runs.
+    const launch = vi.spyOn(daemonLaunch, "launchDetachedDaemon");
     socketServer = await fakeDaemonSocket(process.env.CLAUDEXOR_DAEMON_SOCK as string);
     const api = await fakeControlApi(TYPED_STOPPING_503);
     httpServer = api.server;
@@ -665,7 +715,13 @@ describe("absence vs refusal discrimination (#93)", () => {
         return true;
       });
     try {
-      expect(await connectDaemonIfRunning()).toBeNull();
+      for (const connect of [connectDaemonIfRunning, ensureDaemon])
+        await expect(connect()).rejects.toMatchObject({
+          code: "daemon_stopping",
+          retryable: true,
+          requiredActions: ["reconnect"],
+        });
+      expect(launch).not.toHaveBeenCalled();
     } finally {
       stderrSpy.mockRestore();
     }
@@ -722,6 +778,19 @@ describe("absence vs refusal discrimination (#93)", () => {
     const conn = await waitForDaemonReady(5_000);
     expect(conn).not.toBeNull();
     expect(conn!.engine.servingMode).toBe("normal");
+  });
+
+  it("does not report stale readiness after admission closes", async () => {
+    socketServer = await fakeDaemonSocket(process.env.CLAUDEXOR_DAEMON_SOCK as string);
+    let first = true;
+    const api = await fakeControlApi(() => {
+      if (!first) return TYPED_STOPPING_503();
+      first = false;
+      return RECOVERY_ONLY_200();
+    });
+    httpServer = api.server;
+    writeDaemonFixture(api.port);
+    await expect(waitForDaemonReady(1500)).rejects.toMatchObject({ code: "daemon_stopping" });
   });
 
   it("waitForDaemonReady: a genuinely blocked root is reported honestly as recovery_only at the deadline (CR3)", async () => {

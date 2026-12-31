@@ -292,6 +292,17 @@ describe("DaemonServer", () => {
     await server.start();
     try {
       const client = new DaemonClient(socketPath, "token");
+      await expect(new DaemonClient(socketPath, "wrong").health()).rejects.toMatchObject({
+        code: "unauthorized",
+        message: "unauthorized",
+        retryable: false,
+        status: 401,
+      });
+      await expect(client.health(10_000)).resolves.toEqual({
+        ok: true,
+        stopping: false,
+        servingMode: "normal",
+      });
       await expect(client.health()).resolves.toMatchObject({
         ok: true,
         capacity: {

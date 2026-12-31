@@ -50,9 +50,9 @@ export function runContinueTool(runner: RunnerFn): McpTool {
     },
     outputSchema,
     annotations: { readOnlyHint: false, destructiveHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       try {
-        const result = await runner({ ...args, mode: "__run_continue" });
+        const result = await runner({ ...args, mode: "__run_continue" }, ctx);
         return { text: formatRunResult(result), structured: structuredRunResult(result) };
       } catch (error) {
         return mcpToolFailure(error);
