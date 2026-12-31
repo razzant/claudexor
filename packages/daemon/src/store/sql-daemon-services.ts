@@ -30,7 +30,10 @@ export interface SqlDaemonServicesOptions {
   refreshers?: readonly (QuotaRefresher | QuotaVendorRefresher)[];
   subjects?: QuotaSubjectUniverse;
   pacerStore?: QuotaPacerStateStore;
-  codexCreditBindings?: Pick<CodexCreditBindingsOptions, "onBinding" | "currentPayer">;
+  codexCreditBindings?: Pick<
+    CodexCreditBindingsOptions,
+    "onBinding" | "currentPayer" | "onClaudeBinding"
+  >;
   maintenance?: Omit<MaintenanceControllerOptions, "blobs">;
 }
 

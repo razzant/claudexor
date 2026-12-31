@@ -42,9 +42,8 @@ import { CLAUDE_PROGRAM } from "./program.js";
  * callers share one child, a caller's abort never reaches it, answers live for
  * an hour, failures for a minute, a binary that changes on disk is re-probed on
  * the next call without a daemon restart, and an observed credential change
- * drops every answer (`clearClaudeModelProbeCache`). A raw-model catalog never
- * uses that cache or flight: it owns its capture
- * (`captureClaudeModelObservation`).
+ * drops every answer (`clearClaudeModelProbeCache`). Raw-model catalogs and
+ * Claude Extra usage checks own their captures (`captureClaudeModelObservation`).
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -436,6 +435,7 @@ export function probeClaudeModelObservation(
   spec?: HarnessModelSpec,
   deps: ClaudeModelProbeDeps = {},
 ): Promise<ClaudeModelObservation> {
+  if (spec?.ownedCapture) return captureClaudeModelObservation(spec, deps);
   return observeModels(spec, deps, false);
 }
 

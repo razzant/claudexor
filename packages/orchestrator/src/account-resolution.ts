@@ -115,8 +115,9 @@ export interface AccountResolutionContext {
   /** Request-local eligibility and the winning (not merely considered) credit tier. */
   creditAdmission?: CreditAccountReader;
   onCreditSelected?: (admission: CreditAdmission) => void;
-  /** The ready pool for the first paid send. Raw discovery retains it across catalog reads. */
-  creditPool?: Set<CredentialProfile>;
+  /** Raw discovery retains ready accounts and the actual binding across catalog picks,
+   * including a later pick where the preferred account yields or was already tried. */
+  creditPool?: Set<CredentialProfile> & { binding?: CredentialProfile };
   /** Model incompatibility exclusions for this unpinned selection epoch. */
   excludedProfileIds?: ReadonlySet<string>;
   /** Causes already observed while evaluating this pool, not new probes. */
@@ -452,10 +453,14 @@ export async function resolveAccountForRun(
       const held = heldByRule(rules.of(boundId), block ? null : breach);
       const used = usageRefusalText(breach, block);
       if (profileStatusAdmits(bound, status, { allowStale: true, unpinned: true })) {
-        // A ready binding can carry a weekly hold even outside the rotation list.
+        // A ready binding can veto payment even outside the rotation list.
         ctx.creditPool?.add(bound);
-        if (!held && !used) return selectLogin(bound, ctx.bindingGeneration);
-        if (!rules.eligibleForAuto(boundId)) outsideBinding = bound;
+        if (!rules.eligibleForAuto(boundId)) {
+          outsideBinding = bound;
+          if (ctx.creditPool) ctx.creditPool.binding = bound;
+        }
+        if (!held && !used)
+          return selectLogin(bound, ctx.bindingGeneration, { binding: outsideBinding });
       }
       boundSwitchReason = held
         ? `held back by account settings: ${held}`
@@ -515,7 +520,7 @@ export async function resolveAccountForRun(
   if (candidate) {
     const chosen = selectLogin(candidate.profile, ctx.bindingGeneration, {
       pool: credit && ctx.creditPool,
-      binding: outsideBinding,
+      binding: outsideBinding ?? ctx.creditPool?.binding,
     });
     if (credit) ctx.onCreditSelected?.(credit.admission);
     const dated = recent.has(chosen.profile_id) ? observed.get(chosen.profile_id) : undefined;

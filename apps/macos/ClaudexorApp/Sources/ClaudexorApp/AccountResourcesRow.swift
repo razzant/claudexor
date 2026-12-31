@@ -27,6 +27,8 @@ struct AccountResourcesRow: View {
         let account: ControlAccountCredit
         let connection: AccountCreditConnection
         let message: String
+        var title: String { AccountCreditPresentation.confirmationTitle(account) }
+        var action: String { AccountCreditPresentation.allowAction(account) }
     }
     private var target: AccountTarget { AccountTarget(harness: row.harnessId, profileId: row.profileId) }
     private var location: ExecutionLocationID { model.activeExecutionLocation }
@@ -93,11 +95,11 @@ struct AccountResourcesRow: View {
                 .gridCellColumns(AccountsPresentation.AccountRowColumn.allCases.count + 1)
                 .gridCellUnsizedAxes(.horizontal)
                 .padding(.bottom, Theme.Spacing.sm)
-                .alert("Allow credits after included usage?", isPresented: Binding(
+                .alert(creditConfirmation?.title ?? "", isPresented: Binding(
                     get: { creditConfirmation != nil }, set: { if !$0 { creditConfirmation = nil } }),
                     presenting: creditConfirmation) { selection in
                         Button("Cancel", role: .cancel) { creditConfirmation = nil }
-                        Button("Allow credits") {
+                        Button(selection.action) {
                             creditConfirmation = nil
                             Task { await model.changeAccountCredits(selection.account, at: selection.connection) }
                         }
@@ -137,14 +139,15 @@ struct AccountResourcesRow: View {
         guard let credit = snapshot.accounts.first(where: {
             $0.harnessId == target.harness && $0.profileId == target.profileId
         }) else { return nil }
+        let confirmed = snapshot.changeConfirmed && snapshot.changeTarget == target
         return AccountCreditSection(credit: credit, accountName: row.displayName,
-            busy: snapshot.busy, readProblem: snapshot.readProblem,
-            changeNotice: creditNotice) {
+            busy: snapshot.busy, readProblem: snapshot.readProblem, changeNotice: creditNotice,
+            readback: confirmed ? AccountCreditPresentation.readback(credit) : nil) {
                 if credit.enabled {
                     Task { await model.changeAccountCredits(credit, at: connection) }
                 } else if let payer = credit.payerLabel {
                     creditConfirmation = CreditConfirmation(account: credit, connection: connection,
-                        message: AccountCreditPresentation.confirmation(account: row.displayName, payer: payer))
+                        message: AccountCreditPresentation.confirmation(credit, account: row.displayName, payer: payer))
                 }
             }
     }

@@ -256,6 +256,52 @@ struct AccountResourceTests {
         }
     }
 
+    @Test func revokingClaudeGrantAfterSubscriptionBecomesUnconfirmedAcceptsOnlyExactNilReceipt() async throws {
+        defer { ResourceKitProtocol.handler = nil }
+        func row(harness: String = "claude", profile: String = "claude-team", enabled: Bool = false,
+                 revision: String? = nil, eligible: Bool = false, reason: String? = "subscription_unconfirmed") -> String {
+            let wire: (String?) -> String = { $0.map { "\"\($0)\"" } ?? "null" }
+            return #"{"harnessId":"\#(harness)","profileId":"\#(profile)","mode":"native_credits","payerId":null,"payerLabel":null,"enabled":\#(enabled),"revision":\#(wire(revision)),"eligible":\#(eligible),"reason":\#(wire(reason))}"#
+        }
+        let client = Self.client()
+        let claudeRevoke = ControlAccountCreditsUpdateRequest(
+            client: "claudexor", harnessId: "claude", profileId: "claude-team",
+            payerId: "org-synthetic-01", revision: "grant-on-1", enabled: false)
+        let codexRevoke = ControlAccountCreditsUpdateRequest(
+            client: "claudexor", harnessId: "codex", profileId: "work",
+            payerId: "payer-codex-01", revision: "grant-codex-1", enabled: false)
+        let claudeEnable = ControlAccountCreditsUpdateRequest(
+            client: "claudexor", harnessId: "claude", profileId: "claude-team",
+            payerId: "org-synthetic-01", revision: "off-1", enabled: true)
+        let cases: [(String, ControlAccountCreditsUpdateRequest, String, Bool)] = [
+            ("claude subscription_unconfirmed revoke", claudeRevoke, row(), true),
+            ("existing payer_unconfirmed revoke", codexRevoke,
+             row(harness: "codex", profile: "work", reason: "payer_unconfirmed"), true),
+            ("same on codex", codexRevoke, row(harness: "codex", profile: "work"), false),
+            ("wrong enabled", claudeRevoke, row(enabled: true), false),
+            ("wrong eligible", claudeRevoke, row(eligible: true), false),
+            ("wrong reason", claudeRevoke, row(reason: "pool_not_exhausted"), false),
+            ("nil reason", claudeRevoke, row(reason: nil), false),
+            ("non-nil revision", claudeRevoke, row(revision: "revoked-1"), false),
+            ("invalid enable", claudeEnable, row(enabled: true), false),
+            ("invalid enable disabled receipt", claudeEnable, row(), false),
+        ]
+        for (label, request, entry, accepted) in cases {
+            let payload = Data(#"{"client":"claudexor","accounts":[\#(entry)]}"#.utf8)
+            ResourceKitProtocol.handler = { _ in (200, payload) }
+            if accepted {
+                let confirmed = try #require(try await client.updateAccountCredits(request).accounts.first)
+                #expect(!confirmed.enabled && !confirmed.eligible && confirmed.payerId == nil && confirmed.revision == nil, "\(label)")
+                #expect(confirmed.reason == (request.harnessId == "claude" ? "subscription_unconfirmed" : "payer_unconfirmed"), "\(label)")
+            } else {
+                do {
+                    _ = try await client.updateAccountCredits(request)
+                    Issue.record("Unexpectedly accepted \(label)")
+                } catch GatewayError.decoding {}
+            }
+        }
+    }
+
     @Test func creditHeaderIsAnExplicitReadOnlyOptInAndLegacyAmountsStayUnknown() async throws {
         defer { ResourceKitProtocol.handler = nil }
         let recorder = ResourceKitRecorder()

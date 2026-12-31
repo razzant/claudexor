@@ -25,7 +25,7 @@ export function creditAdmissionLines(attempts: CreditAttempt[]): string[] {
   return attempts.flatMap(({ attemptId, creditAdmissions }) =>
     creditAdmissions.map(
       ({ client, harnessId, profileId }) =>
-        `  purchased credits admitted: ${harnessId}/${profileId} (${client}; attempt ${attemptId}). Provider debit not observed.`,
+        `  ${harnessId === "claude" ? "Claude Extra usage" : "purchased credits"} admitted: ${harnessId}/${profileId} (${client}; attempt ${attemptId}). Provider debit not observed.`,
     ),
   );
 }

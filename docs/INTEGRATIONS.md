@@ -271,14 +271,16 @@ product. Claudexor provides no such approval. Do not offer access to others.
 The source admits only a managed claude.ai sign-in held by a Claudexor profile.
 Create it in a terminal with `claudexor auth login claude` for the default
 profile, or with `claudexor profiles add claude <profile-id>` followed by
-`claudexor profiles login claude <profile-id>` for another account. The CLI's
-ordinary home login and API-key or OAuth-token profiles are not eligible.
+`claudexor profiles login claude <profile-id>` for another account. The latter
+attaches a daemon setup job (`client_pty`) to the same interactive terminal.
+The CLI's ordinary home login and API-key or OAuth-token profiles are ineligible.
 Each step launches the user's unmodified `claude` once for inference, without
 its tools, settings sources or session persistence. Only that CLI may
 retry, continue an interrupted reply or correct structured output inside the
-launch ([INV-014](../CLAUDEXOR_BIBLE.md)); the
-[mechanism](ARCHITECTURE.md#caller-owned-model-operations) is in the
-architecture reference. For a caller this means:
+launch ([INV-014](../CLAUDEXOR_BIBLE.md)). The source opt-in and
+[Extra usage permission](#account-credit-consent) are independent. Claude can
+start charging within that launch. See the
+[operation lifecycle](ARCHITECTURE.md#caller-owned-model-operations).
 
 - Allow for startup latency. A healthy step can first run three `auth status`
   checks (account admission, catalog and dispatch) and a prompt-free picker
@@ -1103,25 +1105,59 @@ namespaces consent within a trusted engine bearer; it does not restrict what
 other holders of that bearer can do. The standalone CLI and macOS app both use
 `claudexor`.
 
-In the standalone CLI, use `claudexor account-credits list` to read the current
-bindings. Use `claudexor account-credits enable <harness/profile_id> <payer-id>`
-or `claudexor account-credits revoke <harness/profile_id> <payer-id>` with the
-exact payer ID from that list. Enabling requires an interactive terminal; type
-`enable` to confirm the displayed payer. All three actions accept `--json`,
-which does not bypass confirmation. If a host application owns the daemon,
-use its account-credit settings instead.
+See [standalone CLI and macOS controls](../README.md#continue-with-purchased-credits).
+All three CLI actions accept `--json`. Enabling still needs terminal confirmation.
+If a host owns the daemon, use that host's controls where supported.
 
-Read `mode`, `enabled` and `eligible` separately. `native_credits` covers Codex
-text; `provider_managed` covers Claude Code information only. `enabled` describes
-the grant, and `eligible` describes current evidence for considering it. Neither
-guarantees dispatch. `credits_unavailable` means the conditions for using credits
-are not met now, even if the balance is positive. `payerId` is opaque; show
-`payerLabel` to the operator.
-To grant or revoke, PATCH `{client, harnessId, profileId, payerId, revision,
-enabled}` using the selected row's exact payer and revision. A missing current
-payer prevents enabling. When an unverified or changed binding still shows
-the previous grant, it is revocable only, using its original payer and revision.
-A confirmed replacement retires the previous grant; the replacement starts off.
+Check `mode` on each row in `accounts`. Managed Claude Code and Codex logins
+support grants under `native_credits`. Older engines report `provider_managed`
+for Claude, which is read-only. `enabled` reports stored permission for
+this client and payer. `eligible` reports whether the engine can consider it now.
+Dispatch still depends on [the pool, payer evidence and budget](ARCHITECTURE.md#native-credit-admission).
+Claude grants require a verified supported plan. Enterprise and unknown plans
+are ineligible. A Team allowance can qualify with the shared balance unknown.
+Even with a positive balance, `credits_unavailable` means the conditions are unmet.
+
+For example, use GET on `/v2/account-credits?client=editor&model=sonnet`.
+The examples omit the usual [authentication and protocol headers](#daemon-and-control-api).
+Show the operator the profile and `payerLabel`. After confirmation, copy the
+exact opaque `payerId` and current `revision` from that row, here `payer-A` and `r0`.
+
+```http
+PATCH /v2/account-credits
+Content-Type: application/json
+
+{"client":"editor","harnessId":"claude","profileId":"work","payerId":"payer-A","revision":"r0","enabled":true}
+```
+
+Verify the same payer, `enabled: true` and a new revision (here `r1`) in the
+response. For a new run, thread turn or raw text operation, put the revisions
+you approve in the top-level `creditApproval`. For example, on an existing
+thread use a unique `Idempotency-Key` for this turn.
+
+```http
+POST /v2/threads/:id/turns
+Content-Type: application/json
+Idempotency-Key: example-turn-1
+
+{"mode":"ask","prompt":"Explain this type.","harnesses":["claude"],"model":"sonnet","creditApproval":{"client":"editor","revisions":["r1"]}}
+```
+
+For raw text, put `creditApproval` beside `request`, outside the uploaded input.
+Omit it to withhold approval. To revoke the grant, read the row again and send
+its **current** revision (here still `r1`).
+
+```http
+PATCH /v2/account-credits
+Content-Type: application/json
+
+{"client":"editor","harnessId":"claude","profileId":"work","payerId":"payer-A","revision":"r1","enabled":false}
+```
+
+Check that the grant is off. Work in flight can continue. An unverified payer
+cannot be enabled. If the previous grant still appears, it can only be revoked,
+using its original payer and revision. A confirmed replacement retires the
+previous grant and starts off.
 On HTTP 409 or a lost PATCH response, re-read the current state before deciding
 whether to submit another change. A grant changes neither the profile's Enabled
 status nor vendor settings. `account_credit_store_unavailable` (HTTP 503)
@@ -1130,19 +1166,22 @@ Older engines without the controls ignore the grant file and do not apply its
 permissions or revocations. Existing migration and rollback rules still apply;
 do not restore an older grant file to read history.
 
-A new run, thread turn or raw text operation can include the optional top-level
-`creditApproval: {client, revisions: ["<enabled-revision>"]}`. For raw text put it
-beside `request` in the create body, outside the uploaded input. Send only current
-revisions for that client within its budget authority. Raw calls are subject to
-engine account policy, but their monetary ceiling is the caller's responsibility.
+Update both the app and the engine before managing Claude grants, including
+on remote engines. An older app may show the Codex confirmation for Claude
+or report an unconfirmed revoke when the plan is no longer supported. Read
+the grant again on the updated client before making another change.
+
+Send only current revisions for that client within its budget authority.
+Raw calls follow engine account policy. The caller owns their monetary ceiling.
 An explicit CLI Plan `--max-usd` also applies to answer turns within the same
 command, independently of approval support. See how
 [run limits interact with unreported credit charges](ARCHITECTURE.md#native-credit-admission).
-Leave approval out on older engines, Exact Retry, deferred drafts, and clients
-without budget and receipt support. Standalone MCP and ACP do not forward it.
-Reusing an idempotency key or start claim preserves the original request, not a
-new or expanded approval. To send new work from an editable draft or a previous
-run, obtain a new approval rather than copying the old one.
+Leave approval out on unsupported engines, Exact Retry, deferred drafts and clients
+without budget and receipt support. Standalone MCP, ACP, internal reviews and
+continuity summaries do not inherit it.
+Reusing an idempotency key or start claim preserves the original request.
+For any new request, including a retry or an edited draft, read current grants
+and decide again. Never copy approval from history.
 
 On supporting operations add `X-Claudexor-Account-Credits: 1` to read credit
 admission evidence: `dispatch.creditAdmission` in raw operation receipts, or

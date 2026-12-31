@@ -1,10 +1,18 @@
 import type { EventLedger } from "./store-contracts.js";
 import {
+  CLAUDE_ORGANIZATION_DENIALS,
+  ClaudeOrganizationDenials,
+} from "./claude-credit-bindings.js";
+import {
   CODEX_INCLUDED_USAGE,
   parseCodexIncludedUsage,
   type CodexIncludedUsage,
 } from "./codex-included-usage.js";
-import { CODEX_CREDIT_RETIREMENT, parseCodexCreditRetirement } from "./codex-credit-retirement.js";
+import {
+  CLAUDE_CREDIT_RETIREMENT,
+  CODEX_CREDIT_RETIREMENT,
+  parseCreditRetirement,
+} from "./credit-retirement.js";
 import { UNDATED_POLL, parseUndatedPoll, type UndatedPoll } from "./undated-polls.js";
 import { POLICY_POLL, PolicyPoll, type AccountPolicyPolls } from "./account-policy-polls.js";
 import { hashJson } from "@claudexor/util";
@@ -40,6 +48,8 @@ const REPLAY_TYPES = [
   WINDOW_OBSERVED,
   WINDOW_SUPERSEDED,
   CODEX_INCLUDED_USAGE,
+  CLAUDE_CREDIT_RETIREMENT,
+  CLAUDE_ORGANIZATION_DENIALS,
   CODEX_CREDIT_RETIREMENT,
   UNDATED_POLL,
   POLICY_POLL,
@@ -47,11 +57,16 @@ const REPLAY_TYPES = [
   PROJECTION_UPDATED,
 ];
 
-// The marker only acknowledges publication. Pending credit retirements affect
-// live grants, which replay never imports. Track only types the replay needed,
+// The marker only acknowledges publication. Credit retirements and funding
+// denials affect only grants, which standalone review never uses. Track only types the replay needed,
 // including setup saves when an older Claude spending switch survives.
 export function affectsAdmission(type: string): boolean {
-  return type !== PROJECTION_UPDATED && type !== CODEX_CREDIT_RETIREMENT;
+  return (
+    type !== PROJECTION_UPDATED &&
+    type !== CODEX_CREDIT_RETIREMENT &&
+    type !== CLAUDE_CREDIT_RETIREMENT &&
+    type !== CLAUDE_ORGANIZATION_DENIALS
+  );
 }
 
 /** Before policy records existed, the ordinary Claude usage read already
@@ -135,8 +150,10 @@ export function replayQuotaJournal(
     invalidateResources: (target: AccountTarget, at: string) => void;
     remove: (harness: string, id: string | null, resources: boolean) => void;
     restoreIncludedUsage: (value: CodexIncludedUsage) => void;
+    restoreClaudeDenials: (value: ClaudeOrganizationDenials) => void;
     restoreCreditRetirement: (
-      value: NonNullable<ReturnType<typeof parseCodexCreditRetirement>>,
+      value: NonNullable<ReturnType<typeof parseCreditRetirement>>,
+      claude: boolean,
     ) => void;
     restoreUndatedPoll: (value: UndatedPoll) => void;
     restorePolicyPoll: (value: PolicyPoll) => void;
@@ -194,9 +211,14 @@ export function replayQuotaJournal(
       rawMutationAfterMarker = true;
       continue;
     }
-    if (record.type === CODEX_CREDIT_RETIREMENT) {
-      const retirement = parseCodexCreditRetirement(record.payload);
-      if (retirement) owner.restoreCreditRetirement(retirement);
+    if (record.type === CLAUDE_ORGANIZATION_DENIALS) {
+      owner.restoreClaudeDenials(ClaudeOrganizationDenials.parse(record.payload));
+      continue;
+    }
+    if (record.type === CODEX_CREDIT_RETIREMENT || record.type === CLAUDE_CREDIT_RETIREMENT) {
+      const retirement = parseCreditRetirement(record.payload);
+      if (retirement)
+        owner.restoreCreditRetirement(retirement, record.type === CLAUDE_CREDIT_RETIREMENT);
       continue;
     }
     if (record.type === UNDATED_POLL) {

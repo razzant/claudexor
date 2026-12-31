@@ -900,17 +900,21 @@ frequency and volume are. The contracts:
 
     On engines advertising account-credit controls, keep **After included
     usage** in that same Resources panel. Show permission, payer and current
-    availability separately. **Allow credits…** confirms the account and payer
-    and names the CLI/background scope and who controls auto-reload. Explain how
-    [run limits interact with unreported credit charges](ARCHITECTURE.md#native-credit-admission).
+    availability separately: credits for Codex, Extra usage for Claude, whose
+    status names Claudexor's permission apart from Claude's own setting.
+    **Allow …** confirms the account, payer, CLI/background scope and who
+    controls auto-reload; Claude's adds the requested model's order (automatic
+    accounts and reserves first, a pin never switches or pays ahead) and that
+    Anthropic may charge, refuse or bill running work anyway. Explain how [run
+    limits interact with unreported charges](ARCHITECTURE.md#native-credit-admission).
     **Revoke** can act on a saved grant for an unverified payer; it does not
-    stop started work.
-    Read back changes before showing success. The current send's permission
-    read also refreshes the panel, so a CLI change is visible without a second
-    refresh. Neither a replaced connection nor a reply overtaken by a local
-    change updates the panel. A read failure labels the setting last known and
-    disables changes until a current read succeeds. Claude links to usage
-    settings; unsupported rows or engines offer no credit control. Run detail
+    stop started work. One success line for this account's permission follows
+    the engine's readback. The current send's permission read also refreshes
+    the panel, so a CLI change shows without a second refresh; replaced
+    connections and overtaken replies never update it. A read failure labels
+    the setting last known and disables changes until a current read succeeds.
+    Every Claude row links to usage settings; unsupported rows or engines,
+    `provider_managed` included, offer no credit control. Run detail
     separates admission from spend.
   - **Conversation (a message feed; code solid):** each turn is a right-aligned
     accent USER BUBBLE over the assistant's frosted card (Chat-V2, F2.5). The

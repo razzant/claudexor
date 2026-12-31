@@ -2088,12 +2088,8 @@ dispatch admission. The engine boundary re-verifies every cached session against
 the RESOLVED account; a pool switch either MOVES the session file into the next
 row's store through the adapter's `continuity` (claude, codex) and resumes it, or
 starts a fresh vendor session with a continuation packet. `claudexor profiles login
-<harness> <id>` runs the vendor login in the named binding's exact scoped
-environment: codex rides the SAME durable device-code setup job as the default
-login (D-17), Cursor runs the vendor command in this terminal through a
-`client_pty` setup job and the `setup attach` owner (so do Grok Build and AGY),
-while Claude keeps its direct scoped terminal flow (see the profile-login note under
-[Design constraints](#design-constraints)).
+<harness> <id>` runs the vendor login in the named binding's scoped environment
+through a [daemon setup job](#design-constraints).
 Credential custody stays an effective platform fact: a scoped HOME
 may select Claudexor-owned vendor state without representing a separate OS-user
 credential.
@@ -2291,10 +2287,11 @@ uses this block, labelled as a profile recheck after a prior invoice refusal and
 naming no payment or reopening date. A late invoice holds after a login change only
 on the same unchanged registration. Other typed billing failures (a `billing_error`
 status, in practice Claude's credit or payment refusal) keep their own billing
-remedy, not an invoice claim or a Cursor hold, and place no further ban on the
-account. Both end the operation without retry, account rotation or model fallback:
-no work moves to another paid account. Mixed terminal diagnostics keep each failed
-attempt's guidance without advising a blanket replay.
+remedy and impose no Cursor hold. A Claude payment refusal still blocks
+[Extra usage](#native-credit-admission). Both end the operation without retry,
+account rotation or model fallback. No work moves to another paid account.
+Mixed terminal diagnostics keep each failed attempt's guidance without
+advising a blanket replay.
 No transport retry replays the refused account,
 a reviewer seat's included, even when the refusal's words also read as a broken
 stream. A vendor-dated window with no such refusal
@@ -2566,9 +2563,7 @@ account has no date, and waits behind the dated ones,
 A later poll lifts each of these. A limit that names no reset without that type,
 as Claude's do, leaves an ordinary cooldown: the account is paused, and when the
 pause ends its last poll dates the week as before. A reset or sign-in made outside
-the engine is seen from the account's next poll. So is one made with
-`claudexor profiles login claude`, which runs Claude's own login in the terminal
-without telling the daemon (BACKLOG W-f).
+the engine is seen from the account's next poll.
 
 Weekly ordering never makes the registry repeat a full write. After restart,
 ordinary admission still ages the last full reading. A [weekly reserve](#rules-for-single-accounts)
@@ -2615,7 +2610,7 @@ settings (INV-135). Proven shared allowances always count once.
 | `accounts.<id>.role: manual` | `claude`, `codex`, `cursor`, `agy`, `grok` | never picked; a thread bound to it moves on with the usual disclosed switch | works |
 | `accounts.<id>.role: reserve` | the same | Ranks after all ordinary accounts. A usable thread binding stays. If [recovery from a missing Codex chat](#codex-missing-chat) retires it and no other binding remains, the next turn uses the usual pool order. | works |
 | `accounts.<id>.weekly_keep_percent`, 1–100 | `claude`, `codex`, `agy` | no new work once that much of the week or less is left, or while that is unknown | same refusal |
-| `skip_extra_usage: true` | `claude` | an account whose paid extra usage is known to be on is skipped like `manual`; an unknown state is not | works |
+| `skip_extra_usage: true` | `claude` | skip accounts known to have Extra usage enabled, keep those with unknown status | pin overrides the skip, never grants permission to pay |
 | `prioritize_expiring_bonus: true` | `claude`, `codex` | the expiry of a weekly bonus reset is a date to order by; no reset is redeemed | no effect |
 
 Roles cover managed logins (`config_dir_login`) and Claude setup tokens.
@@ -2643,7 +2638,9 @@ A missing week or 100% reserve stops new work. Allow for poll lag and ongoing
 runs. Provider blocks outrank reserves. In Auto, a ready login's `owner_reserve`
 bars credits through rotation, even for a binding outside the list. The first
 paid send rechecks holds on visited accounts, excluding rejected logins.
-A pin checks only its login and shared allowance.
+A Codex pin checks only its
+login and shared allowance. A Claude pin still requires
+[pool exhaustion](#native-credit-admission) to spend.
 
 **Bonus reset.** Only a granted, active, unspent reset that clears the week
 and names its expiry counts, for five minutes from the poll.
@@ -2692,8 +2689,8 @@ and payment retain their harness-wide checks during unnamed logins.
 Opening and closing the window, even on failure, clears those facts for
 affected rows. Each keeps its own role and reserve. Former sharers lose
 bonus dates until polled again. A Claude or Codex poll can take four to five
-minutes, longer under limits or failures. Direct `claudexor profiles login claude`
-goes unobserved (BACKLOG W-f).
+minutes, longer under limits or failures. Named Claude Code logins from
+the CLI now use the same setup job and terminal attachment.
 
 **Standalone review.** Diff and sealed reviews recheck settings and enabled
 Codex logins at dispatch. Account rules, either switch, supported
@@ -3911,9 +3908,10 @@ Runs one selected compatible harness read-only with `intent: audit` and writes
 
 ### Native credit admission
 
-The config package keeps consent in `<config>/account-credit-grants.json`, a
-private typed list bound to each registration. `credit-admission.ts` reads it
-fresh; the existing global config lock serializes grant and registry writes.
+**Consent.** The config package keeps grants for managed Claude Code and Codex
+logins (`config_dir_login`) in a private `account-credit-grants.json` file.
+`credit-admission.ts` reads it afresh for the request's client, registration,
+payer and revision. The global config lock serializes grant and registry writes.
 Revocation keeps a disabled row with a new revision. A verified replacement
 retires the previous payer's binding and grants, even without a reported balance
 or an enabled grant. A delayed enable with the old off revision is rejected even
@@ -3924,12 +3922,64 @@ fails, the in-process fence stays and the locked grant-file retirement still
 runs. Pending retirement blocks credit admission, not ordinary routing or
 explicit revoke. If neither store records the change, restart protection is
 unconfirmed. Profile removal retires grants before publishing the registry
-change and requires a readable grant store for Codex login rows. Unreadable
+change and requires a readable grant store for these login rows. Unreadable
 consent disables credit controls and admission; display reads never write.
 Grant and revoke leave `config.yaml` unchanged.
 See the [wire and downgrade contract](INTEGRATIONS.md#account-credit-consent).
 
-Codex's `account/rateLimits/read` puts `accountId` and `ordinaryUsageAllowed` on
+**Claude Code.** The engine rechecks a run, thread turn or
+[raw text operation](INTEGRATIONS.md#claude-code-model-source) before launching
+Claude. The sign-in, poll and grant must agree on the account and organization.
+The payer needs a usage poll from this daemon generation, at most five minutes
+old and never future-dated. A replayed reading or status line cannot qualify.
+
+- Enterprise and unknown plans cannot receive grants. The poll must show
+  a spent window with a future reset, ordinarily `five_hour` or `seven_day`.
+  A spent `weekly_scoped:Fable` window with its own future reset can also
+  count for the exact Fable model requested. Max and Ultra include Fable.
+  On Team, only a matching window that has started and has its own future
+  reset proves inclusion. All other model limits still apply.
+- The same poll must show Extra usage enabled and finite amounts satisfying
+  `0 <= used_credits < monthly_limit`. If reported, Extra usage utilization
+  must be finite and satisfy `0 <= utilization < 100`. A disabled reason, a
+  known empty balance or a provider refusal blocks the paid launch. Personal
+  plans also need a fresh positive prepaid balance. On Team, the member's
+  remaining monthly allowance permits an attempt when the organization
+  balance is hidden. Anthropic can still refuse it. An empty shared balance
+  or organization denial blocks this hidden-balance path for five minutes
+  from the observation, across members and daemon restarts. A newer positive
+  balance can qualify directly. The quota journal retains only the organization
+  digest and denial time for this check, never authority to spend. The adapter
+  associates each live observation with its launch in memory. A late refusal
+  can still block the original organization after a new login or a failed
+  poll. If the launch identity was unknown, a later poll cannot supply it.
+  A failed write keeps the live block and retries on the next poll, but a
+  restart before that write succeeds can lose it.
+- Every Claude subscription eligible for automatic selection, reserves
+  included, must be out of quota for this model. Unknown quota blocks payment,
+  even on a pin. A dated spent window on another login counts until reset,
+  even during throttling, unless the login changes or a newer reading shows
+  recovery. That older reading cannot authorize payment on its own account.
+  A missing login can also mean an unreadable credential store, so it is not
+  proof of exhaustion. A paid launch checks the selected login's own picker,
+  including its live default if `--model` is omitted. An unresolved default
+  cannot qualify. A current refusal or substitution of either the selector
+  or the resolved model blocks payment. Claude still receives the original
+  arguments; a workspace override or the provider can select a different model.
+  For an omitted model, `default` or `best`, only the selected login can use
+  its resolved Fable week as proof. Other logins need an exhausted account-wide
+  window because their selectors may resolve differently.
+  A ready thread binding counts even outside the automatic list. Restored
+  included usage takes priority at the next choice.
+
+The [account rules](#rules-for-single-accounts) still apply. `skip_extra_usage`
+excludes automatic credit selection. A pin overrides the skip but cannot spend
+without its own grant and an exhausted automatic pool. A weekly reserve on the
+payer or a harness threshold below 1 blocks credit admission even on a pin.
+The check governs new launches. Claude can start billing during an existing
+launch, including on requests it repeats internally.
+
+**Codex.** `account/rateLimits/read` puts `accountId` and `ordinaryUsageAllowed` on
 the response, not in a bucket. The Boolean proves the backend workspace and user
 matched the active login; the account ID and balances alone do not. The registry
 binds that proof only when the workspace matches the unchanged managed store.
@@ -3986,7 +4036,9 @@ by the account's catalog. The native run send also repeats the lease's
 `when_unavailable` comparison against current local evidence before reserving
 budget or recording admission. A late veto stops the send without probing an
 alternative, changing the route or converting included usage to credits.
-Provider refusals, model limits and `paid_fallback: never` still bind.
+
+**Spending limits.** Provider refusals and independent model limits still bind.
+`paid_fallback: never` or a zero run budget blocks explicit credit use on either harness.
 A positive finite run limit allows at most one unknown-cost paid unit in
 flight. It does not cap provider credits: sequential sends can still spend them.
 If the debit remains unknown, a run with that limit fails budget verification
@@ -4175,11 +4227,14 @@ credential-free binary answer goes too: the next read
 of each scope spawns one prompt-free `initialize` child again (ten-second bound,
 no generation; a profile scope's child also runs the vendor bootstrap its rows come
 from). The cache is the daemon process's own and nothing re-reads it on a
-schedule. After a change the daemon does not observe (BACKLOG W-f, a vendor
-logout), `models()` keeps the previous rows until its first call past the hour, an
+schedule. After a change the daemon does not observe, such as an external
+logout, `models()` keeps the previous rows until its first call past the hour, an
 observed invalidation, a changed binary or a daemon restart; its `fresh` bypass
 serves only a direct adapter caller, since no daemon models route accepts it and
-no Agent read passes it (the raw Claude Code catalog below probes separately).
+no Agent read passes it. Raw Claude Code catalogs and Extra usage checks use
+their own prompt-free capture (`ownedCapture`), bypassing the stored answer
+and any pending read from a previous login. If the Fable week alone can
+change the funding decision, the selector is also checked before the lease.
 The account view adds a retained observation of its
 own with no expiry (`accountObservations`): it keeps those rows past the hour until
 an observed invalidation, harness maintenance, an explicit Accounts refresh
@@ -4328,8 +4383,15 @@ subscription usage has been measured, and
 This source checks login and runs a prompt-free `initialize` under the profile's
 config dir. It uses no stored picker result or in-flight Agent probe. Concurrent
 source reads can share one capture for the same profile, known credential
-generation and observed program version. Each caller gets its own catalog and
-the selector resolutions from that read. Their digest participates in the
+generation and observed program version. A request carrying credit approval
+owns its picker read from the first pass, even when it considers included
+usage first. At selection and again before dispatch, including after the
+journal flush, this request checks the picker against the current payer even
+if the model fits included usage. An external sign-in can change the payer
+without changing the generation. If both identities are unknown, only
+included usage can qualify.
+Each caller gets its own catalog and the selector resolutions from that
+read. Their digest participates in the
 internal catalog binding even if all public rows stay the same. The catalog carries
 `provenance: "claude_cli_initialize"` and the capture's start
 as `observedAt`. Only `live` picker rows count; hint-only rows answer a
@@ -12931,17 +12993,16 @@ code touching one of these areas must honor it or change it explicitly here.
   first-wins auth-route receipt would misvalue metered usage as subscription
   entitlement against a finite cash cap. `nextEligibleProfile` skips
   cross-kind candidates; rotate between accounts of the SAME transport only.
-- `claudexor profiles login cursor <id>` runs the vendor's own login in the
-  operator's terminal through the daemon's existing `client_pty` setup job.
+- For Claude Code, Cursor, Grok Build and AGY, `claudexor profiles login
+  <harness> <id>` runs the vendor's interactive login in the operator's
+  terminal through the daemon's `client_pty` setup job and `setup attach`.
   The CLI reads the registered binding, creates its job and uses the sealed
-  manifest, one-use attachment and built runner. Vendor state remains in the
-  binding's scoped store; Claudexor neither reads nor copies credentials.
-  Grok Build and AGY profile login use the same job; Claude keeps its direct
-  vendor terminal path, including its known delayed-observation limitation
-  (BACKLOG W-f). Non-Codex
-  `profiles login --json` refuses before preparing or starting a login.
-  Codex retains its durable device-code flow; GUI/non-interactive login uses
-  the existing setup API.
+  manifest, one-use attachment and built runner. The vendor handles sign-in
+  under the profile's platform policy. The setup client neither reads nor
+  copies credentials.
+  Non-Codex `profiles login --json` refuses before preparing or starting a
+  login. Codex uses the same durable device-code job as its default login
+  (D-17). GUI and non-interactive login use the existing setup API.
 - The setup event ledger owns the credential-mutation window from durable permit
   through terminal verification. A hash-bound runner result or a positively
   empty recorded process group establishes the command's end. Fresh profile
@@ -12966,10 +13027,11 @@ code touching one of these areas must honor it or change it explicitly here.
   setup store reads open; restart alone proves no closure. The hold is per harness,
   not a blanket admission ban. A genuinely unconfirmed group still needs the
   existing proof-based reconciliation.
-- The Cursor CLI requests cancellation on Ctrl-C, SIGHUP and SIGTERM. A lost
-  attachment without a runner receipt also requests cancellation; failed
-  delivery is visible and custody stays with the daemon. An already-attached
-  or fenced job names its id and the full CLI's `setup cancel <jobId>` and
+- The CLI requests cancellation on Ctrl-C, SIGHUP and SIGTERM during an
+  attached profile login. A lost attachment without a runner receipt also
+  requests cancellation. If delivery fails, the CLI reports it and the daemon
+  retains custody. An already-attached or fenced job names its id and the
+  full CLI's `setup cancel <jobId>` and
   `setup reconcile <jobId>` commands, which call the existing API. Cancellation
   is asynchronous and reconcile requires positive termination evidence; these
   commands do not claim that request acceptance means a finished login.

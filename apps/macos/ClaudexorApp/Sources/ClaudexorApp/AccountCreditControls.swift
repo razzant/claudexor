@@ -52,6 +52,8 @@ final class AccountCreditControls {
         var readProblem: String?
         var changeNotice: String?
         var changeTarget: AccountTarget?
+        /// The engine read back the requested change for `changeTarget`.
+        var changeConfirmed = false
     }
 
     private struct Entry {
@@ -105,6 +107,7 @@ final class AccountCreditControls {
             }
             current.snapshot.changeNotice = nil
             current.snapshot.changeTarget = nil
+            current.snapshot.changeConfirmed = false
             current.snapshot.busy = false
             entries[location] = current
         }
@@ -125,6 +128,7 @@ final class AccountCreditControls {
             if entries[connection.location]?.connection == connection {
                 next.changeNotice = "This payer or permission changed. Review the current permission before changing it."
                 next.changeTarget = target
+                next.changeConfirmed = false
                 entries[connection.location]?.snapshot = next
             }
             return
@@ -134,16 +138,20 @@ final class AccountCreditControls {
         next.submitting = true
         next.changeNotice = nil
         next.changeTarget = target
+        next.changeConfirmed = false
         let token = UUID()
         entries[connection.location] = Entry(connection: connection, token: token, snapshot: next)
         do {
             let response = try await connection.client.updateAccountCredits(request)
             guard isCurrent(), entries[connection.location]?.token == token else { return }
             next.accounts = response.accounts
+            next.changeConfirmed = true
         } catch {
             guard isCurrent(), entries[connection.location]?.token == token else { return }
             next.changeNotice = switch error {
             case GatewayError.http(409, _): "This payer or permission changed. Review the current permission before changing it."
+            case GatewayError.http(403, _) where AccountCreditPresentation.isClaude(shown):
+                "Claudexor couldn't change this permission. Check your subscription, account status and Routing settings."
             case GatewayError.http(403, _): "The engine's paid fallback policy does not allow this change."
             default: "The change was not confirmed. Check the current permission before trying again."
             }

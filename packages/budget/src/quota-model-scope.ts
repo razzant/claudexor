@@ -1,4 +1,5 @@
 import {
+  claudeModelBase,
   quotaFamilySelectorScopeApplies,
   quotaModelPrefixMatches,
   type QuotaConstraint,
@@ -19,6 +20,12 @@ export function quotaConstraintAppliesToModel(
   const prefixes = constraint.applies_to_model_prefixes;
   if ((scopedModels == null && !prefixes?.length) || model === undefined) return true;
   if (model === null) return constraint.applies_to_unspecified_model === true;
+  // A Claude context suffix changes neither the family nor its cap.
+  if (
+    prefixes?.some((p) => p.startsWith("claude-")) &&
+    scopedModels?.includes(claudeModelBase(model)!)
+  )
+    return true;
   const family = quotaFamilySelectorScopeApplies(model, scopedModels, prefixes);
   if (family !== null) return family;
   return scopedModels?.includes(model) === true || quotaModelPrefixMatches(prefixes, model);

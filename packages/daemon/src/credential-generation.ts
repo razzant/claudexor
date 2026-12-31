@@ -72,6 +72,14 @@ export class CredentialGeneration {
     );
   }
 
+  /** A poll discovers its subjects asynchronously. Every changed binding
+   * has a strictly newer epoch than the clock captured before that I/O.
+   * NaN (a login in progress or a retired store) never passes. */
+  bindingFence(harnessId: string) {
+    const before = this.changes;
+    return (profileId: string) => this.bindingGeneration(harnessId, profileId) <= before;
+  }
+
   bind(
     subject: CredentialExecutionSubject,
     startedAt = new Date().toISOString(),

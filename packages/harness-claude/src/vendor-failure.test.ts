@@ -171,7 +171,11 @@ describe("Claude native API failure evidence", () => {
     expect(error.transient ?? error.rate_limit).toBeUndefined();
   });
 
-  it.each([400, 402, 403, 404, 429, 500, 529])(
+  it("reports HTTP 402 only as a billing refusal even when the text says 401 (#318)", () => {
+    expect(typedBy({ api_error_status: 402 })).toEqual([["status", "billing_error"]]);
+  });
+
+  it.each([400, 403, 404, 429, 500, 529])(
     "a final HTTP %s is no refused login, whatever its words say (#318)",
     (api_error_status) => expect(typedBy({ api_error_status })).toEqual([]),
   );

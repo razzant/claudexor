@@ -100,12 +100,15 @@ enum RunDiagnosticsPresentation {
             let accounts = admissions.map { entry in
                 let family = HarnessFamily(rawValue: entry.harnessId).label
                 let client = entry.client == AccountCreditControls.clientScope ? "Claudexor" : entry.client
-                return "- \(family) / \(entry.profileId) · payer …\(entry.payerId.suffix(6)) · \(client)"
+                let mode = entry.harnessId == "claude" ? "Extra usage" : "credits"
+                return "- \(family) / \(entry.profileId) · \(mode) · payer …\(entry.payerId.suffix(6)) · \(client)"
             }
             return (["Attempt \(attempt.attemptId):"] + accounts).joined(separator: "\n")
         }
         guard !groups.isEmpty else { return nil }
-        return "# Credit continuation\n\nThe engine selected credit mode on these attempts. This does not confirm that a request was sent or credits were charged.\n\n"
+        // Admission is not dispatch or a debit, for Codex credits and Claude Extra usage alike.
+        return "# Paid continuation\n\nThe engine selected paid continuation after included usage on these attempts. "
+            + "This does not confirm that a request was sent or that the provider charged anything.\n\n"
             + groups.joined(separator: "\n\n")
     }
 }
