@@ -119,7 +119,7 @@ export function writeFailure(
       ...new Set([
         ...(failure.quotaRefusal?.basis === "owner_reserve"
           ? [
-              failure.quotaRefusal.threshold === 0 && failure.resetsAt == null
+              failure.resetsAt == null
                 ? "Your reserve leaves no quota for new work. Choose another account or change the reserve in Settings"
                 : "Your saved quota reserve (headroom_threshold or the account's weekly reserve) holds the account back, not a provider limit; wait for the reset, choose another account, or change the reserve in Settings",
             ]

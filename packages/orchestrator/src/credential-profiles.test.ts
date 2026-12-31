@@ -1332,6 +1332,33 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     ]);
   });
 
+  it.each([
+    ["verification_failed", "local_probe", "required"],
+    ["capability_refused", "attempt_stream", null],
+  ] as const)(
+    "compares a newer poller logout with %s during rotation",
+    async (code, source, state) => {
+      const unusable = [
+        { ...unusableA, profile_id: "b", code, source, observed_at: "2026-07-17T11:59:59Z" },
+      ];
+      const quota = {
+        snapshots: [],
+        absences: [{ ...revoked, subject: snap("b", 0).subject }],
+      };
+      const result = await rotateSpecOnTypedLimit({
+        ...base,
+        triedProfiles: new Set(),
+        liveUnusable: [...unusable, ...pollerCredentialRejections(quota)],
+        probeReadyProfiles: (observed) =>
+          readyProfilesForRotation({ ...base, current: a, observed, quota, unusable }),
+      });
+      const path = "poolExhausted.problem.context.signInAccounts";
+      expect(result).toHaveProperty("poolExhausted.code", "credential_pool_exhausted");
+      if (state) expect(result).toHaveProperty(path, [{ credentialProfileId: "b", state }]);
+      else expect(result).not.toHaveProperty(path);
+    },
+  );
+
   it("keeps a newer location refusal over a failed rotation verification", async () => {
     const unusable = [
       {

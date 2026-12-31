@@ -4,7 +4,7 @@ import type {
   CredentialUnusableObservation,
   QuotaSnapshot,
 } from "@claudexor/schema";
-import { applicableCredentialUnusable } from "./account-evidence.js";
+import { poolCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule, type LimitedAccount } from "./account-policy.js";
 import {
   fullWeeklyHold,
@@ -58,10 +58,10 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
       const rule = rules.of(profile.profile_id);
       const current = profile.profile_id === args.current?.profile_id;
       const outsidePolicy =
-        (args.policy.rotation_eligible.length > 0 &&
+        !current &&
+        !excluded.has(profile.profile_id) &&
+        ((args.policy.rotation_eligible.length > 0 &&
           !args.policy.rotation_eligible.includes(profile.profile_id)) ||
-        (!current &&
-          !excluded.has(profile.profile_id) &&
           !rules.eligibleForAuto(profile.profile_id));
       const wrongKind = args.current
         ? profile.credential_kind !== args.current.credential_kind
@@ -90,7 +90,7 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
       // so typed, instead of hiding behind "not_ready" — a dead credential is
       // not a readiness hiccup, and its quota evidence never carries a
       // reopen promise.
-      const dead = applicableCredentialUnusable(
+      const dead = poolCredentialUnusable(
         { harness_id: args.harnessId, profile_id: profile.profile_id },
         {
           unusable: poolCredentialMarks(args.unusable, args.observed?.get(profile.profile_id)),

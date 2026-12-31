@@ -371,7 +371,13 @@ describe("no eligible account left", () => {
     expect(failure.poolAttempts[1]!.vendorFailure).toEqual(HELD_RECORD);
   });
 
-  it("a's quota reopening stays a's: the pool names it, b's hold promises no time", async () => {
+  it("a's quota reopening stays a's: the pool names it, b's hold promises no time", () =>
+    expectTriedReset(false));
+
+  it("keeps the bound account's reset after rotation outside its original list", () =>
+    expectTriedReset(true));
+
+  async function expectTriedReset(bound: boolean) {
     const stores = tempStoreRoot();
     const reopens = new Date(Date.now() + 3 * 3_600_000).toISOString();
     const snapshots: QuotaSnapshot[] = [];
@@ -379,6 +385,8 @@ describe("no eligible account left", () => {
       mode: "agent",
       profiles: ["a", "b"],
       storeRoot: stores,
+      rotationEligible: bound ? ["b"] : [],
+      input: bound ? { threadId: "thread", threadAccountBindings: { fake: "a" } } : {},
       snapshots,
       script: function* (ctx) {
         if (ctx.profile === "b") {
@@ -410,14 +418,15 @@ describe("no eligible account left", () => {
         yield* aWorks(ctx, "agent", "native", stores, "unused", reopens);
       },
     });
-    expect(o.resumable).toMatchObject({ cause: "pool_exhausted", resetsAt: reopens });
+    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
+    expect.soft(o.resumable).toMatchObject({ cause: "pool_exhausted", resetsAt: reopens });
     const candidates = o.events.find((event) => event.type === "route.profile.rotation_exhausted")
       ?.payload["candidates"] as Array<{
       profile_id: string;
       rejected: string;
       resets_at: unknown;
     }>;
-    expect(candidates.map((c) => [c.profile_id, c.rejected, c.resets_at])).toEqual([
+    expect.soft(candidates.map((c) => [c.profile_id, c.rejected, c.resets_at])).toEqual([
       ["a", "already_tried", reopens],
       ["b", "current", null],
     ]);
@@ -426,7 +435,7 @@ describe("no eligible account left", () => {
       resetsAt: reopens,
       vendorFailure: HELD_RECORD,
     });
-  });
+  }
 
   it("a disabled account or one of another credential kind is never the next eligible one", async () => {
     const stores = tempStoreRoot();

@@ -2708,12 +2708,11 @@ harnesses and proven Codex sharers supply readings. An absent journal leaves
 weekly reserves closed. An unreadable required journal fails review. Review starts no daemon, refreshes no vendor quota and has
 no live login generations, marks or credit grants.
 
-A weekly reserve refusal on a pin keeps `subscription_window_exhausted` with basis
-`owner_reserve` and reports `weekly_keep_percent` on `route.profile.headroom_exceeded`.
-Model refusals list rule exclusions in `heldAccounts`. A 100% reserve bars new
-work, pins included. No reset lifts it, so it adds no pool cause or date,
-even on catalog or family rechecks. Accounts shows it on spent windows too.
-Under `prioritize_expiring_bonus`, an ordinary
+Weekly reserve refusals on pins keep `subscription_window_exhausted` with basis
+`owner_reserve`. `route.profile.headroom_exceeded` reports `weekly_keep_percent`.
+Model refusals list holds in `heldAccounts`. A 100% reserve blocks even pinned work.
+Outside shared outages it adds no cause or date, even on catalog or family rechecks.
+Accounts shows it on spent windows too. With `prioritize_expiring_bonus`, ordinary
 `route.account.pool_selected` adds `bonus_expires_at` (or null).
 
 `quota.policy.poll` stores each row's extra-usage state, bonus expiries and a
@@ -4912,10 +4911,10 @@ Only model responses expose `poolCauses`, `quotaResetsAt`, `signInAccounts` and
 
 If all catalog connections fail, retryable `catalog_unavailable` carries
 `poolCause: network`, `errorCode` and untried accounts' known `poolCauses`.
-Endpoint DNS failure (`networkScope: "shared_endpoint"`) ends catalog reads and
-picks. Shared outages keep model refusals, with admission causes in `poolCauses`.
-Confirmed local logout counts as `unavailable` there, an unspent 100% reserve as
-`quota`. Prior fallback reads keep priority and live recheck.
+DNS failure (`networkScope: "shared_endpoint"`) ends catalog reads and account
+picks for this operation only. Shared outages keep model-specific refusals and
+admission causes in `poolCauses`. Confirmed local logout counts as `unavailable`,
+an unspent 100% reserve as `quota`. Prior fallback reads keep priority and live recheck.
 Adapters verify accounts before catalog use. Generation needs a bound account
 and an available probe. Blocked handoffs and generation refusals never restart
 discovery. Route, proxy or credential failures affect one account. Legacy selected-account

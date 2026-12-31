@@ -73,6 +73,53 @@ function ctx(overrides: Partial<AccountResolutionContext> = {}): AccountResoluti
 }
 
 describe("pool sign-in evidence", () => {
+  const logout = (observed_at: string): AccountResolutionContext["quota"] => ({
+    snapshots: [],
+    absences: [
+      {
+        subject: {
+          harness: "claude",
+          subject_id: "a",
+          credential_route: "vendor_native",
+          plan_label: null,
+        },
+        reason: "auth_revoked",
+        observed_at,
+        detail: "revoked",
+      },
+    ],
+  });
+
+  it.each([
+    ["2026-08-01T00:00:01Z", "required"],
+    ["2026-08-01T00:00:00Z", "unknown"],
+    ["2026-07-31T23:59:59Z", "unknown"],
+  ] as const)(
+    "compares the poller's logout at %s with a failed local check",
+    async (observed_at, state) => {
+      const context = ctx({
+        registry: [profileRow({ profile_id: "a" })],
+        quota: logout(observed_at),
+        unusable: [
+          {
+            harness_id: "claude",
+            profile_id: "a",
+            model: null,
+            detail: null,
+            code: "verification_failed",
+            source: "local_probe",
+            observed_at: "2026-08-01T00:00:00Z",
+            expires_at: "2099-01-01T00:00:00Z",
+          },
+        ],
+      });
+      await expect(resolveAccountForRun(context)).rejects.toHaveProperty(
+        "problem.context.signInAccounts",
+        [{ credentialProfileId: "a", state }],
+      );
+    },
+  );
+
   it.each([
     ["auth_revoked", "attempt_stream", "auth", "required"],
     ["verification_failed", "local_probe", "unavailable", "unknown"],
@@ -122,22 +169,7 @@ describe("pool sign-in evidence", () => {
     const error = await resolveAccountForRun(
       ctx({
         registry: [row],
-        quota: {
-          snapshots: [],
-          absences: [
-            {
-              subject: {
-                harness: "claude",
-                subject_id: "a",
-                credential_route: "vendor_native",
-                plan_label: null,
-              },
-              reason: "auth_revoked",
-              observed_at: "2026-08-01T00:00:00Z",
-              detail: "revoked",
-            },
-          ],
-        },
+        quota: logout("2026-08-01T00:00:00Z"),
         probe: async () => ({
           profile_id: "a",
           harness_id: "claude",

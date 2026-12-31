@@ -57,6 +57,7 @@ function setup(args: AskOptions) {
           profile_policy: {
             limit_action: "rotate",
             rotation_eligible: rotation,
+            headroom_threshold: args.headroomThreshold,
             ...(args.skipExtraUsage ? { skip_extra_usage: true } : {}),
             ...(policyA || policyB ? { accounts: { a: policyA, b: policyB } } : {}),
           },
@@ -200,6 +201,7 @@ interface AskOptions {
   disabled?: string[];
   /** The carrier's `rotation_eligible` list (empty: every enabled account). */
   rotation?: string[];
+  headroomThreshold?: number;
   skipExtraUsage?: boolean;
   policyA?: AccountRule;
   policyB?: AccountRule;
@@ -295,7 +297,7 @@ describe("the primary account pool's refusal", () => {
     });
   });
 
-  it.each(["claude", "codex", "agy"])("reports only full reserves on %s", async (harnessId) => {
+  it.each(["claude", "agy"])("reports only full reserves on %s", async (harnessId) => {
     const run = await ask({
       ...primary,
       harnessId,
@@ -328,22 +330,46 @@ describe("the primary account pool's refusal", () => {
     });
   });
 
-  it("names a failed verification beside a spent login on an Auto Ask", async () => {
+  function spentAsk(unusable: CredentialUnusableObservation[], implicit = true) {
     const spent = cooled("a", null, SOON);
     spent.subject.harness = "agy";
     spent.source = "agy_rate_limit";
-    const run = await ask({
+    return ask({
       harnessId: "agy",
       agy: true,
+      implicit,
+      neverPaid: implicit,
       model: primary.model,
       snapshots: [spent],
-      unusable: [{ ...failed, harness_id: "agy" }],
+      unusable,
     });
-    expect(run.failure()).toMatchObject({
-      code: "credential_pool_exhausted",
-      resetsAt: SOON,
-      safeMessage: expect.stringContaining('sign-in for "b" could not be checked'),
-    });
+  }
+
+  it.each([false, true])(
+    "names a failed verification beside a spent login on an Auto Ask (implicit=%s)",
+    async (implicit) => {
+      const run = await spentAsk([{ ...failed, harness_id: "agy" }], implicit);
+      expect(run.sent).toEqual([]);
+      expect(run.siblingSent).toEqual([]);
+      expect(run.failure()).toMatchObject({
+        code: "credential_pool_exhausted",
+        resetsAt: SOON,
+        safeMessage: expect.stringContaining('sign-in for "b" could not be checked'),
+      });
+    },
+  );
+
+  it("keeps the budget refusal for a model denial without sign-in evidence", async () => {
+    const run = await spentAsk([
+      {
+        ...failed,
+        harness_id: "agy",
+        code: "capability_refused",
+        source: "attempt_stream",
+        model: primary.model,
+      },
+    ]);
+    expect(run.failure()?.safeMessage).toContain("no harness remains eligible");
   });
 
   it("finds the Auto Ask readiness refusal behind a spent Codex lane after ranking", async () => {
@@ -397,6 +423,52 @@ describe("the primary account pool's refusal", () => {
     expect(actions).toMatch(/change the reserve/i);
     expect(actions).not.toMatch(/wait|reset/i);
   });
+
+  it.each([100, 20])(
+    "advises waiting only for a dated reserve (weekly_keep_percent=%s)",
+    async (keep) => {
+      const run = await ask({
+        harnessId: "claude",
+        pin: "a",
+        policyA: { weekly_keep_percent: keep },
+        headroomThreshold: 0.8,
+        model: primary.model,
+        snapshots: [
+          {
+            subject: {
+              harness: "claude",
+              credential_route: "vendor_native",
+              subject_id: "a",
+              plan_label: null,
+            },
+            source: "claude_oauth_usage",
+            observed_at: new Date().toISOString(),
+            freshness: "fresh",
+            constraints: [
+              {
+                id: "five_hour",
+                label: "5 hour",
+                window_seconds: 18_000,
+                used_ratio: 0.9,
+                resets_at: SOON,
+                cooldown_until: null,
+              },
+            ],
+          },
+        ],
+      });
+      const failure = run.failure();
+      expect(failure).toMatchObject({
+        resetsAt: keep === 100 ? null : SOON,
+        quotaRefusal: { basis: "owner_reserve", threshold: 0.8 },
+      });
+      const actions = String(failure?.nextActions);
+      expect(actions).toMatch(/choose another account/i);
+      expect(actions).toMatch(/change the reserve/i);
+      if (keep === 100) expect(actions).not.toMatch(/wait|reset/i);
+      else expect(actions).toMatch(/wait for the reset/i);
+    },
+  );
 });
 
 describe("M1: an Antigravity fresh Ask whose remaining account is not ready", () => {

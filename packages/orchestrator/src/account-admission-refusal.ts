@@ -1,18 +1,15 @@
 import { HarnessUnavailableError } from "@claudexor/core";
 import type { CredentialProfileStatus, FallbackReason, RunFailure } from "@claudexor/schema";
 import type { AccountResolutionContext } from "./account-resolution.js";
-import { applicableCredentialUnusable } from "./account-evidence.js";
+import { poolCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule } from "./account-policy.js";
 import {
   fullWeeklyHold,
   signInEvidence,
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
-import {
-  poolCredentialMarks,
-  refusalOutdatesRevocation,
-  vendorCredentialObservation,
-} from "./credential-profiles.js";
+import { pollerCredentialRejections } from "./credential-differential.js";
+import { poolCredentialMarks } from "./credential-profiles.js";
 
 /** A decision made before dispatch, not a failed adapter process. */
 export class AskReadinessRefusal extends HarnessUnavailableError {
@@ -111,6 +108,7 @@ export function poolExhaustionCandidates(
   const { harnessId, registry, policy, snapshots, model, requestKind } = ctx;
   const rules = new AccountRules({ ...ctx, facts: ctx.quota.accountFacts });
   const headroomThreshold = policy.headroom_threshold;
+  const marks = [...ctx.unusable, ...pollerCredentialRejections(ctx.quota)];
   return registry
     .filter((row) => row.harness_id === harnessId && row.credential_kind !== "api_key")
     .map((row): PoolExhaustionCandidate => {
@@ -131,21 +129,13 @@ export function poolExhaustionCandidates(
       // a refusal with no reopening time (#558) from the terminal's fold.
       const breach = observed && rawBreach?.weekly_keep_percent ? null : rawBreach;
       const block = breach && !observed?.reopening ? null : observed;
-      const vendor = vendorCredentialObservation(ctx.quota, harnessId, row.profile_id);
       const status = statuses?.get(row.profile_id);
-      const dead =
-        applicableCredentialUnusable(
-          { harness_id: harnessId, profile_id: row.profile_id },
-          {
-            unusable: poolCredentialMarks(ctx.unusable, status),
-            quota: ctx.quota,
-            model,
-            route: row.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
-          },
-        ) ??
-        (vendor?.outcome === "revoked" && !(status && refusalOutdatesRevocation(status, vendor))
-          ? { code: "auth_revoked" }
-          : null);
+      const dead = poolCredentialUnusable(row, {
+        unusable: poolCredentialMarks(marks, status),
+        quota: ctx.quota,
+        model,
+        route: "vendor_native",
+      });
       // Label precedence mirrors PR-A's rotationExhaustionCandidates: a
       // not-ready row is not a POOL MEMBER, so its windows never join the
       // earliest-reset fold (an unready row's reset promises no reopen). A row

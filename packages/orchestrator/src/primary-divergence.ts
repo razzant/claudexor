@@ -18,7 +18,13 @@ function poolRoutingRefusal(error: unknown) {
   if (problem?.code !== "credential_pool_exhausted" || !Array.isArray(causes)) return;
   const candidates = poolRefusalRows(error) ?? [];
   const rows = candidates.filter(poolCauseRow);
-  const readiness = causes.includes("auth") || rows.some((row) => row.rejected === "not_ready");
+  // A local store failure or a location refusal can exclude an account without
+  // proving sign-out, so not_ready also explains why Auto Ask could not run.
+  const readiness =
+    causes.includes("auth") ||
+    rows.some(
+      (row) => row.rejected === "not_ready" || row.unusable?.code === "verification_failed",
+    );
   const held = problem.context.heldAccounts;
   let reason: FallbackReason | undefined;
   if (causes.includes("quota")) reason = "quota_exhausted";
