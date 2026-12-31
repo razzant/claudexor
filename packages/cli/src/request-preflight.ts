@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { loadConfig } from "@claudexor/config";
 import {
   HarnessUnavailableError,
@@ -32,6 +33,8 @@ import { noProjectRepoRoot } from "@claudexor/util";
 import { buildGateway, buildRegistry } from "./registry.js";
 import { runCredentialProfileId } from "./run-credential-profile.js";
 import { threadRunStartRequiresGit } from "./thread-execution-workspace.js";
+import { daemonRunScopeIndex } from "./run-scope-index.js";
+import { threadPreparationScope, withinPreparationScope } from "./thread-preparation-scope.js";
 
 const NO_PROJECT_ROOT = noProjectRepoRoot();
 
@@ -97,6 +100,16 @@ export function createThreadAwareRunRequirementsPreflights(
   };
 }
 
+/** Direct HTTP starts and retries probe before there is a durable job. */
+async function admissionGitCapability(request: ControlRunStartRequest): Promise<GitCapability> {
+  if (process.platform !== "win32") return probeGitCapability();
+  const root = request.scope.kind === "project" ? request.scope.root : NO_PROJECT_ROOT;
+  const folder = request.execution.workspaceRoot ?? root;
+  const index = daemonRunScopeIndex();
+  const preparation = threadPreparationScope(index, randomUUID(), undefined, [folder]);
+  return withinPreparationScope(preparation, true, () => probeGitCapability());
+}
+
 /** Canonical Git admission used both eagerly by direct runs and immediately
  * pre-provider by durable thread jobs. */
 export async function preflightRunGitRequirement(
@@ -115,7 +128,7 @@ export async function preflightRunGitRequirement(
         ),
       });
   if (!requiresGit) return;
-  const git = await (dependencies.gitCapability ?? probeGitCapability)();
+  const git = await (dependencies.gitCapability?.() ?? admissionGitCapability(request));
   const blocker = gitCapabilityProblem(git, repairOnly);
   if (!blocker) return;
   throw Object.assign(new Error(blocker.reason), {

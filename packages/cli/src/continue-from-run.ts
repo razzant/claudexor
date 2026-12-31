@@ -11,9 +11,15 @@
  * terminal run of this daemon; this resolves it from the same records.
  */
 import { statSync } from "node:fs";
-import { RunScope, type ControlRunStartRequest } from "@claudexor/schema";
+import {
+  resolveRunAccess,
+  RunScope,
+  type AccessProfile,
+  type ControlRunStartRequest,
+} from "@claudexor/schema";
 import type { RunInput } from "@claudexor/orchestrator";
 import { retainedEnvelopeInChain, runFilesExpired } from "@claudexor/workspace";
+import { assertRecoveryReady } from "./orphan-sweeper.js";
 
 interface ChainRecord {
   runId?: string;
@@ -50,6 +56,7 @@ function predecessorChain(records: CommandRecords, predecessor: ChainRecord): Ch
 export function continuationForRun(
   p: ControlRunStartRequest,
   commands: CommandRecords,
+  accessDefault: AccessProfile = "workspace_write",
 ): NonNullable<RunInput["continuation"]> {
   const retain = !p.delegatedFromRunId;
   if (!p.continueFrom) return { retain };
@@ -71,9 +78,11 @@ export function continuationForRun(
   }
   // An explicit live root or another project runs elsewhere: the kept envelope stays kept.
   const chain = predecessorChain(commands, predecessor);
+  const writes = resolveRunAccess(p, accessDefault).effective !== "readonly";
   const chainIds = new Set(chain.map(({ runId }) => runId));
   const unresolvedAncestors = new Set<string>();
   for (const record of chain) {
+    if (writes && record.runId) assertRecoveryReady(record.runId);
     const parent = paramsOf(record)["continueFrom"];
     if (typeof parent === "string" && !chainIds.has(parent)) unresolvedAncestors.add(parent);
     if (record.runId && !record.runDir) unresolvedAncestors.add(record.runId);
@@ -97,15 +106,27 @@ export function continuationForRun(
       },
     ];
   });
-  const kept = retainedEnvelopeInChain(sources);
-  const ownWorkspace =
-    p.execution.isolation !== "live" &&
-    !p.execution.workspaceRoot &&
-    p.scope.kind === "project" &&
-    kept?.envelope.repo_root === p.scope.root;
+  const root = p.scope.kind === "project" ? p.scope.root : null;
+  const { isolation, workspaceRoot, workspaceKind } = p.execution;
+  let adopt = null;
+  if (root && isolation !== "live" && !workspaceRoot && workspaceKind !== "directory") {
+    try {
+      const kept = retainedEnvelopeInChain(sources, { strict: writes });
+      if (kept?.envelope.repo_root === root) adopt = kept;
+    } catch (cause) {
+      // Before run binding a refusal leaves the predecessor free for a new key.
+      throw Object.assign(new Error("Cannot read the retained workspace for Continue", { cause }), {
+        code: "continuation_evidence_unavailable",
+        status: 409,
+        retryable: true,
+        context: { predecessor: predecessor.runId },
+        requiredActions: ["Restore the workspace records and retry Continue with a new key."],
+      });
+    }
+  }
   return {
     retain,
-    adopt: ownWorkspace ? kept : null,
+    adopt,
     from: {
       ...sources[0]!,
       workOrder: chain

@@ -8,6 +8,7 @@
  * the same question after a crash of this daemon.
  */
 import { waitForRead } from "@claudexor/core";
+import { noProjectRepoRoot } from "@claudexor/util";
 import type { CommandQueries, ProjectThreadPort } from "@claudexor/daemon";
 import type { RunInput } from "@claudexor/orchestrator";
 import {
@@ -22,6 +23,7 @@ import type { PlacedRun, PlaceUnrecorded, UnclearedRun } from "./run-scope-reche
 import { stoppedBeforeRun } from "./run-start-acceptance.js";
 import { reusedExecutionFolder } from "./thread-execution-workspace.js";
 import { isPreparationId } from "./thread-preparation-scope.js";
+import { windowsEnvelopeFolders } from "./windows-job-reuse.js";
 
 /** What a recorded request tells about the folder its run worked in. */
 const RecordedStart = ControlRunStartRequest.pick({
@@ -120,7 +122,8 @@ export function reusedFolder(start: {
   protectedPaths: readonly string[];
   threads: Pick<ProjectThreadPort, "getThread">;
   commands: Pick<CommandQueries, "select">;
-  index: Pick<DaemonRunScopeIndex, "checksFolders" | "recheckFolder" | "recordFolder">;
+  index: Pick<DaemonRunScopeIndex, "checksFolders" | "recheckFolder" | "recordFolder"> &
+    Partial<Pick<DaemonRunScopeIndex, "windowsJobsDir">>;
   signal: AbortSignal;
   /** The job holds a deadline: its turn can be sent again, but never replayed by Retry. */
   deadlineHeld: boolean;
@@ -137,8 +140,28 @@ export function reusedFolder(start: {
    * a question or live work of the same chain gets the project. */
   const kept =
     continuation.adopt && own() === null && request.execution.workspaceKind !== "directory"
-      ? continuation.adopt.envelope.worktree_path
+      ? continuation.adopt.envelope
       : undefined;
+  const keptFolders = (): string[] => {
+    if (!kept) return [];
+    if (!index.windowsJobsDir?.()) return [kept.worktree_path];
+    try {
+      return windowsEnvelopeFolders(kept);
+    } catch (cause) {
+      throw refusal(
+        Object.assign(
+          new Error("Cannot locate the retained workspace's Git directory", { cause }),
+          {
+            status: 409,
+            code: "continuation_evidence_unavailable",
+            retryable: true,
+            requiredActions: ["Restore the worktree's Git registration and retry Continue."],
+            context: { folder: kept.worktree_path },
+          },
+        ),
+      );
+    }
+  };
 
   const place: PlaceUnrecorded = (runIds, going) => {
     // A preparation has a hold of its own on the tree it was making.
@@ -181,22 +204,47 @@ export function reusedFolder(start: {
     if (held.length > 0) throw refusal(stillInUse(folder, held));
     unconfirmed.push(...uncleared.map((run) => run.runId));
   };
+  const projectRoot = request.scope.kind === "project" ? request.scope.root : undefined;
   return {
     unconfirmed,
     /** Asked before the start prepares its workspace. */
     async recheck(): Promise<void> {
-      const folder = kept ?? own();
-      if (folder) await look(folder);
+      if (kept) {
+        for (const folder of keptFolders()) await look(folder);
+      } else {
+        const folder = own();
+        if (folder) await look(folder);
+      }
     },
     /** Asked by the preparation that alone tells the folder, before it touches it. */
     beforeUse: own() === undefined ? look : undefined,
+    /** Windows only: check the project root before isolated-thread prep auto-initializes it. */
+    beforeProjectMutation:
+      index.windowsJobsDir?.() && projectRoot ? () => look(projectRoot) : undefined,
     /** Asked once the workspace is resolved, before an agent is launched in it. The copy a
-     * run may leave to a successor is recorded where it is made or adopted. */
+     * run may leave to a successor is recorded where it is made or adopted. On Windows, fresh
+     * isolated and no-project runs also record their known root (and adopted copy) before
+     * commands run so a pending Job ticket is never left unplaced. */
     async record(marker: string, resolved: string | undefined): Promise<void> {
       const planned = own();
-      const folder = planned === null ? null : (resolved ?? planned);
-      const recorded = folder ? index.recordFolder(marker, folder) : undefined;
-      if (recorded) await untilStopped(recorded);
+      const folders: string[] = [];
+      if (planned !== null) {
+        const folder = resolved ?? planned;
+        if (folder) folders.push(folder);
+      } else if (index.windowsJobsDir?.()) {
+        folders.push(resolved ?? projectRoot ?? noProjectRepoRoot());
+        const adopted = keptFolders();
+        // The new run may have waited since admission; confirm a shared Git
+        // placement again before handing over the scope and the retained copy.
+        if (adopted.length > 1) {
+          for (const folder of adopted) await look(folder);
+        }
+        folders.push(...adopted);
+      }
+      for (const folder of new Set(folders)) {
+        const recorded = index.recordFolder(marker, folder);
+        if (recorded) await untilStopped(recorded);
+      }
     },
     /** Told the access the run gets, before it is announced. Reading and writing work can get
      * different folders, so a default changed meanwhile could skip the check above. */

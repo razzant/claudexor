@@ -30,7 +30,7 @@ import { afterRetention, type RetentionRunner } from "./retention-lifetime.js";
 import { readLastRetention, recordLastRetention } from "./retention-last-pass.js";
 import { heldPreparationServices } from "./held-preparations.js";
 import { sqlActivityRecords, sqlRecordedRoots } from "./sql-daemon-queries.js";
-import { daemonPreparationQuiet } from "./thread-preparation-scope.js";
+import { daemonPreparationQuiet, threadPreparationScope } from "./thread-preparation-scope.js";
 
 type SqlServices = ReturnType<typeof createSqlDaemonServices>;
 type ModelOptions = Pick<
@@ -221,6 +221,8 @@ export function createSqlDaemonExecutors(
         roots: () => sqlRecordedRoots(graph.store),
         jobs: () => sqlActivityRecords(graph.store),
         quiet: daemonPreparationQuiet(daemonRunScopeIndex()),
+        runCleanup: (id) =>
+          threadPreparationScope(daemonRunScopeIndex(), `release:${id}`).runCleanup,
       }),
       lastRetention: async () => {
         let diagnostic: string | undefined;

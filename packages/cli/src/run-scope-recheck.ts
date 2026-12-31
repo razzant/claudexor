@@ -176,17 +176,22 @@ export async function nameFolder(
   entry: RunScopeEntry,
   folder: string,
   publish: FolderRecheckDeps["publish"],
+  requireDurable = false,
 ): Promise<void> {
   const [given, what] = [asGiven(folder), `folder of ${entry.run_id}`];
-  if (entry.folders?.includes(given)) return;
-  entry.folders = [...(entry.folders ?? []), given];
-  const over = AbortSignal.timeout(scopeReapDeadlineMs());
-  const rename = async () => {
-    if (renamed(entry, given, (await onDisk(given, () => true)).path)) void publish(what);
-  };
-  // Untold, the name stays as it was given.
-  askDisk(given, rename, { over, going: () => !over.aborted }).catch(() => {});
-  await publish(what);
+  if (!entry.folders?.includes(given)) {
+    entry.folders = [...(entry.folders ?? []), given];
+    const over = AbortSignal.timeout(scopeReapDeadlineMs());
+    const rename = async () => {
+      if (renamed(entry, given, (await onDisk(given, () => true)).path)) void publish(what);
+    };
+    // Untold, the name stays as it was given.
+    askDisk(given, rename, { over, going: () => !over.aborted }).catch(() => {});
+  } else if (!requireDurable) return;
+  // A parallel caller or immediate retry can see an in-memory name whose
+  // write is pending or failed. Only the publisher can confirm its revision.
+  if (!(await publish(what)) && requireDurable)
+    throw new Error(`Could not record Windows Job ${what} before launch`);
 }
 
 /** Only this row's first read uses the shared answer. */

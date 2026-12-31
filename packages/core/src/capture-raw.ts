@@ -4,6 +4,7 @@ import { retireChildProcess, unregisterChildProcess } from "./process-registry.j
 import { composeSpawnEnv } from "./env-scope.js";
 import { backgroundSpawnShape, prepareHarnessCommand } from "./runtime-env.js";
 import { spawnRunOwned } from "./run-spawn.js";
+import { cancelWindowsJob, WindowsJobLost } from "./windows-run-job.js";
 import {
   defaultProbeGroupAlive,
   killWindowsProcessTree,
@@ -130,7 +131,7 @@ export async function runCaptureRaw(
   // the identity-verified handle captured at spawn; without a proven handle we
   // fall back to `child.kill` — the ChildProcess OBJECT is pinned to this exact
   // process by Node, so a direct-child signal can never target a recycled PID.
-  // On win32 no handle ever captures; the viable tree kill is taskkill by the
+  // Outside a Windows daemon Job there is no group; the tree kill is taskkill by the
   // numeric PID, sent only while the direct child's exit is not yet observed:
   // after it, that PID may name another process (descendants holding our pipes
   // are then left to the drain and disclosed as unconfirmed).
@@ -147,6 +148,10 @@ export async function runCaptureRaw(
     }
   }
   if (typeof child.pid === "number") opts.onCaptured?.(child.pid, captureGroupHandle?.leader);
+  else if (opts.onCaptured)
+    child.once("spawn", () => {
+      if (child.pid) opts.onCaptured?.(child.pid, undefined);
+    });
   let directExited = false;
   let directExitObservedAt: number | undefined;
   let resolveDirectExit: () => void = () => {};
@@ -158,8 +163,16 @@ export async function runCaptureRaw(
     directExitObservedAt = Date.now();
     resolveDirectExit();
   });
-  child.once("error", () => resolveDirectExit());
+  child.once("error", (error) => {
+    if (!(error instanceof WindowsJobLost)) resolveDirectExit();
+  });
+  let stoppingJob: ReturnType<typeof cancelWindowsJob>;
   const killTree = (signal: NodeJS.Signals): void => {
+    stoppingJob ??= cancelWindowsJob(
+      child,
+      opts.cancelDeadlineMs ?? Math.max(stopKillDelay, 0) + 10000,
+    );
+    if (stoppingJob) return;
     if (captureGroupHandle) {
       const sent = captureGroupService.signal(captureGroupHandle, signal);
       // The leader's identity could not be READ (not stale, not missing): the
@@ -293,6 +306,17 @@ export async function runCaptureRaw(
       (resolve, reject) => {
         child.on("error", (err) => {
           unregisterChildProcess(registration);
+          if (err instanceof WindowsJobLost) {
+            const captureTermination: CaptureTermination = {
+              status: "unconfirmed",
+              reason: "group_probe_unavailable",
+              directExited: false,
+              directExit,
+              groups: [],
+              rootPid: child.pid ?? null,
+            };
+            Object.assign(err, { captureTermination });
+          }
           reject(err);
         });
         child.on("close", (c, s) => {
@@ -366,6 +390,8 @@ export async function runCaptureRaw(
     });
     if (boundHit) return unconfirmed("direct_child_alive");
     if (drain.truncated) return unconfirmed("output_held");
+    if (stoppingJob && (await stoppingJob).state !== "confirmed")
+      return unconfirmed("group_probe_unavailable");
     if (process.platform === "win32") return { status: "confirmed", proof: "not_provable" };
     if (pgid === undefined) return unconfirmed("group_probe_unavailable");
     // Members killed with the group may answer signal 0 for a moment as zombies

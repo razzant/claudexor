@@ -62,9 +62,9 @@ export interface RunScopeEntry {
   /** A marker to ask about again and a leader nobody could identify carry no authority. */
   marker_pids?: number[];
   uncertain_leaders?: number[];
-  /** Folders this run works in that a later start may be given, each by its canonical name, or
-   * as it was given until the disk told that. None on a run with only fresh copies, on Windows,
-   * and on an older engine's row until a check has placed it (then empty if it had none). */
+  /** Canonical folders, or their supplied paths until resolved. Windows records
+   * execution roots and fresh copies too. Older entries may lack placement;
+   * an empty array means a check found no folders to record. */
   folders?: string[];
   /** `folders` holds only what the run's request told: its own files are still to be read for the
    * copies it worked in. */

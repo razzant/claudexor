@@ -7,13 +7,18 @@
  * there so a socket-RPC stop gets the same bounded termination.
  */
 import { join } from "node:path";
+import { WINDOWS_JOB_UNCONFIRMED } from "@claudexor/core";
 import { measureSync } from "@claudexor/util";
 import { isDelayedLoopWindow, LOOP_FACTS_WINDOW_MS, startLoopFacts } from "@claudexor/daemon";
 import { reclaimClaudeModelScratch } from "@claudexor/harness-claude";
 import { loopStallMessage } from "./daemon-rare-history.js";
 import { logLine } from "./log-line.js";
 import { PidsSnapshotWriter, reapRecordedOrphans, writePidsSnapshot } from "./orphan-reaper.js";
-import { sweepOrphanWorkspaces, type OrphanRemoval } from "./orphan-sweeper.js";
+import {
+  sweepOrphanWorkspaces,
+  type OrphanRemoval,
+  type WindowsJobSweepCheck,
+} from "./orphan-sweeper.js";
 import { preparationQuietFor } from "./thread-preparation-scope.js";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type {
@@ -71,7 +76,13 @@ export async function runStartupCrashGc(
   deps: Pick<LifecycleDeps, "daemonDir" | "diagnostics" | "logPath"> & {
     /** The run-scope index: unresolved scopes of dead daemon generations are
      * settled or disclosed here, BEFORE the workspace sweep. */
-    runScopes?: { settleDeadOwners(): Promise<string[]>; list?(): RunScopeEntry[] };
+    runScopes?: {
+      settleDeadOwners(): Promise<string[]>;
+      list?(): RunScopeEntry[];
+      hasPendingWindowsJobs?(): Promise<boolean | undefined>;
+      windowsJobCheck?(): Promise<WindowsJobSweepCheck | undefined>;
+      windowsJobsDir?(): string | undefined;
+    };
   },
 ): Promise<(signal: AbortSignal) => Promise<void>> {
   const pidsPath = join(deps.daemonDir, "pids.json");
@@ -99,10 +110,22 @@ export async function runStartupCrashGc(
     lifecycleDiagnostic(deps, { stage: "crash_gc_sweep", message: `sweep: ${action}` });
   let orphans: OrphanRemoval[] = [];
   try {
+    // Not all envelopes still name a preparation marker. Keep global deletion
+    // protection while any earlier Job is pending, while recovering continuation
+    // custody for envelopes provably disjoint from pending tickets.
+    const windowsCheck = deps.runScopes?.windowsJobCheck
+      ? await deps.runScopes.windowsJobCheck()
+      : await deps.runScopes?.hasPendingWindowsJobs?.();
+    const defer = typeof windowsCheck === "boolean" ? windowsCheck : windowsCheck?.pending;
+    if (defer) swept(`workspace sweep deferred: ${WINDOWS_JOB_UNCONFIRMED}`);
     const sweep = await sweepOrphanWorkspaces(
       deps.runScopes?.list
-        ? preparationQuietFor({ list: () => deps.runScopes?.list?.() ?? [] })
+        ? preparationQuietFor(
+            { list: () => deps.runScopes?.list?.() ?? [] },
+            deps.runScopes.windowsJobsDir?.(),
+          )
         : undefined,
+      windowsCheck,
     );
     sweep.actions.forEach(swept);
     orphans = sweep.orphans;

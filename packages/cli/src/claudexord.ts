@@ -310,11 +310,12 @@ export async function main(): Promise<void> {
       log: (message) => diagnostics.log("shutdown", message),
       logForcedExit: diagnostics.logForcedExit,
     });
+    const startup = { daemonDir: daemonDir(), diagnostics: diagnostics.port };
+    const runScopes = daemonRunScopeIndex();
     lifecycle = armDaemonLifecycle({
-      daemonDir: daemonDir(),
-      diagnostics: diagnostics.port,
+      ...startup,
       beginShutdown: (reason) => shutdown!.beginShutdown(reason),
-      scopeCapture: daemonRunScopeIndex(),
+      scopeCapture: runScopes,
     });
     await bindTransport();
     listening = !shutdown.requested();
@@ -337,12 +338,10 @@ export async function main(): Promise<void> {
         }
         let removeOrphans = async (_signal: AbortSignal) => {};
         if (dutiesFor !== value) {
+          // A pending Job can also hold a purge replayed before crash GC.
+          await runScopes.recoverJobTickets();
           await value.recoverAfterStartup();
-          removeOrphans = await runStartupCrashGc({
-            daemonDir: daemonDir(),
-            runScopes: daemonRunScopeIndex(),
-            diagnostics: diagnostics.port,
-          });
+          removeOrphans = await runStartupCrashGc({ ...startup, runScopes });
           await server.deadlines.startup();
           if (shutdown!.requested()) return;
           for (const sweep of sweepRetiredConfigKeysAtStartup())

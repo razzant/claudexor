@@ -1,6 +1,7 @@
 /** run-deadline/1: the warden takes over a thread preparation's scope before its first Git child. */
 import { describe, expect, it } from "vitest";
 import { onChildProcessRegistered, runCaptureRaw } from "@claudexor/core";
+import { GitInitializationError } from "@claudexor/workspace";
 import type { DaemonRunScopeIndex } from "./run-scope-index.js";
 import {
   preparationGitCapability,
@@ -68,5 +69,53 @@ describe("a thread turn's Git preflight", () => {
     }
     expect(log).toEqual(["open", `attach ${MARKER}`, "launch"]);
     expect(registered).toEqual([MARKER]);
+  });
+});
+
+it("carries partial Git initialization through a Job hold", async () => {
+  const scope = threadPreparationScope(
+    Object.assign(index([]), {
+      settle: async () => ({ completenessReason: "Windows Job termination not confirmed" }),
+    }),
+    "job-1",
+  );
+  const failure = new GitInitializationError("git add failed", {
+    initialized: true,
+    baselineCommitted: false,
+    gitignoreSeeded: false,
+    headSha: null,
+    failedStage: "add",
+  });
+  await expect(
+    withinPreparationScope(scope, true, async () => {
+      throw failure;
+    }),
+  ).rejects.toMatchObject({
+    code: "termination_unconfirmed",
+    context: { project_git_initialization: failure.context.project_git_initialization },
+  });
+});
+
+it("keeps cleanup and settlement failures together", async () => {
+  const gitFailure = new Error("git cleanup failed");
+  const indexFailure = new Error("scope index failed");
+  const scope = threadPreparationScope(
+    Object.assign(index([]), {
+      windowsJobsDir: () => "test-only",
+      recordFolder: async () => {},
+      settle: async () => {
+        throw indexFailure;
+      },
+    }),
+    "job-cleanup",
+  );
+  await expect(
+    scope.runCleanup!(async () => {
+      throw gitFailure;
+    }, ["tree"]),
+  ).rejects.toMatchObject({
+    message: "Windows Job termination not confirmed",
+    cause: indexFailure,
+    cleanupError: gitFailure,
   });
 });

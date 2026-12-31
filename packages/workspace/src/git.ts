@@ -272,7 +272,7 @@ export async function worktreeAddExisting(
   // exactly the shared git dir. Deregistering the one path we are about to
   // recreate is the whole need.
   throwIfCancelled(signal);
-  await worktreeRemove(repo, path);
+  await worktreeRemove(repo, path, userLockStep(signal, platform));
   await beforeAdd();
   throwIfCancelled(signal); // a Stop during those waits starts no add (Windows would not take it)
   const stop = userLockStep(signal, platform);
@@ -284,14 +284,22 @@ export async function worktreeAddExisting(
 
 /** Best-effort: Git's exit status is ignored. An owner that must not report a
  * refused removal as done uses `worktreeRemoveRegistered`. */
-export async function worktreeRemove(repo: string, path: string): Promise<void> {
-  await git(repo, ["worktree", "remove", "--force", path]);
+export async function worktreeRemove(
+  repo: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await git(repo, ["worktree", "remove", "--force", path], undefined, signal);
 }
 
 /** Whether `repo` holds a worktree registration for exactly `path`; a list Git
  * cannot give is thrown, never read as "not registered". */
-export async function worktreeRegistered(repo: string, path: string): Promise<boolean> {
-  const listed = await git(repo, ["worktree", "list", "--porcelain"]);
+export async function worktreeRegistered(
+  repo: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const listed = await git(repo, ["worktree", "list", "--porcelain"], undefined, signal);
   if (listed.code !== 0)
     throw new WorkspaceError(`git worktree list failed: ${listed.stderr.trim()}`);
   return worktreePaths(listed.stdout).some((entry) => samePlace(entry, path));
@@ -363,8 +371,8 @@ export function worktreeRepository(
 }
 
 /** The common Git directory of the repository `dir` is in; throws when Git cannot tell. */
-export async function gitCommonDir(dir: string): Promise<string> {
-  const r = await git(dir, ["rev-parse", "--git-common-dir"]);
+export async function gitCommonDir(dir: string, signal?: AbortSignal): Promise<string> {
+  const r = await git(dir, ["rev-parse", "--git-common-dir"], undefined, signal);
   if (r.code !== 0) {
     throw new WorkspaceError(`git rev-parse --git-common-dir failed: ${r.stderr.trim()}`);
   }

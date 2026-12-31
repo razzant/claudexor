@@ -187,16 +187,16 @@ export async function transferRawRecords(
 export async function rawIgnoredAcceptedPaths(
   worktreePath: string,
   base: string,
+  signal?: AbortSignal,
 ): Promise<string[]> {
-  const accepted = await rawAcceptedPaths(worktreePath, base);
+  const accepted = await rawAcceptedPaths(worktreePath, base, signal);
   if (accepted.length === 0) return [];
-  const tracked = await git(worktreePath, [
-    "--literal-pathspecs",
-    "ls-files",
-    "-z",
-    "--",
-    ...accepted,
-  ]);
+  const tracked = await git(
+    worktreePath,
+    ["--literal-pathspecs", "ls-files", "-z", "--", ...accepted],
+    undefined,
+    signal,
+  );
   if (tracked.code !== 0)
     throw new WorkspaceError(`accepted raw tracked-path check failed: ${tracked.stderr.trim()}`);
   const trackedPaths = new Set(tracked.stdout.split("\0").filter(Boolean));

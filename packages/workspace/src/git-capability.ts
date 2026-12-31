@@ -5,14 +5,19 @@ import {
   isLaunchableExecutable,
   labelStreams,
   runCaptureRaw,
+  WindowsJobHelperError,
+  WindowsJobLost,
   type CaptureResult,
 } from "@claudexor/core";
 import { GitCapability, type GitCapability as GitCapabilityValue } from "@claudexor/schema";
 
 const REPAIR_COMMAND_LINE_TOOLS = "Install Apple Command Line Tools with `xcode-select --install`";
 const REPAIR_GIT = "Install Git and make it available on PATH";
+const REPAIR_WINDOWS_JOB_HELPER =
+  "Repair or reinstall Claudexor so its Windows Job helper (claudexor-conpty-helper.exe) is available";
 const INSTALL_COMMAND_LINE_TOOLS = `${REPAIR_COMMAND_LINE_TOOLS}, then retry.`;
 const INSTALL_GIT = `${REPAIR_GIT}, then retry.`;
+const INSTALL_WINDOWS_JOB_HELPER = `${REPAIR_WINDOWS_JOB_HELPER}, then retry.`;
 
 export interface GitProbeDependencies {
   resolveGit?: () => string | null;
@@ -34,14 +39,23 @@ export function gitCapabilityProblem(
   repairOnly = false,
 ): GitCapabilityProblem | null {
   if (capability.status === "available") return null;
+  const helperFailure =
+    capability.status === "failed" &&
+    capability.remediation?.startsWith(REPAIR_WINDOWS_JOB_HELPER) === true;
   const repair =
-    capability.status === "developer_tools_stub" ? REPAIR_COMMAND_LINE_TOOLS : REPAIR_GIT;
+    capability.status === "developer_tools_stub"
+      ? REPAIR_COMMAND_LINE_TOOLS
+      : helperFailure
+        ? REPAIR_WINDOWS_JOB_HELPER
+        : REPAIR_GIT;
   const reason =
     capability.status === "developer_tools_stub"
       ? "Git is unavailable because Apple Command Line Tools are not installed."
       : capability.status === "missing"
         ? "Git is not installed or is not available on this engine's PATH."
-        : "Git was found but could not run successfully in this engine environment.";
+        : helperFailure
+          ? "Git was found but could not run because Claudexor's Windows Job helper is unavailable."
+          : "Git was found but could not run successfully in this engine environment.";
   return {
     code: `git_${capability.status}`,
     reason,
@@ -166,6 +180,14 @@ export async function probeGitCapability(
       remediation: INSTALL_GIT,
     });
   } catch (error) {
+    if (error instanceof WindowsJobHelperError || error instanceof WindowsJobLost) {
+      return GitCapability.parse({
+        status: "failed",
+        version: null,
+        detail: error.message,
+        remediation: INSTALL_WINDOWS_JOB_HELPER,
+      });
+    }
     const missing = (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
     return GitCapability.parse({
       status: missing ? "missing" : "failed",

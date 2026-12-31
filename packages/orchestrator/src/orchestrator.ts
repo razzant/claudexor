@@ -943,7 +943,7 @@ export class Orchestrator {
     // recorded BEFORE the first launch, rides every spec env (`scopedSpecEnv`),
     // and every announced run HOLDS its terminal until the barrier has ended
     // what still carries it. The reap never changes the verdict.
-    const custody = await openRunScopeCustody(this.deps.runScopes, runId, input.onRunScopeOpened);
+    const custody = await openRunScopeCustody(this.deps.runScopes, runId, resolved);
     resolved = custody.scope(resolved);
     try {
       // The whole run is inside its launch scope (shared probes: `sharedLaunch`).
@@ -2900,18 +2900,15 @@ export class Orchestrator {
     // git boundary both resolve against it; config/artifacts/contract stay anchored to repoRoot.
     const execRoot = this.execRootOf(input);
     const projectRoot = input.repoRoot;
-    const wsm = runWorkspaceManager(execRoot, input, paths.root);
+    const wsm = runWorkspaceManager(execRoot, input, paths.root, this.deps.runScopes);
     const anchors = secretDiff.revertAnchors(execRoot, projectRoot);
 
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
     log.emit("task.contract.created", { task_contract_hash: hashJson(contract) });
 
-    // Write modes need a git boundary for worktree isolation and honest diffs.
-    // A non-git project folder is initialized automatically (baseline commit),
-    // announced in the timeline — except an implausible root (the user home
-    // directory, a filesystem root, or one that cannot be classified), which
-    // gets a typed refusal BEFORE any mutation (INV-075). For an isolated
-    // thread the execution root is already a git worktree: a no-op there.
+    // Git isolates writes and anchors diffs. An isolated thread already has a worktree.
+    // Before auto-init, reject home, filesystem roots and unclassifiable paths without
+    // mutation (INV-075); otherwise announce the new baseline commit in the timeline.
     if (mutatingRun && input.workspaceKind !== "directory") {
       const gitPreconditionError = await ensureWriteModeGitBoundary(
         execRoot,
@@ -2921,6 +2918,8 @@ export class Orchestrator {
         runId,
         mode,
         prepSignal(input),
+        undefined,
+        (sig) => this.deps.runScopes?.beforeAutoInit?.(input.runScopeMarker ?? "", execRoot, sig),
       );
       if (gitPreconditionError) {
         return {
@@ -4502,7 +4501,7 @@ export class Orchestrator {
     // As in runRace, the WorkspaceManager AND the git boundary resolve against the ONE mutated
     // tree: input.executionRoot (the worktree for an isolated thread) or, by default, repoRoot.
     const execRoot = this.execRootOf(input);
-    const wsm = runWorkspaceManager(execRoot, input, paths.root);
+    const wsm = runWorkspaceManager(execRoot, input, paths.root, this.deps.runScopes);
     const anchors = secretDiff.revertAnchors(execRoot, input.repoRoot);
     const readiness = new ReadinessLedger();
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
@@ -4518,6 +4517,8 @@ export class Orchestrator {
         runId,
         mode,
         prepSignal(input),
+        undefined,
+        (sig) => this.deps.runScopes?.beforeAutoInit?.(input.runScopeMarker ?? "", execRoot, sig),
       );
       if (gitPreconditionError) {
         return {

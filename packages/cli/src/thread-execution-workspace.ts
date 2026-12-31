@@ -9,6 +9,7 @@ import {
 import {
   assertThreadTreeReady,
   ensureThreadWorktree,
+  type PreparationCleanupRunner,
   type PreparationQuietRead,
   type ThreadWorktreeResult,
 } from "@claudexor/workspace";
@@ -225,6 +226,8 @@ export async function resolveThreadExecutionWorkspace(input: {
       settleScope?: () => Promise<ScopeReapOutcome | null>;
       quiet?: PreparationQuietRead;
       beforeUse?: (tree: string) => Promise<void>;
+      beforeProjectMutation?: () => Promise<void>;
+      runCleanup?: PreparationCleanupRunner;
     },
   ) => Promise<ThreadWorktreeResult>;
   /** The accepted job's stop: its thread worktree preparation honours it. */
@@ -236,6 +239,8 @@ export async function resolveThreadExecutionWorkspace(input: {
     settleScope: () => Promise<ScopeReapOutcome | null>;
     quiet: PreparationQuietRead;
     beforeUse?: (tree: string) => Promise<void>;
+    beforeProjectMutation?: () => Promise<void>;
+    runCleanup?: PreparationCleanupRunner;
   };
 }): Promise<ThreadExecutionWorkspace> {
   const thread = input.threadId ? input.threads.getThread(input.threadId) : undefined;

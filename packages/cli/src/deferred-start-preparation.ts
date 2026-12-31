@@ -114,6 +114,8 @@ export function createDeferredStartPreparation(deps: {
         runtimeConcurrencyCaps: deps.runtimeConcurrencyCaps,
         loginReadiness: deps.loginReadiness,
       });
+      // The draft capture already resolved and froze its access profile.
+      const input = oneShotRunInput(normalized);
       const continuation = continuationForRun(normalized, deps.commands);
       if (continuation.from) {
         const evidence = readContinuationEvidence(continuation.from.runDir);
@@ -125,7 +127,7 @@ export function createDeferredStartPreparation(deps: {
           });
       }
       await orchestrator.preflightOneShot({
-        ...oneShotRunInput(normalized),
+        ...input,
         attachments: held.resolve(normalized.attachments),
         continuation,
       });

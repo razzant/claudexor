@@ -23,6 +23,7 @@ import type { ChildProcess } from "node:child_process";
  * descendants the daemon recorded while the run was live.
  */
 import { spawnSync } from "node:child_process";
+import { stopWindowsJob } from "./windows-run-job.js";
 import { measureWork } from "@claudexor/util";
 import { readTimedIdentity } from "./timed-identity.js";
 import {
@@ -69,8 +70,8 @@ export interface ProcessTreeNode {
  * Which whole-tree termination mechanism this host offers. POSIX hosts get the
  * identity-proven process-group ladder above; win32 has no process groups, no
  * `ps`, and no ESRCH group probe — its honest minimal tree kill is
- * `taskkill /PID <pid> /T /F` (Job Objects would need a native addon, declined
- * by owner proportionality). The strategy is decided ONCE here so callers
+ * `taskkill /PID <pid> /T /F` for processes outside a daemon run Job.
+ * The strategy for these uncontained trees is decided ONCE here so callers
  * dispatch on a named mechanism, not on a platform string.
  */
 export type KillTreeStrategy = "posix_process_group" | "windows_taskkill";
@@ -576,6 +577,7 @@ export function killOwnedProcessTree(
   platform: NodeJS.Platform = process.platform,
   killTree: typeof killWindowsProcessTree = killWindowsProcessTree,
 ): WindowsKillTreeResult | null {
+  if (stopWindowsJob(child)) return null;
   if (child.exitCode != null || child.signalCode != null) return null;
   if (platform === "win32" && child.pid) {
     const result = killTree(child.pid);

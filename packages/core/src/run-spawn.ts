@@ -26,17 +26,43 @@
  * exceptions (host measurement, the daemon's own processes, operator commands).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { promisify } from "node:util";
+import { recoverJobTickets } from "./windows-job-ticket.js";
 import { enterScopeCgroup } from "./process-cgroup.js";
+import { isAbsolute, toNamespacedPath } from "node:path";
+import { prepareHarnessCommand } from "./runtime-env.js";
+import {
+  spawnWindowsJob,
+  helperPath,
+  windowsJobScope,
+  openWindowsJobs,
+  settleWindowsJobs,
+  WINDOWS_JOB_UNCONFIRMED,
+} from "./windows-run-job.js";
+import { scopeReapDeadlineMs } from "./process-scope-census.js";
+export {
+  WINDOWS_JOB_UNCONFIRMED,
+  WindowsJobHelperError,
+  WindowsJobLost,
+  openWindowsJobs,
+  pendingWindowsJobs,
+  settleWindowsJobs,
+  cancelWindowsJob,
+  type TerminalJobRegistrar,
+} from "./windows-run-job.js";
 import { registerChildProcess, type LiveChildProcess } from "./process-registry.js";
 import {
   SCOPE_MARKER_VALUE,
+  mintRunScopeMarker,
   runScopeMarkerOf,
   scopeMarkerEnv,
   withoutRunScopeMarkers,
 } from "./process-scope.js";
 
-type LaunchScope = { marker: string; shared?: undefined } | { marker?: undefined; shared: string };
+type LaunchScope =
+  | { marker: string; jobs: ReturnType<typeof windowsJobScope>; shared?: undefined }
+  | { marker?: undefined; jobs?: undefined; shared: string };
 const bounded = new AsyncLocalStorage<LaunchScope>();
 
 /** Run `work(...args)` as part of the run whose scope marker is `marker` (see the module doc). */
@@ -45,7 +71,9 @@ export function withinRunScope<T, A extends unknown[]>(
   work: (...args: A) => T,
   ...args: A
 ): T {
-  return marker ? bounded.run({ marker }, work, ...args) : work(...args);
+  return marker
+    ? bounded.run({ marker, jobs: windowsJobScope(marker) }, work, ...args)
+    : work(...args);
 }
 
 /**
@@ -59,6 +87,81 @@ export function sharedLaunch<T>(name: string, work: () => T): T {
 /** Run `work` outside any run's launch scope (a job a daemon starts afresh). */
 export function outsideRunScope<T>(work: () => T): T {
   return bounded.exit(work);
+}
+
+/** One read-only measurement at daemon admission, outside any run. Never
+ * expose the volume or directory identifiers in logs or in ticket names. */
+export function recoverWindowsJobs(directory: string, log: (message: string) => void) {
+  return recoverJobTickets(
+    directory,
+    async () => {
+      const result = await promisify(execFile)(
+        helperPath(),
+        ["--job-boot", toNamespacedPath(directory)],
+        {
+          windowsHide: true,
+          timeout: 5000,
+          maxBuffer: 1024,
+          encoding: "utf8",
+          env: { SystemRoot: process.env["SystemRoot"] },
+        },
+      );
+      return result.stdout;
+    },
+    log,
+  );
+}
+
+/** Git for a kept copy is intentional work AFTER the run's barrier. Give it
+ * a fresh private Job scope, never reopen the original to late continuations.
+ * When known `folders` are supplied, record placement before launch so a lost
+ * ticket holds only those folders; without placement a lost ticket holds all. */
+export async function withinTerminalJobs<T>(
+  work: (marker?: string) => Promise<T>,
+  folders: readonly string[] = [],
+): Promise<T> {
+  const prior = bounded.getStore()?.jobs;
+  if (!prior?.closed) return work();
+  if (prior.lost || prior.live.size) throw new Error(WINDOWS_JOB_UNCONFIRMED);
+  const marker = mintRunScopeMarker();
+  const placed = [...new Set(folders.filter(Boolean))];
+  if (placed.length > 0 && prior.terminal) {
+    await prior.terminal.open(marker, placed);
+  }
+  try {
+    await openWindowsJobs(
+      marker,
+      prior.directory,
+      prior.active,
+      prior.boot,
+      prior.terminal,
+      prior.onLoss,
+    );
+  } catch (error) {
+    if (placed.length > 0 && prior.terminal)
+      await prior.terminal.finish(marker, true).catch(() => {});
+    throw error;
+  }
+  // Only this daemon may recognize its own live terminal Git as scheduled
+  // work. Even the next daemon with the same data directory must not.
+  prior.active?.add(marker);
+  let settled = false;
+  try {
+    return await withinRunScope(marker, () => work(marker));
+  } finally {
+    try {
+      settled = await settleWindowsJobs(marker, scopeReapDeadlineMs());
+      if (!settled) {
+        prior.lost = true;
+        throw new Error(WINDOWS_JOB_UNCONFIRMED);
+      }
+    } finally {
+      if (placed.length > 0 && prior.terminal) {
+        await prior.terminal.finish(marker, settled).catch(() => {});
+      }
+      prior.active?.delete(marker);
+    }
+  }
 }
 
 const fences = new Map<string, () => boolean>();
@@ -106,7 +209,8 @@ export interface RunOwnedSpawn<T extends ChildProcess> {
 export interface RunOwnedSpawnOptions {
   /** Register the child in the process registry under this name (and its marker). */
   register?: string;
-  /** Called synchronously when the OS created this child, before further I/O. */
+  /** Called on OS creation before child I/O. In a Windows Job this is
+   * asynchronous, while the actual child is still suspended. */
   onLaunched?: () => void;
   /** Test seam: the underlying spawn (default `node:child_process` spawn). */
   spawnFn?: (binary: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
@@ -128,11 +232,40 @@ export function spawnRunOwned<T extends ChildProcess = ChildProcess>(
     : scoped && options.env[scoped] !== SCOPE_MARKER_VALUE
       ? { ...options.env, ...scopeMarkerEnv(scoped) }
       : options.env;
-  const marker = scoped ?? runScopeMarkerOf(env);
+  const marker =
+    scoped ??
+    (process.platform === "win32"
+      ? Object.keys(env).find((key) => env[key] === "1" && windowsJobScope(key))
+      : undefined) ??
+    runScopeMarkerOf(env);
   if (fences.size > 0)
     for (const [name, value] of Object.entries(env))
       if (value === SCOPE_MARKER_VALUE && fences.get(name)?.()) throw new RunScopeSpentError(name);
   for (const observer of launchObservers) observer({ binary, args, marker, shared: store?.shared });
+  const jobs = store?.jobs ?? windowsJobScope(marker);
+  if (process.platform === "win32" && jobs && marker && !run.spawnFn) {
+    // The publication scanner can also ask for a bare git or tar. Resolve
+    // it against the requested PATH, never the helper's working directory.
+    const target = isAbsolute(binary)
+      ? { binary, args, env }
+      : prepareHarnessCommand(
+          binary,
+          args,
+          env,
+          "win32",
+          typeof options.cwd === "string" ? options.cwd : undefined,
+        );
+    const child = spawnWindowsJob(
+      jobs,
+      marker,
+      target.binary,
+      target.args,
+      { ...options, env: target.env },
+      spawn,
+      run.onLaunched,
+    );
+    return { child: child as T, marker, registration: null };
+  }
   const launch = enterScopeCgroup({ binary, args: [...args] }, env);
   const child = (run.spawnFn ?? spawn)(launch.binary, launch.args, { ...options, env }) as T;
   if (typeof child.pid === "number" && child.pid > 0) run.onLaunched?.();

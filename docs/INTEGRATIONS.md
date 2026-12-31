@@ -1821,7 +1821,7 @@ and `runId`, counts the others (`omitted`) and names the `folder`. A later Retry
 `continueFrom` under a new key, looks again. A Stop ends this wait at once with a 409 whose code
 is its reason (`user_cancelled` if it named none).
 
-If membership or folder use remains uncertain, work starts. The **new run's observers**
+On macOS and Linux, if membership or folder use remains uncertain, work starts. The **new run's observers**
 receive a warning in the timeline and event stream (`harness.event`, `type: status`,
 `source: claudexor`, `phase: workspace.previous_run_unconfirmed`). It names up to five
 earlier runs and counts the rest. CLI text runs and `follow` show it, and `--json-stream`
@@ -1829,10 +1829,49 @@ carries the event. The macOS turn card shows it after following the run or loadi
 details, locally or remotely. Clients reading only a terminal result (including CLI
 `--json`) or thread history can miss it. The executor receives no prompt about it.
 
-A request that names no access goes by the project's default. If that changes between read-only and
-writing after the check, the start is refused with a retryable 409 `access_default_changed`:
-start it again, and it goes by the new one. Windows has neither the check nor these refusals
-([limits](ARCHITECTURE.md)).
+On Windows the daemon checks pending Job tickets before folder reuse, before
+auto-initializing an uninitialized repository root (`git init` on a fresh envelope
+or new isolated thread; healthy Git repositories are unaffected), and during
+startup Continue custody recovery using one shared folder-identity rule. Before a
+run is bound (folder reuse and isolated-thread auto-init), a matching, unplaced,
+renamed or unreadable ticket refuses the start with a retryable HTTP 409
+`workspace_still_in_use` (`context: { folder, processes: [], omitted: 0 }`). After
+a non-thread run is bound (`run.created`), a blocked uninitialized root during
+fresh-envelope auto-init skips `git init` and fails that bound run with
+`reason: workspace_unavailable` (`phase: workspace`), forwarding the ticket's
+typed `requiredActions` in `final/failure.yaml`. A provably different project
+(creating a first isolated thread worktree before its directory exists, working in
+another project, or continuing another project's edited copy) is not blocked by an
+unrelated placed ticket on the same boot, while global orphan deletion and thread
+purge remain deferred. If Windows workspace recovery is incomplete or an
+unfinished copy cannot be checked or retained before restart, Continue returns
+409 `workspace_still_in_use` with `predecessor` instead of `folder` and never
+switches to a fresh copy. A verified retained copy outside all pending Job
+folders stays usable even with a possibly recycled PID. Resolve startup holds
+and restart the daemon to finish recovery. Startup can archive tickets from a
+proven earlier Windows boot. On any platform, if Continue cannot read or parse
+a pointer or custody record during adoption, it refuses before binding
+(409 `continuation_evidence_unavailable`). Restore the records and retry
+with a new key. When a run's or thread
+preparation's Windows Job has to force-stop descendants after root exit,
+`final/process_scope.yaml` records that work may be partial and the run emits one
+best-effort engine-owned status warning (`harness.event`, `type: status`,
+`source: claudexor`, `phase: process_scope.descendants_stopped`, with null
+`harnessId`/`attemptId`) right before deferred terminal commit. `claudexor
+inspect <id>` (text mode, reading `final/process_scope.yaml` directly),
+`GET /v2/runs/:id` `timeline` (bounded to the last 500 eligible rows, with
+end-of-run emission at the tail), live streams, `--json-stream`, CLI text runs,
+`follow` and compact terminal summaries surface it (ignoring same-title harness
+events). `claudexor inspect --json`, CLI `--json` terminal output, MCP
+(`claudexor_run_status`, `claudexor_run_result`, `claudexor_inspect`) and ACP do
+not project this warning while `ControlProcessScope` stays unchanged; inspect
+`final/process_scope.yaml` or read `events.jsonl` when those clients need it. For
+a lost helper, see
+[Job limits and recovery](ARCHITECTURE.md#run-process-scope).
+
+On all three platforms a request that names no access goes by the project's default.
+If that changes between read-only and writing after the check, the start is refused
+with a retryable 409 `access_default_changed`: start it again to use the new default.
 
 Only a saved, replayable job allows manual Retry. In that case the HTTP
 problem adds `context.turnRetryable: true` and the stored turn has

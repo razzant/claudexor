@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { COMMAND_EXIT_OBSERVED, makeOutcomeFacts, previousRunUnconfirmed } from "@claudexor/schema";
+import {
+  COMMAND_EXIT_OBSERVED,
+  makeOutcomeFacts,
+  previousRunUnconfirmed,
+  processScopeDescendantsStopped,
+} from "@claudexor/schema";
 import { timelineEvents } from "./run-timeline.js";
 
 describe("interaction receipts", () => {
@@ -74,6 +79,18 @@ it("shows an earlier run that may still have a process here as a warning (#888)"
     attemptId: null,
   });
   expect(rows[1]!.severity).toBe("info");
+});
+
+it("shows force-stopped Windows Job descendants as a warning timeline row", () => {
+  const payload = processScopeDescendantsStopped();
+  const rows = timelineEvents({}, [{ type: "harness.event", payload }]);
+  expect(rows[0]).toMatchObject({
+    severity: "warning",
+    title: payload.title,
+    detail: payload.text,
+    harnessId: null,
+    attemptId: null,
+  });
 });
 
 describe("timeline preparation stop disclosure", () => {

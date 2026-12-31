@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlRunStartRequest } from "@claudexor/schema";
-import { WorkspaceManager, retainForContinuation } from "@claudexor/workspace";
+import { WorkspaceManager, pointerPath, retainForContinuation } from "@claudexor/workspace";
 import { afterAll, describe, expect, it } from "vitest";
 import { continuationForRun } from "./continue-from-run.js";
 
@@ -116,5 +116,20 @@ describe("continuationForRun (daemon runner)", () => {
     );
     expect(other.adopt).toBeNull();
     expect(other.from?.preference).toBe("auto");
+
+    writeFileSync(pointerPath(runDir), "{corrupt");
+    for (const extra of [
+      { mode: "ask", access: "full" },
+      { mode: "agent", access: "readonly" },
+    ]) {
+      expect(continuationForRun(request(extra), commands)).toMatchObject({
+        adopt: null,
+        from: { runId: "run-p", workOrder: "build it" },
+      });
+    }
+    expect(continuationForRun(request({}), commands, "readonly").adopt).toBeNull();
+    expect(() => continuationForRun(request({}), commands)).toThrow(
+      expect.objectContaining({ code: "continuation_evidence_unavailable", status: 409 }),
+    );
   });
 });
