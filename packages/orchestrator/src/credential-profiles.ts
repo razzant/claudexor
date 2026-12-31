@@ -1,4 +1,5 @@
 import type {
+  AccountPolicyFact,
   AuthPreference,
   CredentialProfile,
   CredentialProfileStatus,
@@ -244,6 +245,9 @@ export interface VendorQuotaObservations {
   snapshots: readonly QuotaSnapshot[];
   absences: readonly QuotaAbsence[];
   honored?: readonly CredentialHonoredObservation[];
+  /** What the same polls proved about single accounts, read only by `AccountRules`. Absent from
+   * a source without them: accounts then stand alone, with extra usage and bonuses unknown. */
+  accountFacts?: readonly AccountPolicyFact[];
 }
 
 /**

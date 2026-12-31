@@ -46,6 +46,9 @@ export const HARNESS_SETTING_FIELDS = {
   auth_preference: "authPreference",
   profile_limit_action: "profileLimitAction",
   profile_order: "profileOrder",
+  account_policy: "accountPolicy",
+  prioritize_expiring_bonus: "prioritizeExpiringBonus",
+  skip_extra_usage: "skipExtraUsage",
 } as const;
 
 const HARNESS_KEY_RE = new RegExp(
@@ -56,7 +59,9 @@ const USAGE =
   "usage: claudexor settings set <key> <value>\n" +
   `  global keys: ${Object.keys(GLOBAL_SETTING_FIELDS).join(", ")}\n` +
   "  interaction_timeout_ms: positive milliseconds or disabled\n" +
-  `  harness keys: harness.<id>.{${Object.keys(HARNESS_SETTING_FIELDS).join(",")}}`;
+  `  harness keys: harness.<id>.{${Object.keys(HARNESS_SETTING_FIELDS).join(",")}}\n` +
+  '  account_policy updates role, weeklyKeepPercent or both, e.g. \'{"profileId":"work","role":"reserve"}\'\n' +
+  '  Use "auto" to clear the role and 0 to clear the reserve. Include any margin in weeklyKeepPercent.';
 
 export async function settingsCommand(args: ParsedArgs, json: boolean): Promise<number> {
   const sub = args._[1] ?? "show";
@@ -126,16 +131,22 @@ async function settingsRequest(
 function harnessFieldPatch(field: keyof typeof HARNESS_SETTING_FIELDS, value: string): unknown {
   const cleared = value === "none";
   switch (field) {
-    case "enabled": {
-      if (value !== "true" && value !== "false")
-        throw usageError("harness enabled must be true or false");
-      return { enabled: value === "true" };
-    }
+    case "enabled":
+    case "prioritize_expiring_bonus":
+    case "skip_extra_usage":
     case "native_credentials_enabled": {
       if (value !== "true" && value !== "false")
-        throw usageError("harness native_credentials_enabled must be true or false");
-      return { nativeCredentialsEnabled: value === "true" };
+        throw usageError(`harness ${field} must be true or false`);
+      return { [HARNESS_SETTING_FIELDS[field]]: value === "true" };
     }
+    case "account_policy":
+      try {
+        return { accountPolicy: JSON.parse(value) };
+      } catch {
+        throw usageError(
+          "account_policy expects a JSON object with profileId and at least one of role or weeklyKeepPercent",
+        );
+      }
     case "default_model":
       return { defaultModel: cleared ? null : value };
     case "fallback_model":
@@ -276,6 +287,7 @@ function printSettings(settings: ReturnType<typeof ControlSettingsSnapshot.parse
     `runtime.transient_retry.initial_delay_ms: ${settings.runtime.transientRetry.initialDelayMs}`,
   );
   print(`runtime.transient_retry.max_delay_ms: ${settings.runtime.transientRetry.maxDelayMs}`);
+  for (const line of formatAccountPolicySettings(settings)) print(line);
   const harnesses = Object.entries(settings.harnesses);
   if (harnesses.length === 0) return;
   print("harnesses:");
@@ -284,6 +296,33 @@ function printSettings(settings: ReturnType<typeof ControlSettingsSnapshot.parse
       `  ${id}: enabled=${harness.enabled} cli_login=${harness.nativeCredentialsEnabled ? "on" : "off"} model=${harness.defaultModel ?? "(native)"} fallback=${harness.fallbackModel ?? "(none)"} effort=${harness.effort ?? "(native)"} web=${harness.web} max_turns=${harness.maxTurns ?? "(none)"} max_rounds=${harness.maxRounds ?? "(default)"} auth=${harness.authPreference} limit_action=${harness.profileLimitAction} order=${formatAccountOrderSetting(settings, id)}`,
     );
   }
+}
+
+/** Show only controls the engine supports. Each account value can be passed
+ * straight back to settings set, including ids containing dots. */
+export function formatAccountPolicySettings({
+  harnesses,
+  profilePolicySupport,
+}: Pick<ControlSettingsSnapshot, "harnesses" | "profilePolicySupport">): string[] {
+  const lines: string[] = [];
+  for (const [id, controls] of Object.entries(profilePolicySupport ?? {})) {
+    const settings = harnesses[id];
+    if (controls.includes("prioritizeExpiringBonus"))
+      lines.push(
+        `harness.${id}.prioritize_expiring_bonus: ${settings?.prioritizeExpiringBonus ?? false}`,
+      );
+    if (controls.includes("skipExtraUsage"))
+      lines.push(`harness.${id}.skip_extra_usage: ${settings?.skipExtraUsage ?? false}`);
+    for (const [profileId, rule] of Object.entries(settings?.accountPolicies ?? {})) {
+      const value = {
+        profileId,
+        role: rule.role ?? "auto",
+        weeklyKeepPercent: rule.weeklyKeepPercent ?? 0,
+      };
+      lines.push(`harness.${id}.account_policy: ${JSON.stringify(value)}`);
+    }
+  }
+  return lines;
 }
 
 /** The stored account order. A value written into the file by hand can sit on a

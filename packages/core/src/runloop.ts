@@ -83,6 +83,8 @@ export interface CliRunLoopOptions {
   stopAfterEvent?: (event: HarnessEvent) => boolean;
   /** Persist launch evidence before the final synchronous dispatch check. */
   persistBeforeSpawn?: (signal?: AbortSignal) => Promise<void>;
+  /** A transport with its own native send gate (including credit authorization). */
+  admitSend?: () => void;
   /**
    * The caller's synchronous last check at the action boundary: run after any
    * asynchronous preparation (native program) and the Stop check, with no
@@ -234,6 +236,13 @@ async function* runCliHarnessObserved(
     }
   }
   try {
+    // The child receives the work at launch. Refuse while any session move is
+    // still reversible, after both program preparation and writer persistence.
+    if (opts.admitSend) opts.admitSend();
+    else if (spec.credential_profile && spec.credential_profile.credential_kind !== "api_key") {
+      const check = spec.extra["assertNativeSendQuota"];
+      if (typeof check === "function") check(spec, null, true);
+    }
     opts.beforeSpawn?.();
   } catch (error) {
     if (opts.persistBeforeSpawn) closeUnlaunchedOpening();

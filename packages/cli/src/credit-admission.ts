@@ -14,11 +14,16 @@ import {
   type QuotaRegistry,
 } from "@claudexor/daemon";
 import { codexAccountFingerprint } from "@claudexor/harness-codex";
-import { applicableCredentialUnusable } from "@claudexor/orchestrator";
+import {
+  AccountRules,
+  applicableCredentialUnusable,
+  profileHeadroomBreach,
+} from "@claudexor/orchestrator";
 import { hashJson, noProjectRepoRoot } from "@claudexor/util";
 import {
   AccountCreditClient,
   type AccountCreditGrant,
+  type AccountPolicyFact,
   type ControlAccountCredit,
   type ControlAccountCreditsResponse,
   type ControlAccountCreditsUpdateRequest,
@@ -54,10 +59,19 @@ function currentPayerId(profile: CredentialProfile): string | null {
   return fingerprint === null ? null : codexCreditPayerId(fingerprint);
 }
 
-function creditPolicyProblem(config?: GlobalConfig) {
+function creditRules(config: GlobalConfig, facts: readonly AccountPolicyFact[]) {
+  return new AccountRules({
+    registry: config.credential_profiles,
+    harnessId: "codex",
+    policy: config.harnesses.codex?.profile_policy,
+    facts,
+  });
+}
+
+function creditPolicyProblem(config?: GlobalConfig, rule?: ReturnType<AccountRules["of"]>) {
   if (config?.routing.paid_fallback === "never") return "paid_fallback_disabled";
-  if ((config?.harnesses.codex?.profile_policy.headroom_threshold ?? 1) < 1) return "owner_reserve";
-  return null;
+  const threshold = config?.harnesses.codex?.profile_policy?.headroom_threshold ?? 1;
+  return threshold < 1 || rule?.weeklyKeepPercent ? "owner_reserve" : null;
 }
 
 function currentCoverage(
@@ -65,11 +79,45 @@ function currentCoverage(
   profile: CredentialProfile,
   payerId: string,
   model: string | null,
+  sharedWith: readonly string[],
 ) {
-  const { payer, resources, snapshots, now } = registry.codexCredits.facts(profile.profile_id);
+  const { payer, resources, snapshots, shared, sharedVeto, now } = registry.codexCredits.facts(
+    profile.profile_id,
+    sharedWith,
+  );
   if (!payer || payer.payerId !== payerId) return "paired_poll_unavailable";
-  const problem = codexCreditCoverageProblem(snapshots, resources, payer, model, now);
+  if (sharedVeto) return sharedVeto;
+  // Coverage finds the paired poll by timestamp. Require that exact poll on the
+  // selected login and put it first even when two logins polled in the same tick.
+  if (!snapshots.some((s) => s.source === "codex_app_server" && s.observed_at === payer.observedAt))
+    return "paired_poll_unavailable";
+  const problem = codexCreditCoverageProblem(
+    [...snapshots, ...shared],
+    resources,
+    payer,
+    model,
+    now,
+  );
   if (problem) return problem;
+  for (const peer of shared) {
+    // A scoped window can be spent without a dated reset. Credits only
+    // cover ordinary text windows, never another model's independent cap.
+    const scoped = peer.constraints.filter(
+      (c) => c.applies_to_models?.length || c.applies_to_model_prefixes?.length,
+    );
+    if (
+      profileHeadroomBreach(
+        [{ ...peer, constraints: scoped }],
+        "codex",
+        peer.subject.subject_id,
+        1,
+        model,
+        "text",
+        now,
+      )
+    )
+      return "quota_blocked";
+  }
   const unusable = registry.codexCredits.options.unusable;
   const refusal =
     unusable &&
@@ -90,17 +138,25 @@ export function creditForProfile(
   profile: CredentialProfile,
   model: string | null,
   config?: GlobalConfig,
+  pinnedProfileId?: string | null,
 ): CreditAdmission | undefined {
   if (
     !approval ||
     profile.harness_id !== "codex" ||
     profile.credential_kind !== "config_dir_login" ||
-    !profile.enabled ||
-    creditPolicyProblem(config)
+    !profile.enabled
   )
     return undefined;
+  const facts = registry.readAccountPolicyFacts();
+  if (config && creditPolicyProblem(config, creditRules(config, facts).of(profile.profile_id)))
+    return undefined;
   const current = globalConfig();
-  if (creditPolicyProblem(current)) return undefined;
+  const rule = creditRules(current, facts).of(profile.profile_id);
+  if (
+    creditPolicyProblem(current, rule) ||
+    (pinnedProfileId !== profile.profile_id && rule.excluded)
+  )
+    return undefined;
   const registered = current.credential_profiles.find(
     (p) =>
       p.harness_id === profile.harness_id &&
@@ -126,7 +182,7 @@ export function creditForProfile(
   if (
     !payerId ||
     grant.payer_id !== payerId ||
-    currentCoverage(registry, registered, payerId, model)
+    currentCoverage(registry, registered, payerId, model, rule.sharedWith)
   )
     return undefined;
   return {
@@ -200,6 +256,7 @@ function accountCredits(
 ): ControlAccountCreditsResponse {
   const { client, model } = query;
   const rows: ControlAccountCredit[] = [];
+  const rules = creditRules(config, registry.readAccountPolicyFacts());
   const stored = config.credential_profiles.some(
     (p) => p.harness_id === "codex" && p.credential_kind === "config_dir_login",
   )
@@ -249,9 +306,15 @@ function accountCredits(
       const enabled = grant?.enabled ?? false;
       const reason = !profile.enabled
         ? "profile_disabled"
-        : (creditPolicyProblem(config) ??
+        : (creditPolicyProblem(config, rules.of(profileId)) ??
           (enabled
-            ? currentCoverage(registry, profile, payerId, model ?? null)
+            ? currentCoverage(
+                registry,
+                profile,
+                payerId,
+                model ?? null,
+                rules.of(profileId).sharedWith,
+              )
             : "consent_disabled"));
       rows.push({
         ...base,

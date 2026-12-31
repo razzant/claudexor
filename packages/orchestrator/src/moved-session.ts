@@ -180,7 +180,10 @@ export class PendingMove {
         )
           return false;
         const current = deps.claudeMovePolicy?.();
-        return currentRow(current, rows[0]) && currentRow(current, rows[1], spec);
+        // Only the account being entered is an automatic choice. The one being left may have
+        // been set to manual since, and still hands over its session.
+        const kept = deps.accountRules?.().of(rows[1].id).excluded;
+        return !kept && currentRow(current, rows[0]) && currentRow(current, rows[1], spec);
       },
     };
   }

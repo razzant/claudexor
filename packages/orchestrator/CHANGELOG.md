@@ -1,5 +1,41 @@
 # @claudexor/orchestrator
 
+## 6.12.1
+
+### Patch Changes
+
+- 1a86dae: Claude Code deletes a conversation that nobody continued for 30 days. A thread on a Claude login that came back to one could refuse every later message, or move to another account of the pool (#908). When Claude Code refuses the saved conversation before anything is sent and the account's store no longer holds it, Ask and Agent now go on at once in a new session on the same account with the recorded conversation. Single-try runs and a Plan with one planner leave the message unsent and clear the stale reference for the next turn; in a pool the next planner gets the Plan, now after a missing Codex chat as well. When it is not certain that the conversation is gone, because the account still stores it twice or its store is out of reach at that moment, nothing changes: the turn fails, or another account, planner or the fallback model of an Ask answers it, as before.
+- d879e42: When the daemon's event loop is delayed, its log now shows how much CPU time the main thread used and which measured SQLite, file and process calls took the most time. Command cleanup is broken down by phase. The new labels contain no file paths, command arguments or SQL text.
+- 8e6c610: Long directory copies report progress and cleanup in the run timeline and CLI `follow`. Preparation skips flushing temporary working files. Saved inputs and results keep their existing flushes. Stop takes precedence if a write fails at the same time. When a journal batch contains only best-effort messages and all bytes were written, a close error goes to active barriers only.
+- 30cd893: A run no longer leaves copies of your uncommitted files in your repository's Git database. Before and after a turn that works directly in your project, and for an isolated copy of a project with uncommitted changes, Claudexor saves the state of the whole tree, untracked videos, archives and database copies included. Those snapshots went into your own `.git` as commits that no branch or tag names. Git removes such commits only when it collects garbage, which it starts by the number of objects and not by their size, so a repository with little history could grow by gigabytes.
+
+  They now go into Claudexor's own object store for the project, on the disk that holds Claudexor's data. An unchanged file is stored once however many runs follow, and is deleted with the last run that saw it, by the ordinary run retention. Capture, the diff and Revert work as before, also after you collect garbage in your repository. The snapshot ids in a run's result (`preTurnSha`, `postTurnSha`) name commits of that store when the tree had uncommitted changes; your repository does not know them.
+
+  Some things are still written into your repository: a result you apply or adopt together with the uncommitted state it lands on, the state a thread's branch names, a raw patch a model proposed, and the snapshots of a turn in your project when the store could not be opened, for example because it is on another disk without enough room.
+
+  What earlier versions left behind stays there: Claudexor deletes nothing in your repository. To free the space, run `git gc` in it. Git then removes what nothing in the repository refers to once it is two weeks old. If you ever made a copy of the repository with `git clone --shared`, that copy may still use such files, and the repository does not know about it.
+
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [30cd893]
+- Updated dependencies [fbfa755]
+  - @claudexor/util@6.12.1
+  - @claudexor/context@6.12.1
+  - @claudexor/core@6.12.1
+  - @claudexor/workspace@6.12.1
+  - @claudexor/event-log@6.12.1
+  - @claudexor/delivery@6.12.1
+  - @claudexor/schema@6.12.1
+  - @claudexor/artifact-store@6.12.1
+  - @claudexor/budget@6.12.1
+  - @claudexor/config@6.12.1
+  - @claudexor/policy@6.12.1
+  - @claudexor/review@6.12.1
+  - @claudexor/gateway@6.12.1
+  - @claudexor/arbitration@6.12.1
+  - @claudexor/synthesis@6.12.1
+
 ## 6.12.0
 
 ### Minor Changes

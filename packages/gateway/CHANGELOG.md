@@ -1,5 +1,15 @@
 # @claudexor/gateway
 
+## 6.12.1
+
+### Patch Changes
+
+- Updated dependencies [d879e42]
+- Updated dependencies [30cd893]
+- Updated dependencies [fbfa755]
+  - @claudexor/core@6.12.1
+  - @claudexor/schema@6.12.1
+
 ## 6.12.0
 
 ### Patch Changes

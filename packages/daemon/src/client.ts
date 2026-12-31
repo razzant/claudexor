@@ -1,4 +1,6 @@
 import { DaemonTransportError } from "./client-errors.js";
+export { DaemonTransportError };
+export const DAEMON_RPC_TIMEOUT_MS = 10_000;
 import type {
   CancelReasonCode,
   DaemonStopSender,
@@ -32,6 +34,9 @@ export interface DaemonRpcProblem {
  * this one projection, so only well-typed fields survive and callers see the
  * same code/status/retryable/context/requiredActions whichever way it came. */
 export function daemonRpcError(problem: DaemonRpcProblem): Error {
+  // Older socket servers sent only the fixed authentication refusal text.
+  if (problem.code === undefined && problem.message === "unauthorized")
+    problem = { ...problem, code: "unauthorized", status: 401, retryable: false };
   return Object.assign(new Error(problem.message), {
     ...(typeof problem.code === "string" ? { code: problem.code } : {}),
     ...(typeof problem.status === "number" ? { status: problem.status } : {}),
@@ -45,10 +50,17 @@ export function daemonRpcError(problem: DaemonRpcProblem): Error {
  * daemon's in-process client share this method → RPC mapping, so request
  * envelopes and defaults cannot drift between transports. */
 export abstract class DaemonRpcMethods {
-  abstract call<T = unknown>(method: string, params?: unknown): Promise<T>;
+  abstract call<T = unknown>(
+    method: string,
+    params?: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<T>;
 
-  health() {
-    return this.call("claudexor.health");
+  health(probeTimeoutMs?: number, signal?: AbortSignal) {
+    return probeTimeoutMs === undefined
+      ? this.call("claudexor.health")
+      : this.call("claudexor.health", { probe: 1 }, probeTimeoutMs, signal);
   }
   deferredMessage(input: DeferredMessageCall) {
     return this.call<DeferredMessageReceipt>("claudexor.deferredMessage", input);
@@ -176,8 +188,14 @@ export class DaemonClient extends DaemonRpcMethods {
     super();
   }
 
-  call<T = unknown>(method: string, params?: unknown): Promise<T> {
+  call<T = unknown>(
+    method: string,
+    params?: unknown,
+    timeoutMs = DAEMON_RPC_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
+      signal?.throwIfAborted();
       const sock: Socket = connect(this.socketPath);
       const id = Math.floor(Math.random() * 1e9);
       let settled = false;
@@ -186,6 +204,7 @@ export class DaemonClient extends DaemonRpcMethods {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         rl?.close();
         sock.destroy();
         fn();
@@ -194,9 +213,11 @@ export class DaemonClient extends DaemonRpcMethods {
       // (`daemon status`) forever — fail loudly after a bounded wait.
       const timer = setTimeout(
         () => finish(() => reject(new DaemonTransportError(method, "timeout"))),
-        10_000,
+        Math.min(timeoutMs, DAEMON_RPC_TIMEOUT_MS),
       );
       timer.unref?.();
+      const abort = () => finish(() => reject(signal?.reason));
+      signal?.addEventListener("abort", abort, { once: true });
       // Attach the error handler first so connect failures (ENOENT/ECONNREFUSED)
       // never become an unhandled 'error' event.
       sock.on("error", (err) =>
@@ -208,6 +229,7 @@ export class DaemonClient extends DaemonRpcMethods {
         finish(() => reject(new DaemonTransportError(method, "unavailable", err))),
       ); // readline re-emits input 'error'
       sock.on("connect", () => {
+        if (settled) return;
         sock.write(JSON.stringify({ id, method, params, token: this.token }) + "\n");
       });
       rl.on("line", (line) => {

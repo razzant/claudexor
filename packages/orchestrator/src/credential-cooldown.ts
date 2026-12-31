@@ -199,7 +199,15 @@ export function profileQuotaBlock(
 export interface PoolExhaustionCandidate {
   profile_id: string;
   rejected: string;
-  headroom: { resets_at: string | null } | null;
+  /** What a person reads about the owner's own rule that holds this account back
+   * (`heldByRule`); null or absent when none does. */
+  held?: string | null;
+  /** `used_ratio: null` = a weekly reserve that no current reading could check. */
+  headroom: {
+    resets_at: string | null;
+    used_ratio?: number | null;
+    weekly_keep_percent?: number;
+  } | null;
   cooldown: { resets_at: string | null; reopening?: "unknown" } | null;
   /** A7: a live `credential_unusable` verdict about this row's credential —
    * dead-credential evidence for the terminal's claim, and an exclusion from
@@ -215,6 +223,7 @@ const POOL_MEMBER_REJECTIONS = new Set([
   "current",
   "already_tried",
   "headroom_exceeded",
+  "weekly_usage_unknown",
   "cooldown",
   "not_selected",
 ]);
@@ -228,6 +237,8 @@ const POOL_MEMBER_REJECTIONS = new Set([
  * (`not_ready`, `not_in_rotation_policy`, `credential_kind_mismatch`) never
  * count: an api_key sibling's stale cooldown must not let a subscription
  * subject's structural death terminalize as "the credential pool refused".
+ * Nor does an account's own weekly reserve: it stops new work and explains no
+ * failure of the work the account already had.
  */
 export function poolMemberEvidence(candidate: PoolExhaustionCandidate): boolean {
   if (
@@ -236,20 +247,34 @@ export function poolMemberEvidence(candidate: PoolExhaustionCandidate): boolean 
   )
     return false;
   return (
-    candidate.headroom !== null ||
+    (candidate.headroom !== null && candidate.headroom.weekly_keep_percent === undefined) ||
     candidate.cooldown !== null ||
     (candidate.unusable ?? null) !== null
   );
 }
 
 /** Rejections of an account that no quota window or login could make serve
- * this request (disabled, model-incompatible, outside the rotation policy, the
- * wrong credential kind): such a row states no cause of the pool's refusal. */
+ * this request (disabled, model-incompatible, outside the rotation policy, kept
+ * out by the owner's rule, the wrong credential kind), or whose cause another row
+ * already states (a sharer of the account that just hit its limit): such a row
+ * states no cause of the pool's refusal. */
 const NO_CAUSE_REJECTIONS = new Set([
   "disabled",
   "model_incompatible",
   "not_in_rotation_policy",
   "credential_kind_mismatch",
+  "manual_only",
+  "extra_usage_enabled",
+  "shared_limit",
+]);
+
+/** Rejections by the owner's own rules for one account. The terminal names them: without
+ * that a person would look for a quota or sign-in problem the account does not have. */
+const RULE_REJECTIONS = new Set([
+  "manual_only",
+  "extra_usage_enabled",
+  "headroom_exceeded",
+  "weekly_usage_unknown",
 ]);
 
 /** Whether one exhaustion row states a cause of the pool's refusal
@@ -257,6 +282,15 @@ const NO_CAUSE_REJECTIONS = new Set([
  * though only pool members' windows ever shape its reset. */
 export function poolCauseRow(candidate: PoolExhaustionCandidate): boolean {
   return !NO_CAUSE_REJECTIONS.has(candidate.rejected);
+}
+
+/** The accounts a pool refusal names as held back by their own rules, in one phrase. */
+export function heldAccountsText(
+  held: readonly { credentialProfileId: string; reason: string }[],
+): string {
+  return held.length > 0
+    ? `; held back by account settings: ${held.map((row) => `"${row.credentialProfileId}" (${row.reason})`).join(", ")}`
+    : "";
 }
 
 const POOL_ROWS = Symbol("credentialPoolRows");
@@ -316,7 +350,7 @@ export function credentialPoolExhausted(args: {
    * found the credential itself dead — the terminal then says so instead of
    * promising a quota reset that will never help. */
   subjectUnusable?: Pick<CredentialUnusableObservation, "code"> | null;
-}): Error {
+}): Error & { resetsAt: string | null } {
   // A dead credential's quota windows promise no reopen: a row with a live
   // `credential_unusable` verdict never joins the fold, whatever its label.
   const members = args.candidates.filter(
@@ -357,8 +391,10 @@ export function credentialPoolExhausted(args: {
           : !candidate.unusable &&
               POOL_MEMBER_REJECTIONS.has(candidate.rejected) &&
               (candidate.headroom || candidate.cooldown) &&
-              // A refusal of unknown nature (#558) is not known to be quota.
-              candidate.cooldown?.reopening !== "unknown"
+              // A refusal of unknown nature (#558) is not known to be quota, and
+              // neither is a week that no reading shows.
+              candidate.cooldown?.reopening !== "unknown" &&
+              candidate.headroom?.used_ratio !== null
             ? "quota"
             : "unavailable",
       ),
@@ -372,12 +408,16 @@ export function credentialPoolExhausted(args: {
       : poolCauses.length === 1 && poolCauses[0] === "quota"
         ? "the available accounts have an active quota limit"
         : "the available accounts cannot serve this request";
+  const held = args.candidates.flatMap(({ profile_id, rejected, held: reason }) =>
+    reason && RULE_REJECTIONS.has(rejected) ? [{ credentialProfileId: profile_id, reason }] : [],
+  );
   const error = new Error(
     `credential pool exhausted for "${args.harnessId}": ${cause}; ${subject} has no eligible replacement` +
       (args.subjectUnusable
         ? `; the subject's credential itself was observed unusable (${args.subjectUnusable.code})`
         : "") +
-      (resetsAt ? `; earliest pool reset ${resetsAt}` : ""),
+      (resetsAt ? `; earliest pool reset ${resetsAt}` : "") +
+      heldAccountsText(held),
   );
   return Object.assign(withPoolRefusalRows(error, args.candidates), {
     code: "credential_pool_exhausted",
@@ -395,6 +435,7 @@ export function credentialPoolExhausted(args: {
         model: args.model ?? null,
         requestKind: args.requestKind ?? "text",
         subject: { harness: args.harnessId, profile_id: args.profileId },
+        ...(held.length > 0 ? { heldAccounts: held } : {}),
       },
     }),
   });

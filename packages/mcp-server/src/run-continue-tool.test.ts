@@ -180,12 +180,15 @@ describe("MCP run continuation", () => {
       { runId: "run-p", taskGroupId, idempotencyKey: "group-key" },
       {},
     );
-    expect(runner).toHaveBeenCalledExactlyOnceWith({
-      mode: "__run_continue",
-      runId: "run-p",
-      taskGroupId,
-      idempotencyKey: "group-key",
-    });
+    expect(runner).toHaveBeenCalledExactlyOnceWith(
+      {
+        mode: "__run_continue",
+        runId: "run-p",
+        taskGroupId,
+        idempotencyKey: "group-key",
+      },
+      {},
+    );
     expect(result).toMatchObject({
       structured: { taskGroupId, storeId, jobId: "job-s", runId: null },
     });
@@ -210,12 +213,15 @@ describe("MCP run continuation", () => {
         },
         {},
       );
-      expect(runner).toHaveBeenCalledWith({
-        mode: "__run_continue",
-        runId: "run-p",
-        ...(prompt !== undefined ? { prompt } : {}),
-        idempotencyKey: "logical-call",
-      });
+      expect(runner).toHaveBeenCalledWith(
+        {
+          mode: "__run_continue",
+          runId: "run-p",
+          ...(prompt !== undefined ? { prompt } : {}),
+          idempotencyKey: "logical-call",
+        },
+        {},
+      );
       expect(result).toMatchObject({
         structured: { jobId: "job-s", runId: null, status: "queued" },
       });
@@ -292,11 +298,14 @@ describe("MCP run continuation", () => {
         arguments: { runId: "run-p", ...controls },
       });
       expect(accepted.result?.isError).not.toBe(true);
-      expect(runner).toHaveBeenLastCalledWith({
-        runId: "run-p",
-        ...controls,
-        mode: "__run_continue",
-      });
+      expect(runner).toHaveBeenLastCalledWith(
+        {
+          runId: "run-p",
+          ...controls,
+          mode: "__run_continue",
+        },
+        { signal: expect.any(AbortSignal) },
+      );
       expect(runner).toHaveBeenCalledTimes(3);
       for (const attachments of [undefined, [], [{ resourceId: "res-document" }]]) {
         const args = {
@@ -310,7 +319,10 @@ describe("MCP run continuation", () => {
         });
         expect(reply.error).toBeUndefined();
         expect(reply.result?.isError).not.toBe(true);
-        expect(runner).toHaveBeenLastCalledWith({ ...args, mode: "__run_continue" });
+        expect(runner).toHaveBeenLastCalledWith(
+          { ...args, mode: "__run_continue" },
+          { signal: expect.any(AbortSignal) },
+        );
       }
       expect(runner).toHaveBeenCalledTimes(6);
       // Hosts list the declared effort controls; a successor states them itself.
@@ -337,12 +349,15 @@ describe("MCP run continuation", () => {
         });
         expect(reply.error).toBeUndefined();
         expect(reply.result?.isError, JSON.stringify(reply.result)).not.toBe(true);
-        expect(runner).toHaveBeenLastCalledWith({
-          runId: "run-p",
-          idempotencyKey: "effort-successor",
-          ...stated,
-          mode: "__run_continue",
-        });
+        expect(runner).toHaveBeenLastCalledWith(
+          {
+            runId: "run-p",
+            idempotencyKey: "effort-successor",
+            ...stated,
+            mode: "__run_continue",
+          },
+          { signal: expect.any(AbortSignal) },
+        );
       }
       expect(runner).toHaveBeenCalledTimes(10);
       const matching = { runId: "run-p", web: "live", externalContextPolicy: "live" };
@@ -351,7 +366,10 @@ describe("MCP run continuation", () => {
         arguments: matching,
       });
       expect(acceptedAliases.result?.structuredContent?.jobId).toBe("job-s");
-      expect(runner).toHaveBeenLastCalledWith({ ...matching, mode: "__run_continue" });
+      expect(runner).toHaveBeenLastCalledWith(
+        { ...matching, mode: "__run_continue" },
+        { signal: expect.any(AbortSignal) },
+      );
       for (const extra of [
         { taskGroupId: "not-a-uuid" },
         { taskGroupId: null },

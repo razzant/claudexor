@@ -23,6 +23,8 @@ struct AccountRowView: View {
     var resourceStatus: String? = nil
     var expanded = false
     var toggleResources: (() -> Void)? = nil
+    var selectionExpanded = false
+    var toggleSelection: (() -> Void)? = nil
 
     /// Per-cell width FLOORS for the trailing control columns (owner F8). The
     /// shared Grid in `AlignedList` pins the true collinear edge; these only stop
@@ -55,6 +57,24 @@ struct AccountRowView: View {
                     .accessibilityValue(expanded ? "Expanded" : "Collapsed")
                     .help("\(expanded ? "Hide" : "Show") resources for this account. \(resourceSummary ?? "")")
                 }
+                if let toggleSelection, let policy = row.policy, policy.support.editsAccounts {
+                    let summary = (policy.effectiveUnknown ? "Saved · " : "")
+                        + AccountPolicyPresentation.summary(role: policy.role, keep: policy.keep)
+                    Button(action: toggleSelection) {
+                        HStack(spacing: Theme.Spacing.xs) {
+                            Image(systemName: selectionExpanded ? "chevron.down" : "chevron.right")
+                                .accessibilityHidden(true)
+                            Text("Selection · \(summary)")
+                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .font(.caption2)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.accent)
+                    .accessibilityLabel("Selection for \(row.displayName)")
+                    .accessibilityValue("\(summary), \(selectionExpanded ? "Expanded" : "Collapsed")")
+                    .help("\(selectionExpanded ? "Hide" : "Show") how Claudexor picks this account.")
+                }
             }
         }) {
             // Column 0 (enabled): the collinear anchor across every row.
@@ -80,6 +100,7 @@ struct AccountRowView: View {
             // default model, not a promise for any run — never a forecast for another model.
             var help = "First in ordinary pool order for the configured default model. A run's own pin, thread, model, mode, paid limit or auth preference can choose another account or route."
             if row.accountOrderLine != nil { help += " The account order is set in Settings → Harnesses." }
+            if row.policy != nil { help += " Reserve accounts follow ordinary ones; manual-only accounts are never picked." }
             badges.append(AlignedRowBadge(
                 AccountsPresentation.nextUpLabel, systemImage: "arrow.turn.down.right", emphasis: .accent,
                 help: help))
@@ -89,6 +110,21 @@ struct AccountRowView: View {
         // Wrapped rather than cut short.
         if let order = row.accountOrderLine {
             details.append(AlignedRowDetail(103, order, lineLimit: 2))
+        }
+        if let policy = row.policy {
+            if let excluded = AccountPolicyPresentation.excludedLine(policy.excludedReason) {
+                details.append(AlignedRowDetail(104, excluded, emphasis: .warning, lineLimit: 3))
+            }
+            if let shared = AccountPolicyPresentation.sharedLine(policy.sharedNames) {
+                details.append(AlignedRowDetail(105, shared, emphasis: .warning, lineLimit: 3))
+            }
+            if let dates = AccountPolicyPresentation.dateLine(policy) {
+                details.append(AlignedRowDetail(106, dates, monospacedDigit: true, lineLimit: 2))
+            }
+            if let extra = AccountPolicyPresentation.extraUsageLine(policy) {
+                details.append(AlignedRowDetail(107, extra,
+                    emphasis: policy.extraUsageEnabled == true ? .warning : .secondary, lineLimit: 2))
+            }
         }
         // #793: the vendor's fixed sentence, its "Last checked" age and any "Last known"
         // label are a refused row's main fact; the limit leaves the popover room for all.
@@ -180,12 +216,13 @@ struct AccountRowView: View {
             .labelsHidden()
             .tint(Theme.accent)
             .disabled(setEnabled == nil)
+            .accessibilityLabel("Enabled for \(row.displayName)")
             .help(enabledHelp)
     }
 
     private var enabledHelp: String {
         row.enabled
-            ? "Enabled — participates in account pickers and the auto-rotation pool. Turn off to exclude it."
+            ? "Enabled — available to pin. Automatic selection also depends on the account rules and quota."
             : "Disabled — excluded from account pickers and the auto-rotation pool."
     }
 
@@ -208,6 +245,7 @@ struct AccountRowView: View {
             Button(role: .destructive, action: delete) { Image(systemName: "trash") }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
+                .accessibilityLabel("Remove \(row.displayName)")
                 .help("Remove this Claudexor binding and any Claudexor-owned state or managed secret. A vendor credential for this OS user may be left unchanged.")
         } else {
             AlignedColumnSpacer(width: Col.delete)
@@ -219,7 +257,16 @@ extension AccountRowModel {
     /// The line that explains "Next up" when its pick was not made by the default
     /// account order, in the words of the Settings picker.
     @MainActor var accountOrderLine: String? {
-        guard nextUp, let accountOrder, accountOrder != "default" else { return nil }
-        return "\(HarnessDefaultsRow.accountOrderTitle): \(HarnessDefaultsRow.accountOrderLabel(accountOrder))"
+        guard nextUp else { return nil }
+        let order = accountOrder == "default" ? nil : accountOrder
+        // With both on, one date decides: whichever of the two comes sooner.
+        let words: String? = switch (order, bonusFirst) {
+        case (nil, false): nil
+        case (nil, true): "Soonest bonus reset expiry first"
+        case ("weekly_reset_first"?, true): "Sooner of weekly reset or bonus expiry"
+        case (let order?, false): HarnessDefaultsRow.accountOrderLabel(order)
+        case (let order?, true): "\(HarnessDefaultsRow.accountOrderLabel(order)), or a sooner bonus expiry"
+        }
+        return words.map { "\(HarnessDefaultsRow.accountOrderTitle): \($0)" }
     }
 }

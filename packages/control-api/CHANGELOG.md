@@ -1,5 +1,22 @@
 # @claudexor/control-api
 
+## 6.12.1
+
+### Patch Changes
+
+- d879e42: When the daemon's event loop is delayed, its log now shows how much CPU time the main thread used and which measured SQLite, file and process calls took the most time. Command cleanup is broken down by phase. The new labels contain no file paths, command arguments or SQL text.
+- 8e6c610: Long directory copies report progress and cleanup in the run timeline and CLI `follow`. Preparation skips flushing temporary working files. Saved inputs and results keep their existing flushes. Stop takes precedence if a write fails at the same time. When a journal batch contains only best-effort messages and all bytes were written, a close error goes to active barriers only.
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [30cd893]
+  - @claudexor/util@6.12.1
+  - @claudexor/workspace@6.12.1
+  - @claudexor/event-log@6.12.1
+  - @claudexor/delivery@6.12.1
+  - @claudexor/schema@6.12.1
+  - @claudexor/secrets@6.12.1
+
 ## 6.12.0
 
 ### Minor Changes

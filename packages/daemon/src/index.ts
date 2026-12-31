@@ -66,6 +66,7 @@ export { currentGeneration } from "./store/partitions.js";
 export { encodeJournalCursor, decodeJournalCursor } from "./store/cursors.js";
 export type { JournalEventPage, JournalEventPageRequest } from "./store/cursors.js";
 export * from "./quota-registry.js";
+export { reviewQuotaReader } from "./store/review-quota.js";
 export { codexCreditCoverageProblem, codexCreditPayerId } from "./codex-credit-admission.js";
 export type { CreditRetirement } from "./codex-credit-retirement.js";
 export * from "./quota-poll-lanes.js";

@@ -19,11 +19,13 @@ refresh a prior sign-in, or prove quota or billing entitlement.
 
 Concurrent identical login probes and catalog HTTP reads share only raw I/O.
 Unknown or different identities never join and never cancel each other. After
-each wait a consumer rechecks only the account it waited for: its enablement,
+each wait a consumer rechecks the account it waited for: its enablement,
 live usage against the headroom threshold read at admission, a revoked or
-unusable credential, refusals, substitutions and capability marks. It keeps the
-catalogs it read and its exclusions; a change
-about another account never restarts the selection or re-reads a catalog, and
+unusable credential, refusals, substitutions and capability marks. On the
+credit pass, Auto also checks retained candidates against local evidence
+before choosing a payer: included usage may have recovered during the wait.
+It keeps the catalogs it read and its exclusions. A change to another
+account never restarts selection or triggers a second catalog read, and
 an account whose read failed is not tried again in that selection. Selection,
 capability binding/reservation and release remain its own work. The last
 departed reader, shutdown, or a change of that read's own credential generation

@@ -129,10 +129,15 @@ Accounts are symmetric citizens — literally one kind: every account is a
 named registry row with the same Enabled toggle and the same Remove, and an
 existing legacy default-store login is absorbed into that model as an
 ordinary row at startup (its credential bytes never move; the vendor's
-ordinary host stores are never read or mutated). An unpinned run routes
-through the quota-aware pool of enabled ready rows, an unpinned conversation
-stays sticky on its account and switches only with a disclosed lane change,
-and an explicit pin is strict — that account or a typed refusal. A Cursor
+ordinary host stores are never read or mutated). New work tries eligible
+ordinary subscriptions before reserves. Within a role, the operator can favor
+an approaching weekly reset, an expiring bonus, or the earlier of the two.
+An unpinned conversation stays on its eligible account, even in reserve;
+the engine discloses a switch. Manual accounts and those skipped for known
+paid extra usage require an explicit pin. A pin gets that account or a typed
+refusal. It cannot override a protected weekly share, even when usage is
+unknown. When Codex confirms that two logins draw on one allowance, the
+[stricter rules](ARCHITECTURE.md#rules-for-single-accounts) apply to both. A Cursor
 probe timeout may use that store's bounded previous positive for unpinned
 selection, disclosed as stale unknown; it never becomes a fresh authentication
 claim or relaxes an explicit pin. Managed login invalidates the affected
@@ -171,7 +176,9 @@ next-account verdict) judge each window the same way at the moment they decide,
 while the ordinary display keeps its conservative whole-snapshot freshness.
 Both preserve the original observation time and usage, and unknown values; they
 never invent refill or trigger provider work. An account reset still makes earlier evidence
-historical for every window.
+historical for every window. After restart or in standalone review, a weekly
+reserve may rely on a confirmed repeat of the same figures for five minutes
+from that poll. The repeat cannot establish provider exhaustion or authorize credits.
 
 Account resources extend that same observation owner with independently aged
 balances, spending facts and reset offers. An explicit reset is a durable direct

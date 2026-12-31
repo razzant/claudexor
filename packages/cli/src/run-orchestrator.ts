@@ -61,6 +61,8 @@ function refusalMemory(
     fingerprints: (harnessId) => observations.fingerprintsFor(harnessId),
     bind: (harnessId, profileId) => observations.bind(harnessId, profileId),
     generation: (harnessId, profileId) => observations.generation(harnessId, profileId),
+    bindingGeneration: (harness, profile) =>
+      accounts.credentials.bindingGeneration(harness, profile),
     record: (value, binding) =>
       observations.recordRefusal(value, binding as AccountObservationBinding | undefined),
     clear: (harnessId, profileId, model, binding) =>
@@ -134,7 +136,8 @@ export function buildRunOrchestrator(args: {
     accountsMigrationGate: args.accountsMigrationGate,
     routingGoal: p.routingGoal,
     // Admission ages each window at the deciding reader (#457); display keeps read().
-    quotaSnapshots: () => quotaStore().readAdmission().snapshots,
+    quotaSnapshots: () => quotaStore().readAdmissionSnapshots(),
+    accountFacts: () => quotaStore().readAccountPolicyFacts(),
     accountCreditHarnesses: nativeCreditHarnesses,
     ...(p.creditApproval
       ? {
@@ -145,6 +148,7 @@ export function buildRunOrchestrator(args: {
               profile,
               model,
               config,
+              p.credentialProfileId,
             );
             if (!admission) return undefined;
             const observations = args.accounts.observations;
@@ -159,7 +163,7 @@ export function buildRunOrchestrator(args: {
             )
               return undefined;
             return fingerprint === undefined ||
-              (fingerprint && codexCreditPayerId(fingerprint) === admission?.payerId)
+              (fingerprint && codexCreditPayerId(fingerprint) === admission.payerId)
               ? admission
               : undefined;
           },

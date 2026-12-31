@@ -292,18 +292,22 @@ architecture reference. For a caller this means:
   so the engine does not replace one with the other. Cold preparation
   may also query `--help` and `--version` with provider keys and selectors
   removed. Only the inference launch receives the conversation.
-- Repeated requests can consume extra quota. `usage` gives the CLI's top-level
-  counters. They can omit auxiliary calls that contribute to `total_cost_usd`.
-  A helper in `modelUsage` does not identify the answering model. On a visible
-  repeat, `cost.provenance` describes the
-  reported responses, retries and continuations and, when known, the last
-  response's input. Billing stays `unknown`; `valuationUsd` is an estimate only
-  when every reported model gives a list-price basis, otherwise null.
-- A text reply that the CLI cut and then resumed returns `incomplete` with no
-  message, because the stream does not show whether the next response continued
-  or restarted it, and the quota may already be spent. Any other doubtful stream
-  is withheld the same way. Creating another operation to try again is your
-  decision.
+- Repeats can consume extra quota. The CLI's `usage` may omit auxiliary calls
+  included in `total_cost_usd`. A helper in `modelUsage` need not be the answering
+  model. On visible repeats, `cost.provenance` lists reported responses, retries,
+  continuations and the last input when known. Billing stays `unknown`.
+  `valuationUsd` is null unless every model reports a list-price basis.
+- A cut and resumed reply returns `incomplete` without a message. The stream
+  cannot tell a continuation from a fresh answer. You decide whether to retry.
+- The `apiError` field in `problem.context` identifies `connection_failed` or
+  `no_response` only on a complete, non-cancelled stream with one terminal API
+  error and a null or absent HTTP status. More specific outcomes such as a
+  content refusal take precedence. For either symptom, `problem.code` and
+  `failure.cause` are `transport_unknown`. A connection failure may add `errorCode` in
+  the same context (`ECONNRESET`, `ENOTFOUND` or `ECONNREFUSED`). Both return
+  no message and `retryable: false`. The outcome is `unknown` or, after generation
+  started, `incomplete`. Even with zero reported usage and no visible retries, delivery
+  remains uncertain.
 - A conversation that is too long returns `context_overflow` (`failure.cause`
   `context_overflow`, scope `request`), so shorten it before the next
   operation; `terminalReason` tells the two refusals apart. `blocking_limit` is
@@ -1213,64 +1217,102 @@ binding, model, mode, paid budget or auth preference can change, and never a
 forecast for another model (see
 [Credential profiles](ARCHITECTURE.md#credential-profiles-inv-135-unified-account-model)).
 
-A harness can opt into the
-[account order](ARCHITECTURE.md#account-order-weekly-reset-first)
-`weekly_reset_first`, which prefers the account whose current seven-day quota
-window resets soonest. Without it the order is `default`.
+### Account order and rules
 
-- Set it with `claudexor settings set harness.<id>.profile_order <order>`, or with
-  `POST /v2/settings` and `{"harnesses":{"<id>":{"profileOrder":"<order>"}}}`.
-  The macOS app has **Account order** in the harness's row under Settings →
-  Harnesses. Writing `default` removes the stored key.
-- `GET` and `POST /v2/settings` answer with `harnesses.<id>.profileOrder` and with
-  `profileOrders`, the values each listed harness accepts. Only harnesses with a
-  usage poll are listed (`agy`, `claude`, `codex`); `weekly_reset_first` for
-  another one is refused with HTTP 400 `invalid_request`. These fields need no
-  opt-in header, so a client that validates answers against the JSON Schemas of
-  6.11 or earlier has to update them with the engine. An engine without the
-  setting omits both, refuses a write of `profileOrder` and refuses a config file
-  with the stored key, so write `default` before installing one.
-- Send `X-Claudexor-Account-Order: 1` on `GET /v2/account-pools` or
-  `GET /v2/credential-profiles` (with or without `snapshot=true`) to receive
-  `accountPools[].order`, the order `next_up` was picked by. Both come from one
-  calculation, so read them together instead of joining `next_up` with a separate
-  Settings read. A harness that cannot apply a stored order reports `default`.
-  Without the header a pool keeps its earlier shape, `harness_id` and `next_up`.
-  An engine without the setting ignores the header, so a missing `order` says
-  nothing. The CLI and the MCP `claudexor_accounts` tool send it. The text of
-  `claudexor accounts` and `claudexor profiles` names the order only when it is
-  not `default`, as `pool order (default model, weekly_reset_first)`.
-- Under `weekly_reset_first` the `route.account.pool_selected` event of an
-  ordinary pick adds `weekly_resets_at`, the picked account's date or null. The
-  default order adds no field, and neither does a spent account taken for approved
-  credits.
+After authentication and the v2 handshake, GET reads settings and POST writes
+them. These independent headers select response fields only.
 
-The MCP `claudexor_accounts` tool projects the structured Accounts response
-against its advertised union before returning it to the SDK. This is a
-server-owned compatibility boundary: additive fields from a newer engine are
-discarded only where the published schema does not declare them, while known
-fields and required types remain validated. The projection selects the
-matching legacy or resources branch from its required fields; it never invents
-`quota.resources`, so a resources response that omits that required field
-remains a typed validation error. Raw textual output is retained separately
-for diagnostics.
+| Response | Without either header | Add `X-Claudexor-Account-Order: 1` | Add `X-Claudexor-Account-Policy: 1` |
+|---|---|---|---|
+| GET and POST `/v2/settings` | `profileOrders` and each stored harness's `profileOrder` | No change | `profilePolicySupport` and supported fields `accountPolicies`, `prioritizeExpiringBonus`, `skipExtraUsage` |
+| GET `/v2/account-pools` and `/v2/credential-profiles` (all views) | `harness_id`, `next_up` | `accountPools[].order` | `accountPools[].policy` on supported harnesses |
 
-`GET /v2/accounts/routing-evidence` is the additive, read-only Accounts
-evidence: live pre-progress refusals and each registered account's last service
-per requested model (most recent first), strict, with no probe and no quota
-refresh. Two opt-in queries extend it: `includeCapabilities=true` adds the
-temporary per-model capability marks, and `includeCredentialUnusable=true` adds
-the model-scoped credential refusals; without them the response keeps its
-earlier shape, and the legacy listings never change. The operation catalog
-(`get:accounts.routing-evidence`) advertises the route and both queries for any
-client that negotiates up front. First-party clients use a bounded read instead:
-the macOS app checks the catalog for the route only, while the CLI and the MCP
-tool read the route directly and treat a 404 as an engine without it (no new
-data). Each asks for its queries and treats a 400 as an engine that predates one,
-reading again without the newest query, at most once per query. No other status is
-retried: a 500 or any other failure leaves the listing authoritative with one
-diagnostic. Last service is a routing observation, never a quota or authentication
-verdict.
+Without policy value `1`, GET and POST omit all four policy fields. Check
+`profilePolicySupport` on GET before offering controls. Older engines ignore
+unknown headers. Strict schemas from 6.11 or earlier need the unconditional
+settings order fields.
+
+**Saved settings.** Use `profileOrders` for the choices each harness accepts.
+`harnesses.<id>.profileOrder` takes `weekly_reset_first` on `agy`, `claude` and
+`codex`. Writing `default` removes the key. `profilePolicySupport` lists controls
+even for harnesses with no settings row.
+
+- `role` applies to `config_dir_login` subscriptions and Claude `oauth_token`
+  profiles. Positive `weeklyKeepPercent` requires both harness support and
+  `config_dir_login`.
+- The independent harness switches `prioritizeExpiringBonus` (Claude Code and
+  Codex) and `skipExtraUsage` (Claude Code) default to false.
+- Read `harnesses.<id>.accountPolicies` by profile id. Defaults are omitted,
+  so the result can be `{}`. In config, omit empty rules and the empty map.
+  Write `accountPolicy` with `profileId` and at least one of `role` (`auto`,
+  `manual`, `reserve`) and `weeklyKeepPercent` (integer 0–100).
+
+```json
+{"harnesses":{"codex":{"accountPolicy":{"profileId":"work","role":"reserve","weeklyKeepPercent":20}}}}
+```
+
+Omitted fields keep their values. Use `auto` to clear a role and 0 to clear a reserve.
+For a deferred edit, set `expectedRegistration` in `accountPolicy` from the
+displayed profile (`credential_kind`, `created_at`, `isolation_locator` and
+`secret_ref`, a slot name only). Missing nullable fields mean null. The write
+checks these values under lock, ignoring label and Enabled changes. Omitting
+the object targets the current registration by id. A mismatch, unsupported
+control, unknown profile or API-key target returns HTTP 400 `invalid_request`.
+Older engines reject unknown config keys. Before downgrading, clear both fields
+on every profile (including disabled ones) and turn off each supported switch.
+For engines predating account order, write `profileOrder: "default"` too.
+
+**Effective rules.** Read `order` and `policy` alongside the same pool's
+`next_up`. An inapplicable order reads `default`. The policy includes both
+switches in snake case and `accounts` for enabled subscriptions. Each entry gives
+`profile_id`, effective `role` and `weekly_keep_percent`, `shared_with` (other
+profile ids on the same confirmed allowance), `weekly_resets_at` (the
+[started week](ARCHITECTURE.md#account-order-weekly-reset-first) for the
+default model, null if unknown), `bonus_expires_at`,
+`extra_usage_enabled` (null for unknown) and `excluded_reason`. An enabled row
+outside a nonempty `rotation_eligible` list stays visible. Its `excluded_reason`
+names the list even if manual mode, paid extra usage or a weekly reserve also
+excludes it. An empty list excludes nobody. A null reason still leaves readiness
+and quota to check.
+
+On a confirmed Codex allowance, `weekly_keep_percent` is the highest reserve saved on any
+registered sharer, disabled ones included, so `shared_with` can name a row that
+`accounts` does not list. Role, readings and dates come from enabled sharers only.
+Login, readiness and credit consent stay separate. A sign-in can leave
+`shared_with` empty and `extra_usage_enabled` and `bonus_expires_at` null until a
+later poll; see [sign-in changes](ARCHITECTURE.md#rules-for-single-accounts).
+
+In the current pool order ordinary accounts precede reserves even if marked.
+Within each role, unmarked accounts come first, the earliest date from the
+enabled order options leading (weekly reset, bonus expiry or the sooner of
+both), then normal pool order. Accounts with a live soft mark for the model
+follow, oldest mark first. Rotation uses marks only with a date option enabled
+and compares dates within each mark group. See [account order](ARCHITECTURE.md#account-order-weekly-reset-first) and
+[single-account rules](ARCHITECTURE.md#rules-for-single-accounts). An ordinary
+`route.account.pool_selected` event includes `weekly_resets_at` under weekly
+ordering and `bonus_expires_at` under bonus priority, each null when unknown.
+
+**Clients.** The CLI and macOS app request both headers. Use
+`claudexor settings show` or `claudexor settings set harness.<id>.<key> <value>`
+with `profile_order`, `account_policy` (the inner JSON object),
+`prioritize_expiring_bonus` or `skip_extra_usage`. `claudexor profiles` reads
+the listing. `claudexor accounts` requests a fresh snapshot.
+
+MCP `claudexor_accounts` requests both headers via the same client, using the
+listing unless `fresh: true`. It is read-only. It projects structured output
+onto its advertised union by required fields, dropping undeclared additions
+from newer engines. Known fields and required types remain validated, including
+`quota.resources` on the resources branch. Raw text stays available for diagnostics.
+
+`GET /v2/accounts/routing-evidence` reads pre-progress refusal marks and last
+service per requested model without probing or refreshing quota.
+`includeCapabilities=true` adds temporary capability marks,
+`includeCredentialUnusable=true` adds model-scoped credential refusals and
+`includeObservations=true` adds `overloads` and `duplicateIdentities`. Only
+`shared_with` confirms a common allowance. The app checks the catalog for the
+route and requests credential refusals. CLI and MCP request all three directly,
+treating 404 as an older engine. On 400 each drops its newest query and retries
+once per query. Other failures leave the listing available with a diagnostic.
 
 Join `capabilities[]` by `harness_id` and `profile_id` to show a temporary
 demotion for each `requested_model`. Each row carries `account_fingerprint`,
@@ -1400,12 +1442,16 @@ attempt.
 Display the vendor code with its message. Branching on a vendor code to
 suggest a remedy would misinterpret new codes. The record quotes it in
 `safeMessage` and in the first next action for an untyped `harness_error`.
-A pinned account the vendor refused with no reopening time
-(`usage_limit_exceeded` also means a workspace out of credits, which no timer
-reopens) is therefore never `subscription_window_exhausted`, the code that means
-waiting cures it: its record has `code: null`, `category: harness_unavailable`,
-`resetsAt: null` and `quotaRefusal.basis: provider_cooldown`, and an HTTP problem
-or `resumable.limitCode` names `vendor_limit_rejected`. Do not schedule a timed
+For a pin refused with `subscription_window_exhausted`, check `quotaRefusal.basis`.
+`owner_reserve` covers the harness threshold and the account's weekly reserve.
+With 20% reserved, the weekly usage `threshold` is 0.8. If the reserve cannot be
+checked, `usedRatio`, `constraintId` and `resetsAt` are null. Check again after a
+fresh usage poll. A provider block takes precedence over the reserve.
+
+When the vendor refuses a pin without a reopening time (`usage_limit_exceeded`
+can also mean a workspace out of credits), the record has `code: null`,
+`category: harness_unavailable`, `resetsAt: null` and `quotaRefusal.basis: provider_cooldown`.
+An HTTP problem or `resumable.limitCode` names `vendor_limit_rejected`. Do not schedule a timed
 retry from it, even when another of the account's windows has a date, since that
 date belongs to that window. `credential_pool_exhausted` with `resetsAt: null`
 likewise promises no time, and one such member leaves the whole pool undated.
@@ -2465,10 +2511,9 @@ over per-target problems, which remain visible. Results are capped at 128 KiB
 of logical JSON and requests at 1 MiB; MCP text mirrors the structured result.
 CLI `--json-stream` emits one compact line, including on error. Observation flags
 do not set run limits. Discovery gets 5s and HTTP, including its body read, gets
-`waitMs+5s`, for a total of up to `waitMs+10s`. Host abort closes only the read;
-the existing read-only discovery handshake may settle in the background. Missing
-or unsupported daemons fail without auto-start, reconnect or fallback to
-individual waits. This tool is absent from the Delegate belt.
+`waitMs+5s`, up to `waitMs+10s` total. Host abort cancels discovery or the
+current read and leaves runs alone. Missing or unsupported daemons fail
+without auto-start, reconnect or individual waits. No Delegate belt access.
 
 A `problems` response still contains the healthy targets. Keep their handles and
 tokens; reconcile each problematic position separately. A problem row's `token`
@@ -2649,20 +2694,16 @@ census is unsupported, so a predecessor's process custody is never proven:
 every draft holds as `settlement_unknown`, and an automatic next message is not
 available there.
 
-Stop is `claudexor_run_cancel` (HTTP `POST /v2/runs/:id/control`) on the
-predecessor. Before acceptance it holds the waiting draft (`stop_requested`)
-whatever the predecessor's lifecycle, including while dispatch validation runs
-after the predecessor ended, and returns the held draft as `deferredMessage`;
-promotion rechecks the Stop inside its acceptance transaction, so a stopped
-draft is never sent. If the hold cannot be saved, the draft stays waiting but
-unsent (the daemon keeps it fenced and a restart holds it), and Stop answers
-503 `next_message_hold_failed` instead of a held draft, after it has stopped a
-live predecessor; retry the Stop to record the hold. Stop never cancels an
-accepted successor: a terminal predecessor whose draft was dispatched answers 409
-`next_message_dispatched`, whose problem context carries the draft as
-`deferredMessage`, including the successor job and run; stop the successor by
-its own handle. A terminal run without a pending draft keeps the plain 409
-(nothing to stop).
+Stop (`claudexor_run_cancel`, HTTP `POST /v2/runs/:id/control`) holds a waiting
+draft even during dispatch validation or after the predecessor ends. It returns
+`deferredMessage` with `stop_requested`. Promotion rechecks the hold in its
+acceptance transaction. If saving fails, the daemon fences the waiting draft
+and a restart holds it. HTTP 503 `next_message_hold_failed` can follow a live
+cancel. For this or `delegation_cancel_incomplete`, read `claudexor_run_status`
+before deciding whether another Stop is needed. An accepted successor keeps
+running. A terminal predecessor returns 409 `next_message_dispatched` with
+`deferredMessage` and the successor handles. Stop that successor by its own ID.
+Without a pending draft a terminal run returns plain 409 (nothing to stop).
 
 A held draft is not rearmed. After reading the predecessor result, clear the
 draft and, if a successor is still wanted, start it deliberately with
@@ -3089,22 +3130,42 @@ contains the binding, register it explicitly instead of guessing another root.
 An explicit new binding changes the selected command/root. Generated host caches
 still require the host's normal reload or reinstall from that canonical source.
 
-The ordinary full MCP and acting CLI attach only to that application's daemon.
-Absence returns `daemon_unavailable` without creating a root/token, launching a
-replacement or triggering authentication. Recovery-only admission stays visible;
-recovery reads remain available. Operator `daemon start`, `stop` and
-`rotate-token` refuse with `daemon_lifecycle_external`, while `daemon floor` still
-reads the recorded floor and changes nothing; the owning application's own
-lifecycle entrypoints remain available. A custom root alone does not select
-external ownership: standalone installations retain ordinary startup behavior.
+Full MCP and acting CLI only attach to that application's daemon.
+Absence returns `daemon_unavailable` without root or token creation, launch
+or authentication. Recovery-only mode stays visible and supports recovery
+reads. The owning application retains its lifecycle controls. CLI `daemon start`,
+`stop` and `rotate-token` refuse with `daemon_lifecycle_external`. `daemon floor`
+stays read-only. A custom root alone retains standalone startup.
 
-MCP, CLI fallback examples, plugin doctor and Claude statusline share the command,
-root and ownership projection. Shell examples use POSIX syntax or explicitly
-named PowerShell syntax on Windows. The manifest retains its actual generator
-version. Dynamic launches validate binding format `1` rather than an exact
-runtime version, so the stable command can follow an application runtime update.
-Unknown formats refuse with `host_binding_unsupported`. Fixed-runtime plugins
-keep their existing exact-version skew check.
+Retry reads on `daemon_busy`. Silence preserves the last confirmed
+`recovery_only` mode. If later evidence rules it out, discovery errors carry
+`lastKnownServingMode`. Observation timeouts give `run_observation_timeout`,
+missing entries `daemon_entry_missing`, child exits or startup timeouts
+`daemon_start_failed`, corrupt pointers `control_pointer_invalid`. The owner
+enables disabled Control. Busy, unavailable or stopping discovery gives remote
+replacement `runtime_activity_unknown`. CLI `release check` can still report
+“engine not running” after failed discovery.
+
+On launch, turn or continuation, HTTP 500 `run_observation_lost` confirms
+acceptance. A generic 500 with only a job ID leaves it unconfirmed. In both
+cases use `claudexor follow <jobId>` with `context.jobId`. Do not resubmit.
+A job that ends before binding keeps its ID and reason. Without a run
+directory `inspect` returns `run_not_materialized`.
+
+Host cancellation interrupts in-flight MCP reads for `claudexor_status`,
+`claudexor_capabilities`, `claudexor_accounts`, `claudexor_run_wait` and
+`claudexor_runs_wait`. It stops discovery for `claudexor_thread_read` and
+`claudexor_account_resources` (also checked before dispatch). Their HTTP
+requests can continue. The `claudexor_` tools `runs`, `inspect`, `run_interactions`,
+`apply_check`, `run_status` and `run_result` omit the signal. Explicit cancel
+and answer never resend. Check with `claudexor_run_status` and `claudexor_run_wait`
+respectively. Delegate still retries unacknowledged cancellation internally.
+
+MCP, CLI fallback examples, plugin doctor and Claude statusline share command,
+root and owner. Examples use POSIX shell or explicitly named Windows PowerShell.
+Manifests retain generator versions. Dynamic launches follow application updates
+by checking binding format `1` (`host_binding_unsupported` for unknown formats).
+Fixed plugins require exact runtime versions.
 
 ### Portable Agent Skill and host packages
 

@@ -30,6 +30,7 @@ import type { ModelLoginReadiness } from "./model-login-readiness.js";
 import { canonicalProfileLoginDir, isConfigDirLoginHarness } from "./config-dir-login-harnesses.js";
 import { assertCredentialProfileRegistered } from "./profile-compatibility.js";
 import { removeProfileFromRegistry } from "./profile-registration.js";
+import { assertRemovalKeepsPool } from "./profile-policy-settings.js";
 import { buildRegistry } from "./registry.js";
 
 const NO_PROJECT_ROOT = noProjectRepoRoot();
@@ -165,8 +166,10 @@ export function credentialProfileMutations(deps: CredentialProfileMutationDeps) 
           { status: 409 },
         );
       }
-      const profiles = loadConfig(NO_PROJECT_ROOT).global.credential_profiles;
+      const config = loadConfig(NO_PROJECT_ROOT).global;
+      const profiles = config.credential_profiles;
       assertCredentialProfileRegistered(profiles, harnessId, profileId);
+      assertRemovalKeepsPool(config, harnessId, profileId);
       if (
         harnessId === "codex" &&
         profiles.some(

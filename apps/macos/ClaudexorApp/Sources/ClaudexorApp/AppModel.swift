@@ -10,26 +10,6 @@ enum SidebarRoute: Hashable {
     case task(String)
 }
 
-enum AppearanceMode: String, CaseIterable, Identifiable {
-    case system, light, dark
-    var id: String { rawValue }
-    var label: String { rawValue.capitalized }
-    var glyph: String {
-        switch self {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max"
-        case .dark: return "moon.stars"
-        }
-    }
-    var colorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
-}
-
 // MARK: - App model
 
 @MainActor
@@ -187,6 +167,9 @@ final class AppModel {
     /// Presentation freshness for the server-computed `next_up` field only.
     /// Profiles, readiness, Enabled, and identity remain independently valid.
     var accountsNextUpAuthorityFresh: [ExecutionLocationID: Bool] = [:]
+    /// A cached registry read may renew account facts, but only an atomic
+    /// Accounts snapshot can authorize Next up. Fence late reads of either.
+    var accountPolicyInvalidations: [ExecutionLocationID: AccountPolicyInvalidation] = [:]
     /// M7 update-chip: latest availability (nil = nothing to advertise), read
     /// cheaply by refreshUpdateAvailability(); populated by checkForRuntimeUpdate().
     /// `updateProvider` (injectable for tests/dogfood) defaults to the real
@@ -249,7 +232,7 @@ final class AppModel {
     /// Optimistic auto-balance pick (tri-state since A6) while the settings
     /// save round-trips (owner dogfood: the control must flip INSTANTLY).
     /// Cleared when the save settles; a failed save snaps back.
-    var autoBalanceOverride: AccountsAutoBalance.Choice?
+    var autoBalanceOverrides: [ExecutionLocationID: AccountsAutoBalance.Choice] = [:]
     /// DRAFT-thread workspace mode: false => in_place (default; turns mutate the live
     /// tree), true => isolated (turns accumulate in a thread worktree, applied later via
     /// "Apply thread"). Fixed at thread creation, so it's only editable in the draft.
@@ -282,6 +265,7 @@ final class AppModel {
     var accountsQuotaDisplayStates: [ExecutionLocationID: AccountsQuotaDisplayState] = [:]
     let accountResourceActions: AccountsResourceActions
     let accountCreditControls = AccountCreditControls()
+    let accountPolicyEdits = AccountPolicyEdits()
     let accountsRoutingEvidence = AccountsRoutingEvidenceState()
     @ObservationIgnored var accountsQuotaDisplayGenerations: [ExecutionLocationID: UInt64] = [:]
     /// Per account, the binding changes (key or presence) seen: committed snapshots and acknowledged own writes.

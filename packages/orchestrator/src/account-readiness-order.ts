@@ -1,18 +1,22 @@
-import type { CredentialProfile, CredentialProfileStatus, QuotaSnapshot } from "@claudexor/schema";
+import type { CredentialProfile, CredentialProfileStatus } from "@claudexor/schema";
+import { AccountRules } from "./account-policy.js";
 import type { PoolCandidate, rankAccountPool } from "./account-pool.js";
 import type { AccountResolutionContext } from "./account-resolution.js";
+import type { VendorQuotaObservations } from "./credential-profiles.js";
 
 type LoginProbe = (profile: CredentialProfile) => Promise<CredentialProfileStatus>;
 
-/** The one comparator's input for a decision over these ready rows. */
+/** The one comparator's input for a decision over these ready rows. The readings and
+ * the account facts come from one observation, so neither outlives the other. */
 export const poolRankArgs = (
   ctx: AccountResolutionContext,
-  snapshots: readonly QuotaSnapshot[],
+  { snapshots, accountFacts }: Pick<VendorQuotaObservations, "snapshots" | "accountFacts">,
   ready: ReadonlySet<string>,
 ): Parameters<typeof rankAccountPool>[0] => ({
   registry: ctx.registry,
   harnessId: ctx.harnessId,
   snapshots,
+  rules: new AccountRules({ ...ctx, facts: accountFacts, creditEvidence: () => ctx }),
   readyProfileIds: ready,
   excludedProfileIds: ctx.excludedProfileIds,
   headroomThreshold: ctx.policy.headroom_threshold,

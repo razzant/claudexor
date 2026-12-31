@@ -822,8 +822,10 @@ failure before candidate cost. Each actual reviewer dispatch re-prepares on the 
 and judges that member against that account's quota before the panel's own
 admission (`withReviewerFamilyGate`): a window first seen there refuses that
 seat with nothing sent, without moving it. Quota evidence comes only from an
-injected reader (the daemon's); the standalone `claudexor review` keeps its
-independent process boundary (FEATURES engine/profiles) and reads none. A continuation that inherits a selector keeps it unpinned and
+injected reader: the daemon's, or in the standalone `claudexor review` a
+[read-only reader of the daemon's journal](#rules-for-single-accounts). That
+command keeps its independent process boundary (FEATURES engine/profiles). A
+continuation that inherits a selector keeps it unpinned and
 keeps each family lane's frozen selector (one a Settings default chose too) and
 effective effort unless the caller sends `model`/`models` (which replace the
 whole inherited model group, every lane), or an effort for it (a
@@ -1939,18 +1941,20 @@ the status invocation they already need; no credential file is read, no raw
 status output is persisted, and no extra subprocess is launched for identity.
 
 The orchestrator is the ONE resolve owner. There is no user-settable "Active"
-account: Enabled controls ordinary pool membership. The
+account: Enabled controls ordinary pool membership, and the opt-in
+[rules for single accounts](#rules-for-single-accounts) can only narrow it. The
 per-harness EFFECTIVE account is resolved by the owner-locked order (INV-135):
 (1) an explicit per-run/per-thread pin (`credentialProfileId`) is STRICT: an
 unknown/disabled/harness-mismatched id is a typed refusal before spawn, a fresh
 exhausted quota window without [native-credit admission](#native-credit-admission)
 refuses typed (`subscription_window_exhausted`, with the reset time if known).
 A pin never silently rotates. A saved `headroom_threshold`
-below 1 also binds a pin (owner decision, 29 October 2026). The refusal keeps
+below 1 also binds a pin (owner decision, 29 October 2026), and so does an
+account's own weekly reserve. The refusal keeps
 the same code and states its basis in `failure.yaml` `quotaRefusal.basis`, the
 problem context `refusal_basis` and the `route.profile.headroom_exceeded`
-event `basis`: `owner_reserve` when usage reached the saved reserve while the
-provider still reports quota left, `provider_window` for a provider-reported
+event `basis`: `owner_reserve` when usage reached a saved reserve while the
+provider still reports quota left or when a weekly reserve cannot be checked, `provider_window` for a provider-reported
 spent window, and `provider_cooldown` for a provider rate-limit cooldown or a
 typed limit observed on the pinned try (Agent, ordinary Ask, `--attempts`
 convergence and Plan, before or after progress; Plan ends that try typed without
@@ -1971,7 +1975,10 @@ on its durable bound account, which the daemon derives from the thread's own lan
 evidence (latest live session, else lane checkpoint, per harness) and hands to
 the run as `threadAccountBindings`; a binding whose row became
 disabled/deleted/revoked/exhausted moves to a pool sibling with a typed
-`route.account.lane_switch` disclosure, never silently.
+`route.account.lane_switch` disclosure, never silently. A `rotation_eligible`
+list limits new choices and rotation but does not end a healthy binding. Some
+[account rules](#rules-for-single-accounts) do: `manual`, the extra-usage skip,
+and a weekly reserve that is reached or cannot be checked.
 (3) Otherwise the quota-aware POOL of enabled+ready subscription rows selects
 the account (`route.account.pool_selected`). Ready means fresh except the bounded
 Cursor rule and Antigravity's ordinary unbound Auto Ask (#785), including new
@@ -1997,9 +2004,12 @@ descending, unknown/stale quota after known-positive headroom but before
 exhausted (stale quota never authorizes routing), deterministic profile-id
 tie-break; a row under an observed live block (a reactive vendor-limit
 cooldown or spent window: the A4 reader) ranks exhausted with its release
-instant. Two live observations add one ordering key among the selectable rows:
-a marked row ranks after every other selectable row for that requested model,
-a row's newest mark counts, oldest mark first, and a mark never excludes a row
+instant. Selectable ordinary rows come before
+[reserve](#rules-for-single-accounts) ones, so this order and the marks work
+within one role. Two live observations add one ordering key among the selectable
+rows: a marked row ranks after every other selectable row of its role for that
+requested model, a row's newest mark counts, oldest mark first, and a mark never
+excludes a row
 or makes the pool exhausted. Model operations pass a model-substitution
 observation (see [Caller-owned model operations](#caller-owned-model-operations));
 Agent Runs, reviewer seats, model operations and the `next_up` projection pass a
@@ -2104,9 +2114,13 @@ error (`credential_cleanup_failed`, 503) that leaves the row registered for a
 clean retry — never a removed-with-warning receipt the startup
 auto-registration would resurrect (`cleanupWarning` survives in the schema as
 a deprecated wire-compat field and is never emitted). Removal
-refuses with a typed 409 while a login job for that account is active. The same
+refuses with a typed 409 while a login job for that account is active. It also
+refuses (409 `config_error`, before any cleanup) to remove the last
+`rotation_eligible` entry while another enabled, non-`manual` account exists: an
+empty list admits every account, so the deletion would widen automatic routing.
+A migration rollback has the same guard. The same
 daemon mutation clears every legacy scalar thread pin carrying that profile
-id, clears any harness's `rotation_eligible` entry at the deleted id, marks matching harness/profile
+id, clears its harness's `rotation_eligible` entry and account rule, marks matching harness/profile
 native-session caches stale, and removes profile quota snapshots; deleting a
 MIGRATED row additionally retires its legacy aliases — the null quota
 subject, the `<harness>-default` lane homes, and the migration record — in
@@ -2123,8 +2137,8 @@ the thread's lane-derived account binding resolves first and the quota-aware
 pool serves unbound runs. The API-key fallback is a route, not a synthetic
 account row or count. Accounts are SYMMETRIC: the
 listing (`GET /v2/credential-profiles`, `claudexor profiles`) projects every
-credential row with its `enabled` flag (the only routing
-control) plus the additive `accountPools` key — the per-harness pool
+credential row with its `enabled` flag (pool
+membership) plus the additive `accountPools` key — the per-harness pool
 authority. Its `next_up` is informational: the first candidate in ordinary
 pool order (step (3) of the resolve order above) for the configured default
 model, computed by the same routing owner without any request's choices. A
@@ -2185,7 +2199,8 @@ may declare ONE typed `profile_policy`
 (`limit_action: auto|fail|ask|rotate`, priority-ordered `rotation_eligible`,
 `headroom_threshold`, default `1`: accounts remain eligible until 100% usage;
 explicitly configured lower thresholds remain effective; the opt-in
-[`order`](#account-order-weekly-reset-first)). `auto` is the STORED
+[`order`](#account-order-weekly-reset-first) and
+[account rules](#rules-for-single-accounts)). `auto` is the STORED
 DEFAULT and resolves by the limit
 subject's credential kind at decision time (`effectiveLimitAction`, ONE
 resolver shared by the engine and every projection): `rotate` for a
@@ -2468,8 +2483,9 @@ tri-state auto-switch control: Off=`fail` / Auto / On=`rotate`), and `order` as
 `profile_policy.order: weekly_reset_first` (INV-135, owner decision 2026-12-25)
 is an opt-in per harness: where the engine itself picks an account, the one
 whose seven-day quota window resets soonest goes first, so quota is used before
-it expires. Without the key each path keeps its own order: headroom in the pool,
-the configured list in a rotation.
+it expires. Without the key or the
+[bonus option](#rules-for-single-accounts), each path keeps its own order within
+a role: headroom in the pool, the configured list in a rotation.
 
 It only reorders accounts the path already found eligible. An explicit pin and a
 usable thread-bound or preferred account stay on their account. Readiness, live
@@ -2479,10 +2495,10 @@ gate are the same in both orders. With goal `auto` it can also change which
 harness is chosen, because the router compares the quota slack of the account
 already picked in each one.
 
-| Path | Order under `weekly_reset_first` |
+| Path | Order within one [role](#rules-for-single-accounts) under `weekly_reset_first` |
 |---|---|
 | Pool: runs, reviewers, model operations, `next_up` | rows without a mark by date, then undated ones, ties in the default order; marked rows, oldest mark first; exhausted rows |
-| Rotation after a typed limit or a structural pre-progress failure | accounts without a mark, then the date, then the configured list; the default order reads no marks |
+| Rotation after a typed limit or a structural pre-progress failure | accounts without a mark, then marked ones, each group by date, then the configured list |
 
 `rotation_eligible` says which accounts take part in both paths; the pool never
 reads the order inside that list, and here a rotation uses it only to break ties.
@@ -2522,15 +2538,17 @@ account has no date, and waits behind the dated ones,
   balance;
 - when the registry says the poll dates no week for this request (`datesNoWeek`,
   a field of the in-process admission read that reaches neither storage nor the
-  wire). There are two cases, and neither changes Enabled, admission, blocks,
-  credit consent or the balance. When a login window of the engine opens or
-  closes, on any harness and also for a cancelled login, the polls stored so far
-  date no week for any request, since they may show the previous user's. That
-  covers the account the login names, every account of the harness when it names
-  none, and on Windows every Antigravity account, since those share one store. A
-  Codex poll that denied ordinary usage dates no week for a text request once that
-  denial is too old to block, and also when the poll was recorded too late to block
-  at all; an image request keeps the date, because its windows are its own;
+  wire). There are two cases. Neither changes Enabled, blocks, credit consent or
+  the balance, but a [weekly reserve](#rules-for-single-accounts) reads the same
+  poll: an account that has one takes no new work for those requests until a
+  newer poll. When a login window of the engine opens or closes, on any harness
+  and also for a cancelled login, the polls stored so far date no week for any
+  request, since they may show the previous user's. That covers the rows the job
+  [counts as changing](#rules-for-single-accounts), and on Windows every
+  Antigravity account, since those share one store. A Codex poll that denied
+  ordinary usage dates no week for a text request once that denial is too old to
+  block, and also when the poll was recorded too late to block at all; an image
+  request keeps the date, because its windows are its own;
 - while the poll, or a later reading from a run, shows an applicable window at or
   over `headroom_threshold` whose reset is still ahead or unknown: usage only
   grows inside a window, and once that reading is stale the pool no longer holds
@@ -2552,8 +2570,9 @@ the engine is seen from the account's next poll. So is one made with
 `claudexor profiles login claude`, which runs Claude's own login in the terminal
 without telling the daemon (BACKLOG W-f).
 
-The weekly order never makes the registry write a full poll again. After a
-restart, admission ages the last journaled reading as before. For ordering alone,
+Weekly ordering never makes the registry repeat a full write. After restart,
+ordinary admission still ages the last full reading. A [weekly reserve](#rules-for-single-accounts)
+can use a confirmed repeat. For ordering alone,
 `quota.poll.undated` records a poll time and which requests must ignore its date
 (`any_request`, `ordinary_usage`, or null to restore it). The registry marks polls
 it holds at either end of a login and Codex denials recorded too late to block.
@@ -2583,9 +2602,120 @@ lists the accepted values for each harness with a usage poll (`agy`, `claude`,
 `codex`), which is what the app offers in the harness's Settings row; a write to
 another harness is refused, since nothing there could date a week, and a key
 written into its config by hand changes nothing. An engine without the setting
-omits both fields. Writing `default` deletes the stored key. Do that before
-installing such an engine: its strict config parser refuses a file that still has
-the key.
+omits both fields. Writing `default` deletes the stored key; an engine without
+the setting refuses a config that still has it.
+
+#### Rules for single accounts
+
+`AccountRules` (`account-policy.ts`) owns four opt-in `profile_policy`
+settings (INV-135). Proven shared allowances always count once.
+
+| Rule | Harnesses | Automatic choices | Explicit pin |
+|---|---|---|---|
+| `accounts.<id>.role: manual` | `claude`, `codex`, `cursor`, `agy`, `grok` | never picked; a thread bound to it moves on with the usual disclosed switch | works |
+| `accounts.<id>.role: reserve` | the same | Ranks after all ordinary accounts. A usable thread binding stays. If [recovery from a missing Codex chat](#codex-missing-chat) retires it and no other binding remains, the next turn uses the usual pool order. | works |
+| `accounts.<id>.weekly_keep_percent`, 1–100 | `claude`, `codex`, `agy` | no new work once that much of the week or less is left, or while that is unknown | same refusal |
+| `skip_extra_usage: true` | `claude` | an account whose paid extra usage is known to be on is skipped like `manual`; an unknown state is not | works |
+| `prioritize_expiring_bonus: true` | `claude`, `codex` | the expiry of a weekly bonus reset is a date to order by; no reset is redeemed | no effect |
+
+Roles cover managed logins (`config_dir_login`) and Claude setup tokens.
+Only managed logins report the usage needed for a weekly reserve.
+
+The pool and rotations rank eligible accounts with one comparator
+(`compareAccountOrder`): ordinary before reserve, then accounts without a live mark
+(a recent refusal, substitution or overload for the model) before marked ones, then
+the soonest date, then the path's own order. The date is the end of the week under
+`weekly_reset_first`, the bonus expiry under `prioritize_expiring_bonus`, and the
+sooner of the two when both are on. So a marked ordinary account still precedes a
+clean reserve one, and a reserve account's date only ranks it among reserve
+accounts. In the pool, marked accounts are not dated: they take turns, oldest mark
+first. A rotation reads marks only when a date order is on, and compares dates
+within each group.
+
+**Weekly reserve.** The latest full poll must show fresh usage for every
+applicable 604800-second window. A later run reading can only prove a breach.
+After restart or in standalone review, only this rule may use an identical
+poll's repeat time (`usage_at`) for up to five minutes. All applicable windows
+must still pass `headroom_threshold`. Stored times decide provider exhaustion.
+A repeat cannot unlock native credits.
+
+A missing week or 100% reserve stops new work. Allow for poll lag and ongoing
+runs. Provider blocks outrank reserves. In Auto, a ready login's `owner_reserve`
+bars credits through rotation, even for a binding outside the list. The first
+paid send rechecks holds on visited accounts, excluding rejected logins.
+A pin checks only its login and shared allowance.
+
+**Bonus reset.** Only a granted, active, unspent reset that clears the week
+and names its expiry counts, for five minutes from the poll.
+
+**First send.** Daemon runs capture the chosen login's `bindingGeneration`
+in memory at selection (pin, thread binding, pool or rotation), before model
+preparation or session transfer. Before CLI launch or the first Codex
+`turn/start`, the engine rechecks registration, login, eligibility and quota.
+Renaming a row is harmless. A detected login change blocks even a pin.
+For Claude, the check follows the pending writer record and precedes the
+move's `launched` marker. A refusal here can still restore the original holder.
+
+A new turn, fallback model or retry after interruption requires fresh admission,
+even on the same row. Within one invocation, role and weekly reserve changes
+leave the assignment intact. Codex still checks provider limits on handback.
+Credit consent and budget checks remain separate.
+
+Direct image requests recheck the selected login, account rules and image quota
+before and after the dispatch record is flushed. The POST needs neither a
+text catalog nor text credits.
+
+**Shared allowance.** Only Codex's `account/rateLimits/read` proves a common
+user and workspace. Email, plan, organization or workspace alone is insufficient.
+
+- The highest weekly reserve applies to all, even if saved on a disabled row.
+- Only enabled sharers supply the strictest role, worst reading, known extra
+  usage and earliest bonus expiry.
+- After a typed limit, rotation skips other logins on that allowance.
+  Before the first send, even on credits, the engine checks for new proof
+  that the recipient shares a limit seen in this attempt. A structural
+  failure alone leaves sharers eligible.
+- A recorded reset retires all earlier readings for that allowance.
+
+Each row keeps its login, readiness, credential refusals and credit consent.
+Clearing the rule, deleting its row or losing proof ends an inherited reserve.
+`claudexor profiles` and the app flag enabled sharers. `shared_with` includes
+disabled peers.
+
+**Sign-in changes.** The daemon indexes open login windows on save and replay.
+While a login is open, shared proof, extra usage and bonus dates stay visible
+for independent accounts. A named login affects its row. An unnamed Claude Code
+or Codex login affects the unique row at the default folder. Without that
+proof, or on Windows Antigravity, it affects the whole harness. Authentication
+and payment retain their harness-wide checks during unnamed logins.
+
+Opening and closing the window, even on failure, clears those facts for
+affected rows. Each keeps its own role and reserve. Former sharers lose
+bonus dates until polled again. A Claude or Codex poll can take four to five
+minutes, longer under limits or failures. Direct `claudexor profiles login claude`
+goes unobserved (BACKLOG W-f).
+
+**Standalone review.** Diff and sealed reviews recheck settings and enabled
+Codex logins at dispatch. Account rules, either switch, supported
+`weekly_reset_first` or multiple enabled Codex subscriptions trigger read-only
+journal access, even if the file appeared during preparation. Only opted-in
+harnesses and proven Codex sharers supply readings. An absent journal leaves
+weekly reserves closed. An unreadable required journal fails review. Review starts no daemon, refreshes no vendor quota and has
+no live login generations, marks or credit grants.
+
+A refused pin keeps `subscription_window_exhausted` with basis `owner_reserve`, and the
+`route.profile.headroom_exceeded` event adds `weekly_keep_percent`. When no account is
+left, the `credential_pool_exhausted` problem lists those held back by these rules in
+`heldAccounts`. An ordinary `route.account.pool_selected` adds `bonus_expires_at` (or
+null) under `prioritize_expiring_bonus`.
+
+`quota.policy.poll` stores each row's extra-usage state, bonus expiries and a
+one-way digest of the confirmed allowance. Only a fresh usage poll repeating the stored
+figures supplies `usage_at`. The event stream withholds the payload. Rules survive
+an Enabled toggle and leave the config in the same write that deletes the account
+or rolls back its migration. Clearing a rule removes its key.
+See [the wire contract](INTEGRATIONS.md#account-order-and-rules) for
+settings, discovery and the downgrade steps.
 
 ### Exact working content
 
@@ -3809,16 +3939,15 @@ measured ratio, without creating a window. That denial keeps its original
 five-minute freshness bound across restart. It still applies while the row's
 payer is temporarily unknown; a verified different payer does not inherit it.
 A newer confirmed `true` for the same payer can clear it without erasing a
-spent window. Unknown proof cannot grant credit. Legacy replies add no new
-denial. A native quota notification or successful managed raw HTTP response
-can invalidate an older paired balance for the same current payer. Both
-credit flags must explicitly be false and the amount zero or unknown (null in
-a notification, absent in the HTTP headers). The last measured amount and its
-timestamp remain visible as historical; the notice supplies no new amount or
-debit. If the stale balance is persisted, it stays historical on replay. If the
-write fails, the depletion still applies in the running daemon, but persistence
-is unconfirmed. Replay restores no payer proof; only a new paired poll can
-supply positive credit evidence. An unobserved sign-in change can go unseen.
+spent window. Legacy replies add no denial. A verified spending block or
+depletion vetoes older or simultaneous evidence for that payer even if the
+reporting login is disabled. Each login needs its own newer positive poll.
+Depletion requires both credit flags false. Polls require a zero balance.
+Native notices also accept null and successful managed raw HTTP replies may
+omit the balance header. Both must postdate that login's poll for the payer.
+They mark the last amount and time historical without reporting a debit.
+The live veto survives a failed write. Replay restores historical balances
+without payer proof. External sign-in changes can go unseen.
 
 On a named Codex text lane, the engine can refresh funding before a new lease:
 a later repair round even after included usage, a queued Best-of candidate or
@@ -4271,35 +4400,38 @@ structured-output carrier, whose fixed schema does not enforce each function's
 own parameters: the adapter checks the top-level shape, declared function names,
 object arguments and required properties, derives deterministic call ids and
 refuses `strict: true` on an offered function as `unsupported_parameter`. It
-completes on `tool_use`, `end_turn` or `stop_sequence` and is withheld without
-one of them. A compaction boundary makes the answer incomplete; a subsequent
-typed failure takes precedence over `context_overflow`. That code also types a
-conversation refused by size: `terminal_reason: "prompt_too_long"` (the
-provider's HTTP 400), or `"blocking_limit"` (the CLI's own check) together with
-`api_error: "prompt_too_long"`, since the terminal name alone proves no size.
-The CLI's own check does not count the system prompt. It comes before the next
-request, whatever the launch sent earlier: an attempt that broke mid-stream is
-resent without an `api_retry` frame, and an announced compaction may have sent a
-summary request.
-`blocking_limit` is therefore `not_started` only if the one result itself states
-zero for every input and output count and an empty `modelUsage`, and the stream
-shows no response, retry, compaction, unreadable line or cut. `usage` is the
-CLI's top-level count, with input, cache-read and cache-write tokens summed
-into `input_tokens`. It can span several requests and omit auxiliary work
-listed only in `modelUsage`. Cost provenance states the responses,
-retries and resume turns the CLI reported (a request it repeated without
-reporting is not counted), the last response's input and distinct responding
-models when they differ. `total_cost_usd` is an estimated valuation only if all
-reported `modelUsage` rows give `costBasis: list`. Cash is unknown. A launch that
-never started is `transport_not_delivered` with no generation; an API error or a
-missing result after any output is `incomplete` with generation `started`, never
-retryable. A failed retry without output, an announced compaction, a truncated
-capture, conflicting results or a result that counts tokens cannot establish that no
-generation started. Tokens are counted by any input above zero in `usage`, cache
-writes of either lifetime included, or by any token in a `modelUsage` row; those rows
-total the session, and a raw step is all of its session. A content refusal read in
-full (`stop_reason: "refusal"`) is no API error: it is `failed` under its own code
-and never retryable, whatever its result counts. Remote URLs, non-`auto` image
+completes only on `tool_use`, `end_turn` or `stop_sequence`. For managed logins,
+a missing `result` frame gives `cancelled` or `provider_failed` even after
+compaction. With a `result` frame, a compaction boundary gives `incomplete` with
+`context_overflow` unless `apiFailureProblem` identifies a subsequent failure.
+Size refusals also give `context_overflow` for
+`terminal_reason: "prompt_too_long"` (HTTP 400) or `"blocking_limit"` paired
+with `api_error: "prompt_too_long"`. The CLI's size check excludes the system
+prompt and covers only the next request. A mid-stream break can trigger a resend
+without an `api_retry` frame, and compaction may send a summary request.
+`blocking_limit` therefore requires one intact result with explicit zero input
+and output counts, empty `modelUsage` and no response, retry, compaction or
+unreadable line to establish `not_started`.
+
+The adapter sums the CLI's top-level input, cache reads and writes into
+`usage.input_tokens`. Usage can span requests and omit helpers listed only in `modelUsage`.
+Cost provenance gives disclosed responses, retries and resumes, the last input
+and distinct responding models when they differ. `total_cost_usd` estimates
+value only if all `modelUsage` rows give `costBasis: list`. Cash stays unknown.
+
+Only a CLI launch that never started proves `transport_not_delivered`. After
+refusals, compaction, integrity and turn checks, a non-cancelled `is_error: true`
+result with `terminal_reason: "api_error"`, absent or null `api_error_status`
+and a [known transport symptom](INTEGRATIONS.md#claude-code-model-source) gives
+`transport_unknown`. Only an immediately preceding synthetic root error for the
+same session and single user message can supply a network code.
+An API error or missing result after output is `incomplete` with generation
+`started`, never retryable. A failed retry, announced compaction, cut capture,
+conflicting results or counted tokens preclude a finding of `not_started`.
+Any positive input in `usage` (including either cache write lifetime) or token
+in a `modelUsage` row counts. A raw step owns its whole session. A fully read
+content refusal (`stop_reason: "refusal"`) is `failed` under its own code and
+never retryable, whatever its result counts. Remote URLs, non-`auto` image
 detail, any file but an [inline PDF](INTEGRATIONS.md#claude-code-model-source) in a
 user or tool message, other part types and images outside the CLI's declared types
 and limits are typed `unsupported_input`, never stripped;
@@ -4472,8 +4604,8 @@ leader identity capture. These process deltas include other concurrent work
 and are not per-operation CPU attribution. No body, token or account path is
 recorded. Older receipts omit the optional timing object.
 
-Auto model operations examine per-account catalogs in selection order:
-listed accounts precede advisory misses; a soft observation (a live pre-progress
+In Auto even recovered quota beats credits. Within each tier, listed accounts
+precede advisory misses. A soft observation (a live pre-progress
 refusal, or a served-model substitution of a non-preferred account) moves that
 account/model behind both groups, and a temporary capability mark behind the soft
 ones, because a soft observation may belong to one request.
@@ -5241,19 +5373,25 @@ visibility, not a permanent roster. Reads add no execution or approval authority
 
 Endpoint semantics beyond the inventory:
 
-The control API, model operations and harness maintenance run inside the
-daemon process and reach its RPC dispatcher in process (`DaemonLocalClient`):
-there is no socket round trip and no transport timer, so a busy event loop makes
-such a call slow rather than failed. Params, results and problems keep the
-socket's JSON value semantics, and both transports rebuild problems through one
-projection. Socket clients (the CLI, the stdio bridges, runtime replacement and
-the startup transport proof, which dials the socket itself) keep the ten-second
-transport bound: a timeout answers `503 daemon_busy`; connection failures, closed
-sockets and invalid responses answer `503 daemon_unavailable`. Both are retryable
-and preserve an unknown mutation outcome. Daemon-authored refusals keep their
-status, code, safe context and required actions through RPC and HTTP, including
-continuation chain heads. Request validation remains a typed 400; transport does
-not retry automatically.
+Control, model calls and harness maintenance share the RPC dispatcher via
+`DaemonLocalClient` without socket or timer. Loop stalls delay replies. Both
+transports use JSON and preserve status, code, safe context (including
+continuation heads) and actions. Validation returns typed 400. CLI, stdio,
+runtime replacement and startup proof use sockets. RPC timeout (default 10s)
+gives `503 daemon_busy`, connection failure, closure or invalid reply
+`503 daemon_unavailable`. Both allow retry. A lost reply leaves a write
+unconfirmed. The transport never resends it.
+
+Read-only discovery rechecks a closed socket once. A bare 503 or refusal
+with uncertain ownership means busy. `stopping: true` or `daemon_stopping`
+confirms shutdown. After a socket reply (even `store_busy`), only explicit
+`daemon start` can replace a departed owner. Catalog reads share one
+connection. Login checks only reattach.
+
+The daemon clears its pointer before listening, publishes it atomically and
+confirms loopback over the socket. Engines 6.11 and 6.12 omit the address and
+write in place. Public health cannot prevent bearer delivery to a reused port.
+Corrupt or unreadable pointers retain `control_pointer_invalid` and the path.
 
 - `POST /v2/runs` with `continueFrom: <runId>` continues a terminal run of this
   daemon — stopped, limited, cancelled, interrupted or finished — as a new
@@ -6250,9 +6388,9 @@ questions remain), or `unverified` (no parseable block) — and every surface
 consumes the projection; nothing re-parses plan text. Answers are ordinary
 turns in the same conversation, not a separate session identity.
 
-The open questions themselves ride the SAME projection: `ControlRunDetail`
-carries `planQuestions` (the parsed `PlanQuestion[]`) beside `planReadiness`,
-from one artifact read — so surfaces RENDER questions without re-parsing.
+`ControlRunDetail` carries `planQuestions` and `planReadiness` from one artifact
+read. The CLI uses one validated snapshot per turn for both and for council
+membership. Without that snapshot it ends the interview.
 Every parsed question accepts the operator's own words as a complete answer;
 single/multi options are suggestions rather than a forced closed vocabulary.
 The interactive CLI (a TTY plan turn on a thread) offers to answer inline
@@ -6629,13 +6767,20 @@ stale; consumers refetch the authoritative summary rather than reading state
 off the event. `revision` is monotonic per thread so duplicate or replayed
 pings can be dropped.
 
-A QUEUED job's per-run stream does not 404: `GET /v2/runs/:id/events` opens the
-SSE response immediately, heartbeats while the job waits for a slot, and binds
-to the run directory when it materializes (it re-reads the job after a
-post-commit notice for it, not on every poll) — a client can subscribe at
-enqueue time and never race the scheduler. `claudexor follow` rides the same contract
-with bounded reconnects (`Last-Event-ID` resume) and exits 1 with "stream
-lost" when the stream ends without a terminal event.
+`GET /v2/runs/:id/events` opens at enqueue, heartbeats until binding and
+rereads the job on post-commit notice. `follow` resumes via `Last-Event-ID`
+and exits 1 after five failed reconnects. Only failed discovery or refusal
+of all connections proves the GET unsent. A different terminal ID needs socket
+confirmation. Text reflects lifecycle corrections. `follow --json` writes one
+event per line. Discovery errors precede the stream and can span several lines.
+Text launch commands print the bound run ID before streaming. The REPL skips
+this line. Launches check one detail per turn for run and known job IDs,
+lifecycle consistency and receipt invariants (including run and task IDs).
+Invalid data exits 1. Missing or still-active detail leaves exit to observed
+facts or lifecycle. A terminal conflict without a receipt keeps observed
+status but valid HTTP facts decide exit, including the work-state veto.
+Neither case offers questions or Apply. Only successful turns can prompt again.
+For matching states only missing `work_state` carries over (detail, socket, stream).
 
 `GET /v2/runs/:id/events/:seq` (query `offset`, `limit`) reads one bounded part
 (at most 64 KiB, never splitting a character) of one event in exactly the line
@@ -7007,8 +7152,9 @@ historical identity retrospectively: file timestamps are not process identity
 (a clock correction can reverse their ordering). Their recovery requires the
 independently established operator evidence described under
 [Legacy PID-only writer records](#legacy-pid-only-writer-records); neither age
-nor timestamp ordering authorizes automatic quarantine. Legacy inspection does
-not launch the Windows birth helper. Recorded identities use its existing
+nor timestamp ordering authorizes automatic quarantine. Direct legacy inspection
+skips PowerShell. Windows discovery uses the asynchronous birth reader even for
+PID-only records and rechecks the generation. The helper retains its
 30-second bound. Canary cleanup allows two such reads plus overhead for its
 lease probe and adds that allowance to its `daemon stop` budget, because the
 stop makes the same inspection before its shutdown request.
@@ -7048,11 +7194,19 @@ runtime's identity or serving mode, and every other startup failure still exit
 nonzero. The current global generation must be ready;
 a logically damaged project generation stays isolated while healthy projects
 serve. Physical corruption closes product admission for the whole store.
-Recovery access overrides `CLAUDEXOR_NO_CONTROL_API=1` when needed. A successful
-explicit recovery rebinds the existing SQL/quota/setup owners and re-runs the
-same admission completion in process. The handshake retains `servingMode`;
-the app waits in its existing Connecting flow during import/recovery and does
-not launch a fallback daemon.
+`daemon start` and standalone `ensureDaemon` allow 20s to attach, 90s overall
+for launch, `pending` or recovery. External attach gets 10s. Windows identity
+checks can outlast attachment (30s helper within the overall deadline).
+A missing address gets 10s within budget or the rest of an explicit launch.
+Caller cancellation wins, then child exit unless another socket PID or live
+lease proves a winner. Polling reserves up to 50ms to schedule the last probe.
+Silence preserves the last `recovery_only` handshake. A changed or lost
+address or token, partial write, negative reply or proven absence invalidates
+it until a new handshake. Standalone actions require normal admission.
+A null endpoint disables Control only in normal mode. Recovery can override
+`CLAUDEXOR_NO_CONTROL_API=1`, rebind SQL/quota/setup and complete admission
+in process. During import or recovery the app tracks handshake `servingMode`
+in Connecting without fallback.
 
 SQLite checkpoints, retained-row pruning and the existing maintenance worker
 replace writable journal compaction; their ownership and durability are defined
@@ -7587,7 +7741,8 @@ tree unchanged against its base by the check that decided to keep it. Where the
 project's Git objects it borrows are gone, with the folder or without it, Git cannot
 make that comparison, and a tree still at its base commit, with no changed and no new
 file, is enough; a staged rename, copy or deletion does not show there, and it holds no
-content of its own. The `CLAUDE.md` bridge the engine wrote (INV-113) is no work here while
+content of its own. Git never compares a file marked assume-unchanged or
+skip-worktree, so a copy that still has one is undecided and stays. The `CLAUDE.md` bridge the engine wrote (INV-113) is no work here while
 it has the engine's bytes; at the end of a run it still counts as a change, which also keeps
 a copy whose work is only in a stash. The scoped home goes with the tree unexamined, a vendor
 session kept in it included. A copy that holds work, one Git cannot judge in either way,
@@ -8117,12 +8272,10 @@ recovery and cleanup of a seeded-credential home until a startup finds it gone.
 
 A second daemon refuses to start while a live daemon
 holds the socket — checked BEFORE crash GC so a racing start can never reap
-the live daemon's children. `claudexor daemon rotate-token` rotates the local
-auth token (refused while the daemon is live; takes effect on next start),
-and on POSIX the daemon best-effort chmods the socket 0600 — a chmod failure
-on exotic filesystems is tolerated at startup (the win32 named pipe is not a
-filesystem entry, so no chmod applies there; the bearer token remains the auth
-gate on every platform).
+the live daemon's children. `claudexor daemon rotate-token` refuses live or
+uncertain owners. The new token takes effect on the next start. A concurrent
+start can read the old token before replacement. POSIX socket chmod 0600 is
+best-effort. Windows pipes have no filesystem mode. All require the bearer.
 
 #### Legacy PID-only writer records
 
@@ -9953,10 +10106,11 @@ exhausted window into an account-wide percentage or block. A refresh persists a
 subject's snapshot only when its evidence changed (all but `observed_at`; a
 freshness flip counts): an unchanged re-observation keeps the
 fresh observation time in memory, and the projection marker still publishes it.
-After a restart a replayed snapshot therefore carries the observation time of its
-last persisted change until the first admission poll (immediate on arm, then
-every 60 s) re-observes it, so for up to one poll interval it may read stale or,
-past the 24-hour window, drop out of the projection. The marker's
+On replay, a recent `quota.policy.poll.usage_at` keeps the reading available to
+the [weekly reserve](#rules-for-single-accounts) even past the 24-hour cutoff.
+The public snapshot keeps the last persisted change time until the next successful
+poll, so it can appear stale or drop out of the projection. The daemon checks
+for poll demand on arm and every 60 s thereafter. The marker's
 `projection_signature` is the sha256 digest of the projection (snapshots plus
 absences), compared only for equality. A later recognized
 primary observation reconciles old reactive constraints at the registry write owner;
@@ -10968,10 +11122,10 @@ as the exact validated value from `final/run_facts.yaml`; it is null while the
 run is active and for legacy runs without the receipt. Terminal CLI JSON and
 JSON-stream output project that same run-detail value, while artifact-only
 `claudexor inspect --json` reads the canonical file directly. None of these
-surfaces reconstructs shared terminal facts. A malformed HTTP 200 is not a
-legacy/missing detail: the CLI validates the response against `ControlRunDetail`
-and raises a typed retryable service problem; MCP/ACP keep the terminal handle
-and expose a secret-redacted typed detail problem. `summary.webEvidence` and
+surfaces reconstructs shared terminal facts. For an invalid HTTP 200 after
+acceptance the CLI reports a typed failure with `retryable: false`. Retry
+the read with `claudexor follow`. Never resubmit the run. MCP/ACP retain the
+handle and report a redacted detail problem. `summary.webEvidence` and
 tool-error rollups are projections of the engine-owned
 `final/telemetry.yaml` (the orchestrator is the single evidence owner); runs
 that predate that artifact report `available: false` instead of recomputed
@@ -12365,11 +12519,11 @@ code touching one of these areas must honor it or change it explicitly here.
   `message`, never a secret echoed back, never empty stdout under `--json`);
   a typed `ControlProblem` from the daemon is preserved intact, with any
   localized git/tool stderr demoted to a bounded `context` evidence field. The
-  run-verb SUCCESS envelope (`{runId, runDir, status, ...}`) is byte-stable and
-  does NOT flow through the projector. Binary/opaque success payloads stay one
-  object too: `project outputs <id> <path> --json` returns the bytes as base64
-  inside `{ok:true, path, encoding:"base64", byteLength, content}` rather than
-  streaming raw bytes onto the JSON stdout. `claudexor <cmd> --help` resolves
+  separate run success envelope keeps `runId`, `runDir` and `status`. It adds
+  `outcomeFacts` when available for that status and `streamIncomplete: true`
+  on stream loss or damage. For binary output, `project outputs <id> <path> --json`
+  returns one object with base64 bytes inside
+  `{ok:true, path, encoding:"base64", byteLength, content}`. `claudexor <cmd> --help` resolves
   the command first and prints that command's scoped usage (a typo'd verb with
   `--help` is a usage error, exit 2), never the global help at exit 0.
 - `--json-stream` is the separate NDJSON machine surface on canonical run
@@ -12666,7 +12820,13 @@ code touching one of these areas must honor it or change it explicitly here.
   never prunes objects younger than one hour. Past that hour it also removes a pack
   that an interrupted Git was still streaming a big file into
   (`objects/pack/tmp_*`), and a pack goes with all that Git put beside it (a fetched
-  one's `.promisor` and `.rev`). A root record appears whole by one
+  one's `.promisor` and `.rev`). An object Git misses may live only in the user's
+  repository. Prune checks gaps against loose names and paired pack indexes.
+  Git ignores either file alone. It can list a tree without reading it, so one
+  `diff-tree --stdin` checks each tree's direct children against the walk.
+  A missed local object or read error defers deletion. A bad index header,
+  size or checksum fails the pass before the sweep.
+  A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole
   and unreadable still refuses pruning, and an owner whose presence cannot be
   told (only ENOENT and ENOTDIR say it is gone) keeps its objects. A control

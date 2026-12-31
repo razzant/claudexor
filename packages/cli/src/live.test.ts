@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeOutcomeFacts, previousRunUnconfirmed, RunEvent } from "@claudexor/schema";
+import { DaemonClient } from "@claudexor/daemon";
+import { followCommand } from "./ops-commands.js";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
 import { captureText } from "./test-support/command-output.js";
 import { CliError, renderCliFailure } from "./cli-error.js";
@@ -12,7 +14,6 @@ import {
   controlApiAddress,
   controlApiFetch,
   createRunEventLineFormatter,
-  followRun,
   formatRunEventLine,
   handshakeControlApi,
   collectInteractionAnswers,
@@ -24,6 +25,7 @@ function sseServer(
 ): Promise<{ server: Server; port: number }> {
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
+      if (req.url === "/healthz") return res.end('{"ok":true}');
       if (req.method === "POST" && req.url === "/v2/handshake") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
@@ -586,6 +588,7 @@ describe("claudexor follow", () => {
       handler(last, res);
     });
     const stderr = captureStderr();
+    const probe = vi.spyOn(DaemonClient.prototype, "health").mockResolvedValue({ ok: true });
     const dir = mkdtempSync(join(realpathSync(tmpdir()), "claudexor-follow-"));
     try {
       vi.stubEnv("CLAUDEXOR_CONFIG_DIR", dir);
@@ -600,9 +603,11 @@ describe("claudexor follow", () => {
       );
       writeFileSync(join(daemonDir, "token"), "tkn-follow", { mode: 0o600 });
 
-      const output = await captureText(() => followRun("run-f", json));
+      const output = await captureText(() => followCommand("run-f", json));
+      expect(probe).toHaveBeenCalledOnce();
       return { ...output, cursors, diagnostic: stderr.chunks.join("") };
     } finally {
+      probe.mockRestore();
       stderr.restore();
       vi.unstubAllEnvs();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -655,6 +660,34 @@ describe("claudexor follow", () => {
     expect(JSON.parse(result.text)).toMatchObject({ type, payload: { lifecycle } });
     expect(result.diagnostic).toBe("");
   });
+
+  it.each([
+    [{ lifecycle: "succeeded", newer: true }, 0],
+    [{ lifecycle: "succeeded", reason: "future_reason" }, 0],
+    [{ lifecycle: "succeeded", work_state: { state: "future" } }, 0],
+    [{ lifecycle: "failed", newer: true }, 0],
+    [
+      {
+        lifecycle: "succeeded",
+        newer: true,
+        work_state: { state: "needs_input", source: "validated" },
+      },
+      0,
+    ],
+    [{ lifecycle: "succeeded", work_state: { state: "needs_input", source: "validated" } }, 1],
+  ] as const)(
+    "uses strict terminal facts or the payload lifecycle (%j)",
+    async (facts, expected) => {
+      const result = await follow((_, res) => {
+        res.write(frame(1, "run.completed", { lifecycle: "succeeded", facts }));
+        res.end("event: end\ndata: {}\n\n");
+      });
+      expect(result.code).toBe(expected);
+      expect(result.cursors).toEqual([0]);
+      expect(JSON.parse(result.text).payload.facts).toEqual(facts);
+      expect(result.diagnostic).toBe("");
+    },
+  );
 
   it("reports a lost stream after five reconnects without a terminal", async () => {
     const result = await follow((_last, res) => {
@@ -994,6 +1027,22 @@ describe("live formatter typed-final dedup", () => {
   });
 });
 
+it("opts into both the account order and account policy pool fields", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("{}"));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    await controlApiFetch(
+      { baseUrl: "http://fixture.invalid", token: "fixture" },
+      "/account-pools",
+    );
+    const headers = new Headers(fetch.mock.calls[0]?.[1]?.headers);
+    expect(headers.get("x-claudexor-account-order")).toBe("1");
+    expect(headers.get("x-claudexor-account-policy")).toBe("1");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 describe("controlApiFetch create idempotency", () => {
   it.each(["/v2/threads", "/v2/setup/jobs"])("injects a key for %s", async (path) => {
     const server = createServer((req, res) => {
@@ -1069,6 +1118,7 @@ function jsonServer(
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
       requests.push(req.url ?? "");
+      if (req.url === "/healthz") return res.end('{"ok":true}');
       const out = handler(req);
       res.writeHead(out.status, { "content-type": "application/json" });
       res.end(out.body);
@@ -1111,9 +1161,9 @@ describe("handshake engine identity (v3.0.3 S4c)", () => {
           servingMode: "normal",
         });
         expect(stderr.chunks.join("")).toBe(
-          `claudexor: daemon is engine 9.9.9 but this CLI is ${CLAUDEXOR_VERSION}; ${ENGINE_STOP_REMEDY}\n`,
+          `claudexor: daemon is engine 9.9.9 but this CLI is ${CLAUDEXOR_VERSION}.\n`,
         );
-        expect(stderr.chunks.join("")).toContain("claudexor daemon stop");
+        expect(stderr.chunks.join("")).not.toContain("rerun");
         expect(observedEngineSkew()).toStrictEqual({
           daemonVersion: "9.9.9",
           cliVersion: CLAUDEXOR_VERSION,
@@ -1262,12 +1312,14 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
   let prevConfigDir: string | undefined;
 
   beforeEach(() => {
+    vi.spyOn(DaemonClient.prototype, "health").mockResolvedValue({ ok: true });
     dir = mkdtempSync(join(realpathSync(tmpdir()), "claudexor-follow-r1-"));
     prevConfigDir = process.env.CLAUDEXOR_CONFIG_DIR;
     process.env.CLAUDEXOR_CONFIG_DIR = dir;
     recordEngineSkew(null);
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     if (prevConfigDir === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
     else process.env.CLAUDEXOR_CONFIG_DIR = prevConfigDir;
     recordEngineSkew(null);
@@ -1281,11 +1333,62 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
     writeFileSync(join(daemonDir, "token"), "tkn-r1", { mode: 0o600 });
   }
 
+  it("shows that Stop prevented the follow request", async () => {
+    writePointer(JSON.stringify({ host: "127.0.0.1", port: 1 }));
+    vi.mocked(DaemonClient.prototype.health).mockResolvedValue({ ok: true, stopping: true });
+    const fetch = vi.spyOn(globalThis, "fetch");
+    await expect(followCommand("run-r1", true)).rejects.toMatchObject({
+      code: "daemon_stopping",
+      retryable: true,
+      requiredActions: ["reconnect"],
+      message: "Follow request was not sent. daemon is stopping. Reconnect after shutdown.",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["all refused", "first disconnected", "HTTP reply", "last disconnected"])(
+    "reports event request delivery after six attempts (%s)",
+    async (scenario) => {
+      writePointer(JSON.stringify({ host: "127.0.0.1", port: 1 }));
+      vi.useFakeTimers();
+      const stderr = captureStderr();
+      const events: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === "/healthz") return Response.json({ ok: true });
+        if (path === "/v2/handshake") return new Response(handshakeBody(CLAUDEXOR_VERSION));
+        events.push(path);
+        if (scenario === "HTTP reply" && events.length === 2)
+          return new Response(null, { status: 503 });
+        const disconnected =
+          (scenario === "first disconnected" && events.length === 1) ||
+          (scenario === "last disconnected" && events.length === 6);
+        throw new TypeError("fetch failed", {
+          cause: { code: disconnected ? "UND_ERR_SOCKET" : "ECONNREFUSED" },
+        });
+      });
+      try {
+        const pending = captureText(() => followCommand("run-r1", true));
+        await vi.advanceTimersByTimeAsync(7500);
+        expect(await pending).toEqual({ code: 1, text: "" });
+        expect(events).toEqual(Array(6).fill("/v2/runs/run-r1/events"));
+        expect(stderr.chunks.join("")).toBe(
+          scenario === "all refused"
+            ? "claudexor follow: Follow request was not sent. All 6 connections were refused.\n"
+            : "claudexor follow: stream lost after 5 reconnects (no terminal event observed)\n",
+        );
+      } finally {
+        stderr.restore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it.each([true, false])(
     "follow --json preserves a typed 426 (server action: %s)",
     async (action) => {
       const actions = action ? ["use control protocol major 4"] : [];
-      const { server, port } = await jsonServer(() => ({
+      const { server, port, requests } = await jsonServer(() => ({
         status: 426,
         body: JSON.stringify({
           code: "incompatible_protocol_major",
@@ -1301,7 +1404,7 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
       const stderr = captureStderr();
       const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
       try {
-        const err: unknown = await followRun("run-r1", true).then(
+        const err: unknown = await followCommand("run-r1", true).then(
           () => null,
           (thrown: unknown) => thrown,
         );
@@ -1311,7 +1414,10 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
         const problem = err as CliError;
         expect(problem.category).toBe("operational");
         expect(problem.code).toBe("incompatible_protocol_major");
-        expect(problem.message).toBe("control protocol major 3 is incompatible; server requires 4");
+        expect(requests).toEqual(["/healthz", "/v2/handshake"]);
+        const expectedMessage =
+          "Follow request was not sent. control protocol major 3 is incompatible; server requires 4";
+        expect(problem.message).toBe(expectedMessage);
         expect(problem.retryable).toBe(false);
         expect(problem.requiredActions).toEqual([...actions, ENGINE_STOP_REMEDY]);
         expect(problem.context).toBeUndefined();
@@ -1332,9 +1438,7 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
         expect(envelope).not.toHaveProperty("context");
         expect(envelope["ok"]).toBe(false);
         expect(envelope["code"]).toBe("incompatible_protocol_major");
-        expect(envelope["message"]).toBe(
-          "control protocol major 3 is incompatible; server requires 4",
-        );
+        expect(envelope["message"]).toBe(expectedMessage);
         expect(envelope["retryable"]).toBe(false);
         expect(envelope["requiredActions"]).toEqual([...actions, ENGINE_STOP_REMEDY]);
       } finally {
@@ -1360,11 +1464,14 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
     writePointer(JSON.stringify({ host: "127.0.0.1", port }));
     const stderr = captureStderr();
     try {
-      const err: unknown = await followRun("run-r1", false).then(
+      const err: unknown = await followCommand("run-r1", false).then(
         () => null,
         (thrown: unknown) => thrown,
       );
       expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).message).toBe(
+        "Follow request was not sent. control protocol major 3 is incompatible; server requires 4",
+      );
       const advisory = stderr.chunks.join("");
       expect(advisory).toContain("refused the control API handshake (HTTP 426)");
       expect(advisory).toContain(ENGINE_STOP_REMEDY);
@@ -1376,28 +1483,25 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
     }
   });
 
-  it("keeps the message-only fallback for UNTYPED transport errors (connect refused)", async () => {
-    // A pointer naming a port nobody listens on: fetch rejects with an untyped
-    // transport error — follow's bounded flatten stays, exit 1, no throw.
+  it("preserves a typed Control connection failure after socket health", async () => {
     const probe = await jsonServer(() => ({ status: 200, body: "{}" }));
-    const deadPort = probe.port;
     await new Promise<void>((resolve) => probe.server.close(() => resolve()));
-    writePointer(JSON.stringify({ host: "127.0.0.1", port: deadPort }));
-    const stderr = captureStderr();
-    try {
-      const code = await followRun("run-r1", false);
-      expect(code).toBe(1);
-      expect(stderr.chunks.join("")).toContain("claudexor follow:");
-    } finally {
-      stderr.restore();
-    }
+    writePointer(JSON.stringify({ host: "127.0.0.1", port: probe.port }));
+    await expect(followCommand("run-r1", false)).rejects.toMatchObject({
+      code: "daemon_unavailable",
+      message: expect.stringContaining("Follow request was not sent."),
+    });
   });
 
   it("is LOUD and bounded on a corrupt control-api pointer (R1 C-C3a)", async () => {
+    vi.mocked(DaemonClient.prototype.health).mockResolvedValue({
+      ok: true,
+      controlEndpoint: "http://127.0.0.1:1",
+    });
     writePointer("{corrupt-not-json");
     const stderr = captureStderr();
     try {
-      const err: unknown = await followRun("run-r1", false).then(
+      const err: unknown = await followCommand("run-r1", false).then(
         () => null,
         (thrown: unknown) => thrown,
       );
@@ -1406,7 +1510,7 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
       expect(problem.code).toBe("control_pointer_invalid");
       expect(problem.category).toBe("operational");
       // Bounded: names the pointer path and the remedy, never the raw bytes.
-      expect(problem.message).toContain("control-api.json");
+      expect(problem.message).toMatch(/^Follow request was not sent\. .*control-api\.json/);
       expect(problem.message).toContain("claudexor daemon stop");
       expect(problem.message).not.toContain("{corrupt-not-json");
       expect(problem.context).toEqual({ pointer: join(dir, "daemon", "control-api.json") });

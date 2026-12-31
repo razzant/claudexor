@@ -263,6 +263,45 @@ describe("retirement after a profile-less managed Codex re-login", () => {
     expect(creditForProfile(next, approval, f.profile, null)).toBeUndefined();
   });
 
+  it("retires A on verified close even if its policy marker fails, then retries the marker", async () => {
+    const f = setup(undefined, { bootstrap: true });
+    await f.registry.refresh();
+    await f.set(true);
+    const approval = creditApprovalForClient(f.registry, "claudexor");
+    expect(creditForProfile(f.registry, approval, f.profile, null)).toBeDefined();
+    const closeB = unnamedLogin(f);
+    f.advance(10);
+    f.writeFixtureIdentity("payer-b");
+    const append = f.journal.appendBatch;
+    let failed = false;
+    const intercept = vi.spyOn(f.journal, "appendBatch").mockImplementation((records) => {
+      if (!failed && records.some(({ type }) => type === "quota.policy.poll")) {
+        failed = true;
+        throw new Error("Synthetic policy-marker failure");
+      }
+      return append(records);
+    });
+    try {
+      closeB();
+      expect(failed).toBe(true);
+      expect(readAccountCreditGrants()[0]?.enabled).toBe(false);
+      expect(f.log).toContainEqual(expect.stringMatching(/policy.*retry/i));
+      expect(f.journal.records(0, ["quota.policy.poll"]).at(-1)?.payload).toMatchObject({
+        target: { profile_id: f.profile.profile_id },
+        observed_at: new Date(f.time()).toISOString(),
+      });
+    } finally {
+      intercept.mockRestore();
+    }
+    const closeA = unnamedLogin(f);
+    f.usePayer(f.writeFixtureIdentity());
+    closeA();
+    f.advance(1_000);
+    const next = f.buildRegistry();
+    await next.refresh();
+    expect(creditForProfile(next, approval, f.profile, null)).toBeUndefined();
+  });
+
   it.each(["an open login window", "an unreadable payer"])(
     "keeps the fresh 90 percent text denial through %s without blocking a sibling",
     async (fault) => {

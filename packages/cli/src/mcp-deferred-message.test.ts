@@ -15,6 +15,7 @@ import { connectDaemonIfRunning, ensureDaemon } from "./daemon-run.js";
 import { controlApiFetch } from "./live.js";
 import { boundedDeferredMessage, deferredMessageQuery } from "./mcp-deferred-message.js";
 import { mcpSurfaceRunner } from "./mcp-runner.js";
+import { CliError } from "./cli-error.js";
 import { deferredMessageTools } from "../../mcp-server/src/deferred-message-tools.js";
 import { defaultClaudexorTools } from "../../mcp-server/src/index.js";
 import { mcpToolFailure } from "../../mcp-server/src/tool-failure.js";
@@ -49,7 +50,131 @@ function connected(body: unknown) {
     json: async () => body,
   } as never);
 }
+it.each(["abort", "broken", "empty", "evidence"])(
+  "preserves a catalog body result (%s)",
+  async (kind) => {
+    const ctl = new AbortController();
+    const runner = mcpSurfaceRunner({ requireExistingDaemon: true });
+    connected({});
+    const read = async () => {
+      if (kind === "broken") throw new SyntaxError("broken catalog");
+      ctl.abort(new Error("cancelled catalog"));
+      throw ctl.signal.reason;
+    };
+    if (kind === "empty") connected({ harnesses: [] });
+    else {
+      if (kind === "evidence") vi.mocked(controlApiFetch).mockResolvedValueOnce(Response.json({}));
+      vi.mocked(controlApiFetch).mockResolvedValue({ ok: true, status: 200, json: read } as never);
+    }
+    const result = runner(
+      { mode: kind === "evidence" ? "__accounts" : "__status" },
+      { signal: ctl.signal },
+    );
+    if (kind === "empty") expect(await result).toMatchObject({ available: [] });
+    else
+      await expect(result).rejects.toThrow(
+        kind === "broken" ? "broken catalog" : "cancelled catalog",
+      );
+  },
+);
 describe("operator MCP next-message boundary", () => {
+  it.each(["delegation_cancel_incomplete", "next_message_hold_failed"])(
+    "reports partial cancellation (%s) in MCP text and structured failure",
+    async (code) => {
+      const hold = code === "next_message_hold_failed";
+      const message = hold
+        ? "cancel requested; hold failed"
+        : "child run-2: terminal drain timed out";
+      const requiredActions = hold ? ["Repeat Stop to hold the next message."] : [];
+      connected({});
+      vi.mocked(controlApiFetch).mockResolvedValueOnce(
+        Response.json(
+          {
+            code,
+            message,
+            retryable: hold,
+            requiredActions,
+            context: { cascadeRunIds: ["run-2"] },
+          },
+          { status: 503 },
+        ),
+      );
+      const tool = defaultClaudexorTools(mcpSurfaceRunner()).find(
+        (candidate) => candidate.name === "claudexor_run_cancel",
+      )!;
+      const result = await tool.handler({ runId: "run-1" }, {}).catch(mcpToolFailure);
+      const check = "Check claudexor_run_status for run-1 before acting again.";
+      expect(result).toMatchObject({
+        isError: true,
+        text: expect.stringContaining(check),
+        structured: {
+          failure: {
+            code,
+            retryable: false,
+            message: expect.stringContaining(message),
+            requiredActions: [check, ...requiredActions],
+            context: { runId: "run-1", cascadeRunIds: ["run-2"] },
+          },
+        },
+      });
+      expect(controlApiFetch).toHaveBeenCalledOnce();
+    },
+  );
+  it.each([
+    ["__run_cancel", "unsupported"],
+    ["__run_answer", "already_resolved"],
+  ])("preserves a negative %s receipt on HTTP 200", async (mode, status) => {
+    connected({ accepted: false, status, message: "refused" });
+    await expect(
+      mcpSurfaceRunner()({ mode, runId: "run-1", interactionId: "q-1", answers: [] }),
+    ).rejects.toMatchObject({
+      code: status,
+      message: "refused",
+      retryable: false,
+      context: { runId: "run-1" },
+    });
+    expect(controlApiFetch).toHaveBeenCalledOnce();
+  });
+  it.each(["__run_cancel", "__run_answer"])(
+    "distinguishes an unsent %s from a lost receipt",
+    async (mode) => {
+      const runId = "run-1";
+      const invoke = () => mcpSurfaceRunner()({ mode, runId, interactionId: "q-1", answers: [] });
+      vi.mocked(connectDaemonIfRunning).mockRejectedValueOnce(
+        new CliError("operational", "daemon busy", { code: "daemon_busy", retryable: true }),
+      );
+      await expect(invoke()).rejects.toMatchObject({
+        code: "daemon_busy",
+        message: expect.stringContaining("was not sent"),
+      });
+      expect(controlApiFetch).not.toHaveBeenCalled();
+      connected({});
+      vi.mocked(controlApiFetch).mockRejectedValueOnce(new TypeError("lost response"));
+      const read = mode === "__run_cancel" ? "claudexor_run_status" : "claudexor_run_wait";
+      vi.mocked(controlApiFetch)
+        .mockResolvedValueOnce(Response.json({ code: "rejected" }, { status: 409 }))
+        .mockResolvedValueOnce(
+          Response.json(
+            { code: "internal_error", message: "write failed", retryable: true },
+            { status: 500 },
+          ),
+        );
+      for (const code of [
+        "delivery_unknown",
+        "invalid_service_response",
+        "internal_error",
+        "invalid_service_response",
+      ]) {
+        await expect(invoke()).rejects.toMatchObject({
+          code,
+          retryable: false,
+          context: { runId },
+          message: expect.stringContaining(read),
+        });
+      }
+      expect(controlApiFetch).toHaveBeenCalledTimes(4);
+    },
+  );
   it("projects waiting draft independently from terminal predecessor status/result/wait", async () => {
     const detail = {
       summary: { jobId: "job-1", runId: "run-1", state: "succeeded" },
@@ -314,4 +439,43 @@ describe("operator MCP next-message boundary", () => {
     });
     expect(belt.some((t) => t.name.startsWith("claudexor_next_message"))).toBe(false);
   });
+});
+
+it.each(["__run_cancel", "__run_answer"])(
+  "reports unsent %s on RPC auth failure or refused TCP connect",
+  async (mode) => {
+    const invoke = () =>
+      mcpSurfaceRunner()({ mode, runId: "run-1", interactionId: "q-1", answers: [] });
+    vi.mocked(connectDaemonIfRunning).mockRejectedValueOnce(
+      Object.assign(new Error("unauthorized"), {
+        code: "unauthorized",
+        status: 401,
+        retryable: false,
+      }),
+    );
+    await expect.soft(invoke()).rejects.toMatchObject({
+      code: "unauthorized",
+      message: expect.stringContaining("was not sent"),
+    });
+    expect(controlApiFetch).not.toHaveBeenCalled();
+    connected({});
+    vi.mocked(controlApiFetch).mockRejectedValueOnce(
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect"), { code: "ECONNREFUSED", syscall: "connect" }),
+      }),
+    );
+    await expect(invoke()).rejects.toMatchObject({
+      code: "daemon_unavailable",
+      message: expect.stringContaining("was not sent"),
+    });
+    expect(controlApiFetch).toHaveBeenCalledOnce();
+  },
+);
+
+it("tells the caller to read status before repeating a partial Stop", () => {
+  const tool = defaultClaudexorTools(mcpSurfaceRunner()).find(
+    (t) => t.name === "claudexor_run_cancel",
+  )!;
+  expect(tool.description).toContain("claudexor_run_status");
+  expect(tool.description).not.toContain("(retryable)");
 });

@@ -17,7 +17,6 @@ import {
  * native error.
  */
 import type {
-  ControlHarnessSettingsPatch,
   GlobalConfig as GlobalConfigT,
   HarnessCapabilities,
   QualityTierSet,
@@ -28,12 +27,18 @@ import {
   ControlProfileOrder,
   ControlSettingsUpdateRequest,
   GlobalConfig,
+  profilePolicySupport,
   quotaRefreshDemandHarnesses,
   runtimeConcurrencyCaps,
   concurrencyState,
 } from "@claudexor/schema";
 import { effortLevelsForModel, isModelContextSelector } from "@claudexor/schema";
 import { loadConfig, updateGlobalConfig } from "@claudexor/config";
+import {
+  patchedProfilePolicy,
+  policySnapshot,
+  accountPolicyPatchProblem,
+} from "./profile-policy-settings.js";
 import {
   buildRegistry,
   catalogFailureProblem,
@@ -46,6 +51,7 @@ export function settingsSnapshot(
   effectiveConcurrencyCaps?: RuntimeConcurrencyCaps,
 ) {
   const cfg = loadConfig(repoRoot);
+  const support = profilePolicySupport();
   return {
     sources: cfg.sources,
     interactionTimeoutMs: cfg.global.interaction_timeout_ms,
@@ -93,12 +99,14 @@ export function settingsSnapshot(
           authPreference: h.auth_preference,
           profileLimitAction: h.profile_policy.limit_action,
           profileOrder: h.profile_policy.order ?? "default",
+          ...policySnapshot(id, h.profile_policy, support),
         },
       ]),
     ),
     profileOrders: Object.fromEntries(
       [...WEEKLY_ORDER_HARNESSES].map((id) => [id, [...ControlProfileOrder.options]]),
     ),
+    profilePolicySupport: support,
   };
 }
 
@@ -108,6 +116,15 @@ export const WEEKLY_ORDER_HARNESSES: ReadonlySet<string> = new Set(quotaRefreshD
 
 function badRequest(message: string): never {
   throw Object.assign(new Error(message), { status: 400, code: "invalid_request" });
+}
+
+function assertAccountPolicyPatchValid(
+  patches: ControlSettingsUpdateRequest["harnesses"],
+  registry: GlobalConfigT["credential_profiles"],
+  previous?: GlobalConfigT["credential_profiles"],
+): void {
+  const problem = accountPolicyPatchProblem(patches, registry, previous);
+  if (problem) badRequest(problem);
 }
 
 /** A model refusal: a failed catalog read keeps its typed code (409) with the
@@ -267,6 +284,7 @@ export async function assertSettingsPatchValid(
     goal: RoutingGoal;
     qualityTiers: QualityTierSet;
     harnesses: GlobalConfigT["harnesses"];
+    credential_profiles?: GlobalConfigT["credential_profiles"];
   },
   /** Admission notes the write must surface: models a truth source admitted
    * WITHOUT being able to verify them (INV-104). Appended, never thrown. */
@@ -296,6 +314,7 @@ export async function assertSettingsPatchValid(
   const realPatches = Object.fromEntries(
     Object.entries(p.harnesses ?? {}).filter(([id]) => realIds.has(id)),
   );
+  assertAccountPolicyPatchValid(realPatches, current.credential_profiles ?? []);
   assertModelContextPairsValid(applyHarnessSettingsPatches(current.harnesses, realPatches), {
     qualityTiers: p.qualityTiers,
     harnesses: realPatches,
@@ -490,6 +509,7 @@ export async function commitSettingsUpdate(
       goal: currentGlobal.routing.goal,
       qualityTiers: currentGlobal.routing.quality_tiers,
       harnesses: currentGlobal.harnesses,
+      credential_profiles: currentGlobal.credential_profiles,
     },
     notes,
   );
@@ -500,6 +520,11 @@ export async function commitSettingsUpdate(
   // model/effort pair) throws here (before any bytes are written) instead of
   // silently persisting.
   updateGlobalConfig((cfg) => {
+    assertAccountPolicyPatchValid(
+      p.harnesses,
+      cfg.credential_profiles,
+      currentGlobal.credential_profiles,
+    );
     const next = mergeSettingsPatch(cfg, p);
     assertRoutingGoalTiersConsistent(next.routing.goal, next.routing.quality_tiers);
     assertModelContextPairsValid(next.harnesses, p);
@@ -550,24 +575,6 @@ export function applyHarnessSettingsPatches(
     };
   }
   return next;
-}
-
-/** The stored account policy after a patch (INV-135): the app's auto-switch
- * control (tri-state since A6: auto | fail | rotate) and the account order.
- * Rotation list and headroom are not patchable over the wire and keep their
- * stored values. The default order has no stored form, so writing it deletes
- * the key instead of leaving one an older engine refuses. */
-function patchedProfilePolicy(
-  base: GlobalConfigT["harnesses"][string]["profile_policy"],
-  patch: ControlHarnessSettingsPatch,
-): GlobalConfigT["harnesses"][string]["profile_policy"] {
-  const { order: stored, ...rest } = base;
-  const order = patch.profileOrder ?? stored ?? "default";
-  return {
-    ...rest,
-    limit_action: patch.profileLimitAction ?? base.limit_action,
-    ...(order === "default" ? {} : { order }),
-  };
 }
 
 /** Bind both reads and post-write readback to the same daemon-lifetime snapshot. */

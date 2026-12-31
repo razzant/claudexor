@@ -115,7 +115,7 @@ describe("ordinary external MCP and CLI attachment", () => {
     return bridge;
   }
 
-  async function startFixture() {
+  async function startFixture(stopping = false) {
     mkdirSync(join(root, "daemon"), { recursive: true, mode: 0o700 });
     writeFileSync(join(root, "daemon/token"), "fixture-token", { mode: 0o600 });
     socket = netServer((connection) => {
@@ -125,7 +125,7 @@ describe("ordinary external MCP and CLI attachment", () => {
         connection.write(
           JSON.stringify({
             id: input.id,
-            result: { ok: true, state: "running", runId: "run-fixture", runDir: dir },
+            result: { ok: true, stopping, state: "running", runId: "run-fixture", runDir: dir },
           }) + "\n",
         );
       });
@@ -191,6 +191,31 @@ describe("ordinary external MCP and CLI attachment", () => {
       JSON.stringify({ host: "127.0.0.1", port: (http.address() as { port: number }).port }),
     );
   }
+
+  it("reports no live runs only on absence, never on a stopping daemon's refusal", async () => {
+    // A standalone MCP server has no dynamic binding to an external host.
+    vi.stubEnv("CLAUDEXOR_HOST_BINDING_VERSION", undefined);
+    vi.stubEnv("CLAUDEXOR_PLUGIN_VERSION", undefined);
+    vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "standalone");
+    vi.stubEnv("CLAUDEXOR_DAEMON_SOCK", undefined);
+    const w = await connectWire();
+    const list = () => w.request("tools/call", { name: "claudexor_runs", arguments: {} });
+    expect((await list()).result.structuredContent.summary).toContain(
+      "no live daemon-tracked runs",
+    );
+    await startFixture(true);
+    const { result } = await list();
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent.status).toBe("failed");
+    expect(result.structuredContent.failure).toMatchObject({
+      code: "daemon_stopping",
+      retryable: true,
+      requiredActions: ["reconnect"],
+      message: expect.stringContaining("Run state was not read"),
+    });
+    expect(JSON.stringify(result)).not.toMatch(/no live|daemon start|daemon stop`/);
+    expect(launcher.launchDetachedDaemon).not.toHaveBeenCalled();
+  });
 
   it("retains the full toolset and reaches acting, thread and recovery transports", async () => {
     await startFixture();

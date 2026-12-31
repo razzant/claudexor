@@ -24,18 +24,21 @@ export async function accountResourceQuery(
   input: ResourceQuery,
   existing?: boolean,
   beltContext?: boolean,
+  signal?: AbortSignal,
 ): Promise<ControlAccountResourcesResponse>;
 export async function accountResourceQuery(
   kind: "reset",
   input: ResetQuery,
   existing?: boolean,
   beltContext?: boolean,
+  signal?: AbortSignal,
 ): Promise<ControlAccountResetResponse>;
 export async function accountResourceQuery(
   kind: "resources" | "reset",
   input: ResourceQuery | ResetQuery,
   existing = false,
   beltContext = false,
+  signal?: AbortSignal,
 ) {
   let path: string;
   let method = "GET";
@@ -71,8 +74,11 @@ export async function accountResourceQuery(
     method = "POST";
     path = "/account-resets";
   }
-  const connection = existing ? await connectDaemonIfRunning() : await ensureDaemon();
+  const connection = existing
+    ? await connectDaemonIfRunning(undefined, { signal })
+    : await ensureDaemon(undefined, signal);
   if (!connection) throw daemonUnavailableError(beltContext, "account request was not performed");
+  signal?.throwIfAborted();
   const response = await controlApiFetch(connection.addr, path, {
     method,
     headers: { ...headers, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },

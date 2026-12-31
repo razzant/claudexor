@@ -423,11 +423,14 @@ export function defaultClaudexorTools(runner: RunnerFn): McpTool[] {
     {
       name: "claudexor_run_cancel",
       description:
-        "Request cancellation of a daemon-owned run; success is returned only after the control API acknowledges the durable command. The same call holds the run's next message (claudexor_next_message) that is not accepted yet, also after the run ended; an already accepted successor fails next_message_dispatched with its job handle and keeps running. If that hold cannot be saved, the call fails next_message_hold_failed (retryable) after any cancel was applied; the next message is still not sent, and a retried cancel records the hold.",
+        "Cancel a daemon-owned run and hold its pending next message, even after the run ends. Success requires a durable acknowledgement. next_message_dispatched names the accepted successor, which keeps running. For next_message_hold_failed or delegation_cancel_incomplete, check claudexor_run_status before deciding whether to act again.",
       inputSchema: runIdSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-      handler: async (args) => {
-        const result = await runner({ mode: "__run_cancel", runId: String(args?.runId ?? "") });
+      handler: async (args, ctx) => {
+        const result = await runner(
+          { mode: "__run_cancel", runId: String(args?.runId ?? "") },
+          ctx,
+        );
         return {
           text: formatRunResult(result),
           structured: (result && typeof result === "object" ? result : {}) as Record<
@@ -461,8 +464,8 @@ export function defaultClaudexorTools(runner: RunnerFn): McpTool[] {
         "Answer a daemon-persisted run interaction; success (status delivered) is reported only after the control API acknowledges the journal mutation. Refusals keep their typed status as the failure code: not_found, already_resolved (never proof that this answer landed) or rejected. Answers have no replay key and are not retried.",
       inputSchema: interactionAnswerSchema,
       annotations: { readOnlyHint: false, destructiveHint: false },
-      handler: async (args) => {
-        const result = await runner({ mode: "__run_answer", ...args });
+      handler: async (args, ctx) => {
+        const result = await runner({ mode: "__run_answer", ...args }, ctx);
         const structured = (result && typeof result === "object" ? result : {}) as Record<
           string,
           unknown

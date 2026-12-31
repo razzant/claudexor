@@ -1,5 +1,45 @@
 # @claudexor/cli
 
+## 6.12.1
+
+### Patch Changes
+
+- d20be77: Delayed event-loop logs report slow Codex message handling and event conversion separately, along with completed and active store maintenance work. The new timing fields omit message content, paths and IDs. Existing log entries still include paths and the process ID.
+- d879e42: When the daemon's event loop is delayed, its log now shows how much CPU time the main thread used and which measured SQLite, file and process calls took the most time. Command cleanup is broken down by phase. The new labels contain no file paths, command arguments or SQL text.
+- 8e6c610: Long directory copies report progress and cleanup in the run timeline and CLI `follow`. Preparation skips flushing temporary working files. Saved inputs and results keep their existing flushes. Stop takes precedence if a write fails at the same time. When a journal batch contains only best-effort messages and all bytes were written, a close error goes to active barriers only.
+- a71e400: The login worker now retries sign-in link updates when Windows briefly blocks file replacement. The previous link stays in place until the update succeeds.
+- Updated dependencies [1a86dae]
+- Updated dependencies [f8f1d1c]
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [30cd893]
+- Updated dependencies [fbfa755]
+  - @claudexor/harness-claude@6.12.1
+  - @claudexor/orchestrator@6.12.1
+  - @claudexor/harness-codex@6.12.1
+  - @claudexor/daemon@6.12.1
+  - @claudexor/util@6.12.1
+  - @claudexor/control-api@6.12.1
+  - @claudexor/core@6.12.1
+  - @claudexor/harness-agy@6.12.1
+  - @claudexor/workspace@6.12.1
+  - @claudexor/delivery@6.12.1
+  - @claudexor/schema@6.12.1
+  - @claudexor/acp-server@6.12.1
+  - @claudexor/artifact-store@6.12.1
+  - @claudexor/config@6.12.1
+  - @claudexor/harness-acp@6.12.1
+  - @claudexor/harness-cursor@6.12.1
+  - @claudexor/harness-fake@6.12.1
+  - @claudexor/harness-grok@6.12.1
+  - @claudexor/harness-opencode@6.12.1
+  - @claudexor/harness-raw-api@6.12.1
+  - @claudexor/mcp-server@6.12.1
+  - @claudexor/review@6.12.1
+  - @claudexor/secrets@6.12.1
+  - @claudexor/gateway@6.12.1
+
 ## 6.12.0
 
 ### Minor Changes

@@ -145,17 +145,6 @@ export function createDaemonAgentRunner(deps: {
     const runConfig = loadConfig(repoRoot);
     if (p.council) assertCouncilWidth(p.n, runtimeConcurrencyCaps.max_council_members);
     if (noProjectAsk) mkdirSync(NO_PROJECT_ROOT, { recursive: true, mode: 0o700 });
-    const orchestrator = buildRunOrchestrator({
-      accounts: deps.accounts,
-      p,
-      delegationBudgetAuthority,
-      quotaStore: () => quotaStore(),
-      // Typed per-harness refusal while a unified-accounts migration is
-      // incomplete (a crash between phases) — other harnesses keep working.
-      accountsMigrationGate,
-      runtimeConcurrencyCaps,
-      loginReadiness: deps.loginReadiness,
-    });
     const { threadId, turnId } = threads.assertKnownIds(p.threadId, p.turnId);
     const sessionCurrent = threadId
       ? captureSessionBindings(
@@ -278,6 +267,17 @@ export function createDaemonAgentRunner(deps: {
       p,
       (id) => threads.getThread(id)?.credential_profile_id,
     );
+    // Credit checks and ordinary admission must see the same explicit pin.
+    // A thread's automatic lane binding is never a pin.
+    const orchestrator = buildRunOrchestrator({
+      accounts: deps.accounts,
+      p: { ...p, credentialProfileId: requestedProfileId },
+      delegationBudgetAuthority,
+      quotaStore,
+      accountsMigrationGate,
+      runtimeConcurrencyCaps,
+      loginReadiness: deps.loginReadiness,
+    });
     const continuityContext = threadContinuityContext({
       threads,
       threadId,

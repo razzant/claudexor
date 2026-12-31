@@ -1,47 +1,34 @@
-import { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
+import type { ControlApiAddress } from "./control-api-address.js";
 export { controlApiAddress, type ControlApiAddress } from "./control-api-address.js";
 import { amountLine, laneOf, truncate } from "./live-format.js";
 import { randomUUID } from "node:crypto";
 import { preparationStopSummary } from "@claudexor/workspace";
-import type { RunOutcomeFacts } from "@claudexor/schema";
+import type { DaemonClient } from "@claudexor/daemon";
+import { mergeDaemonRunOutcome } from "./daemon-outcome.js";
 import {
-  RunOutcomeFacts as RunOutcomeFactsSchema,
+  RunOutcomeFacts,
   attachmentReadWarning,
   continuityLabel,
   isPreviousRunUnconfirmed,
   laneSwitchedFromPayload,
-  outcomeExitCode,
   processExitCode,
   runOutcomeLabel,
   unconfirmedAttachmentReads,
   WorkspacePreparedPayload,
   workspacePreparationSummary,
 } from "@claudexor/schema";
-import { CliError, handshakeRefusalError } from "./cli-error.js";
+import { print, printJsonLine } from "./cli-io.js";
+import { CliError, handshakeRefusalError, NoDaemonReply } from "./cli-error.js";
 import { consumeHandshakeIdentity, recordEngineSkew, type EngineIdentity } from "./engine-skew.js";
 import { answerInteractionFromTty, asyncDelivery } from "./interaction-prompt.js";
 export { collectInteractionAnswers } from "./interaction-prompt.js";
 
-const print = (s: string): void => {
-  process.stdout.write(s + "\n");
-};
-
-/** One CLI process-status policy for direct runs and streamed terminals — a
- * thin re-export of the ONE projection owner (D8): the lifecycle IS the exit
- * code (succeeded => 0; a "Done · needs review" run also exits 0). */
+/** Lifecycle-only exit policy (D8), including successful runs that need review. */
 export function processExitCodeForRunStatus(state: unknown): number {
   return processExitCode(typeof state === "string" ? state : "failed");
 }
 
-/** D-16 outcome-aware exit for a terminal run event: when the terminal carries
- * full outcome `facts`, the exit follows the OUTCOME (a needs_input/incomplete
- * work_state exits non-zero even on a succeeded lifecycle) via the ONE
- * projection owner; otherwise it falls back to the bare-lifecycle policy. */
-export function exitCodeForTerminalPayload(payload: Record<string, unknown>): number {
-  const parsed = RunOutcomeFactsSchema.safeParse(payload["facts"]);
-  if (parsed.success) return outcomeExitCode(parsed.data as RunOutcomeFacts);
-  return processExitCodeForRunStatus(payload["lifecycle"]);
-}
+type StreamTerminal = { status: string; facts?: RunOutcomeFacts; streamIncomplete?: boolean };
 
 /** One concise human progress line; null for heartbeats and raw deltas. */
 export function formatRunEventLine(ev: Record<string, unknown>): string | null {
@@ -198,7 +185,7 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
     case "run.completed":
       return `run completed: ${String(p["lifecycle"] ?? "succeeded")}${stopWarning}`;
     case "run.failed": {
-      const facts = RunOutcomeFactsSchema.safeParse(p["facts"]);
+      const facts = RunOutcomeFacts.safeParse(p["facts"]);
       if (facts.success) return `run ended: ${runOutcomeLabel(facts.data)}${stopWarning}`;
       return `run failed: ${truncate(String(p["error"] ?? p["status"] ?? "failed"), 200)}${stopWarning}`;
     }
@@ -294,10 +281,10 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
   };
 }
 
-// SSOT: the negotiated major lives in the schema; the re-export keeps the
-// existing CLI/MCP/ACP import path stable.
+// Re-export the schema's protocol major at the stable CLI/MCP/ACP import path.
 import {
   CONTROL_ACCOUNT_ORDER_HEADER,
+  CONTROL_ACCOUNT_POLICY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
@@ -313,9 +300,8 @@ export { CONTROL_PROTOCOL_MAJOR };
 // Only the handshake of this concrete connection can expand its vocabulary.
 const failureCodesByConnection = new WeakMap<ControlApiAddress, FailureCodesVersion>();
 
-/** One control-plane transport boundary for CLI, MCP and ACP projections.
- * It owns the Authorization bearer: a caller-supplied value is overwritten, so
- * callers pass only their own headers. Standalone fetches set their own. */
+/** CLI, MCP and ACP calls leave Authorization to this transport, which overrides
+ * caller values. Standalone fetches supply their own bearer. */
 export function controlApiFetch(
   addr: ControlApiAddress,
   path: string,
@@ -328,8 +314,9 @@ export function controlApiFetch(
         ? path
         : `/v2${path.startsWith("/") ? path : `/${path}`}`;
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${addr.token}`);
-  if (externalPath !== "/healthz") {
+  if (externalPath === "/healthz") headers.delete("Authorization");
+  else {
+    headers.set("Authorization", `Bearer ${addr.token}`);
     headers.set("X-Claudexor-Protocol-Major", String(CONTROL_PROTOCOL_MAJOR));
     // This client reads run-deadline/1 facts: the exact deadline reason and an
     // inherited deadline (its handshake also lists capabilities).
@@ -339,6 +326,7 @@ export function controlApiFetch(
     headers.set(CONTROL_FAILURE_CODES_HEADER, failureCodesByConnection.get(addr) ?? "2");
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
     headers.set(CONTROL_ACCOUNT_ORDER_HEADER, "1");
+    headers.set(CONTROL_ACCOUNT_POLICY_HEADER, "1");
     headers.set(CONTROL_CONTINUITY_DEGRADED_HEADER, "1");
   }
   if (
@@ -363,62 +351,62 @@ export function controlApiFetch(
 export async function handshakeControlApi(
   addr: ControlApiAddress,
   client = "claudexor-cli",
+  signal = AbortSignal.timeout(10_000),
 ): Promise<EngineIdentity> {
+  return readHandshake(addr, client, signal).catch((error) => {
+    if (!signal.aborted || error instanceof CliError) throw error;
+    throw new NoDaemonReply("operational", "daemon handshake timed out", {
+      code: "daemon_busy",
+      retryable: true,
+    });
+  });
+}
+
+async function readHandshake(addr: ControlApiAddress, client: string, signal: AbortSignal) {
   failureCodesByConnection.delete(addr);
   const response = await controlApiFetch(addr, "/v2/handshake", {
+    signal,
+    redirect: "manual",
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ protocolMajor: CONTROL_PROTOCOL_MAJOR, client }),
   });
+  const payload = await response.json().catch((error) => {
+    if (!response.ok || error instanceof SyntaxError) return null;
+    throw error;
+  });
   if (!response.ok) {
-    // A refusing daemon IS running — never flatten this to "not reachable"
-    // (issue #93). handshakeRefusalError keeps the server's typed problem
-    // intact; only an ACTUAL protocol mismatch gets the stop remedy + human
-    // stderr advisory (R1 C-C1, R2). Clear any earlier skew record FIRST: it
-    // belonged to a daemon this handshake can no longer see and must not
-    // annotate this refusal as stale evidence.
     recordEngineSkew(null);
-    throw handshakeRefusalError(response.status, await response.json().catch(() => null));
+    const legacy = payload as { code?: unknown; error?: unknown } | null;
+    if (!legacy?.code && response.status === 503)
+      throw new CliError("operational", "daemon did not answer in time", {
+        code: "daemon_busy",
+        retryable: true,
+      });
+    if (!legacy?.code && response.status === 401 && legacy?.error === "unauthorized")
+      throw new CliError("operational", "unauthorized", { code: "unauthorized", retryable: false });
+    throw handshakeRefusalError(response.status, payload);
   }
-  // The handshake reports the daemon's build identity precisely so a stale
-  // daemon is visible HERE instead of guessed later (QA-033a). The canonical
-  // envelope parse, echo hygiene, and the module-scoped skew record (consumed
-  // by controlProblemError as typed failure evidence) live in engine-skew.ts.
-  // A same-major skew stays ADVISORY — the protocol major gate above is the
-  // only hard fence — and is disclosed once per handshake with the remedy.
-  const identity = consumeHandshakeIdentity(await response.json().catch(() => null));
+  const identity = consumeHandshakeIdentity(payload);
   const failureCodes = readFailureCodesVersion(response.headers.get(CONTROL_FAILURE_CODES_HEADER));
   if (failureCodes) failureCodesByConnection.set(addr, failureCodes);
   if (identity.skewAdvisory) process.stderr.write(identity.skewAdvisory);
   return identity.engine;
 }
 
-/**
- * `claudexor follow <run_id>`: live SSE tail of a daemon-backed run with full
- * replay (persisted seq), bounded reconnects via Last-Event-ID, and
- * interactive TTY answering of harness questions. Exit honesty: a
- * stream that ends WITHOUT a terminal event is a LOSS (exit 1, "stream
- * lost"), never a silent success — success requires an observed terminal or
- * an `end` frame the server sent after one.
- */
-export async function followRun(runId: string, json: boolean): Promise<number> {
-  let addr: ControlApiAddress;
-  try {
-    addr = controlApiAddress();
-    await handshakeControlApi(addr);
-  } catch (err) {
-    // A typed CliError (the 426 refusal, a corrupt pointer) carries code/
-    // retryable/requiredActions — rethrow to the top-level projector so
-    // `follow --json` gets the canonical envelope (R1 C-C2). Only untyped
-    // transport errors keep the bounded message-only fallback.
-    if (err instanceof CliError) throw err;
-    process.stderr.write(`claudexor follow: ${err instanceof Error ? err.message : String(err)}\n`);
-    return 1;
-  }
-  let exitCode = 0;
-  let sawTerminal = false;
+/** Replay and follow on the negotiated connection. Preserve the terminal
+ * lifecycle and work-state facts even if the socket disappears afterwards. */
+export async function followRun(
+  runId: string,
+  json: boolean,
+  addr: ControlApiAddress,
+  standalone?: DaemonClient,
+): Promise<StreamTerminal> {
+  let terminal: StreamTerminal | undefined;
+  let damaged = false;
   let lastSeq = 0;
   const maxReconnects = 5;
+  let refused = 0;
   const promptControllers = new Map<
     string,
     { controller: AbortController; ev: Record<string, unknown>; async: boolean }
@@ -427,17 +415,23 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
   const stopPrompts = () => {
     for (const prompt of promptControllers.values()) prompt.controller.abort();
   };
-  const finish = async (code: number): Promise<number> => {
+  const finish = async (loss = "stream ended without a terminal event") => {
     stopPrompts();
     await promptTail;
-    return code;
+    if (!terminal && damaged) loss = `damaged event frame. ${loss}`;
+    if (!terminal) throw new CliError("operational", loss, { code: "run_observation_lost" });
+    if (damaged) {
+      terminal.streamIncomplete = true;
+      if (!json)
+        process.stderr.write("claudexor: damaged event frame. Run output may be incomplete.\n");
+    }
+    return terminal;
   };
   const queueInteractionPrompt = (ev: Record<string, unknown>) => {
     const interactionId = eventInteractionId(ev);
     if (!interactionId || promptControllers.has(interactionId)) return;
     const async = asyncDelivery(ev["payload"]);
-    // A blocking question never waits behind a non-blocking prompt: open async
-    // prompts are set aside and asked again after it, still unanswered.
+    // Set aside async prompts while a blocking question owns stdin.
     const setAside: Record<string, unknown>[] = [];
     if (!async)
       for (const [id, open] of promptControllers) {
@@ -454,9 +448,7 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
           await answerInteractionFromTty(controlApiFetch, addr, runId, ev, controller.signal);
         }
       } catch {
-        // Prompt delivery is a best-effort TTY projection. The run stream and
-        // its terminal remain authoritative; transport errors are surfaced by
-        // the ordinary interaction/readback paths without breaking follow.
+        // Prompt delivery is best effort. Keep following the run.
       } finally {
         if (promptControllers.get(interactionId)?.controller === controller) {
           promptControllers.delete(interactionId);
@@ -466,27 +458,58 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
     promptTail = promptTail.then(runPrompt, runPrompt);
     for (const later of setAside) queueInteractionPrompt(later);
   };
-  // One formatter for the whole follow, reconnects included: a resumed stream
-  // replays from Last-Event-ID, and the dedup state has to span that seam.
+  // Keep formatter deduplication across Last-Event-ID reconnects.
   const formatLine = createRunEventLineFormatter();
 
   const handleFrame = async (name: string, data: string): Promise<"continue" | "end"> => {
     if (name === "end") return "end";
-    if (!data) return "continue";
+    if (!data && name !== "malformed") return "continue";
     let ev: Record<string, unknown>;
     try {
       ev = JSON.parse(data) as Record<string, unknown>;
     } catch {
+      damaged = true;
       return "continue";
     }
+    if (name === "malformed" || !ev || typeof ev !== "object" || Array.isArray(ev)) {
+      damaged = true;
+      return "continue";
+    }
+    const type = ev["type"];
+    let correction: string | undefined;
+    if (type === "run.completed" || type === "run.failed" || type === "run.blocked") {
+      const id = typeof ev["run_id"] === "string" ? ev["run_id"] : "";
+      const job = id && id !== runId ? await standalone?.status(runId).catch(() => null) : null;
+      const bound = id && (id === runId || (job?.id === runId && job.runId === id));
+      const payload = (ev.payload ?? {}) as Record<string, unknown>;
+      const facts = RunOutcomeFacts.safeParse(payload.facts).data;
+      const status =
+        payload.lifecycle === undefined
+          ? facts?.lifecycle
+          : RunOutcomeFacts.shape.lifecycle.safeParse(payload.lifecycle).data;
+      if (!bound || !status || (facts && facts.lifecycle !== status)) {
+        damaged = true;
+        return "continue";
+      }
+      stopPrompts();
+      if (job) {
+        const out = mergeDaemonRunOutcome(
+          { jobId: runId, runId: id, runDir: "", status, outcomeFacts: facts },
+          job,
+        );
+        terminal ??= { status: out.status, facts: out.outcomeFacts };
+        if (terminal.status !== status) {
+          const label = terminal.facts ? runOutcomeLabel(terminal.facts) : terminal.status;
+          correction = `run ended: ${label}`;
+        }
+      } else terminal ??= { status, facts };
+    }
+    if (json) printJsonLine(ev);
     if (typeof ev["seq"] === "number" && Number.isFinite(ev["seq"])) lastSeq = ev["seq"] as number;
-    if (json) {
-      print(JSON.stringify(ev));
-    } else {
-      const line = formatLine(ev);
+    if (!json) {
+      const line = correction ?? formatLine(ev);
       if (line) print(line);
     }
-    const type = String(ev["type"] ?? "");
     // A discard reports a lost reply. It can arrive after the next prompt opens.
     if (
       type === "interaction.answered" ||
@@ -500,18 +523,8 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
           ?.controller.abort({ kind: "interaction_resolved", event: type });
       }
     }
-    if (type === "run.completed" || type === "run.failed" || type === "run.blocked") {
-      sawTerminal = true;
-      stopPrompts();
-      // The lifecycle IS the exit code (D8): run.blocked fires on a SUCCEEDED
-      // lifecycle (needs review) and therefore exits 0 — "Done · needs review".
-      const payload = (ev["payload"] ?? {}) as Record<string, unknown>;
-      exitCode = exitCodeForTerminalPayload(payload);
-    }
     if (type === "interaction.requested" && !json) {
-      // Keep consuming SSE while the terminal owns stdin. A disabled question
-      // has no deadline, so awaiting it inline would prevent this same loop
-      // from observing the cancel/terminal event that must close the prompt.
+      // Awaiting stdin here would block the very event that closes the prompt.
       queueInteractionPrompt(ev);
     }
     return "continue";
@@ -528,21 +541,23 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
     let res: Response;
     try {
       res = await controlApiFetch(addr, `/runs/${encodeURIComponent(runId)}/events`, {
+        // A refused redirect target says nothing about delivery to the first hop.
+        ...(standalone && { redirect: "error" }),
         headers: {
           Accept: "text/event-stream",
           ...(lastSeq > 0 ? { "Last-Event-ID": String(lastSeq) } : {}),
         },
       });
-    } catch {
-      continue; // transport refusal (daemon restarting) — retry with backoff
-    }
-    if (res.status === 404) {
-      process.stderr.write(`claudexor follow: no such run '${runId}'\n`);
-      return finish(1);
-    }
-    if (!res.ok || !res.body) {
+    } catch (error) {
+      if (
+        error instanceof TypeError &&
+        (error.cause as NodeJS.ErrnoException | undefined)?.code === "ECONNREFUSED"
+      )
+        refused++;
       continue;
     }
+    if (res.status === 404) return finish(`no such run '${runId}'`);
+    if (!res.ok || !res.body) continue;
     const decoder = new TextDecoder();
     let buffer = "";
     let dataLines: string[] = [];
@@ -558,13 +573,7 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
             const outcome = await handleFrame(eventName, dataLines.join("\n"));
             dataLines = [];
             eventName = "message";
-            if (outcome === "end") {
-              if (sawTerminal) return finish(exitCode);
-              // Server-side end WITHOUT a terminal event (interrupted run,
-              // never-materialized job): the run did not finish cleanly.
-              process.stderr.write("claudexor follow: stream ended without a terminal event\n");
-              return finish(1);
-            }
+            if (outcome === "end") return finish();
             continue;
           }
           if (line.startsWith(":")) continue;
@@ -575,12 +584,11 @@ export async function followRun(runId: string, json: boolean): Promise<number> {
     } catch {
       /* mid-stream transport drop — fall through to reconnect */
     }
-    if (sawTerminal) return finish(exitCode);
+    if (terminal) return finish();
   }
-  process.stderr.write(
-    `claudexor follow: stream lost after ${maxReconnects} reconnects (no terminal event observed)\n`,
-  );
-  return finish(1);
+  if (standalone && refused === maxReconnects + 1)
+    return finish(`Follow request was not sent. All ${refused} connections were refused.`);
+  return finish(`stream lost after ${maxReconnects} reconnects (no terminal event observed)`);
 }
 
 function eventInteractionId(ev: Record<string, unknown>): string | null {

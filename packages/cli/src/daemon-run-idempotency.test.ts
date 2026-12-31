@@ -18,6 +18,18 @@ afterEach(() => {
 });
 
 describe("enqueueAndAwait caller idempotency", () => {
+  it("preserves the original actions and retryability of a confirmed refusal", async () => {
+    const body = {
+      code: "invalid_output_schema",
+      message: "invalid schema",
+      retryable: true,
+      requiredActions: ["fix the output schema and retry the run"],
+      context: { jobId: "job-f", state: "failed" },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body, { status: 422 })));
+    await expect(enqueueAndAwait({} as never, addr, request)).rejects.toMatchObject(body);
+  });
+
   it("uses the caller key only for launch, keeping registration and the body separate", async () => {
     const posts: Array<{ url: string; key: string | null; body: unknown }> = [];
     vi.stubGlobal(
@@ -93,9 +105,12 @@ describe("enqueueAndAwait caller idempotency", () => {
     vi.stubGlobal("fetch", fetch);
     const client = {
       enqueue: vi.fn().mockResolvedValue({ id: "child" }),
-      status: vi
-        .fn()
-        .mockResolvedValue({ state: "running", runId: "run-child", runDir: "/fixture" }),
+      status: vi.fn().mockResolvedValue({
+        id: "child",
+        state: "running",
+        runId: "run-child",
+        runDir: "/fixture",
+      }),
     };
     const body = { ...request, parentRunId: "parent", delegatedFromRunId: "parent" };
     await expect(

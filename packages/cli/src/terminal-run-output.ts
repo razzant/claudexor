@@ -1,4 +1,3 @@
-import { projectOutcomeBanner } from "./daemon-run.js";
 import {
   attachmentReadFact,
   isTerminalLifecycle,
@@ -17,6 +16,7 @@ import {
 import { projectTerminalDetailFields } from "./run-facts-projection.js";
 import { creditAdmissionLines, creditAttempts } from "./account-credits-output.js";
 import {
+  projectOutcomeBanner,
   projectRunFailure,
   projectRunRoute,
   projectRunRouteControls,
@@ -31,7 +31,10 @@ type TerminalRunOutputOptions = {
 
 /** Human terminal projection of the daemon-owned typed remedies. */
 export function terminalRunRequiredActionLines(out: DaemonRunOutcome): string[] {
-  return (out.errorRequiredActions ?? []).map((action) => `  next: ${action}`);
+  return [
+    ...(!out.runDir && out.jobId ? [`  job: ${out.jobId}`] : []),
+    ...(out.errorRequiredActions ?? []).map((action) => `  next: ${action}`),
+  ];
 }
 
 /** The ordinary run's server-owned headline, route and delegation lines. */
@@ -111,6 +114,8 @@ export function projectTerminalRunOutput(
     runId: out.runId,
     runDir: out.runDir,
     status: out.status,
+    ...(out.outcomeFacts && { outcomeFacts: out.outcomeFacts }),
+    ...(out.streamIncomplete && { streamIncomplete: true }),
     jobId: out.jobId,
     mode,
     ...(options.threadId ? { threadId: options.threadId } : {}),

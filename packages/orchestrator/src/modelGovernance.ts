@@ -100,6 +100,7 @@ import {
 } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { launchAdmitted } from "./auth-route-classification.js";
+import { carrySelectedLogin } from "./account-policy.js";
 import { routeControlsEvent, type RouteControlSource } from "./routeControls.js";
 import { engineModelHandoff } from "./model-handoff.js";
 import { stampObservedModelCatalogMatch, type ModelHandoff } from "./observed-model-telemetry.js";
@@ -416,6 +417,12 @@ export async function* runModelGovernedRoute(
 ): AsyncIterable<HarnessEvent> {
   const missingModel = missingRouteModel(routed.adapter, spec.model_hint);
   if (missingModel) throw new ModelSelectionRequiredError(missingModel);
+  const selected = spec.extra.selectedLogin;
+  carrySelectedLogin(
+    spec.credential_profile,
+    typeof selected === "function" ? selected() : routed.quotaAdmission?.profile,
+    routed.familyMemberBlock?.loginGeneration,
+  );
   let nativeModel: string | null = null;
   let preparedEffort: EffortResolution | undefined;
   let catalog: readonly HarnessModel[] = [];
@@ -451,7 +458,13 @@ export async function* runModelGovernedRoute(
     spec = { ...spec, processing: prepared.receipt, processing_cost_basis: prepared.costBasis };
   }
   const credit = selectedRunCredit(spec, routed.quotaAdmission);
-  if (!credit) spec = familyAccount.admitFamilyMember(spec, nativeModel, routed.familyMemberBlock);
+  if (!credit)
+    spec = familyAccount.admitFamilyMember(
+      spec,
+      nativeModel,
+      routed.familyMemberBlock,
+      dispatch.telemetry?.limitedProfiles,
+    );
   const model = spec.model_hint?.trim();
   const unverified: string[] = [];
   const instanceChoice = routed.adapter.modelRequirement?.instanceChoice;
@@ -558,6 +571,13 @@ export async function* runModelGovernedRoute(
     if (abortSignalFromSpec(spec)?.aborted) return;
     markProfileDispatchStarted(spec);
   }
+  if (!credit)
+    familyAccount.assertPendingAssignment(
+      spec,
+      nativeModel,
+      routed.familyMemberBlock,
+      dispatch.telemetry?.limitedProfiles,
+    );
   const sent = truth?.observation ? withDispatchModelCatalog(spec, truth.observation) : spec;
   dispatch.onHandoff?.(engineModelHandoff(dispatch.fallbackFrom, sent, rows, preparedEffort));
   const events = stampObservedModelCatalogMatch(

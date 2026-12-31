@@ -2901,6 +2901,46 @@ describe("createClaudeModelAdapter", () => {
     });
   });
 
+  it("reports a Claude transport failure after four CLI retries in one launch", async () => {
+    const stdout = readFileSync(
+      new URL("../fixtures/signals/scripted-connection-failed.jsonl", import.meta.url),
+    );
+    const h = harness(() => ({ ...ok(stdout), code: 1 }));
+    const ctx = context(h, { captureFailureEvidence: true });
+    const result = ModelCallResult.parse(await h.adapter.invoke(request(), ctx));
+    expect(ctx.onDispatch).toHaveBeenCalledTimes(1);
+    expect(h.calls).toHaveLength(1);
+    expect(result.failureEvidence?.bodyBase64).toBe(stdout.toString("base64"));
+    const noticeText = "fixture-synthetic-notice-marker";
+    expect(stdout.includes(noticeText)).toBe(true);
+    expect(JSON.stringify(result.problem)).not.toContain(noticeText);
+    const provenance = result.cost.provenance.join(" ");
+    expect(provenance).toMatch(/\b0 provider responses\b/);
+    expect(provenance).toMatch(/\b4 API retries\b/);
+    expect(result).toMatchObject({
+      outcome: "unknown",
+      message: null,
+      route: { model: null },
+      usage: { input_tokens: 0, output_tokens: 0 },
+      cost: { knowledge: "unknown", cashUsd: null },
+      problem: {
+        code: "transport_unknown",
+        retryable: false,
+        context: {
+          apiError: "connection_failed",
+          errorCode: "ECONNRESET",
+          nativeSubtype: "success",
+          terminalReason: "api_error",
+          providerResponses: 0,
+          apiRetries: 4,
+          continuationRequests: 0,
+          failure: { cause: "transport_unknown", scope: "unknown", generation: "unknown" },
+        },
+      },
+    });
+    expect(result.problem?.context).not.toHaveProperty("requestDelivery");
+  });
+
   it("proves nothing was sent only when the child never started", async () => {
     const enoent = Object.assign(new Error("spawn claude ENOENT"), {
       code: "ENOENT",
@@ -2916,10 +2956,11 @@ describe("createClaudeModelAdapter", () => {
       code: "transport_not_delivered",
       context: {
         generationStarted: false,
-        requestDelivery: { state: "not_delivered" },
-        failure: { generation: "not_started" },
+        requestDelivery: { state: "not_delivered", basis: "process_not_started" },
+        failure: { cause: "transport_not_delivered", generation: "not_started" },
       },
     });
+    expect(missing.calls).toHaveLength(1);
     // No model answered and no option was applied; dispatch kept the attempt.
     expect(result.route.model).toBeNull();
     expect(result.appliedOptions).toEqual({});

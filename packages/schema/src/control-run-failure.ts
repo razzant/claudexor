@@ -244,22 +244,23 @@ export const PoolAttemptFailure = z
   .describe("Per-try account attribution of a failed execution try (diagnostic evidence only).");
 export type PoolAttemptFailure = z.infer<typeof PoolAttemptFailure>;
 
-/** Why quota admission refused an account: the owner's saved headroom reserve
- * (the provider may still serve it) or the provider's own observed limit. */
+/** Admission can also refuse a protected account when its week is unknown. */
 export const QuotaRefusalBasis = z.enum(["owner_reserve", "provider_window", "provider_cooldown"]);
 export type QuotaRefusalBasis = z.infer<typeof QuotaRefusalBasis>;
 
 export const QuotaRefusal = z
   .object({
     basis: QuotaRefusalBasis.describe(
-      "owner_reserve: usage reached the saved headroom_threshold below 100% while the provider reports quota left; provider_window: the provider reports the window spent; provider_cooldown: a provider rate-limit cooldown is in force.",
+      "owner_reserve means usage reached the harness or account reserve, or a current reading could not confirm the account's weekly reserve (constraintId and usedRatio are null). provider_window means the provider reports a spent window. provider_cooldown means a provider rate-limit cooldown is in force.",
     ),
     constraintId: z.string().nullable().describe("The refusing quota window, when known."),
     usedRatio: z.number().min(0).max(1).nullable().describe("Its observed usage, when known."),
     threshold: z
       .number()
       .nullable()
-      .describe("The headroom_threshold the decision applied, when it applied one."),
+      .describe(
+        "Usage ratio at the cutoff, or null if no threshold applied. This is the harness headroom_threshold or (100 - weekly_keep_percent) / 100 for an account's weekly reserve, even when weekly usage is unknown.",
+      ),
   })
   .describe(
     "Machine-readable basis of a quota-admission refusal; it is not an authentication or billing verdict.",
