@@ -1529,21 +1529,26 @@ whose only proof was withheld (`not_run`), and with none left the run fails
 ledger then refuses an admitted route's send whose billing is unknown or
 metered (`finite_zero` at a $0 limit). Plan, Agent, Deep Scan, review and the
 manual `doctor` and `auth` probes stay full.
-An absent/logged-out source is `unavailable + not_run`; a probe failure that
-cannot decide source presence is `unknown + not_run`; present but wrong or
-unusable source material is `available + failed`. A vendor's exactly recognized
-reason for refusing a signed-in account adds `verification_reason`
-(`unsupported_location`, #793): no login cures it, so a reason-aware client
-shows it and offers management instead of a sign-in prompt. Engine readers
-honour it only beside `available + failed` from `vendor` on a status that is
-not stale (`isUnsupportedLocationStatus`), the macOS app only beside those
-three values. HTTP readers
-receive it only with `x-claudexor-profile-reasons: 1` (`Vary`; profile listing,
-snapshot, create and update); without it the status keeps its earlier exact
-shape, which earlier readers still decode but some present as a sign-in
-prompt. The Antigravity entry of the
-[harness stream reference](INTEGRATIONS.md#harness-stream-reference) gives the
-deployment order.
+
+### Sign-in states
+
+| Availability + verification | Meaning |
+| --- | --- |
+| `available + passed` | Passed the stated check. Only `vendor` confirms acceptance. |
+| `available + not_run` | Present, unverified |
+| `unavailable + not_run` | Missing login |
+| `unknown + not_run` | Inconclusive check |
+| `unavailable + failed` | `vendor` logout (Antigravity or Grok) or `local_store` route failure |
+| `available + failed` | Wrong or unusable credential, or location refusal |
+
+The stock Grok probe leaves unconfirmed logins unknown. On an exact
+`verification_reason: unsupported_location` (#793), offer account management.
+The account is signed in. Both macOS and the engine require `available + failed`
+from `vendor`. The engine also requires a non-stale status (`isUnsupportedLocationStatus`).
+Profile list, snapshot, create and update expose the reason only with
+`x-claudexor-profile-reasons: 1` (`Vary`). Older clients retain the old shape
+and may suggest sign-in. See [deployment order](INTEGRATIONS.md#harness-stream-reference).
+
 Claude's native `auth status` probe keeps that distinction under transient
 child-process or Keychain transport failure: concurrent reads of one exact
 store with matching launcher, program, provider selectors and working directory
@@ -2257,13 +2262,13 @@ the atomic snapshot, whose admission read comes from the same refresh cycle as
 its response and cursor) and model-operation account selection use the same
 admission projection, so `next_up` never names a row run admission refuses; the
 quota display, the Accounts cards and refresh demand keep aggregate freshness.
-A refusal's window, usage and recheck time describe its controlling evidence: a
-provider block's own window and release when one decides, else the breaching
-window, which is a provider-spent (100%) window whenever one breaches. Usage
-observed on a different window is omitted rather than attached. Within one
-snapshot a block names the window that owns its earliest release, with that
-window's kind. The release is a recheck instant, not a promise that the whole
-account is ready then. A typed usage refusal with no reopening time (#558) is
+A refusal reports one limit's window, usage and recheck time. An active,
+applicable `reopening: "unknown"` in the registry or current try takes priority.
+Otherwise use the registry's provider block, then the try's typed limit, then
+the breaching window (provider-spent first). Omit other windows' usage and
+leave undated limits without a reset. Within a snapshot the earliest release
+determines the window and its kind. Recheck then, as other windows may still
+block the account. A typed usage refusal with no reopening time (#558) is
 not known to be a window a timer reopens: Codex's one code also covers a
 workspace out of credits. It enters the existing reactive cooldown under the
 engine-owned identity `cooldown:reopening_unknown` with no measured usage
@@ -2632,13 +2637,12 @@ poll's repeat time (`usage_at`) for up to five minutes. All applicable windows
 must still pass `headroom_threshold`. Stored times decide provider exhaustion.
 A repeat cannot unlock native credits.
 
-A missing week or 100% reserve stops new work. Allow for poll lag and ongoing
-runs. Provider blocks outrank reserves. In Auto, a ready login's `owner_reserve`
-bars credits through rotation, even for a binding outside the list. The first
-paid send rechecks holds on visited accounts, excluding rejected logins.
-A Codex pin checks only its
-login and shared allowance. A Claude pin still requires
-[pool exhaustion](#native-credit-admission) to spend.
+A missing week stops new work. Allow for poll lag and ongoing runs. Provider
+blocks outrank reserves for admission. In Auto, a ready login's `owner_reserve`
+bars credits through rotation, even on a binding outside the list. The first
+paid send rechecks holds on visited logins except rejected ones.
+A Codex pin checks only its login and shared allowance. A Claude pin still
+requires [pool exhaustion](#native-credit-admission) to spend.
 
 **Bonus reset.** Only a granted, active, unspent reset that clears the week
 and names its expiry counts, for five minutes from the poll.
@@ -2698,11 +2702,15 @@ harnesses and proven Codex sharers supply readings. An absent journal leaves
 weekly reserves closed. An unreadable required journal fails review. Review starts no daemon, refreshes no vendor quota and has
 no live login generations, marks or credit grants.
 
-A refused pin keeps `subscription_window_exhausted` with basis `owner_reserve`, and the
-`route.profile.headroom_exceeded` event adds `weekly_keep_percent`. When no account is
-left, the `credential_pool_exhausted` problem lists those held back by these rules in
-`heldAccounts`. An ordinary `route.account.pool_selected` adds `bonus_expires_at` (or
-null) under `prioritize_expiring_bonus`.
+On a pin, a weekly reserve alone gives `subscription_window_exhausted` with
+basis `owner_reserve`. Only then does `route.profile.headroom_exceeded` add
+`weekly_keep_percent`. Even at 100%, a provider block keeps its basis and
+a binding collective threshold (e.g. 0.8 with no weekly reading) keeps its value.
+Model pool refusals list holds in `heldAccounts`. A pin or late catalog check
+adds only a full reserve, which prevents new work even after a reset. Outside
+shared outages it adds no pool cause or date, even on catalog or family rechecks.
+Accounts shows it on spent windows too. With `prioritize_expiring_bonus`, ordinary
+`route.account.pool_selected` adds `bonus_expires_at` (or null).
 
 `quota.policy.poll` stores each row's extra-usage state, bonus expiries and a
 one-way digest of the confirmed allowance. Only a fresh usage poll repeating the stored
@@ -4946,37 +4954,37 @@ generation, not dispatch, and a Standard follow-up is the caller's separate
 request and reservation. No engine retry is added; generic auth/quota failures,
 timeouts, unknown outcomes and in-stream failures provide no such proof.
 
-The operation catalog and generated endpoint reference below are the wire SSOT.
-Account Auto reuses the existing compatible pool, preferring the prior suitable
-profile; an explicit pin never rotates. A typed catalog refusal excludes that
-account for the rest of the selection epoch and hands selection to the next
-candidate, while a pin refuses with that same typed refusal. A failed quota
-observation feeds the pool's existing quota owner, with no second retry planner
-or account store. Cooldown evidence is written only when the vendor named a reset
-time or retry delay; a refusal carrying neither creates no cooldown rather than a
-block until an invented time. The exception is a refusing Claude Code window,
-which records the undated cooldown a native Claude session records, scoped to
-the models that window binds. Pool refusal is projected
-from typed per-account causes: an all-quota pool is
-`subscription_window_exhausted`, an all-authentication pool is `auth_required`,
-and a mixed, unknown, empty or disabled pool stays unavailable with compact
-`poolCause` evidence; `credential_pool_exhausted` alone does not prove quota
-exhaustion. A selection in which every account it tried failed to connect to the
-provider is a network outage, not an exhausted pool: retryable
-`catalog_unavailable` with `poolCause: network`, the connection `errorCode`, and the
-causes of the accounts it could not try in `poolCauses`. A DNS failure that names
-that endpoint's own host proves the outage for this source: the refusal carries
-`networkScope: "shared_endpoint"`. The selection stops catalog reads and account
-picks for that operation. An already-read fallback keeps its priority and live
-recheck; generation additionally needs a bound account and an available probe.
-The adapter still verifies the account before using that catalog. Neither a
-blocked handoff nor a later generation refusal starts another catalog sweep;
-the shared refusal preserves known causes, including model-scoped refusals and
-a local probe's confirmed missing login. It does not infer a reason for an unknown or unprobed account.
-A failure scoped to one account (its own route, proxy or credential) leaves the
-remaining accounts eligible. Legacy selected-account catalog reads obey the same current quota admission
-without starting a generation. The opt-in account view enumerates enabled
-inventories separately, as described [above](#processing-and-account-catalogs).
+The operation catalog and generated endpoint reference define the protocol.
+Auto prefers a suitable prior profile. A typed catalog refusal excludes that
+account for the rest of the selection epoch. Auto tries the next compatible one.
+Pins return their refusal without rotating. The pool handles quota read failures
+without a separate retry planner or store. Cooldowns need a vendor reset or retry
+delay to avoid an invented reopening time. Claude Code's undated cooldown applies
+only to the refused window's models.
+
+Pool refusal alone proves no quota limit. Model calls in Auto report
+`subscription_window_exhausted` for quota (`poolCause: quota`), `auth_required`
+for missing logins (`auth`) and `credential_pool_exhausted` for both (`mixed`),
+keeping the quota `resetsAt`. Only ready accounts date the pool. Unknown, empty
+or disabled pools give `poolCause: unavailable` and null `resetsAt`. Only then
+do proven limits add `quotaResetsAt` (earliest reset, null if any is undated).
+`signInAccounts` orders eligible logins (no keys or tokens) by `state` (`required`
+before `unknown`), then `credentialProfileId`. Run and rotation failures keep the
+message, `code`, `resetsAt`, `quotaRefusal`, `credentialReadiness` and `nextActions`.
+Only model responses expose `poolCauses`, `quotaResetsAt`, `signInAccounts` and
+`heldAccounts` as fields.
+
+If all catalog connections fail, retryable `catalog_unavailable` carries
+`poolCause: network`, `errorCode` and untried accounts' known `poolCauses`.
+DNS failure (`networkScope: "shared_endpoint"`) ends catalog reads and account
+picks for this operation only. Shared outages keep model-specific refusals and
+admission causes in `poolCauses`. Confirmed local logout counts as `unavailable`,
+an unspent 100% reserve as `quota`. Prior fallback reads keep priority and live recheck.
+Adapters verify accounts before catalog use. Generation needs a bound account
+and an available probe. Blocked handoffs and generation refusals never restart
+discovery. Route, proxy or credential failures affect one account. Legacy selected-account
+reads check quota without generation. The opt-in view lists enabled
+[inventories separately](#processing-and-account-catalogs).
 
 A failed or interrupted operation, or one cancelled before starting, names its
 requested model as problem context `requestedModel` when known; `route.model`

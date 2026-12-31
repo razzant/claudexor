@@ -333,6 +333,8 @@ export function selectFromAccountPool(
   for (const candidate of ranked) {
     if (candidate.verdict.kind !== "exhausted") continue;
     if (candidate.verdict.basis !== "owner_reserve") reserveOnly = false;
+    // A full reserve rules out reopening, but cannot erase evidence of a spent window.
+    if (args.rules?.of(candidate.profile.profile_id).weeklyKeepPercent === 100) continue;
     if (candidate.verdict.reopening === "unknown") reopeningUnknown = true;
     if (candidate.verdict.weeklyUsage === "unknown") weekUnknown = true;
     if (candidate.verdict.resets_at === null) continue;

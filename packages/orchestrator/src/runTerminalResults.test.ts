@@ -31,6 +31,27 @@ function written(failure: Parameters<typeof writeFailure>[2]) {
 
 const base = { phase: "harness", category: "harness_error", safeMessage: "at capacity" };
 
+it.each([
+  ["unread week", 0.8, null, null, "fresh poll"],
+  ["full reserve", 0, null, null, "leaves no quota"],
+  ["dated reserve", 0.8, 0.85, "2099-01-01T00:00:00Z", "wait for the reset"],
+] as const)("writes the reserve remedy (%s)", (_, threshold, usedRatio, resetsAt, advice) => {
+  const { parsed } = written({
+    ...base,
+    category: "harness_unavailable",
+    code: "subscription_window_exhausted",
+    quotaRefusal: {
+      basis: "owner_reserve",
+      threshold,
+      usedRatio,
+      constraintId: usedRatio === null ? null : "seven_day",
+    },
+    resetsAt,
+  });
+  expect(parsed.nextActions[0]).toContain(advice);
+  if (threshold > 0) expect(parsed.nextActions.join(" ")).not.toContain("leaves no quota");
+});
+
 describe("writeFailure vendorFailure", () => {
   it.each([{}, { vendorFailure: null }])(
     "writes an explicit null without vendor evidence (%j)",

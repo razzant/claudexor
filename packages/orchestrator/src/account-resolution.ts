@@ -1,9 +1,6 @@
-import type { QuotaRequestKind } from "@claudexor/schema";
 import {
-  pinnedWindowBlocked,
-  quotaRefusalResetsAt,
+  pinnedQuotaRefusal,
   quotaRefusalWithScope,
-  subscriptionWindowExhausted,
   usageRefusalText,
 } from "./quota-refusal-scope.js";
 import type {
@@ -14,6 +11,7 @@ import type {
   CredentialUnusableObservation,
   ModelSubstitutionObservation,
   PreProgressRefusalObservation,
+  QuotaRequestKind,
   QuotaSnapshot,
 } from "@claudexor/schema";
 import {
@@ -38,7 +36,7 @@ import {
   profileQuotaBlock,
   withPoolRefusalRows,
 } from "./credential-cooldown.js";
-import { readyProfilesForRotation } from "./credential-differential.js";
+import { pollerCredentialRejections, readyProfilesForRotation } from "./credential-differential.js";
 import {
   applicableCredentialUnusable,
   composeCredentialProfileEvidence,
@@ -229,12 +227,6 @@ export async function resolveAccountForRun(
   const rulesOver = ({ accountFacts }: VendorQuotaObservations) =>
     new AccountRules({ registry, harnessId, policy, facts: accountFacts });
   if (ctx.pinnedProfile) {
-    // D-U6: strict pin. A fresh exhausted window refuses with its reset time;
-    // unknown/stale quota never refuses (D3 freshness) — but an OBSERVED live
-    // block (A4: reactive cooldown / spent window, stale-but-live included)
-    // refuses too, since a cooldown instant is absolute clock truth. Of the
-    // owner's rules only the weekly reserve holds for a pin, and there an
-    // unknown week refuses as well.
     const pinned = selectLogin(ctx.pinnedProfile, ctx.bindingGeneration);
     // A7: a prior typed auth/credential failure is stronger than the adapter's
     // bounded stale LKG. Check the ledger before quota or stale admission so a
@@ -249,15 +241,17 @@ export async function resolveAccountForRun(
       },
     );
     if (dead) throw pinnedCredentialUnusable(pinned.profile_id, harnessId, dead);
-    // A provider block outranks the owner's reserve whatever the threshold
-    // (#318): a spent window is never relabelled as a discretionary reserve.
     const rules = rulesOver(quota);
-    const { breach, block } = rules.limits({ ...usageOf, snapshots, profile: pinned });
-    if (!breach && !block) return pinned;
-    const refusal = block
-      ? pinnedWindowBlocked(pinned.profile_id, harnessId, block, breach)
-      : subscriptionWindowExhausted(pinned.profile_id, harnessId, breach!);
+    const limits = rules.limits({ ...usageOf, snapshots, profile: pinned });
+    const refusal = pinnedQuotaRefusal(
+      pinned.profile_id,
+      harnessId,
+      rules.of(pinned.profile_id),
+      limits,
+    );
+    if (!refusal) return pinned;
     // Window, usage, reset and basis all describe the refusal's controlling evidence.
+    const { breach } = limits;
     const basis = refusal.quotaRefusal;
     if (
       ctx.creditAdmission &&
@@ -284,7 +278,7 @@ export async function resolveAccountForRun(
       constraint_id: basis?.constraintId ?? null,
       used_ratio: basis?.usedRatio ?? null,
       threshold: breach?.threshold ?? headroomThreshold,
-      resets_at: quotaRefusalResetsAt(breach, block),
+      resets_at: refusal.resetsAt,
       basis: basis?.basis ?? null,
       ...(basis?.basis === "owner_reserve" && breach?.weekly_keep_percent
         ? { weekly_keep_percent: breach.weekly_keep_percent }
@@ -414,6 +408,7 @@ export async function resolveAccountForRun(
   let poolEvidence = { quota, unusable: ctx.unusable };
   const readEvidence = readPoolEvidence && (() => (poolEvidence = readPoolEvidence()));
   let boundStatus: CredentialProfileStatus | undefined;
+  let boundObserved: CredentialProfileStatus | undefined;
   let outsideBinding: CredentialProfile | undefined;
   let boundSwitchReason: string | null = null;
   if (boundId) {
@@ -423,16 +418,16 @@ export async function resolveAccountForRun(
     const bound = pool.find((row) => row.profile_id === boundId);
     const evidence = { ...poolEvidence, model, route: "vendor_native" as const };
     const dead = bound ? applicableCredentialUnusable(bound, evidence) : null;
-    const kept = heldByRule(rulesOver(quota).of(boundId), null);
+    const rule = rulesOver(quota).of(boundId);
     if (ctx.excludedProfileIds?.has(boundId)) {
       // Excluded because its list lacks the model, because the member a family resolved
       // to there is spent, or because the vendor refused its login: no cause is claimed here.
       boundSwitchReason = "this request already found the bound account unable to serve it";
     } else if (bound && dead) {
       boundSwitchReason = `the bound account's credential is unusable (${dead.code})`;
-    } else if (bound && kept) {
+    } else if (bound && rule.excluded) {
       // Leaving automatic choices ends a binding too; becoming a reserve does not.
-      boundSwitchReason = `held back by account settings: ${kept}`;
+      boundSwitchReason = `held back by account settings: ${heldByRule(rule, null)}`;
     } else if (bound) {
       boundStatus = await probeCredentialProfileStatus(bound, probe);
       // Local observations may have changed while the login probe was pending.
@@ -441,6 +436,7 @@ export async function resolveAccountForRun(
         ...evidence,
         ...current,
       });
+      boundObserved = status;
       const boundQuota = current?.quota ?? { ...quota, snapshots };
       const rules = rulesOver(boundQuota);
       // A4: an observed live block on the bound row (reactive cooldown /
@@ -559,8 +555,14 @@ export async function resolveAccountForRun(
   }
   const candidates = () =>
     poolExhaustionCandidates(
-      { ...ctx, ...poolEvidence, quota: poolQuota, snapshots: poolQuota.snapshots },
+      { ...ctx, quota: poolQuota, snapshots: poolQuota.snapshots },
       outsideBinding ? new Set([...readyProfileIds, outsideBinding.profile_id]) : readyProfileIds,
+      [...poolEvidence.unusable, ...pollerCredentialRejections(poolQuota)],
+      // A binding outside the rotation list was probed separately. It is evidence
+      // for this refusal only, never for the pool's entitlement ranking.
+      boundObserved && !observed.has(boundObserved.profile_id)
+        ? new Map(observed).set(boundObserved.profile_id, boundObserved)
+        : observed,
     );
   if (recentAsk) {
     try {
@@ -578,9 +580,8 @@ export async function resolveAccountForRun(
     harnessId,
     model,
     requestKind: ctx.requestKind,
-    // The triggering subject of a preflight pool refusal is the thread's
-    // bound row when one exists (its exhaustion is what forced the pool
-    // decision); a fresh unbound run has no subject of its own.
+    // The bound account's refusal forced this pool choice. An unbound run
+    // has no triggering account before dispatch.
     profileId: boundId,
     reason: "profile_headroom_preflight",
     candidates: candidates(),

@@ -9,6 +9,7 @@ import {
   CredentialProfile,
   GlobalConfig,
   QUOTA_SOURCE_TRAITS,
+  type ControlPoolNextUp,
   type CredentialProfileStatus,
   type QuotaSnapshot,
   type QuotaSource,
@@ -170,4 +171,88 @@ it("names a live provider block before the weekly reserve", async () => {
   });
   claude.quota.constraints.pop();
   expect(await reason()).toMatchObject({ kind: "none", reason: expect.stringContaining("20%") });
+});
+
+function reserveRefusal(next: ControlPoolNextUp, account: string, percent: number) {
+  expect(next.kind).toBe("none");
+  const reason = next.kind === "none" ? next.reason : "";
+  expect(reason).toContain(account);
+  expect(reason).toContain(`${percent}%`);
+  expect(reason).toMatch(/weekly reserve/i);
+  expect(reason).not.toMatch(/\bpin\b|--profile/i);
+  return reason;
+}
+
+it("names a 100% weekly reserve even when spent and dates only the other account", async () => {
+  const [ordinary, held] = fixtures(["claude"]);
+  const policy = {
+    claude: { profile_policy: { accounts: { ending: { weekly_keep_percent: 100 } } } },
+  };
+  const reason = "100% weekly reserve prevents new work";
+  const week = held.quota.constraints[0];
+  week.used_ratio = 1;
+  const alone = (await project([held], policy)).claude;
+  expect(reserveRefusal(alone.next_up, "ending", 100)).not.toContain(week.resets_at);
+  expect
+    .soft(alone.policy?.accounts)
+    .toMatchObject([{ profile_id: "ending", excluded_reason: reason, weekly_resets_at: null }]);
+
+  const manual = (
+    await project([held], {
+      claude: {
+        profile_policy: { accounts: { ending: { role: "manual", weekly_keep_percent: 100 } } },
+      },
+    })
+  ).claude;
+  expect(reserveRefusal(manual.next_up, "ending", 100)).not.toContain(week.resets_at);
+  expect(manual.policy?.accounts[0]).toMatchObject({ role: "manual", excluded_reason: reason });
+
+  const other = ordinary.quota.constraints[0];
+  other.used_ratio = 1;
+  const mixed = (await project([held, ordinary], policy)).claude;
+  const mixedReason = reserveRefusal(mixed.next_up, "ending", 100);
+  expect(mixedReason).toContain("roomy");
+  expect(mixedReason).toContain(other.resets_at);
+  expect(mixedReason).not.toContain(week.resets_at);
+  expect.soft(mixed.policy?.accounts).toMatchObject([
+    { profile_id: "ending", excluded_reason: reason },
+    { profile_id: "roomy", excluded_reason: null },
+  ]);
+
+  // Even if the weekly reading shows quota left, a live cooldown cannot date this hold.
+  week.used_ratio = 0.6;
+  week.cooldown_until = new Date(now + 60_000).toISOString();
+  const cooling = (await project([held], policy)).claude;
+  const coolingReason = reserveRefusal(cooling.next_up, "ending", 100);
+  expect(coolingReason).not.toContain(week.resets_at);
+  expect(coolingReason).not.toContain(week.cooldown_until);
+});
+
+it("dates a partial weekly reserve and a spent window, but never a full reserve", async () => {
+  const [row] = fixtures(["claude"]);
+  const week = row.quota.constraints[0];
+  const projectReserve = async (weekly_keep_percent: number) =>
+    (
+      await project([row], {
+        claude: { profile_policy: { accounts: { roomy: { weekly_keep_percent } } } },
+      })
+    ).claude;
+
+  week.used_ratio = 0.8;
+  const full = await projectReserve(100);
+  expect(reserveRefusal(full.next_up, "roomy", 100)).not.toContain(week.resets_at);
+  expect(full.policy?.accounts[0].excluded_reason).toBe("100% weekly reserve prevents new work");
+
+  const partial = await projectReserve(20);
+  const reason = `weekly reserve of 20% reached; resets ${week.resets_at}`;
+  expect(reserveRefusal(partial.next_up, "roomy", 20)).toContain(week.resets_at);
+  expect(partial.policy?.accounts[0].excluded_reason).toBe(reason);
+
+  week.used_ratio = 1;
+  const spent = await projectReserve(20);
+  expect(spent.next_up).toMatchObject({
+    kind: "none",
+    reason: expect.stringContaining(`over its quota window (earliest reset ${week.resets_at})`),
+  });
+  expect(spent.policy?.accounts[0].excluded_reason).toBeNull();
 });

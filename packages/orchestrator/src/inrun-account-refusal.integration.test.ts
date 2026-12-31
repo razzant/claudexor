@@ -371,62 +371,97 @@ describe("no eligible account left", () => {
     expect(failure.poolAttempts[1]!.vendorFailure).toEqual(HELD_RECORD);
   });
 
-  it("a's quota reopening stays a's: the pool names it, b's hold promises no time", async () => {
+  it("a's quota reopening stays a's: the pool names it, b's hold promises no time", () =>
+    expectTriedReset(false));
+
+  it("keeps the bound account's reset after rotation outside its original list", () =>
+    expectTriedReset(true));
+
+  it.each([true, false])(
+    "uses a's provider cooldown over its earlier reserve and b's reset for the pool (bound=%s)",
+    (bound) => expectTriedReset(bound, true),
+  );
+
+  async function expectTriedReset(bound: boolean, mixed = false) {
     const stores = tempStoreRoot();
-    const reopens = new Date(Date.now() + 3 * 3_600_000).toISOString();
+    const now = Date.now();
+    const inHours = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
+    const reopens = inHours(3);
+    const bReset = mixed ? inHours(2) : null;
+    const poolReset = bReset ?? reopens;
     const snapshots: QuotaSnapshot[] = [];
     const o = await run({
       mode: "agent",
       profiles: ["a", "b"],
       storeRoot: stores,
+      rotationEligible: bound ? ["b"] : mixed ? ["a", "b"] : [],
+      headroomThreshold: 0.9,
+      input: bound ? { threadId: "thread", threadAccountBindings: { fake: "a" } } : {},
       snapshots,
       script: function* (ctx) {
-        if (ctx.profile === "b") {
+        if (ctx.profile === "b" && !mixed) {
           yield* heldBeforeWork(ctx);
           return;
         }
-        // a's own spent window, as its vendor reports it during the try.
+        // Each reading arrives during its account's own try.
+        const reserve = mixed && ctx.profile === "a";
         snapshots.push({
           subject: {
             harness: "fake",
             credential_route: "vendor_native",
             plan_label: null,
-            subject_id: "a",
+            subject_id: ctx.profile,
           },
           constraints: [
             {
-              id: "five_hour",
-              label: "five_hour",
-              used_ratio: 1,
-              window_seconds: 18_000,
-              resets_at: reopens,
+              id: reserve ? "seven_day" : "five_hour",
+              label: reserve ? "seven_day" : "five_hour",
+              used_ratio: reserve ? 0.95 : 1,
+              window_seconds: reserve ? 604_800 : 18_000,
+              resets_at: reserve ? inHours(1) : ctx.profile === "b" ? bReset : reopens,
               cooldown_until: null,
             },
+            ...(reserve
+              ? [
+                  {
+                    id: "cooldown:five_hour",
+                    label: "cooldown",
+                    used_ratio: null,
+                    window_seconds: null,
+                    resets_at: null,
+                    cooldown_until: reopens,
+                  },
+                ]
+              : []),
           ],
           source: "claude_oauth_usage",
           observed_at: new Date().toISOString(),
           freshness: "fresh",
         });
-        yield* aWorks(ctx, "agent", "native", stores, "unused", reopens);
+        if (ctx.profile === "b") {
+          yield resumed(ctx.emit);
+          yield* limit(ctx.emit, bReset);
+        } else yield* aWorks(ctx, "agent", "native", stores, "unused", reopens);
       },
     });
-    expect(o.resumable).toMatchObject({ cause: "pool_exhausted", resetsAt: reopens });
+    expect(o.spawns.map((s) => s.profile)).toEqual(["a", "b"]);
+    expect.soft(o.resumable).toMatchObject({ cause: "pool_exhausted", resetsAt: poolReset });
     const candidates = o.events.find((event) => event.type === "route.profile.rotation_exhausted")
       ?.payload["candidates"] as Array<{
       profile_id: string;
       rejected: string;
       resets_at: unknown;
     }>;
-    expect(candidates.map((c) => [c.profile_id, c.rejected, c.resets_at])).toEqual([
+    expect.soft(candidates.map((c) => [c.profile_id, c.rejected, c.resets_at])).toEqual([
       ["a", "already_tried", reopens],
-      ["b", "current", null],
+      ["b", "current", bReset],
     ]);
     expect(failureRecord(o)).toMatchObject({
       code: "credential_pool_exhausted",
-      resetsAt: reopens,
-      vendorFailure: HELD_RECORD,
+      resetsAt: poolReset,
+      ...(!mixed ? { vendorFailure: HELD_RECORD } : {}),
     });
-  });
+  }
 
   it("a disabled account or one of another credential kind is never the next eligible one", async () => {
     const stores = tempStoreRoot();

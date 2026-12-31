@@ -31,6 +31,7 @@ import { isUnsupportedLocationStatus } from "@claudexor/schema";
 import { AccountRules } from "./account-policy.js";
 import { staticRotationCandidates, type ProfilePolicy } from "./credential-profile-rotation.js";
 import {
+  poolCredentialMarks,
   probeCredentialProfileStatus,
   profileStatusAdmits,
   vendorVerifiedProfileStatus,
@@ -298,7 +299,7 @@ export async function readyProfilesForRotation(args: {
       statuses[i]!,
       {
         quota,
-        unusable,
+        unusable: poolCredentialMarks(unusable, statuses[i]),
         model: args.model,
         route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
       },
