@@ -26,12 +26,15 @@
  * exceptions (host measurement, the daemon's own processes, operator commands).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { promisify } from "node:util";
+import { recoverJobTickets } from "./windows-job-ticket.js";
 import { enterScopeCgroup } from "./process-cgroup.js";
-import { isAbsolute } from "node:path";
+import { isAbsolute, toNamespacedPath } from "node:path";
 import { prepareHarnessCommand } from "./runtime-env.js";
 import {
   spawnWindowsJob,
+  helperPath,
   windowsJobScope,
   openWindowsJobs,
   settleWindowsJobs,
@@ -83,6 +86,29 @@ export function outsideRunScope<T>(work: () => T): T {
   return bounded.exit(work);
 }
 
+/** One read-only measurement at daemon admission, outside any run. Never
+ * expose the volume or directory identifiers in logs or in ticket names. */
+export function recoverWindowsJobs(directory: string, log: (message: string) => void) {
+  return recoverJobTickets(
+    directory,
+    async () => {
+      const result = await promisify(execFile)(
+        helperPath(),
+        ["--job-boot", toNamespacedPath(directory)],
+        {
+          windowsHide: true,
+          timeout: 5000,
+          maxBuffer: 1024,
+          encoding: "utf8",
+          env: { SystemRoot: process.env["SystemRoot"] },
+        },
+      );
+      return result.stdout;
+    },
+    log,
+  );
+}
+
 /** Git for a kept copy is intentional work AFTER the run's barrier. Give it
  * a fresh private Job scope, never reopen the original to late continuations.
  * Its pending ticket has no recorded placement, so a crash holds reuse. */
@@ -91,7 +117,7 @@ export async function withinTerminalJobs<T>(work: () => Promise<T>): Promise<T> 
   if (!prior?.closed) return work();
   if (prior.lost || prior.live.size) throw new Error(WINDOWS_JOB_UNCONFIRMED);
   const marker = mintRunScopeMarker();
-  await openWindowsJobs(marker, prior.directory, prior.active);
+  await openWindowsJobs(marker, prior.directory, prior.active, prior.boot);
   // Only this daemon may recognize its own live terminal Git as scheduled
   // work. Even the next daemon with the same data directory must not.
   prior.active?.add(marker);

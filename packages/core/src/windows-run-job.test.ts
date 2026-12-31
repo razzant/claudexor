@@ -1,6 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { jobTicketName, recoverJobTickets } from "./windows-job-ticket.js";
 import { Duplex, PassThrough } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -8,6 +11,7 @@ import { mintRunScopeMarker } from "./process-scope.js";
 import {
   cancelWindowsJob,
   openWindowsJobs,
+  pendingWindowsJobs,
   settleWindowsJobs,
   spawnWindowsJob,
   windowsJobScope,
@@ -68,6 +72,53 @@ async function fixture() {
   };
   return { marker, spawn, launch, launched, commands, frame, control, stdout, stderr };
 }
+
+it("archives only positively dated prior-boot tickets, even for one marker", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cx-boot-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const marker = mintRunScopeMarker();
+  const log = vi.fn();
+  const probe =
+    (seq: string, birth: string, place = "a") =>
+    async () =>
+      `cx-job-v1 ${seq.padStart(8, "0")} ${birth.padStart(16, "0")} ${place.repeat(160)}\n`;
+  const name = async (seq: string, birth: string, place?: string) =>
+    jobTicketName(marker, await recoverJobTickets(dir, probe(seq, birth, place), log));
+  const old = await name("a", "10");
+  const keep = [
+    jobTicketName(marker),
+    await name("b", "20"),
+    await name("c", "10"),
+    await name("a", "20"),
+    await name("b", "10"),
+    await name("a", "10", "b"),
+    old.replace("-0000000a-", "-00000009-"),
+    await name("1", "2"),
+  ];
+  for (const file of [old, ...keep])
+    await writeFile(join(dir, file), file === keep.at(-1) ? "unexpected" : "");
+  for (const unavailable of [
+    async () => "",
+    async () => {
+      throw new Error("unsupported");
+    },
+    probe("0", "10"),
+    probe("b", "0"),
+    probe("b", "20", "0"),
+  ]) {
+    expect(await recoverJobTickets(dir, unavailable, log)).toBeUndefined();
+    expect((await readdir(dir)).sort()).toEqual([old, ...keep].sort());
+  }
+  for (let i = 0; i < 2; i++) {
+    await recoverJobTickets(dir, probe("b", "20"), log);
+    expect(await pendingWindowsJobs(dir)).toEqual(new Set([marker]));
+    const files = await readdir(dir);
+    expect(files.filter((f) => f.endsWith(".pending")).sort()).toEqual([...keep].sort());
+    const archives = files.filter((f) => f.startsWith("previous-boot-"));
+    expect(archives).toHaveLength(1);
+    expect(await readdir(join(dir, archives[0]!))).toEqual([old]);
+  }
+});
 
 it("does not grant creation when cancelled before ready", async () => {
   const { marker, spawn, launched, commands, frame } = await fixture();

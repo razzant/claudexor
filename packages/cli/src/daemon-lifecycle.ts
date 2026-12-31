@@ -75,7 +75,7 @@ export async function runStartupCrashGc(
     runScopes?: {
       settleDeadOwners(): Promise<string[]>;
       list?(): RunScopeEntry[];
-      hasPendingWindowsJobs?(): Promise<boolean>;
+      hasPendingWindowsJobs?(): Promise<boolean | undefined>;
     };
   },
 ): Promise<(signal: AbortSignal) => Promise<void>> {

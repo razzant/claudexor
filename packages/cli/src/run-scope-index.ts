@@ -13,6 +13,7 @@ import {
   compareProcessBirth,
   compareProcessIdentity,
   openWindowsJobs,
+  recoverWindowsJobs,
   WINDOWS_JOB_UNCONFIRMED,
   settleWindowsJobs,
   pendingWindowsJobs,
@@ -103,6 +104,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   private unsubscribe: (() => void) | null = null;
   readonly checksFolders: boolean;
   private readonly activeJobs = new Set<string>();
+  private jobBoot?: string;
   /** Observers of rows retired once settled (run-deadline/1 keeps them in the run's record). */
   private readonly retiredListeners = new Set<(entry: RunScopeEntry) => void>();
   /** Set when the index file had to be preserved aside; surfaced as a startup action. */
@@ -319,7 +321,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     const marker = mintRunScopeMarker();
     const owner = await this.owner.self();
     if (this.options.windowsJobs) {
-      await openWindowsJobs(marker, this.options.windowsJobs, this.activeJobs);
+      await openWindowsJobs(marker, this.options.windowsJobs, this.activeJobs, this.jobBoot);
       this.activeJobs.add(marker);
     }
     const entry = this.owner.own({
@@ -477,15 +479,9 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     await this.persistQuietly("capture");
   }
 
-  /**
-   * Daemon start: settle or disclose every entry whose owner is not provably
-   * live (its recorded daemon identity no longer matches a live process; an
-   * unreadable or unrecorded owner is not proof of life either — a root
-   * authority lease admits one daemon per root, so a previous generation's
-   * run cannot still be running). Markers absent from the index are never
-   * touched (`run-scope-start.ts`). Returns the disclosed actions for the
-   * startup diagnostics.
-   */
+  /** Under root authority, settle or disclose indexed scopes without a
+   * provably live owner. Outstanding Windows tickets outlive the daemon
+   * and even the index; they still hold their workspaces. */
   async settleDeadOwners(): Promise<string[]> {
     const actions: string[] = [];
     const entries = this.load();
@@ -525,8 +521,14 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return entry ? nameFolder(entry, folder, this.persistQuietly) : undefined;
   }
 
-  async hasPendingWindowsJobs(): Promise<boolean> {
-    if (!this.options.windowsJobs) return false;
+  async recoverJobTickets(): Promise<void> {
+    if (this.options.windowsJobs)
+      this.jobBoot = await recoverWindowsJobs(this.options.windowsJobs, this.log);
+  }
+
+  /** Undefined off the Windows Job path; false still requires custody recovery. */
+  async hasPendingWindowsJobs(): Promise<boolean | undefined> {
+    if (!this.options.windowsJobs) return undefined;
     try {
       const pending = await pendingWindowsJobs(this.options.windowsJobs);
       return [...pending].some((marker) => !this.activeJobs.has(marker));

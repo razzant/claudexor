@@ -7789,7 +7789,8 @@ a fresh bounded Job scope. A late callback still holds its closed scope, which
 cannot launch more commands. A lost cleanup ticket has no folder placement.
 
 Before permission to create the target the helper exclusively creates a unique
-`daemon/windows-jobs/<marker>.<nonce>.pending`. It retires this ticket only on
+`daemon/windows-jobs/<marker>.<nonce>[.<boot>.<checksum>].pending`. The name
+carries any boot evidence at creation, with no second write. The helper retires it only on
 non-launch or after measuring zero. Unknown termination leaves the scope incomplete;
 a lost helper can trigger kernel cleanup without clearing the ticket. Before
 reusing a folder the daemon checks tickets outside scheduler-owned live scopes
@@ -7802,11 +7803,28 @@ because not all envelopes or lanes retain their scope marker. At such a startup
 the sweep only inventories envelope holders. Until a restart runs recovery,
 Continue refuses chains with those holders (all chains if the inventory was
 incomplete). Otherwise a missing retention pointer could silently give the
-successor a fresh copy without the interrupted edits. After loss
-of both observers (including power loss), verify termination independently before
-manually archiving a leftover ticket with the daemon stopped. Do not remove live
-tickets. This assumes a local, intact private directory and stable folder names;
-there is no recovery of deleted evidence or of processes predating this protocol.
+successor a fresh copy without the interrupted edits. Even after all tickets
+clear, a Windows sweep that cannot recover a pointer (including when a reused
+PID looks like a live owner) keeps the affected holder blocked until a successful
+startup sweep. If traversal or custody reads cannot identify the holders, this
+can block all Continue requests; check startup diagnostics before retrying.
+
+Under root authority, before purge replay and the sweep, the daemon measures
+one Windows boot stamp for recovery and new launches. It archives a ticket in
+`windows-jobs/previous-boot-*` only if its name and checksum validate, the
+Windows and ticket directories have the same local volume and file identities
+(as a combined digest), the kernel telemetry `BootId` advanced and the System
+process creation time changed. The loader counts attempts; its counter alone
+is not proof. Neither clock adjustments, elapsed time nor restarting this daemon
+are release criteria. The native probe checks the process layout against its
+own creation time. If Windows does not supply these observations, the daemon
+logs the gap and can still use Jobs with unstamped tickets. Old, uncertain or
+unmovable tickets remain barriers. Even a reboot may not suffice if the counter
+was reused or the profile moved. Verify termination independently before manually
+archiving a remaining ticket with the daemon stopped. Do not remove live tickets.
+This assumes an intact private local directory, stable names and no cloned or
+rolled-back running systems. Checksums detect damage, not hostile modification.
+No deleted evidence, missing writes or processes predating this protocol are recovered.
 
 Limits are disclosed, never failures: Windows has no environment census
 (`tree_only`, entries without pending Jobs retire after disclosure); on macOS SIP

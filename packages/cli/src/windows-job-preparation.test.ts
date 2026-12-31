@@ -17,6 +17,7 @@ import {
   threadPreparationRecordPath,
 } from "@claudexor/workspace";
 import { runStartupCrashGc } from "./daemon-lifecycle.js";
+import { jobTicketName, recoverJobTickets } from "../../core/src/windows-job-ticket.js";
 import { DaemonRunScopeIndex, daemonRunScopeIndex } from "./run-scope-index.js";
 import { preparationQuietFor, withinPreparationScope } from "./thread-preparation-scope.js";
 import { threadPurgeEffect } from "./thread-purge.js";
@@ -152,10 +153,8 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
       custody: { runId, runDir },
     });
     const owner = join(envelopeBaseOf(env), "owner.json");
-    writeFileSync(
-      owner,
-      JSON.stringify({ ...JSON.parse(readFileSync(owner, "utf8")), pid: 999_999_990 }),
-    );
+    const original = JSON.parse(readFileSync(owner, "utf8"));
+    writeFileSync(owner, JSON.stringify({ ...original, pid: process.pid, started: "older" }));
     writeFileSync(join(env.worktree_path, "only-copy.txt"), "not in base");
     const resume = (id: string) =>
       continuationForRun(
@@ -166,23 +165,44 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
         }),
         { getByRunId: () => ({ runId: id, runDir, state: "interrupted", params: {} }) },
       );
-    const start = () =>
-      runStartupCrashGc({
-        daemonDir: root,
-        runScopes: {
-          settleDeadOwners: async () => [],
-          hasPendingWindowsJobs: async () => existsSync(ticket),
-        },
-      });
+    // A terminal Git Job has no index row. Change only the measured boot,
+    // never simulate the outcome of the ticket, sweep or continuation check.
+    const probe = (n: number) => async () =>
+      `cx-job-v1 0000000${n} 0123456789abcde${n} ${"a".repeat(160)}\n`;
+    const boot = await recoverJobTickets(jobs, probe(1), vi.fn());
+    expect(boot).toBeDefined();
+    ticket = join(jobs, jobTicketName(marker, boot));
     writeFileSync(ticket, "");
-    await start();
+    const start = async () => {
+      const runScopes = new DaemonRunScopeIndex({
+        path: join(root, "run-scopes.json"),
+        windowsJobs: jobs,
+        roots: () => [],
+      });
+      const remove = await runStartupCrashGc({ daemonDir: root, runScopes });
+      await remove(new AbortController().signal);
+      return runScopes;
+    };
+    await recoverJobTickets(jobs, probe(1), vi.fn());
+    const same = await start();
+    expect(existsSync(ticket)).toBe(true);
+    await expect(same.recheckFolder(project, new AbortController().signal)).rejects.toMatchObject({
+      status: 409,
+    });
     expect(() => resume(runId)).toThrow(
       expect.objectContaining({ status: 409, code: "workspace_still_in_use", retryable: true }),
     );
     expect(resume("run-other").adopt).toBeNull();
-    rmSync(ticket);
+    await recoverJobTickets(jobs, probe(2), vi.fn());
+    expect(existsSync(ticket)).toBe(false);
     expect(() => resume(runId)).toThrow(/restart/i);
+    // The ticket is gone, but a reused PID still prevents pointer recovery.
     await start();
+    expect(() => resume(runId)).toThrow(expect.objectContaining({ status: 409 }));
+    expect(resume("run-other").adopt).toBeNull();
+    writeFileSync(owner, JSON.stringify({ ...original, pid: 999_999_990 }));
+    const next = await start();
+    await expect(next.recheckFolder(project, new AbortController().signal)).resolves.toEqual([]);
     const kept = resume(runId).adopt?.envelope;
     expect(kept?.id).toBe(env.id);
     expect(readFileSync(join(kept!.worktree_path, "only-copy.txt"), "utf8")).toBe("not in base");
@@ -208,6 +228,8 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     await startup(true);
     expect(resume).toThrow(/restart/i);
     expect(readFileSync(record, "utf8")).toBe("{");
+    await startup(false);
+    expect(resume).toThrow(/restart/i);
     rmSync(record);
     await startup(false);
     expect(resume().adopt).toBeNull();

@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -26,6 +27,7 @@ import {
   observeProcesses,
   processBirthReader,
 } from "./lib/win32-observed-processes.mjs";
+import { jobTicketName } from "../packages/core/dist/windows-job-ticket.js";
 
 const daemonEntry = resolve(import.meta.dirname, "../packages/cli/dist/claudexord.js");
 const observer = resolve(
@@ -312,9 +314,37 @@ async function exercise(root) {
         assert.equal(read(target), "AB");
       }
       if (scenario === "crash") {
+        // Use the live gate's ticket, not a second call to the OS probe.
+        // Simulate an interrupted launch from an earlier boot in this store.
+        const tickets = join(config, "daemon", "windows-jobs");
+        const active = readdirSync(tickets).find(
+          (name) => name.startsWith(`${gate.marker}.`) && name.endsWith(".pending"),
+        );
+        assert(active, "no native ticket for the running gate");
+        const stamp = active.split(".")[2];
+        assert.match(stamp, /^b1-[0-9a-f]{32}-[0-9a-f]{8}-[0-9a-f]{16}$/);
+        const [, place, sequence, birth] = stamp.split("-");
+        const previous = parseInt(sequence, 16) - 1;
+        const fixture =
+          previous > 0 &&
+          jobTicketName(
+            gate.marker,
+            `b1-${place}-${previous.toString(16).padStart(8, "0")}-${(BigInt(`0x${birth}`) - 1n).toString(16).padStart(16, "0")}`,
+          );
+        if (fixture) writeFileSync(join(tickets, fixture), "", { flag: "wx" });
         await killDaemon();
         // Start immediately, not after giving the old helper time to clean up.
         await start();
+        if (fixture) {
+          assert(!existsSync(join(tickets, fixture)));
+          assert(
+            readdirSync(tickets).some(
+              (entry) =>
+                entry.startsWith("previous-boot-") && existsSync(join(tickets, entry, fixture)),
+            ),
+          );
+          console.log("archived simulated earlier boot at daemon startup");
+        } else console.log("first observed boot: no positive earlier sequence to simulate");
         await expectProcessesGone(originals, births, 10_000, "survived daemon crash and restart");
       } else if (scenario === "cancel") {
         const receipt = await api(`${path}/control`, {

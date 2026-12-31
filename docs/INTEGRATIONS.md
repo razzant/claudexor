@@ -1747,9 +1747,11 @@ On Windows the daemon checks pending Job tickets before folder reuse. A ticket o
 its live scopes that matches the folder or cannot be placed, or a failure to read the
 list or compare folders, refuses the start with a retryable 409 `workspace_still_in_use`.
 The context names the `folder` with `processes: []` and `omitted: 0`: no PID is known.
-Retry after cleanup. If a Job delayed workspace recovery at startup, Continue can
+Retry after cleanup. If Windows workspace recovery is incomplete, Continue can
 return the same 409 with `predecessor` instead of `folder`. Restart the daemon
-after cleanup before retrying so it can recover the copy. For a lost helper,
+after resolving pending Jobs, possible live owners or inventory errors in the startup
+log, so it can recover the copy. A full Windows restart can
+let startup archive a previous boot's tickets automatically. For a lost helper,
 see [Job limits and recovery](ARCHITECTURE.md#run-process-scope).
 
 On all three platforms a request that names no access goes by the project's default.

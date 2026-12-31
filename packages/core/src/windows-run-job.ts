@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { jobTicketName } from "./windows-job-ticket.js";
 import { lstatSync } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { isAbsolute, join, toNamespacedPath } from "node:path";
@@ -17,6 +17,7 @@ interface Job {
 }
 interface Scope {
   directory: string;
+  boot: string | undefined;
   active?: Set<string>;
   live: Set<Job>;
   pruned?: boolean;
@@ -38,10 +39,11 @@ export async function openWindowsJobs(
   marker: string,
   directory: string,
   active?: Set<string>,
+  boot?: string,
 ): Promise<void> {
   if (!isRunScopeMarkerName(marker) || scopes.has(marker)) throw new Error("Invalid Job scope");
   await mkdir(directory, { recursive: true });
-  scopes.set(marker, { directory, active, live: new Set(), lost: false, closed: false });
+  scopes.set(marker, { directory, active, boot, live: new Set(), lost: false, closed: false });
 }
 
 /** Snapshot this association in the async launch context: a late continuation
@@ -50,8 +52,8 @@ export function windowsJobScope(marker: string | undefined): Scope | undefined {
   return marker ? scopes.get(marker) : undefined;
 }
 
-/** A pending file exists before the permission to create a process. Only
- * the native owner can retire it, after no launch or an observed zero. */
+/** During a boot only the native owner can retire its ticket, after no
+ * launch or an observed zero. Startup archives proven prior boots first. */
 export async function pendingWindowsJobs(directory: string): Promise<Set<string>> {
   let files: string[];
   try {
@@ -136,7 +138,7 @@ export function cancelWindowsJob(
   );
 }
 
-function helperPath(): string {
+export function helperPath(): string {
   const adjacent = fileURLToPath(new URL("./native/claudexor-conpty-helper.exe", import.meta.url));
   const dev = fileURLToPath(new URL("../dist/native/claudexor-conpty-helper.exe", import.meta.url));
   const candidate = import.meta.url.endsWith("/src/windows-run-job.ts") ? dev : adjacent;
@@ -184,7 +186,7 @@ export function spawnWindowsJob(
     options.windowsVerbatimArguments
   )
     throw new Error("Unsupported Windows Job launch shape");
-  const ticket = toNamespacedPath(join(scope.directory, `${marker}.${randomUUID()}.pending`));
+  const ticket = toNamespacedPath(join(scope.directory, jobTicketName(marker, scope.boot)));
   const helper = launch(
     helperPath(),
     [

@@ -3,8 +3,8 @@ import { stat } from "node:fs/promises";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type { UnclearedRun } from "./run-scope-recheck.js";
 
-/** No PID is a safe signal target here. Only the helper with the Job handle
- * can clear its ticket. A lost helper is not a successful cleanup. */
+/** No PID is a safe signal target here. A lost helper is not cleanup.
+ * Only startup can archive a ticket from a proven earlier boot. */
 export async function checkWindowsTickets(
   directory: string,
   folder: string,
@@ -20,7 +20,7 @@ export async function checkWindowsTickets(
         code: "workspace_still_in_use",
         retryable: true,
         requiredActions: [
-          "Retry after cleanup. If the Job helper was lost, verify termination before clearing its pending file.",
+          "Retry after cleanup. After a full Windows restart, start the daemon again. Verify termination independently before manually archiving any remaining ticket with the daemon stopped.",
         ],
         context: { folder, processes: [], omitted: 0 },
       },

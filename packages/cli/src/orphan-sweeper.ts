@@ -73,46 +73,50 @@ export interface OrphanSweep {
   orphans: OrphanRemoval[];
 }
 
-// A deferred sweep has not rebuilt the pointers that Continue needs. Keep
-// these holds across ticket removal until a new startup does the recovery.
+// Archiving a Windows ticket permits a sweep, not necessarily recovery of
+// every pointer. A recycled PID can still keep the only edited copy hidden.
 let deferred: Set<string> | undefined;
 let inventoryIncomplete = false;
 
 export function assertRecoveryReady(runId: string): void {
   if (!deferred || (!inventoryIncomplete && !deferred.has(runId))) return;
-  throw Object.assign(new Error("Workspace recovery deferred; restart after Windows Job cleanup"), {
+  throw Object.assign(new Error("Workspace recovery incomplete; check startup logs and restart"), {
     code: "workspace_still_in_use",
     status: 409,
     retryable: true,
     context: { predecessor: runId, processes: [], omitted: 0 },
-    requiredActions: ["After Windows Job cleanup, restart the daemon and retry Continue."],
+    requiredActions: [
+      "Resolve any Job, owner or inventory hold, restart the daemon and retry Continue.",
+    ],
   });
 }
 
 /** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
 export async function sweepOrphanWorkspaces(
   quiet?: PreparationQuietRead,
-  defer = false,
+  pendingJobs?: boolean,
 ): Promise<OrphanSweep> {
-  deferred = defer ? new Set() : undefined;
-  inventoryIncomplete = defer;
+  deferred = pendingJobs === undefined ? undefined : new Set();
+  inventoryIncomplete = true;
   const sweep: OrphanSweep = { actions: [], orphans: [] };
   const { actions } = sweep;
-  for (const runtime of await occupiedNamespaces(actions)) {
+  const gaps: string[] = [];
+  const inventory = { gaps, holds: deferred, only: !!pendingJobs };
+  for (const runtime of await occupiedNamespaces(gaps)) {
     // Before anything is read through it.
     const link = namespaceLink(runtime, "workspaces");
-    if (link) actions.push(`kept namespace ${runtime}: ${link}`);
-    else await sweepEnvelopeNamespace(runtime, sweep, quiet, deferred);
+    if (link) gaps.push(`kept namespace ${runtime}: ${link}`);
+    else await sweepEnvelopeNamespace(runtime, sweep, inventory, quiet);
   }
   // Explicitly ephemeral runs keep their envelopes in the one-shot namespace (#503).
   // Like retention, this never follows a linked store: it may hold another one's envelopes.
   const oneShot = oneShotRuntimeDir();
   const linked = [oneShot, join(oneShot, "workspaces")].find(presentButNotPlainDirectory);
-  if (linked) actions.push(`kept namespace ${linked}: not a plain directory`);
-  else await sweepEnvelopeNamespace(oneShot, sweep, quiet, deferred);
-  // In inventory-only mode every action reports a gap in the traversal.
-  if (defer) inventoryIncomplete = actions.length > 0;
-  else actions.push(...sweepReadOnlyHomes());
+  if (linked) gaps.push(`kept namespace ${linked}: not a plain directory`);
+  else await sweepEnvelopeNamespace(oneShot, sweep, inventory, quiet);
+  inventoryIncomplete = gaps.length > 0;
+  for (const gap of gaps) actions.push(gap);
+  if (!pendingJobs) actions.push(...sweepReadOnlyHomes());
   return sweep;
 }
 
@@ -185,36 +189,57 @@ function presentButNotPlainDirectory(path: string): boolean {
   }
 }
 
+interface Inventory {
+  gaps: string[];
+  holds: Set<string> | undefined;
+  only: boolean;
+}
+
+function holdUnrecovered(base: string, { holds, gaps }: Inventory): void {
+  if (!holds) return;
+  try {
+    const custody = readEnvelopeCustodyStrict(base);
+    if (custody && custody.continuation_eligible !== false) holds.add(custody.holder_run_id);
+  } catch (error) {
+    gaps.push(`cannot inventory envelope ${base}: ${messageOf(error)}`);
+  }
+}
+
 /** Envelopes of one engine runtime namespace. */
 async function sweepEnvelopeNamespace(
   runtimeRoot: string,
   { actions, orphans }: OrphanSweep,
+  inventory: Inventory,
   quiet?: PreparationQuietRead,
-  holds?: Set<string>,
 ): Promise<void> {
+  const { gaps } = inventory;
   const workspacesDir = join(runtimeRoot, "workspaces");
-  for (const taskId of listed(workspacesDir, actions)) {
+  for (const taskId of listed(workspacesDir, gaps)) {
     const taskDir = join(workspacesDir, taskId);
     // Every path below this one is read, recovered or removed, so a link here would
     // carry all of that into whatever it reaches (#503). Checked before anything is.
     if (presentButNotPlainDirectory(taskDir)) {
-      actions.push(`kept envelope ${taskId} under ${runtimeRoot}: not a plain directory`);
+      gaps.push(`kept envelope ${taskId} under ${runtimeRoot}: not a plain directory`);
       continue;
     }
-    for (const attemptId of listed(taskDir, actions)) {
-      if (holds) {
-        const base = join(taskDir, attemptId);
-        if (presentButNotPlainDirectory(base)) actions.push(`cannot inventory envelope ${base}`);
-        else {
-          const custody = readEnvelopeCustodyStrict(base);
-          if (custody && custody.continuation_eligible !== false) holds.add(custody.holder_run_id);
-        }
+    for (const attemptId of listed(taskDir, gaps)) {
+      const base = join(taskDir, attemptId);
+      if (presentButNotPlainDirectory(base)) {
+        gaps.push(
+          `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`,
+        );
         continue;
       }
-      // One envelope that cannot be read or repaired stays, and stops no other.
-      const verdict = await sweepEnvelope(runtimeRoot, taskId, attemptId, quiet).catch(
-        (error: unknown) =>
-          `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`,
+      const hold = () => holdUnrecovered(base, inventory);
+      if (inventory.only) {
+        hold();
+        continue;
+      }
+      const verdict = await sweepEnvelope(runtimeRoot, taskId, attemptId, hold, quiet).catch(
+        (error: unknown) => {
+          hold();
+          return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`;
+        },
       );
       if (typeof verdict === "string") actions.push(verdict);
       else orphans.push(verdict);
@@ -237,11 +262,10 @@ async function sweepEnvelope(
   runtimeRoot: string,
   taskId: string,
   attemptId: string,
+  hold: () => void,
   quiet?: PreparationQuietRead,
 ): Promise<string | OrphanRemoval> {
   const base = join(runtimeRoot, "workspaces", taskId, attemptId);
-  if (presentButNotPlainDirectory(base))
-    return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`;
   const removal = (under: string): OrphanRemoval => {
     const envelope = `orphan envelope ${taskId}/${attemptId} under ${under}`;
     return async (signal) =>
@@ -252,8 +276,10 @@ async function sweepEnvelope(
   if (isReleasedEnvelope(base)) return removal(runtimeRoot);
   const recovery = readEnvelopeRecoveryRecord(base);
   const execRoot = recovery?.executionRoot ?? null;
-  const kept = (reason: string): string =>
-    `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${reason}`;
+  const kept = (reason: string): string => {
+    hold();
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${reason}`;
+  };
   // LIVE-OWNER GUARD: an envelope created by a still-running process
   // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
   // The startup premise "nothing can own an envelope" only covers
