@@ -709,13 +709,17 @@ describe("agy run with attachments", () => {
     const input = runSpec(root, {
       access: "workspace_write",
       intent: "implement",
-      attachments: [blob(root, "a.png", "image/png", png("a"))],
+      attachments: [blob(root, "a.pdf", "application/pdf", pdf("a"))],
     });
     const prepare = prepareAgyRunInput(input, root, agyWorkspaceWriteCliFacts("1.6.1"));
     let step = prepare.next();
     while (!step.done) step = prepare.next();
     const prepared = step.value!;
     expect(prepared.terminalRequested).toBe(true);
+    expect(prepared.inputParts).toBeNull();
+    if (process.platform === "win32") expect(prepared.settings?.permissions).toBeUndefined();
+    else
+      expect(prepared.settings?.permissions?.allow).toContain(`read_file(${input.input_file_dir})`);
     const fallback = prepared.forLaunch(false).input;
     expect(fallback).toContain(AGY_WORKSPACE_WRITE_ASK_NOTE);
     expect(fallback).toContain("ENGINE NOTE (attachments)");

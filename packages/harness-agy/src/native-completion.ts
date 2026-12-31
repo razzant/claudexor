@@ -309,7 +309,7 @@ export function createAgyNativeCompletion() {
   const observe = (text: string, replayAt?: string): void => {
     const now = nowIso();
     permission ??=
-      /^jetski: no output produced — a tool required the "([a-z_]+)" permission that headless mode cannot prompt for, so it was auto-denied\./m.exec(
+      /^(?:agy|jetski): no output produced — a tool required the "([a-z_]+)" permission that headless mode cannot prompt for, so it was auto-denied\./m.exec(
         text,
       )?.[1];
     // A CLI without `--settings` rejects it while parsing arguments, before any

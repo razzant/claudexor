@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { CONTINUITY_IDENTITY_MISMATCH_CODE, type HarnessAdapter } from "@claudexor/core";
 import { ArtifactStore } from "@claudexor/artifact-store";
 import { readRunEvents } from "@claudexor/event-log";
-import { movableStore } from "./continuation-chain.test-support.js";
+import { continuing, movableStore } from "./continuation-chain.test-support.js";
 import {
   ConformanceReport,
   ControlRunStartRequest,
@@ -112,7 +112,7 @@ interface Fixture {
   phase: { current: Spawn["phase"] };
 }
 
-function fixture(profiles: string[], script: Script): Fixture {
+function fixture(profiles: string[], script: Script, harness = "fake"): Fixture {
   const root = gitRepo();
   const configDir = process.env.CLAUDEXOR_CONFIG_DIR!;
   const stores = Object.fromEntries(profiles.map((id) => [id, join(root, `store-${id}`)]));
@@ -122,22 +122,24 @@ function fixture(profiles: string[], script: Script): Fixture {
       runtime: { transient_retry: { max_retries: 2, initial_delay_ms: 1, max_delay_ms: 2 } },
       credential_profiles: profiles.map((id) => ({
         profile_id: id,
-        harness_id: "fake",
+        harness_id: harness,
         display_name: id,
         credential_kind: "config_dir_login",
         isolation_locator: stores[id],
       })),
-      harnesses: { fake: { profile_policy: { limit_action: "rotate" } } },
+      harnesses: { [harness]: { profile_policy: { limit_action: "rotate" } } },
     }),
   );
   const spawns: Spawn[] = [];
   const phase = { current: "predecessor" as Spawn["phase"] };
   const adapter: HarnessAdapter = {
-    id: "fake",
-    continuity: movableStore(),
+    id: harness,
+    ...(harness === "agy"
+      ? { resumeKeepsCreationCwd: true as const }
+      : { continuity: movableStore() }),
     async discover() {
       return HarnessManifest.parse({
-        id: "fake",
+        id: harness,
         display_name: "fake",
         kind: "local_cli",
         provider_family: "local",
@@ -156,7 +158,7 @@ function fixture(profiles: string[], script: Script): Fixture {
     },
     async doctor() {
       return ConformanceReport.parse({
-        harness_id: "fake",
+        harness_id: harness,
         status: "ok",
         enabled_intents: ["implement", "repair", "explain", "audit"],
         auth_sources: [
@@ -167,7 +169,7 @@ function fixture(profiles: string[], script: Script): Fixture {
     async probeCredentialProfile(profile) {
       return {
         profile_id: profile.profile_id,
-        harness_id: "fake",
+        harness_id: harness,
         availability: "available",
         verification: "passed",
         verification_source: "local_store",
@@ -206,15 +208,15 @@ function fixture(profiles: string[], script: Script): Fixture {
 async function runOnce(f: Fixture, input: Partial<RunInput>) {
   const events: RunEvent[] = [];
   const result = await new Orchestrator({
-    registry: new Map([["fake", f.adapter]]),
+    registry: new Map([[f.adapter.id, f.adapter]]),
     reviewers: [],
   }).run({
     repoRoot: f.root,
     mode: "agent",
     prompt: WORK_ORDER,
-    harnesses: ["fake"],
+    harnesses: [f.adapter.id],
     review: false,
-    models: { fake: "m1" },
+    models: { [f.adapter.id]: "m1" },
     effort: "high",
     authPreference: "subscription",
     web: "off",
@@ -267,7 +269,7 @@ async function chain(
         runId: pred.result.runId,
         runDir: pred.result.runDir,
         state: pred.result.lifecycle,
-        workOrder: WORK_ORDER,
+        workOrder: opts.predecessor?.prompt ?? WORK_ORDER,
         preference: opts.preference ?? "auto",
         inheritModel: opts.inheritModel,
         expiredAncestors: opts.expiredAncestors,
@@ -1180,6 +1182,68 @@ describe("continueFrom: an ancestor's steering without delivery proof", () => {
     rows.forEach((row, index) => (row["seq"] = index + 1));
     writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   }
+
+  it("keeps the unread AGY work order once through unstarted retries and a copied capsule", async () => {
+    const order = WORK_ORDER + "\n" + "x".repeat(140_000) + "\nEnd of order";
+    const correction = "Finish it with this change: " + "y".repeat(2100) + " (end)";
+    const f = fixture(
+      ["a"],
+      function* ({ phase, nth, emit }) {
+        // B exhausts its first try and both retries before init. C starts, then
+        // loses transport: its retry should now rely on the resumed history.
+        if (phase === "successor" && nth <= 3) return yield* crash(emit);
+        yield emit({ type: "started", payload: { native_session_id: "sid-A" } });
+        if (phase === "predecessor") {
+          yield emit({ type: "tool_call", tool: { name: "read_file", kind: "file" } });
+          yield emit({
+            type: "error",
+            error: "Input unavailable",
+            payload: { code: "agy_own_input_unread", own_input_unread: true },
+          });
+        } else if (nth === 4) return yield* crash(emit);
+        else yield emit({ type: "message", text: "Finished", final: true });
+        yield emit({ type: "completed" });
+      },
+      "agy",
+    );
+    const { pred, succ: failed } = await chain(f, {
+      predecessor: { mode: "ask", prompt: order },
+      successor: { mode: "ask", prompt: correction },
+      between: leaveUnconfirmedSteering,
+    });
+    expect(pred.result.lifecycle, pred.result.summary).toBe("failed");
+    expect(failed.result.lifecycle, failed.result.summary).toBe("failed");
+    const next = await runOnce(f, {
+      mode: "ask",
+      prompt: "Continue now",
+      continuation: continuing(failed, order + "\n\n" + correction, [pred]),
+    });
+    expect(next.result.lifecycle, next.result.summary).toBe("succeeded");
+    expect(f.spawns.map((s) => s.resume)).toEqual([null, ...Array(5).fill("sid-A")]);
+    for (const { prompt, profile } of f.spawns.slice(1, 5)) {
+      expect(profile).toBe("a");
+      expect(prompt).toContain("do not replay it blindly");
+      for (const text of [order, correction, STEERING]) expect(prompt.split(text).length).toBe(2);
+      expect(prompt.includes("[cut:")).toBe(false);
+      expect(prompt.includes(pred.result.runDir)).toBe(false);
+    }
+    for (const { prompt } of f.spawns.slice(2, 5))
+      expect(prompt.split("Reconcile it against")[0]!.includes(order + "\n\n" + correction)).toBe(
+        true,
+      );
+    expect(f.spawns[4]!.prompt.split("Continue now").length).toBe(2);
+    expect(next.receipts[0]).toMatchObject({ from: { runId: failed.result.runId } });
+    expect([...failed.receipts, ...next.receipts].map((r) => r["inputDelivery"])).toEqual([
+      "uncertain",
+      "uncertain",
+      "uncertain",
+      "uncertain",
+      "confirmed",
+    ]);
+    const afterStart = f.spawns.at(-1)!.prompt;
+    for (const text of [WORK_ORDER, "Finish it", STEERING, "Continue now"])
+      expect(afterStart).not.toContain(text);
+  });
 
   it("keeps it through an unstarted in-run native retry of the successor", async () => {
     let f!: Fixture;

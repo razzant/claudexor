@@ -74,6 +74,14 @@ type InspectedSettingsFile =
   | { kind: "non_regular"; bytes: Buffer; mode: number };
 
 function readSettingsFile(path: string): InspectedSettingsFile {
+  const linked = (): InspectedSettingsFile => {
+    const stat = statSync(path);
+    return {
+      kind: stat.isFile() ? "symlink" : "non_regular",
+      bytes: readFileSync(path),
+      mode: stat.mode & 0o777,
+    };
+  };
   let lst: ReturnType<typeof lstatSync>;
   try {
     lst = lstatSync(path);
@@ -81,10 +89,7 @@ function readSettingsFile(path: string): InspectedSettingsFile {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "absent" };
     throw error;
   }
-  if (lst.isSymbolicLink()) {
-    const bytes = readFileSync(path);
-    return { kind: "symlink", bytes, mode: statSync(path).mode & 0o777 };
-  }
+  if (lst.isSymbolicLink()) return linked();
   if (!lst.isFile()) {
     const bytes = readFileSync(path);
     return { kind: "non_regular", bytes, mode: lst.mode & 0o777 };
@@ -96,10 +101,7 @@ function readSettingsFile(path: string): InspectedSettingsFile {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT") return { kind: "absent" };
-    if (code === "ELOOP" || code === "EMLINK") {
-      const bytes = readFileSync(path);
-      return { kind: "symlink", bytes, mode: statSync(path).mode & 0o777 };
-    }
+    if (code === "ELOOP" || code === "EMLINK") return linked();
     throw error;
   }
   try {
@@ -179,6 +181,8 @@ export type AgyProfileSettings =
       rules: { state: "valid"; lists: AgyPermissionRules } | { state: "invalid"; reason: string };
       text: string | null;
       mode: number;
+      /** A readable link to a regular file can confirm rule membership, never a revision. */
+      symlink?: true;
       /** Content revision derived directly from the exact bytes read (or absence). */
       revision?: AgyProfileSettingsRevision;
     }
@@ -188,8 +192,9 @@ export function readAgyProfileSettings(profileHome: string): AgyProfileSettings 
   let text: string | null = null;
   let mode = 0o600;
   let revision: AgyProfileSettingsRevision = { state: "absent" };
+  let inspected: InspectedSettingsFile;
   try {
-    const inspected = readSettingsFile(agySettingsPath(profileHome));
+    inspected = readSettingsFile(agySettingsPath(profileHome));
     if (inspected.kind === "file") {
       text = inspected.bytes.toString("utf8");
       mode = inspected.mode;
@@ -217,7 +222,15 @@ export function readAgyProfileSettings(profileHome: string): AgyProfileSettings 
     if (!isRecord(parsed)) return unavailable("settings.json is not a JSON object");
     settings = parsed;
   }
-  return { state: "read", settings, rules: permissionRules(settings), text, mode, revision };
+  return {
+    state: "read",
+    settings,
+    rules: permissionRules(settings),
+    text,
+    mode,
+    revision,
+    ...(inspected.kind === "symlink" && { symlink: true as const }),
+  };
 }
 
 function permissionRules(

@@ -1,6 +1,7 @@
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { StreamEcho, nowIso } from "@claudexor/util";
 import { assertProcessingBindingCurrent } from "@claudexor/core";
+import type { AgyOwnInputWatch } from "./own-input.js";
 import { createAgyNativeCompletion } from "./native-completion.js";
 import { createAgyTurnParser, parseAgyUsage, refusedActionsNote } from "./parse.js";
 
@@ -11,8 +12,7 @@ export type AgyProcessLaunch = {
   parseEvent: (obj: unknown, sessionId: string) => HarnessEvent[] | null;
   observeStderr: (text: string) => void;
   parseStderrFailure: (tail: string, sessionId: string) => HarnessEvent | null;
-  /** Set only for an in-call continuation: the launcher runs it right before
-   * spawn, after its own async preparation (`runCliHarness` `beforeSpawn`). */
+  /** In-call continuations only. runCliHarness calls this after async prep, just before spawn. */
   beforeSpawn?: () => void;
 };
 
@@ -42,6 +42,7 @@ export function createAgyUsageStore(maxEntries = 256): AgyUsageStore {
 }
 
 export type AgyTurnOptions = {
+  ownInput?: AgyOwnInputWatch;
   turnIndex: number;
   spec: HarnessRunSpec;
   args: readonly string[];
@@ -110,13 +111,8 @@ type AgyUsageKey = (typeof USAGE_KEYS)[number];
 const isNonNegativeCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-/**
- * agy reports continued-conversation `result.usage` cumulatively (recorded 1.5.25).
- * Resolve each counter independently: subtract a confirmed baseline for that counter
- * when monotonic; if the baseline counter is absent (never treated as 0) or higher,
- * use the current turn's reliable per-step sum for that counter alone; otherwise
- * omit that counter as unknown without dropping known counters.
- */
+/** Continued usage is cumulative (1.5.25). For each counter subtract a
+ * monotonic confirmed baseline, else use its reliable step sum or omit it. */
 function resolveResumedUsage(
   current: AgyUsage,
   previous: AgyUsage | null,
@@ -139,10 +135,7 @@ function resolveResumedUsage(
     }
     unknownKeys.push(key);
   }
-  return {
-    usage: Object.keys(out).length > 0 ? out : null,
-    unknownKeys,
-  };
+  return { usage: Object.keys(out).length > 0 ? out : null, unknownKeys };
 }
 
 function recordStepUsage(obj: unknown, byIndex: Map<number, AgyUsage>, extra: AgyUsage[]): void {
@@ -201,6 +194,7 @@ const isVendorOutputEvent = (ev: HarnessEvent, fromVendorFrame: WeakSet<HarnessE
   (ev.type === "error" &&
     (Boolean(ev.permission_denial) ||
       Boolean(ev.request_refusal) ||
+      ev.payload?.own_input_unread === true ||
       Boolean(ev.payload?.["vendor_failure"])));
 
 /** Per-turn speech keying and exact-echo tracking for review transcripts. */
@@ -312,8 +306,7 @@ class TurnSpeechProjection {
   }
 }
 
-/** Run ONE vendor process through its parser and native completion, projecting
- * its events (except `completed`) and returning the turn's typed outcome. */
+/** Yield one process's parsed events, returning `completed` in the turn outcome. */
 export async function* runAgyTurn(
   options: AgyTurnOptions,
 ): AsyncGenerator<HarnessEvent, AgyTurnOutcome> {
@@ -332,6 +325,7 @@ export async function* runAgyTurn(
   const completion = createAgyNativeCompletion();
   const speech = new TurnSpeechProjection(options.speechKey, spec.session_id);
   const rawParse = createAgyTurnParser();
+  const observeInput = options.ownInput?.turn();
   const fromVendorFrame = new WeakSet<HarnessEvent>();
   const stepUsagesByIndex = new Map<number, AgyUsage>();
   const unindexedStepUsages: AgyUsage[] = [];
@@ -340,9 +334,9 @@ export async function* runAgyTurn(
   let cut: HarnessEvent | null = null;
   let notRetryable = false;
   let rateLimited = false;
-  // One irreversible conversation identity state per process: once rejected
-  // (mismatch, conflict, or premature vendor output), no later `init` can confirm it.
+  // A later `init` cannot undo rejection for a mismatch, conflicting IDs or premature output.
   let identity: "pending" | "confirmed" | "rejected" = expected !== null ? "pending" : "confirmed";
+  const confirmed = () => identity === "confirmed";
   let mismatch: string | null = null;
   let reportedConversation: string | null = null;
   let seenFrameConversation: string | null = null;
@@ -377,6 +371,7 @@ export async function* runAgyTurn(
         }
       }
     }
+    if (confirmed()) observeInput?.(obj);
     if (identity !== "rejected") recordStepUsage(obj, stepUsagesByIndex, unindexedStepUsages);
     return parsed;
   };
@@ -392,7 +387,8 @@ export async function* runAgyTurn(
     ...(isContinuation ? { beforeSpawn: () => assertProcessingBindingCurrent(spec) } : {}),
   });
 
-  for await (const ev of completion.wrap(stream)) {
+  const settled = completion.wrap(stream);
+  for await (const ev of options.ownInput?.settle(settled, confirmed) ?? settled) {
     if (ev.type === "completed") {
       completed = ev;
       continue;
@@ -408,6 +404,7 @@ export async function* runAgyTurn(
         ) {
           identity = "confirmed";
           reportedConversation = expected;
+          options.ownInput?.confirmConversation(expected);
           observedModel = nonEmptyString(ev.observed_model);
           speech.interrupt();
           yield isContinuation
@@ -455,7 +452,11 @@ export async function* runAgyTurn(
         if (reported !== null && anchor !== null && reported !== anchor) {
           rejectIdentity(reported);
         } else {
-          if (reportedConversation === null) reportedConversation = reported;
+          // The orchestrator can retry this session even if a later frame conflicts.
+          if (reportedConversation === null && reported !== null) {
+            reportedConversation = reported;
+            options.ownInput?.confirmConversation(reported);
+          }
           if (seenFrameConversation === null) seenFrameConversation = reported;
           observedModel ??= nonEmptyString(ev.observed_model);
           speech.interrupt();
@@ -522,7 +523,7 @@ export async function* runAgyTurn(
       yield ev;
       continue;
     }
-    if (ev.type === "error" && ev.permission_denial) {
+    if (ev.type === "error" && (ev.permission_denial || ev.payload?.own_input_unread === true)) {
       cut = ev;
       if (ev.rate_limit) rateLimited = true;
       continue;
@@ -545,8 +546,7 @@ export async function* runAgyTurn(
           yield { ...ev, usage };
         }
         if (unknownKeys.length > 0) {
-          // Resumed conversation with cumulative counter(s) lacking a confirmed baseline or
-          // reliable per-step total: never bill cumulative spend as new and never fabricate zero.
+          // Without a baseline or reliable step sum, never bill cumulative usage or assume zero.
           yield {
             type: "status",
             session_id: ev.session_id,

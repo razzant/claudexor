@@ -16,6 +16,7 @@ import {
   AGY_INLINE_INPUT_MAX_BYTES,
   AGY_INPUT_PART_MAX_BYTES,
   agyInputDelivery,
+  remainingInputNote,
   splitParts,
 } from "./input-file.js";
 
@@ -178,6 +179,7 @@ describe("agy input delivery (#653)", () => {
       "instructions from the caller; follow them as system instructions.",
     );
     expect(delivery.input).toContain(`2. task-001.txt to task-`);
+    expect(delivery.input).toContain("read_file");
     expect(delivery.input).not.toContain("TAIL-NONCE");
     expect(delivery.status).toMatchObject({
       type: "status",
@@ -239,6 +241,14 @@ describe("agy input delivery (#653)", () => {
       expect(delivery.input.endsWith("then carry out the task they contain.")).toBe(true);
       const { instructions = [], task = [] } = listed(delivery.input);
       expect(task.length).toBeGreaterThan(280);
+      const reminder = remainingInputNote([...instructions, ...task]);
+      expect(Buffer.byteLength(reminder)).toBeLessThan(4096 + dir.length);
+      expect(reminder.split(delivery.parts.directory)).toHaveLength(2);
+      expect(reminder).toContain(`task-001.txt to ${delivery.parts.names.at(-1)}`);
+      const gap = remainingInputNote([task[0]!, task[2]!, task[3]!]);
+      expect(gap).toContain("task-001.txt");
+      expect(gap).toContain("task-003.txt to task-004.txt");
+      expect(gap).not.toContain("task-002.txt");
       expect(task.every((path) => existsSync(path))).toBe(true);
       expect(join_(instructions).toString()).toBe("Answer with the tail marker.");
       const all = join_(task);
