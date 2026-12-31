@@ -1,6 +1,7 @@
 import type {
   AuthVerification,
   CredentialProfile,
+  CredentialProfileStatus,
   HarnessRunSpec,
   RunEventType,
 } from "@claudexor/schema";
@@ -178,15 +179,16 @@ export class OrchestratorCredentials {
     current: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null,
     excluded: ReadonlySet<string> = new Set(),
     model: string | null = null,
+    observed?: Map<string, CredentialProfileStatus>,
   ): Promise<ReadonlySet<string>> {
-    const adapter = this.host.registry().get(harnessId);
     return readyProfilesForRotation({
       registry: this.host.config(input.repoRoot)?.global.credential_profiles ?? [],
       harnessId,
       policy: this.profilePolicy(input.repoRoot, harnessId),
       current,
       excluded,
-      probe: this.runStartProbe(adapter, true),
+      observed,
+      probe: this.runStartProbe(this.host.registry().get(harnessId), true),
       quota: this.vendorQuotaObservations(),
       unusable: this.host.credentialUnusable(),
       model,
@@ -198,9 +200,8 @@ export class OrchestratorCredentials {
     return preProgressRefusalSubject(this.host.preProgressRefusals(), harnessId, spec, producer);
   }
 
-  /** A7 wiring for one reactive rotation decision: the sibling differential
-   * prober of the CURRENT subject plus this epoch's live observations, and the
-   * #363 sink for a started session's pre-progress refusal. */
+  /** A7 supplies the current credential's differential probe and live verdicts for rotation.
+   * The #363 sink records a started session's refusal before progress for later ranking. */
   rotationObservations(
     adapter: HarnessAdapter,
     spec: HarnessRunSpec,
@@ -219,8 +220,7 @@ export class OrchestratorCredentials {
         quota,
         transients,
         probe: this.runStartProbe(adapter, true),
-        // #363: a verdict about a credential the try no longer holds — a
-        // login or profile change landed since it spawned — is not recorded.
+        // #363: discard verdicts if the login or profile changed after spawn.
         record: (obs) => {
           // Keep the verdict/event, while its dispatch-bound observer owns storage.
           if (obs.source === "attempt_stream" && this.host.credentialObserverFactory?.()) return;

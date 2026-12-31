@@ -24,6 +24,7 @@ import type { ReviewCandidateInput, ReviewerSpec } from "@claudexor/review";
 import { quotaConstraintAppliesToModel } from "@claudexor/budget";
 import {
   credentialPoolExhausted,
+  fullWeeklyHold,
   poolCauseRow,
   poolRefusalRows,
   profileQuotaBlock,
@@ -33,6 +34,7 @@ import { limitSubjectRoute } from "./credential-profile-rotation.js";
 import { authModeForPreference } from "./auth-route-classification.js";
 import { AskReadinessRefusal } from "./account-admission-refusal.js";
 import {
+  fullWeeklyReserveRefusal,
   quotaRefusalBasis,
   quotaRefusalResetsAt,
   quotaRefusalWithScope,
@@ -107,9 +109,9 @@ export function familyMemberBlock(
 ): FamilyMemberBlock {
   const check: FamilyMemberBlock = (profile, member, options) => {
     const subject = profile?.profile_id ?? null;
-    // A named row decides by its own credential kind. The default subject is
-    // keyed by the route the send rides: an unknown estimate must not widen to
-    // every route, or a vendor_native cooldown refuses an explicit api_key send.
+    // Named rows use their own kind. If the default route estimate is unknown,
+    // honor a declared preference (#121). Checking all routes would let a
+    // vendor_native cooldown block an explicit api_key send.
     const route = limitSubjectRoute(
       profile,
       options?.nativeSend
@@ -168,6 +170,17 @@ export function familyMemberBlock(
           };
     const quotaRefusal = quotaRefusalBasis(breach, block);
     if (!quotaRefusal) return shared;
+    const scope = {
+      harness: harnessId,
+      profileId: subject,
+      model: member,
+      constraintId: quotaRefusal.constraintId,
+    };
+    if (profile && rule?.weeklyKeepPercent === 100 && !options?.continuing) {
+      const refusal = fullWeeklyReserveRefusal(profile.profile_id, harnessId, breach, block);
+      quotaRefusalWithScope(refusal, scope);
+      return Object.assign(refusal, { accountScoped: true as const });
+    }
     const resetsAt = quotaRefusalResetsAt(breach, block);
     const fromSelector = options?.fromFamilySelector ?? member !== null;
     const target =
@@ -195,12 +208,7 @@ export function familyMemberBlock(
       resetsAt,
       quotaRefusal,
     });
-    quotaRefusalWithScope(typed, {
-      harness: harnessId,
-      profileId: subject,
-      model: member,
-      constraintId: quotaRefusal.constraintId,
-    });
+    quotaRefusalWithScope(typed, scope);
     return typed;
   };
   if (policy) check.loginGeneration = () => policy.rules().bindingGeneration;
@@ -225,9 +233,7 @@ export interface FamilyAccountAdmission {
   /** The lane re-admitted whole on `profile` (`admitLaneAccount`): route,
    * verification, pin and that account's own readiness, nothing of the last. */
   subject(route: RoutedAdapter, profile: CredentialProfile): Promise<LaneAccountSubject>;
-  /** Records the pool verdict the family decision reached over the accounts it
-   * tried and the rest (`route.account.pool_exhausted`), in place of the one
-   * `reselect` reached over the rest alone. */
+  /** Replace reselect's partial route.account.pool_exhausted with the verdict for all rows. */
   poolExhausted?(harnessId: string, verdict: Error & { resetsAt?: string | null }): void;
 }
 
@@ -298,11 +304,9 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
   const served = await tryAccount();
   if (served !== null) return served;
   const excluded = new Set(first.profile ? [first.profile.profile_id] : []);
-  // The ordinary choice's own rows for the accounts it refused before any
-  // preparation (e.g. an account-wide cooldown): the rest of the pool.
+  // Rows refused before preparation, e.g. by an account-wide cooldown.
   let rest: readonly PoolExhaustionCandidate[] = [];
-  // The ordinary choice's retryable "readiness unknown" Ask refusal (INV-135),
-  // as distinct from a definitive one (signed out) or a quota verdict.
+  // Only an inconclusive Ask probe qualifies here. Logout and quota refusals are definitive.
   let readiness: AskReadinessRefusal | null = null;
   const stopped = () => args.signal?.aborted === true;
   while (args.seam && first.profile && !stopped()) {
@@ -310,8 +314,7 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
     try {
       next = await args.seam.reselect(args.harnessId, args.model, args.defaultRoute, excluded);
     } catch (error) {
-      // The rows of a pool refusal, or of a readiness refusal of an Ask, that
-      // judged only the accounts left after `excluded`.
+      // Reselection judged only the remaining accounts, for both pool and Ask refusals.
       const rows = poolRefusalRows(error);
       if (!rows) throw error;
       rest = rows.filter((row) => !excluded.has(row.profile_id));
@@ -326,21 +329,18 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
     const attempt = await tryAccount();
     if (attempt !== null) return attempt;
   }
-  // No account serves it: the first account stands (routing keeps judging the
-  // selector, not a spent member) and the tried accounts state why.
+  // Restore the first route so routing still judges the selector, not a spent member.
   args.restore(first);
-  // Stop ended the choice: no verdict, no pool event (the caller states the Stop).
+  // The caller reports Stop. No pool verdict or event is due.
   if (stopped()) return undefined;
-  // The rest joins only when one of its accounts states a cause (a limit, or
-  // not ready: `poolCauseRow`); disabled or incompatible accounts leave the
-  // tried accounts' own verdict (e.g. an absent family) standing.
-  if (!rest.some(poolCauseRow)) rest = [];
-  const pooled = rest.length > 0 || tried.some(({ blocker }) => "quotaRefusal" in blocker);
+  // A full reserve still prevents us from checking that account's family. Keep
+  // the pool refusal (and implicit harness fallback) without claiming quota.
+  const spent = tried.some(({ blocker }) => "quotaRefusal" in blocker);
+  if (!rest.some((row) => poolCauseRow(row) || row.rejected === fullWeeklyHold.rejected)) rest = [];
+  const pooled = rest.length > 0 || spent;
   if (tried.length === 0 || !(pooled || args.unserved === "refuse")) return undefined;
-  // An account whose sign-in check was inconclusive may still serve it: the Ask
-  // stays retryable and promises no pool reset (INV-135), exactly as the same
-  // pool answers a native model; each tried account's own cause and reset stay
-  // in its statement. Otherwise the ordinary pool verdict over all of them.
+  // An unverified login might serve the Ask now, so it stays retryable without a pool
+  // reset (INV-135), as for a native model. Tried accounts keep their own causes and dates.
   const refusal = readiness
     ? familyReadinessUnknown(readiness, tried)
     : familyAccountsRefusal(args.harnessId, args.model, tried, rest);
@@ -348,8 +348,7 @@ export async function prepareFamilyAccount<A extends { profile: CredentialProfil
   throw Object.assign(refusal, { familyUnserved: true as const });
 }
 
-/** The ordinary choice's retryable readiness refusal, naming the accounts the
- * family request already tried and why each could not serve it. */
+/** Append each tried account's refusal to the ordinary retryable Ask refusal. */
 function familyReadinessUnknown(
   readiness: AskReadinessRefusal,
   tried: readonly TriedAccount[],
@@ -363,8 +362,7 @@ function familyReadinessUnknown(
   );
 }
 
-/** A refusal `prepareFamilyAccount` threw because no account could serve the
- * family request (quota or catalog), as distinct from any other failure. */
+/** Did prepareFamilyAccount find no account able to serve the family (quota or catalog)? */
 export function isFamilyUnservedRefusal(err: unknown): boolean {
   return err instanceof Error && (err as { familyUnserved?: unknown }).familyUnserved === true;
 }
@@ -374,10 +372,8 @@ type TriedAccount = {
   blocker: Error & { code?: string; resetsAt?: string | null; quotaRefusal?: unknown };
 };
 
-/** The tried accounts' one verdict: only absent families → the first account's
- * catalog refusal; one account alone → its own refusal; a spent member among
- * several, or a cause from the rest of the pool (`rest`, the ordinary choice's
- * own rows) → the ordinary pool verdict over all of them. */
+/** Keep a lone refusal or, if all catalogs lack the family, the first refusal.
+ * A spent member among several or a remaining cause calls for the combined pool verdict. */
 function familyAccountsRefusal(
   harnessId: string,
   model: string | null,
@@ -394,6 +390,8 @@ function familyAccountsRefusal(
     subjectLimit: null,
     candidates: tried
       .map(({ profile, blocker }): PoolExhaustionCandidate => {
+        if ("accountHold" in blocker && blocker.accountHold === fullWeeklyHold && profile)
+          return { profile_id: profile.profile_id, ...fullWeeklyHold };
         const spent = "quotaRefusal" in blocker;
         const unknown = blocker.code === REOPENING_UNKNOWN_REFUSAL_CODE;
         return {

@@ -9,11 +9,14 @@ import { describe, expect, it, vi } from "vitest";
 import {
   REOPENING_UNKNOWN_COOLDOWN_ID,
   CredentialProfile,
+  type CredentialProfileStatus,
   type QuotaConstraint,
   type QuotaSnapshot,
 } from "@claudexor/schema";
 import { resolveAccountForRun, type AccountResolutionContext } from "./account-resolution.js";
 import { credentialStreamRefusal } from "./credential-differential.js";
+import { poolMemberEvidence, poolRefusalRows } from "./credential-cooldown.js";
+import { poolExhaustionCandidates } from "./account-admission-refusal.js";
 import { classifyStatusError } from "./transientClassify.js";
 
 function profileRow(overrides: Partial<CredentialProfile> = {}): CredentialProfile {
@@ -68,6 +71,157 @@ function ctx(overrides: Partial<AccountResolutionContext> = {}): AccountResoluti
     apiKeyRouteNoted: () => noted,
   };
 }
+
+describe("pool sign-in evidence", () => {
+  const logout = (observed_at: string): AccountResolutionContext["quota"] => ({
+    snapshots: [],
+    absences: [
+      {
+        subject: {
+          harness: "claude",
+          subject_id: "a",
+          credential_route: "vendor_native",
+          plan_label: null,
+        },
+        reason: "auth_revoked",
+        observed_at,
+        detail: "revoked",
+      },
+    ],
+  });
+
+  it.each([
+    ["2026-08-01T00:00:01Z", "required"],
+    ["2026-08-01T00:00:00Z", "unknown"],
+    ["2026-07-31T23:59:59Z", "unknown"],
+  ] as const)(
+    "compares the poller's logout at %s with a failed local check",
+    async (observed_at, state) => {
+      const context = ctx({
+        registry: [profileRow({ profile_id: "a" })],
+        quota: logout(observed_at),
+        unusable: [
+          {
+            harness_id: "claude",
+            profile_id: "a",
+            model: null,
+            detail: null,
+            code: "verification_failed",
+            source: "local_probe",
+            observed_at: "2026-08-01T00:00:00Z",
+            expires_at: "2099-01-01T00:00:00Z",
+          },
+        ],
+      });
+      await expect(resolveAccountForRun(context)).rejects.toHaveProperty(
+        "problem.context.signInAccounts",
+        [{ credentialProfileId: "a", state }],
+      );
+    },
+  );
+
+  it.each([
+    ["auth_revoked", "attempt_stream", "auth", "required"],
+    ["verification_failed", "local_probe", "unavailable", "unknown"],
+  ] as const)(
+    "names only the login for %s, never a stored OAuth token",
+    async (code, source, cause, state) => {
+      const registry = [
+        profileRow({ profile_id: "native" }),
+        profileRow({
+          profile_id: "stored",
+          credential_kind: "oauth_token",
+          isolation_locator: null,
+          secret_ref: "claude_oauth:stored",
+        }),
+      ];
+      const error = await resolveAccountForRun(
+        ctx({
+          registry,
+          unusable: registry.map(({ profile_id, harness_id }) => ({
+            profile_id,
+            harness_id,
+            model: null,
+            code,
+            source,
+            detail: null,
+            observed_at: "2026-01-01T00:00:00Z",
+            expires_at: "2099-01-01T00:00:00Z",
+          })),
+        }),
+      ).catch((e: unknown) => e);
+      expect(error).toHaveProperty("problem.context.poolCauses", [cause]);
+      expect(error).toHaveProperty("problem.context.signInAccounts", [
+        { credentialProfileId: "native", state },
+      ]);
+    },
+  );
+
+  it("keeps missing status unknown even when an old window is spent", () => {
+    const row = profileRow({ profile_id: "a" });
+    const [candidate] = poolExhaustionCandidates(ctx({ registry: [row] }), new Set(), []);
+    expect(candidate).toMatchObject({ rejected: "not_ready", signIn: "unknown" });
+    expect(poolMemberEvidence({ ...candidate!, cooldown: { resets_at: null } })).toBe(false);
+  });
+
+  it("keeps a newer location refusal ahead of a poller's older logout", async () => {
+    const row = profileRow({ profile_id: "a" });
+    const error = await resolveAccountForRun(
+      ctx({
+        registry: [row],
+        quota: logout("2026-08-01T00:00:00Z"),
+        probe: async () => ({
+          profile_id: "a",
+          harness_id: "claude",
+          availability: "available",
+          verification: "failed",
+          verification_reason: "unsupported_location",
+          verification_source: "vendor",
+          last_verified_at: "2026-08-02T00:00:00Z",
+        }),
+      }),
+    ).catch((e: unknown) => e);
+    expect(error).toHaveProperty("problem.context.poolCauses", ["unavailable"]);
+    expect(error).not.toHaveProperty("problem.context.signInAccounts");
+  });
+
+  it.each([
+    ["unavailable", "not_run", "local_store", "required"],
+    ["available", "failed", "local_store", "required"],
+    ["available", "failed", "vendor", "required"],
+    ["unavailable", "failed", "vendor", "required"],
+    ["unavailable", "failed", "local_store", "unknown"],
+    ["unknown", "not_run", "local_store", "unknown"],
+    ["available", "not_run", "local_store", "unknown"],
+    ["available", "failed", "vendor", null],
+  ] as const)(
+    "classifies %s/%s/%s as %s",
+    async (availability, verification, verification_source, state) => {
+      const row = profileRow({ profile_id: "a" });
+      const status: CredentialProfileStatus = {
+        profile_id: "a",
+        harness_id: "claude",
+        last_verified_at: null,
+        availability,
+        verification,
+        verification_source,
+        ...(state === null ? { verification_reason: "unsupported_location" } : {}),
+      };
+      const error = await resolveAccountForRun(
+        ctx({ registry: [row], probe: async () => status }),
+      ).catch((e: unknown) => e);
+      expect(error).toHaveProperty("problem.context.poolCauses", [
+        state === "required" ? "auth" : "unavailable",
+      ]);
+      if (state === null) expect(error).not.toHaveProperty("problem.context.signInAccounts");
+      else
+        expect(error).toHaveProperty("problem.context.signInAccounts", [
+          { credentialProfileId: "a", state },
+        ]);
+      expect(poolMemberEvidence(poolRefusalRows(error)![0]!)).toBe(false);
+    },
+  );
+});
 
 describe("account credits are an explicit, last same-model native tier", () => {
   const native = (id: string) => profileRow({ profile_id: id, harness_id: "codex" });
@@ -278,23 +432,33 @@ describe("resolveAccountForRun pool terminal evidence (#558)", () => {
     expect(exhausted?.payload["resets_at"]).toBeNull();
   });
 
-  it("controls: dated windows keep the pool's existing reset and quota claim", async () => {
-    await expect(resolveAccountForRun(pool([reserve(LATER)]))).rejects.toMatchObject({
+  it.each([LATER, null])("a threshold alone keeps its reset (%s) and quota claim", async (at) => {
+    await expect(resolveAccountForRun(pool([reserve(at)]))).rejects.toMatchObject({
       code: "credential_pool_exhausted",
-      resetsAt: LATER,
-      problem: { context: { poolCauses: ["quota"], resetsAt: LATER } },
-    });
-    // A dated block stays behind an undated breach, as before: no date is promoted.
-    const dated = quotaRead("codex_rollout", { id: "cooldown", cooldown_until: FUTURE });
-    await expect(resolveAccountForRun(pool([reserve(null), dated]))).rejects.toMatchObject({
-      code: "credential_pool_exhausted",
-      resetsAt: null,
-      problem: { context: { poolCauses: ["quota"] } },
+      resetsAt: at,
+      problem: { context: { poolCauses: ["quota"], resetsAt: at } },
     });
   });
+
+  it.each([FUTURE, null])(
+    "keeps the provider cooldown over a threshold reset (%s) at pool admission",
+    async (at) => {
+      const dated = quotaRead("codex_rollout", { id: "cooldown", cooldown_until: LATER });
+      const context = pool([reserve(at), dated]);
+      await expect(resolveAccountForRun(context)).rejects.toMatchObject({
+        code: "credential_pool_exhausted",
+        resetsAt: LATER,
+        problem: { context: { poolCauses: ["quota"], resetsAt: LATER, quotaResetsAt: LATER } },
+      });
+      expect(context.events).toContainEqual({
+        type: "route.account.pool_exhausted",
+        payload: expect.objectContaining({ resets_at: LATER }),
+      });
+    },
+  );
 });
 
-it("AGY Auto Ask refuses an undated mixed pool: one quota reset, one unknown sign-in (#785)", async () => {
+function autoAskWithSpentLogin(other: Partial<CredentialProfileStatus>) {
   const resetsAt = "2099-06-01T00:00:00.000Z";
   const snapshots: QuotaSnapshot[] = [
     {
@@ -330,11 +494,104 @@ it("AGY Auto Ask refuses an undated mixed pool: one quota reset, one unknown sig
     probe: async (row) => ({
       profile_id: row.profile_id,
       harness_id: row.harness_id,
-      availability: row.profile_id === "a" ? "available" : "unknown",
-      verification: row.profile_id === "a" ? "passed" : "not_run",
+      availability: "available",
+      verification: "passed",
       verification_source: "vendor",
       last_verified_at: null,
+      ...(row.profile_id === "b" ? other : {}),
     }),
+  });
+  return { context, resetsAt, noteRecentTimeoutSelection };
+}
+
+it("AGY Auto Ask keeps the spent login's reset beside a vendor sign-out", async () => {
+  const { context, resetsAt } = autoAskWithSpentLogin({
+    availability: "unavailable",
+    verification: "failed",
+  });
+  await expect(resolveAccountForRun(context)).rejects.toMatchObject({
+    code: "credential_pool_exhausted",
+    resetsAt,
+    message: expect.stringContaining('"b" needs sign-in'),
+    problem: {
+      context: {
+        resetsAt,
+        poolCauses: ["quota", "auth"],
+        signInAccounts: [{ credentialProfileId: "b", state: "required" }],
+      },
+    },
+  });
+  expect(context.events).toMatchObject([
+    { type: "route.account.pool_exhausted", payload: { resets_at: resetsAt } },
+  ]);
+  expect(context.apiKeyRouteNoted()).toBe(false);
+});
+
+it("AGY Auto Ask keeps the location refusal alongside the spent login's reset (#793)", async () => {
+  const { context, resetsAt } = autoAskWithSpentLogin({
+    verification: "failed",
+    verification_reason: "unsupported_location",
+    detail: "Service unavailable in your location",
+    last_verified_at: new Date().toISOString(),
+  });
+  const error = await resolveAccountForRun(context).catch((e: unknown) => e);
+  expect(error).toMatchObject({
+    code: "credential_pool_exhausted",
+    resetsAt,
+    message: expect.stringContaining("b: Service unavailable in your location"),
+    problem: { context: { poolCauses: ["quota", "unavailable"] } },
+  });
+  expect(error).not.toHaveProperty("problem.context.signInAccounts");
+});
+
+it.each([
+  ["after", 1],
+  ["at the same time as", 0],
+  ["before", -1],
+] as const)(
+  "AGY Auto Ask reports the right cause for a location refusal %s a failed verification",
+  async (_, delta) => {
+    const at = Date.now() - 1000;
+    const detail = "Service unavailable in your location";
+    const { context, resetsAt } = autoAskWithSpentLogin({
+      verification: "failed",
+      verification_reason: "unsupported_location",
+      detail,
+      last_verified_at: new Date(at + delta).toISOString(),
+    });
+    context.unusable = [
+      {
+        harness_id: "agy",
+        profile_id: "b",
+        model: null,
+        source: "local_probe",
+        code: "verification_failed",
+        detail: null,
+        observed_at: new Date(at).toISOString(),
+        expires_at: new Date(at + 3_600_000).toISOString(),
+      },
+    ];
+    const error = await resolveAccountForRun(context).catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      code: "credential_pool_exhausted",
+      resetsAt,
+      problem: { context: { poolCauses: ["quota", "unavailable"] } },
+    });
+    const path = "problem.context.signInAccounts";
+    if (delta > 0) {
+      expect.soft(error).toHaveProperty("message", expect.stringContaining(detail));
+      expect(error).not.toHaveProperty(path);
+    } else {
+      expect(error).toHaveProperty(path, [{ credentialProfileId: "b", state: "unknown" }]);
+      expect(error).not.toHaveProperty("message", expect.stringContaining(detail));
+    }
+  },
+);
+
+it("AGY Auto Ask refuses an undated mixed pool: one quota reset, one unknown sign-in (#785)", async () => {
+  const { context, noteRecentTimeoutSelection } = autoAskWithSpentLogin({
+    availability: "unknown",
+    verification: "not_run",
   });
   await expect(resolveAccountForRun(context)).rejects.toMatchObject({
     message: expect.stringContaining("sign-in readiness is unknown"),
@@ -654,7 +911,7 @@ describe("bound-row A7 unusable ledger (thread stickiness)", () => {
           availability: "unavailable",
           verification: "failed",
           verification_source: "local_store",
-          detail: "not signed in",
+          detail: "local store unreadable",
           last_verified_at: null,
         }),
       });

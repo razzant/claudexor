@@ -937,10 +937,8 @@ in the shared runner.
 - A native-login success assertion requires the journaled hash-bound vendor
   result, a fresh source-targeted probe, and an isolated same-harness capability
   smoke on the exact native route; process exit, browser confirmation, manifest
-  capability, another provider, or an API key alone is insufficient. Readiness
-  mapping
-  is stable across adapters: absent/logged-out = `unavailable + not_run`, probe
-  failure = `unknown + not_run`, and present-but-unusable = `available + failed`.
+  capability, another provider, or an API key alone is insufficient. Map each
+  probe to the shared [sign-in states](ARCHITECTURE.md#sign-in-states).
 - Native session transport remains vendor-owned. Codex uses a
   Claudexor-dedicated `CODEX_HOME` with the vendor's file credential store forced,
   never the operator's ordinary Codex home or OS Keychain. Claude uses a

@@ -1484,8 +1484,8 @@ suggest a remedy would misinterpret new codes. The record quotes it in
 For a pin refused with `subscription_window_exhausted`, check `quotaRefusal.basis`.
 `owner_reserve` covers the harness threshold and the account's weekly reserve.
 With 20% reserved, the weekly usage `threshold` is 0.8. If the reserve cannot be
-checked, `usedRatio`, `constraintId` and `resetsAt` are null. Check again after a
-fresh usage poll. A provider block takes precedence over the reserve.
+checked, `usedRatio`, `constraintId` and `resetsAt` are null. Recheck after a
+fresh poll. A provider block takes precedence for admission.
 
 When the vendor refuses a pin without a reopening time (`usage_limit_exceeded`
 can also mean a workspace out of credits), the record has `code: null`,
@@ -1494,9 +1494,10 @@ An HTTP problem or `resumable.limitCode` names `vendor_limit_rejected`. Do not s
 retry from it, even when another of the account's windows has a date, since that
 date belongs to that window. `credential_pool_exhausted` with `resetsAt: null`
 likewise promises no time, and one such member leaves the whole pool undated.
-A vendor-dated window with no such refusal beside it keeps
-`subscription_window_exhausted` and its `resetsAt`. No quota read retires the
-refusal (#318): only the engine's own bounded recheck lets a later run try the account.
+Otherwise a dated window keeps `subscription_window_exhausted` and its reset,
+except that a 100% weekly reserve keeps a pin's `resetsAt` null and contributes
+no date to the pool. Only the engine's bounded recheck can retire the undated
+vendor refusal (#318).
 
 For an ordinary unbound Antigravity Ask in Auto, `credentialReadiness: {state:
 "unknown", retryable: true}` on the failure means there was no usable current
@@ -3267,14 +3268,11 @@ See the [feature ledger](FEATURES.md) for host validation and the
 
 Harness readiness is route/context-specific. `auth_sources` / `authSources`
 separates credential availability (`available | unavailable | unknown`) from
-verification (`passed | failed | not_run`); manifests still declare only
-possible source/transport/containment. Absence or a logged-out native session is
-`unavailable + not_run`; an indeterminate probe is `unknown + not_run`; present
-but wrong or unusable source material is `available + failed`. A key string
-alone is degraded until the adapter proves the exact CLI/auth/isolation path it
-will use. Explicit `subscription` never probes or accepts API-key readiness;
-explicit `api_key`
-never falls back to a native session; `auto` remains native-first for Codex,
+verification (`passed | failed | not_run`). See [sign-in states](ARCHITECTURE.md#sign-in-states).
+Manifests declare possible sources, transports and containment. A key alone
+is degraded until the adapter proves the exact CLI/auth/isolation path it
+will use. Explicit `subscription` never probes or accepts API-key readiness.
+Explicit `api_key` never falls back to a native session. `auto` remains native-first for Codex,
 Claude, and Cursor in host and scoped/envelope runs. It reaches a smoke-proven
 API-key route only when native readiness fails (and, for Claude, its verified
 setup-token source is also unavailable), and emits a typed `readiness_preferred`

@@ -61,6 +61,24 @@ export function applicableCredentialUnusable(
   return null;
 }
 
+/** Only the pool diagnosis can replace a failed local check with a newer poll.
+ * Stream marks precede the poller's rejections in both candidate lists. */
+export function poolCredentialUnusable(
+  row: Pick<CredentialProfileStatus, "harness_id" | "profile_id">,
+  evidence: CredentialProfileEvidence,
+) {
+  const first = applicableCredentialUnusable(row, evidence);
+  if (first?.source !== "local_probe" || first.code !== "verification_failed") return first;
+  const unusable = evidence.unusable?.filter(
+    (mark) =>
+      mark.source === "attempt_stream" ||
+      (mark.source === "vendor_poller" &&
+        mark.code === "auth_revoked" &&
+        Date.parse(mark.observed_at) > Date.parse(first.observed_at)),
+  );
+  return applicableCredentialUnusable(row, { ...evidence, unusable }) ?? first;
+}
+
 /** The live model-scoped observations of one row: each is one that a run of
  * exactly its model on this row would apply. Credential-wide (model null)
  * observations are excluded; `composeCredentialProfileEvidence` already

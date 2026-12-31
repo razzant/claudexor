@@ -7,6 +7,7 @@ import {
 } from "@claudexor/schema";
 import {
   credentialPoolExhausted,
+  fullWeeklyHold,
   profileQuotaBlock,
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
@@ -595,6 +596,17 @@ describe("A4 wiring: rotation and preflight see observed live blocks", () => {
     });
   });
 
+  it("keeps the rowless default's unknown reopening at preflight", async () => {
+    const refusal = cooldownSnapshot(null, { id: REOPENING_UNKNOWN_COOLDOWN_ID });
+    await expect(
+      resolveAccountForRun(resolutionCtx({ snapshots: [cooldownSnapshot(null), refusal] })),
+    ).rejects.toMatchObject({
+      code: "credential_pool_exhausted",
+      resetsAt: null,
+      problem: { context: { poolCauses: ["unavailable"] } },
+    });
+  });
+
   it("the LEGACY default subject fails over to a profile when its own windows are cooling", () => {
     // Unified model: the legacy ladder (a harness with no registered rows)
     // rotates its cooling default onto the next eligible profile — the same
@@ -637,6 +649,62 @@ describe("credentialPoolExhausted reset fold (dead-subject exclusion)", () => {
   };
   const resetsAt = (failure: Error): string | null =>
     (failure as Error & { resetsAt: string | null }).resetsAt;
+
+  const current = memberRow("a", FUTURE, { rejected: "current" });
+  const dated = { resets_at: "2098-06-01T00:00:00.000Z" };
+  const unknown = { resets_at: null, reopening: "unknown" } as const;
+  it.each([
+    ["unknown in the try", current, unknown, null, ["unavailable"]],
+    ["both dated", current, dated, FUTURE, ["quota"]],
+    ["no stream date", current, { resets_at: null }, FUTURE, ["quota"]],
+    ["unknown in the registry", { ...current, cooldown: unknown }, dated, null, ["unavailable"]],
+    ["revoked login", { ...current, unusable: deadSubjectRow.unusable }, unknown, null, ["auth"]],
+    ["full reserve", { ...current, ...fullWeeklyHold }, unknown, null, []],
+    ["rowless default", null, unknown, null, ["unavailable"]],
+  ] as const)(
+    "combines the registry and try limits (%s)",
+    (_, row, subjectLimit, resetsAt, poolCauses) => {
+      const failure = credentialPoolExhausted({
+        harnessId: "codex",
+        profileId: row?.profile_id ?? null,
+        reason: "vendor_limit_rejected",
+        candidates: row ? [row] : [],
+        subjectLimit,
+      });
+      expect
+        .soft(failure)
+        .toMatchObject({ resetsAt, problem: { context: { resetsAt, poolCauses } } });
+      if (resetsAt) expect(failure).toHaveProperty("problem.context.quotaResetsAt", resetsAt);
+      else {
+        expect.soft(failure).not.toHaveProperty("problem.context.quotaResetsAt");
+        expect(failure.message).not.toMatch(/earliest pool reset|active quota limit/);
+      }
+    },
+  );
+
+  it.each([
+    ["provider cooldown", { resets_at: FUTURE }, {}, FUTURE],
+    ["undated block", { resets_at: null }, {}, null],
+    ["threshold alone", null, {}, SUBJECT_RESET],
+    ["weekly reserve alone", null, { weekly_keep_percent: 20 }, SUBJECT_RESET],
+  ] as const)("folds only the controlling reset (%s)", (_, cooldown, reserve, expected) => {
+    const failure = credentialPoolExhausted({
+      harnessId: "cursor",
+      profileId: null,
+      reason: "vendor_limit_rejected",
+      candidates: [
+        memberRow("a", null, {
+          rejected: "already_tried",
+          headroom: { resets_at: SUBJECT_RESET, used_ratio: 0.95, ...reserve },
+          cooldown,
+        }),
+      ],
+      subjectLimit: null,
+    });
+    expect(failure.resetsAt).toBe(expected);
+    expect(failure).toHaveProperty("problem.context.resetsAt", expected);
+    expect(failure).toHaveProperty("problem.context.quotaResetsAt", expected);
+  });
 
   it.each([true, false])(
     "includes the subject reset only for a usable credential (revoked=%s)",

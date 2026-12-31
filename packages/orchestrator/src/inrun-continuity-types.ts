@@ -2,6 +2,7 @@
 import type { AnswerAssembly, HarnessAdapter } from "@claudexor/core";
 import type {
   CredentialProfile,
+  CredentialProfileStatus,
   HarnessEvent,
   HarnessRunSpec,
   QuotaSnapshot,
@@ -83,7 +84,11 @@ export interface InRunContinuityDeps {
   /** False when the lane has no RunInput: rotation never fired there, and still does not. */
   rotationEnabled: boolean;
   laneEnvFor: (profileId: string | null) => Record<string, string> | null;
-  probeReadyProfiles: (spec: HarnessRunSpec, tried: Set<string>) => Promise<ReadonlySet<string>>;
+  probeReadyProfiles: (
+    spec: HarnessRunSpec,
+    tried: Set<string>,
+    observed: Map<string, CredentialProfileStatus>,
+  ) => Promise<ReadonlySet<string>>;
   /** Bind one try's #363 refusal/service subject before it spawns (null = nothing to record). */
   bindRefusal: (
     spec: HarnessRunSpec,

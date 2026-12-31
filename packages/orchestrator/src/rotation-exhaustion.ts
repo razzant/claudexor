@@ -1,12 +1,19 @@
 import type {
   CredentialProfile,
+  CredentialProfileStatus,
   CredentialUnusableObservation,
   QuotaSnapshot,
 } from "@claudexor/schema";
-import { applicableCredentialUnusable } from "./account-evidence.js";
+import { poolCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule, type LimitedAccount } from "./account-policy.js";
-import type { PoolExhaustionCandidate } from "./credential-cooldown.js";
+import {
+  fullWeeklyHold,
+  poolMemberLimit,
+  signInEvidence,
+  type PoolExhaustionCandidate,
+} from "./credential-cooldown.js";
 import type { EmitFn, ProfilePolicy } from "./credential-profile-rotation.js";
+import { poolCredentialMarks } from "./credential-profiles.js";
 
 interface RotationExhaustion {
   current: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null;
@@ -15,7 +22,11 @@ interface RotationExhaustion {
   registry: readonly CredentialProfile[];
   snapshots: readonly QuotaSnapshot[];
   readyProfileIds: ReadonlySet<string>;
+  observed?: ReadonlyMap<string, CredentialProfileStatus>;
   excluded?: ReadonlySet<string>;
+  refusedLogins?: ReadonlySet<string>;
+  subjectLimit?: PoolExhaustionCandidate["cooldown"];
+  subjectUnusable?: CredentialUnusableObservation | null;
   /** Accounts a typed limit stopped in this attempt. */
   limited?: ReadonlySet<LimitedAccount>;
   unusable?: readonly CredentialUnusableObservation[];
@@ -36,8 +47,38 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
   const rules = args.rules ?? new AccountRules(args);
   const spent = rules.sharersOf(args.limited ?? []);
   return args.registry
-    .filter((profile) => profile.harness_id === args.harnessId && profile.enabled)
+    .filter((profile) => {
+      if (profile.harness_id !== args.harnessId || !profile.enabled) return false;
+      // Keep the attempt's own history. Untried logins must still be registered
+      // and enabled in the rules snapshot used for this rotation.
+      return (
+        profile.profile_id === args.current?.profile_id ||
+        excluded.has(profile.profile_id) ||
+        profile.credential_kind !== "config_dir_login" ||
+        rules.current(profile)
+      );
+    })
     .map((profile) => {
+      const rule = rules.of(profile.profile_id);
+      const current = profile.profile_id === args.current?.profile_id;
+      const outsidePolicy =
+        !current &&
+        !excluded.has(profile.profile_id) &&
+        ((args.policy.rotation_eligible.length > 0 &&
+          !args.policy.rotation_eligible.includes(profile.profile_id)) ||
+          !rules.eligibleForAuto(profile.profile_id));
+      const wrongKind = args.current
+        ? profile.credential_kind !== args.current.credential_kind
+        : profile.credential_kind === "api_key";
+      if (rule.weeklyKeepPercent === 100 && (current || (!outsidePolicy && !wrongKind)))
+        return {
+          profile_id: profile.profile_id,
+          credential_kind: profile.credential_kind,
+          ...fullWeeklyHold,
+          // The current row's hold must also suppress the triggering stream's reset.
+          rejected: current ? fullWeeklyHold.rejected : (rule.excluded ?? fullWeeklyHold.rejected),
+          resets_at: null,
+        };
       // Observed-limit evidence (A4): a candidate skipped because its own
       // windows are cooling/spent says so machine-readably, with the earliest
       // known release instant, instead of hiding behind "not_selected".
@@ -53,52 +94,63 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
       // so typed, instead of hiding behind "not_ready" — a dead credential is
       // not a readiness hiccup, and its quota evidence never carries a
       // reopen promise.
-      const dead = applicableCredentialUnusable(
-        { harness_id: args.harnessId, profile_id: profile.profile_id },
-        {
-          unusable: args.unusable,
-          quota: { snapshots: args.snapshots, absences: [] },
-          model: args.model,
-          route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
-        },
-      );
-      const rule = rules.of(profile.profile_id);
-      const rejected =
-        profile.profile_id === args.current?.profile_id
-          ? "current"
-          : args.policy.rotation_eligible.length > 0 &&
-              !args.policy.rotation_eligible.includes(profile.profile_id)
-            ? "not_in_rotation_policy"
-            : excluded.has(profile.profile_id)
-              ? "already_tried"
-              : args.current && profile.credential_kind !== args.current.credential_kind
-                ? "credential_kind_mismatch"
-                : args.current === null && profile.credential_kind === "api_key"
-                  ? "credential_kind_mismatch"
-                  : (rule.excluded ??
-                    (dead
-                      ? "credential_unusable"
-                      : !args.readyProfileIds.has(profile.profile_id)
-                        ? "not_ready"
-                        : breach
-                          ? breach.used_ratio === null
-                            ? "weekly_usage_unknown"
-                            : "headroom_exceeded"
-                          : block
-                            ? "cooldown"
-                            : spent.includes(profile.profile_id)
-                              ? "shared_limit"
-                              : "not_selected"));
-      return {
+      const dead =
+        (current && args.subjectUnusable) ||
+        poolCredentialUnusable(
+          { harness_id: args.harnessId, profile_id: profile.profile_id },
+          {
+            unusable: poolCredentialMarks(args.unusable, args.observed?.get(profile.profile_id)),
+            quota: { snapshots: args.snapshots, absences: [] },
+            model: args.model,
+            route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
+          },
+        );
+      // An inherited refusal skips the probe. Only a live mark can still
+      // diagnose the login, and only this attempt's tries count as tried.
+      const unavailable = dead
+        ? "credential_unusable"
+        : args.refusedLogins?.has(profile.profile_id)
+          ? "previously_refused"
+          : !args.readyProfileIds.has(profile.profile_id)
+            ? "not_ready"
+            : null;
+      const rejected = current
+        ? "current"
+        : outsidePolicy
+          ? "not_in_rotation_policy"
+          : excluded.has(profile.profile_id)
+            ? "already_tried"
+            : wrongKind
+              ? "credential_kind_mismatch"
+              : (rule.excluded ??
+                unavailable ??
+                (breach
+                  ? breach.used_ratio === null
+                    ? "weekly_usage_unknown"
+                    : "headroom_exceeded"
+                  : block
+                    ? "cooldown"
+                    : spent.includes(profile.profile_id)
+                      ? "shared_limit"
+                      : "not_selected"));
+      const row = {
         profile_id: profile.profile_id,
         credential_kind: profile.credential_kind,
         rejected,
+        ...(rejected === "not_ready" && profile.credential_kind === "config_dir_login"
+          ? signInEvidence(args.observed?.get(profile.profile_id))
+          : {}),
         held: heldByRule(rule, breach),
         headroom: breach,
         cooldown: block,
         unusable: dead ? { code: dead.code, source: dead.source } : null,
-        resets_at: block?.reopening ? null : (breach?.resets_at ?? block?.resets_at ?? null),
       };
+      const limit = poolMemberLimit(row, current ? args.subjectLimit : null);
+      // Keep the current refusal on the event too. Another window's usage
+      // and release would give this account a conflicting date.
+      if (current && limit?.block?.reopening === "unknown")
+        return { ...row, headroom: null, cooldown: limit.block, resets_at: limit.resets_at };
+      return { ...row, resets_at: limit?.resets_at ?? null };
     });
 }
 
