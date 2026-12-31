@@ -95,6 +95,7 @@ type Lane = {
 const roots: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
 }, 0);
 
@@ -521,21 +522,24 @@ it.each(["solo", "council draft", "council merge", "late council merge"] as cons
       },
     };
     const lanes = stage === "solo" ? [lane] : [lane, { id: "second" }];
-    // For the late branch, stop on the Council merge event, after the failed merge settled.
-    if (stage === "late council merge")
+    // For the late branch, stop once the failed merge has settled: at the Council's membership
+    // write, which the run waits for before it looks for a Stop (its event lands on its own).
+    if (stage === "late council merge") {
       lane.fail = (spec) => (spec.intent === "synthesize" ? unknown : undefined);
+      const write = ArtifactStore.prototype.writeYamlAsync;
+      vi.spyOn(ArtifactStore.prototype, "writeYamlAsync").mockImplementation(function (
+        this: ArtifactStore,
+        ...args: Parameters<typeof write>
+      ) {
+        if (args[0].endsWith(join("council", "membership.yaml"))) controller.abort();
+        return write.apply(this, args);
+      });
+    }
     const run = await runTest(lanes, {
       council: stage !== "solo",
       signal: controller.signal,
       attachments: [doc],
       harnesses: lanes.map((l) => l.id),
-      ...(stage === "late council merge"
-        ? {
-            onEvent: (ev) => {
-              if (ev.type === "council.merged") controller.abort();
-            },
-          }
-        : {}),
     });
     expect(run.result.lifecycle, run.result.summary).toBe("cancelled");
     expect(run.result.summary).toMatch(/billed/i);
