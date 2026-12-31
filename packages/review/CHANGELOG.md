@@ -1,5 +1,22 @@
 # @claudexor/review
 
+## 6.12.1
+
+### Patch Changes
+
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [30cd893]
+- Updated dependencies [fbfa755]
+  - @claudexor/util@6.12.1
+  - @claudexor/context@6.12.1
+  - @claudexor/core@6.12.1
+  - @claudexor/workspace@6.12.1
+  - @claudexor/schema@6.12.1
+  - @claudexor/budget@6.12.1
+  - @claudexor/config@6.12.1
+
 ## 6.12.0
 
 ### Patch Changes

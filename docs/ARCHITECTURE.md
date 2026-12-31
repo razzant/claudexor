@@ -7587,7 +7587,8 @@ tree unchanged against its base by the check that decided to keep it. Where the
 project's Git objects it borrows are gone, with the folder or without it, Git cannot
 make that comparison, and a tree still at its base commit, with no changed and no new
 file, is enough; a staged rename, copy or deletion does not show there, and it holds no
-content of its own. The `CLAUDE.md` bridge the engine wrote (INV-113) is no work here while
+content of its own. Git never compares a file marked assume-unchanged or
+skip-worktree, so a copy that still has one is undecided and stays. The `CLAUDE.md` bridge the engine wrote (INV-113) is no work here while
 it has the engine's bytes; at the end of a run it still counts as a change, which also keeps
 a copy whose work is only in a stash. The scoped home goes with the tree unexamined, a vendor
 session kept in it included. A copy that holds work, one Git cannot judge in either way,

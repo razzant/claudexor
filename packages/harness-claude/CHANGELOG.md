@@ -1,5 +1,21 @@
 # @claudexor/harness-claude
 
+## 6.12.1
+
+### Patch Changes
+
+- 1a86dae: Claude Code deletes a conversation that nobody continued for 30 days. A thread on a Claude login that came back to one could refuse every later message, or move to another account of the pool (#908). When Claude Code refuses the saved conversation before anything is sent and the account's store no longer holds it, Ask and Agent now go on at once in a new session on the same account with the recorded conversation. Single-try runs and a Plan with one planner leave the message unsent and clear the stale reference for the next turn; in a pool the next planner gets the Plan, now after a missing Codex chat as well. When it is not certain that the conversation is gone, because the account still stores it twice or its store is out of reach at that moment, nothing changes: the turn fails, or another account, planner or the fallback model of an Ask answers it, as before.
+- d879e42: When the daemon's event loop is delayed, its log now shows how much CPU time the main thread used and which measured SQLite, file and process calls took the most time. Command cleanup is broken down by phase. The new labels contain no file paths, command arguments or SQL text.
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [30cd893]
+- Updated dependencies [fbfa755]
+  - @claudexor/util@6.12.1
+  - @claudexor/core@6.12.1
+  - @claudexor/schema@6.12.1
+  - @claudexor/secrets@6.12.1
+
 ## 6.12.0
 
 ### Minor Changes

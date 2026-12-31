@@ -1,5 +1,12 @@
 # @claudexor/arbitration
 
+## 6.12.1
+
+### Patch Changes
+
+- Updated dependencies [30cd893]
+  - @claudexor/schema@6.12.1
+
 ## 6.12.0
 
 ### Patch Changes

@@ -1,5 +1,16 @@
 # @claudexor/mcp-server
 
+## 6.12.1
+
+### Patch Changes
+
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [30cd893]
+  - @claudexor/util@6.12.1
+  - @claudexor/schema@6.12.1
+
 ## 6.12.0
 
 ### Minor Changes
