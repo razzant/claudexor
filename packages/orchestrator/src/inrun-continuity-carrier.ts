@@ -528,9 +528,7 @@ export async function relocateCapsule(
   return located.capsule;
 }
 
-/** True when a strict pin hit a rotation-eligible typed vendor limit before
- * progress, so `legacy()` resolves it via `nonRotatingTerminal` (`pinned_limit`
- * + scoped error) instead of routing through `poolTerminal` (`pool_exhausted`). */
+/** A strict pin's pre-progress limit stays a scoped pin refusal in `legacy()`. */
 export function pinnedPreProgressLimitApplies(
   deps: Pick<InRunContinuityDeps, "rotationEnabled" | "pinned">,
   facts: TryFacts,
@@ -549,15 +547,18 @@ export async function rotateAttemptProfile(input: {
   deps: InRunContinuityDeps;
   facts: TryFacts;
   accounts: { triedProfiles: Set<string>; limitedProfiles: Set<LimitedAccount> };
+  refusedLogins: ReadonlySet<string>;
   limit: LimitEvidenceState | null;
   poolEvidence: PoolAttemptEvidence;
   forceEligible: boolean;
   onClaudeRotation?: (payload: Record<string, unknown>) => void;
 }): Promise<Awaited<ReturnType<typeof rotateSpecOnTypedLimit>>> {
-  const { deps, facts, accounts, limit, poolEvidence, forceEligible } = input;
+  const { deps, facts, accounts, refusedLogins, limit, poolEvidence, forceEligible } = input;
   if (!deps.rotationEnabled) return null;
   const { runSpec } = facts;
   const observed = deps.rotationObservations(runSpec, facts.newTransients, facts.refusal);
+  // Inherited refusals exclude logins from selection without adding tries to this attempt.
+  const excluded = new Set([...accounts.triedProfiles, ...refusedLogins]);
   // INV-135: a continued try goes on with the model this one attested (composeContinuedTry).
   const continuesOn =
     (forceEligible && runSpec.model_hint == null && facts.telemetry.observedModel) || undefined;
@@ -569,8 +570,8 @@ export async function rotateAttemptProfile(input: {
     registry: deps.registry,
     quotaSnapshots: deps.quotaSnapshots,
     accountRules: deps.accountRules,
-    probeReadyProfiles: (statuses) =>
-      deps.probeReadyProfiles(runSpec, accounts.triedProfiles, statuses),
+    probeReadyProfiles: (statuses) => deps.probeReadyProfiles(runSpec, excluded, statuses),
+    refusedLogins,
     ...observed,
     softEvidence: () => ({ ...observed.softEvidence?.(), continuesOn }),
     creditAdmission:
@@ -580,7 +581,6 @@ export async function rotateAttemptProfile(input: {
     allowsCreditRotation: (credit) => deps.route?.checkCreditPolicy?.(credit) === undefined,
     ...accounts,
     ...inRunRotationArgs(facts, forceEligible),
-    // This try's own limit (with the window it named) when it saw one.
     lastLimit: limit ?? (facts.sawTypedLimit ? facts.lastLimit : null),
     // An in-run exhaustion names each account's own failed tries (settled first).
     emit: ((type, payload) =>

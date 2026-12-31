@@ -159,7 +159,7 @@ describe("pool sign-in evidence", () => {
 
   it("keeps missing status unknown even when an old window is spent", () => {
     const row = profileRow({ profile_id: "a" });
-    const [candidate] = poolExhaustionCandidates(ctx({ registry: [row] }), new Set());
+    const [candidate] = poolExhaustionCandidates(ctx({ registry: [row] }), new Set(), []);
     expect(candidate).toMatchObject({ rejected: "not_ready", signIn: "unknown" });
     expect(poolMemberEvidence({ ...candidate!, cooldown: { resets_at: null } })).toBe(false);
   });
@@ -432,20 +432,30 @@ describe("resolveAccountForRun pool terminal evidence (#558)", () => {
     expect(exhausted?.payload["resets_at"]).toBeNull();
   });
 
-  it("controls: dated windows keep the pool's existing reset and quota claim", async () => {
-    await expect(resolveAccountForRun(pool([reserve(LATER)]))).rejects.toMatchObject({
+  it.each([LATER, null])("a threshold alone keeps its reset (%s) and quota claim", async (at) => {
+    await expect(resolveAccountForRun(pool([reserve(at)]))).rejects.toMatchObject({
       code: "credential_pool_exhausted",
-      resetsAt: LATER,
-      problem: { context: { poolCauses: ["quota"], resetsAt: LATER } },
-    });
-    // A dated block stays behind an undated breach, as before: no date is promoted.
-    const dated = quotaRead("codex_rollout", { id: "cooldown", cooldown_until: FUTURE });
-    await expect(resolveAccountForRun(pool([reserve(null), dated]))).rejects.toMatchObject({
-      code: "credential_pool_exhausted",
-      resetsAt: null,
-      problem: { context: { poolCauses: ["quota"] } },
+      resetsAt: at,
+      problem: { context: { poolCauses: ["quota"], resetsAt: at } },
     });
   });
+
+  it.each([FUTURE, null])(
+    "keeps the provider cooldown over a threshold reset (%s) at pool admission",
+    async (at) => {
+      const dated = quotaRead("codex_rollout", { id: "cooldown", cooldown_until: LATER });
+      const context = pool([reserve(at), dated]);
+      await expect(resolveAccountForRun(context)).rejects.toMatchObject({
+        code: "credential_pool_exhausted",
+        resetsAt: LATER,
+        problem: { context: { poolCauses: ["quota"], resetsAt: LATER, quotaResetsAt: LATER } },
+      });
+      expect(context.events).toContainEqual({
+        type: "route.account.pool_exhausted",
+        payload: expect.objectContaining({ resets_at: LATER }),
+      });
+    },
+  );
 });
 
 function autoAskWithSpentLogin(other: Partial<CredentialProfileStatus>) {

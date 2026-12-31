@@ -646,6 +646,42 @@ describe("an Agent's further rounds never repeat what a refused login stopped (#
     expect(o.result.lifecycle).toBe("succeeded");
   });
 
+  it("a failed synthesis never counts the ledger's excluded login as its own try", async () => {
+    const merged: string[] = [];
+    const o = await run({
+      mode: "agent",
+      profiles: ["a", "b"],
+      rotationEligible: ["b"],
+      capabilities: { synthesize: true },
+      deps: withLedger(),
+      input: {
+        inPlace: false,
+        n: 3,
+        synthesis: "always",
+        review: true,
+        threadId: "thread",
+        threadAccountBindings: { fake: "a" },
+      },
+      script: async function* (ctx) {
+        if (ctx.spec.intent === "synthesize") {
+          merged.push(ctx.profile);
+          yield* limit(ctx.emit);
+        } else if (ctx.profile === "a" && ctx.tryOfProfile === 1) yield* refused(ctx, ended(401));
+        else yield* served(ctx);
+      },
+    });
+    expect(merged, o.result.summary).toEqual(["b"]);
+    const exhausted = o.events.find(
+      (event) =>
+        event.type === "route.profile.rotation_exhausted" &&
+        event.payload["attempt_id"] === "synth",
+    );
+    expect(exhausted?.payload["candidates"]).toMatchObject([
+      { profile_id: "a", rejected: "not_in_rotation_policy" },
+      { profile_id: "b", rejected: "current" },
+    ]);
+  });
+
   it("a stalled repair with nowhere else to go never picks the refused harness", () => {
     const quota = {
       bindingPaceSlack: () => null,

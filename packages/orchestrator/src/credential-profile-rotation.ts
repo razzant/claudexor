@@ -212,6 +212,7 @@ export function planReactiveRotation(args: {
   readyProfileIds: ReadonlySet<string>;
   observed?: ReadonlyMap<string, CredentialProfileStatus>;
   triedProfiles: Set<string>;
+  refusedLogins?: ReadonlySet<string>;
   /** The tried accounts a typed limit stopped, kept across the attempt's rotations. It
    * spent their whole allowance, so no account proven to share it takes over, whatever
    * the registry reads. */
@@ -248,6 +249,7 @@ export function planReactiveRotation(args: {
   if (args.currentProfile && args.evidence.sawTypedLimit)
     rules.recordLimited(limitedProfiles, args.currentProfile);
   const excluded = new Set([...args.triedProfiles, ...rules.sharersOf(limitedProfiles)]);
+  for (const id of args.refusedLogins ?? []) excluded.add(id);
   const ordinary = nextEligibleProfile(
     args.registry,
     args.harnessId,
@@ -381,6 +383,7 @@ export async function rotateSpecOnTypedLimit(args: {
   creditAdmission?: CreditAccountReader;
   allowsCreditRotation?: (credit: CreditAdmission) => boolean;
   triedProfiles: Set<string>;
+  refusedLogins?: ReadonlySet<string>;
   /** As in `planReactiveRotation`; absent = this decision's own limit alone. */
   limitedProfiles?: Set<LimitedAccount>;
   markers: AttemptOutputMarkers;
@@ -462,6 +465,7 @@ export async function rotateSpecOnTypedLimit(args: {
     readyProfileIds,
     observed,
     triedProfiles: args.triedProfiles,
+    refusedLogins: args.refusedLogins,
     limitedProfiles,
     evidence,
     lastLimit: args.lastLimit,

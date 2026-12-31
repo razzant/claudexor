@@ -1,4 +1,3 @@
-import type { QuotaRequestKind } from "@claudexor/schema";
 import {
   pinnedQuotaRefusal,
   quotaRefusalWithScope,
@@ -12,6 +11,7 @@ import type {
   CredentialUnusableObservation,
   ModelSubstitutionObservation,
   PreProgressRefusalObservation,
+  QuotaRequestKind,
   QuotaSnapshot,
 } from "@claudexor/schema";
 import {
@@ -36,7 +36,7 @@ import {
   profileQuotaBlock,
   withPoolRefusalRows,
 } from "./credential-cooldown.js";
-import { readyProfilesForRotation } from "./credential-differential.js";
+import { pollerCredentialRejections, readyProfilesForRotation } from "./credential-differential.js";
 import {
   applicableCredentialUnusable,
   composeCredentialProfileEvidence,
@@ -555,8 +555,9 @@ export async function resolveAccountForRun(
   }
   const candidates = () =>
     poolExhaustionCandidates(
-      { ...ctx, ...poolEvidence, quota: poolQuota, snapshots: poolQuota.snapshots },
+      { ...ctx, quota: poolQuota, snapshots: poolQuota.snapshots },
       outsideBinding ? new Set([...readyProfileIds, outsideBinding.profile_id]) : readyProfileIds,
+      [...poolEvidence.unusable, ...pollerCredentialRejections(poolQuota)],
       // A binding outside the rotation list was probed separately. It is evidence
       // for this refusal only, never for the pool's entitlement ranking.
       boundObserved && !observed.has(boundObserved.profile_id)

@@ -27,6 +27,7 @@ import { resumableTerminal, type ContinuityTerminalFacts } from "./continuity-te
 import { terminalOutcomeFacts } from "./terminalOutcome.js";
 import { captureInventorySummary } from "./captureRefusal.js";
 import { unsavedOutputLines } from "./producedOmissions.js";
+import { reserveActions } from "./quota-refusal-scope.js";
 
 export const MEDIA_DELIVERY_WARNING =
   "The request with native media was attempted and may have reached the provider, but no usable answer came back; it may have been processed and billed, so it was not re-sent automatically or on another account";
@@ -118,13 +119,7 @@ export function writeFailure(
     })),
     nextActions: [
       ...new Set([
-        ...(failure.quotaRefusal?.basis === "owner_reserve"
-          ? [
-              failure.resetsAt == null
-                ? "Your reserve leaves no quota for new work. Choose another account or change the reserve in Settings"
-                : "Your saved quota reserve (headroom_threshold or the account's weekly reserve) holds the account back, not a provider limit; wait for the reset, choose another account, or change the reserve in Settings",
-            ]
-          : []),
+        ...reserveActions(failure.quotaRefusal, failure.resetsAt),
         // An untyped harness failure names the vendor's own record first; a
         // typed refusal keeps its own remedy (#633).
         ...(vendor &&

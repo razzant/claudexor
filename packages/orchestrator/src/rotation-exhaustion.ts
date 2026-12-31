@@ -8,6 +8,7 @@ import { poolCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule, type LimitedAccount } from "./account-policy.js";
 import {
   fullWeeklyHold,
+  quotaRefusalResetsAt,
   signInEvidence,
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
@@ -132,7 +133,7 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
         headroom: breach,
         cooldown: block,
         unusable: dead ? { code: dead.code, source: dead.source } : null,
-        resets_at: block?.reopening ? null : (breach?.resets_at ?? block?.resets_at ?? null),
+        resets_at: quotaRefusalResetsAt(breach, block),
       };
     });
 }

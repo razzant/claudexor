@@ -2702,11 +2702,14 @@ harnesses and proven Codex sharers supply readings. An absent journal leaves
 weekly reserves closed. An unreadable required journal fails review. Review starts no daemon, refreshes no vendor quota and has
 no live login generations, marks or credit grants.
 
-Weekly reserve refusals on pins keep `subscription_window_exhausted` with basis
-`owner_reserve`. `route.profile.headroom_exceeded` reports `weekly_keep_percent`.
-Model refusals list holds in `heldAccounts`. A 100% reserve blocks even pinned work.
-Outside shared outages it adds no cause or date, even on catalog or family rechecks.
-Accounts shows it on spent windows too. With `prioritize_expiring_bonus`, ordinary
+On a pin, a weekly reserve alone gives `subscription_window_exhausted` with
+basis `owner_reserve`. Only then does `route.profile.headroom_exceeded` add
+`weekly_keep_percent`. Even at 100%, a provider block keeps its basis and
+a binding collective threshold (e.g. 0.8 with no weekly reading) keeps its value.
+Model pool refusals list holds in `heldAccounts`. A pin lists only a full reserve,
+which prevents new work even after a reset. Outside shared outages it adds no
+pool cause or date, even on catalog or family rechecks. Accounts shows it on
+spent windows too. With `prioritize_expiring_bonus`, ordinary
 `route.account.pool_selected` adds `bonus_expires_at` (or null).
 
 `quota.policy.poll` stores each row's extra-usage state, bonus expiries and a
@@ -4959,7 +4962,7 @@ without a separate retry planner or store. Cooldowns need a vendor reset or retr
 delay to avoid an invented reopening time. Claude Code's undated cooldown applies
 only to the refused window's models.
 
-Pool refusal alone proves no quota limit. Model calls report
+Pool refusal alone proves no quota limit. Model calls in Auto report
 `subscription_window_exhausted` for quota (`poolCause: quota`), `auth_required`
 for missing logins (`auth`) and `credential_pool_exhausted` for both (`mixed`),
 keeping the quota `resetsAt`. Only ready accounts date the pool. Unknown, empty

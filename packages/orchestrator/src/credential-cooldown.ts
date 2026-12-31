@@ -374,10 +374,19 @@ export function withPoolRefusalRows<E extends Error>(
   return Object.defineProperty(error, POOL_ROWS, { value: rows });
 }
 
+/** The provider block controls the recheck even when undated (#558). Only
+ * without a block can the breaching window supply its reset. The date is the
+ * earliest recheck, not a promise that the whole account is ready then. */
+export function quotaRefusalResetsAt(
+  breach: PoolExhaustionCandidate["headroom"],
+  block: PoolExhaustionCandidate["cooldown"],
+): string | null {
+  if (block?.reopening === "unknown") return null;
+  return block ? block.resets_at : (breach?.resets_at ?? null);
+}
+
 const memberReset = (row: PoolExhaustionCandidate) =>
-  row.cooldown?.reopening === "unknown"
-    ? null
-    : (row.headroom?.resets_at ?? row.cooldown?.resets_at ?? null);
+  quotaRefusalResetsAt(row.headroom, row.cooldown);
 
 const earliestReset = (limits: Array<string | null>) =>
   limits.length > 0 && limits.every((at): at is string => at !== null)

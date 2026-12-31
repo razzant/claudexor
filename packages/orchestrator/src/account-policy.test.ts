@@ -342,6 +342,23 @@ describe("a 100% weekly reserve", () => {
   const saved = keep("a", 100);
   const heldAccounts = [{ credentialProfileId: "a", reason: expect.stringContaining("100%") }];
 
+  it.each([
+    ["owner_reserve", [fiveHours(0.9)]],
+    ["provider_cooldown", [fiveHours(0.9), cooling]],
+  ] as const)("keeps the controlling %s evidence on a held pin", async (basis, windows) => {
+    const { run, events } = resolve({
+      saved: { ...saved, headroom_threshold: 0.8 },
+      snapshots: [usage("a", [...windows])],
+    });
+    await expect(run({ pinned: "a" })).rejects.toMatchObject({
+      resetsAt: null,
+      quotaRefusal: { basis, threshold: 0.8 },
+      problem: { context: { heldAccounts } },
+    });
+    expect(events[0]?.payload).toMatchObject({ basis, threshold: 0.8 });
+    expect(events[0]?.payload).not.toHaveProperty("weekly_keep_percent");
+  });
+
   it("keeps the reviewer pool refusal when the only unread account has a full reserve", async () => {
     const excluded = new Map([["b", "family absent"]]);
     const { run } = resolve(
@@ -685,7 +702,9 @@ describe("the weekly reserve", () => {
   it("is refused for a pin with its own words, apart from the collective threshold", async () => {
     const snapshots = [usage("a", [week(0.85), fiveHours(0.2)])];
     const own = resolve({ saved: keep("a"), snapshots });
-    await expect(own.run({ pinned: "a" })).rejects.toMatchObject({
+    const error = await refusal(own.run({ pinned: "a" }));
+    expect(error).not.toHaveProperty("problem.context.heldAccounts");
+    expect(error).toMatchObject({
       code: "subscription_window_exhausted",
       message: expect.stringContaining("has reached its saved weekly reserve of 20%"),
       resetsAt: at(48),

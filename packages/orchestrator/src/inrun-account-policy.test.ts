@@ -96,6 +96,7 @@ it.each([
           emit() {},
         },
         readyProfileIds,
+        [],
       );
       const rotate = (current: CredentialProfile | null) =>
         rotationExhaustionCandidates({ ...common, current, rules, readyProfileIds, reason });

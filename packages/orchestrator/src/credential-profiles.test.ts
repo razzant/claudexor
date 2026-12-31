@@ -1333,13 +1333,24 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
   });
 
   it.each([
-    ["verification_failed", "local_probe", "required"],
-    ["capability_refused", "attempt_stream", null],
+    ["verification_failed", false, "local_probe", "required"],
+    ["capability_refused", false, "attempt_stream", null],
+    ["verification_failed", true, "local_probe", null],
   ] as const)(
-    "compares a newer poller logout with %s during rotation",
-    async (code, source, state) => {
+    "compares a newer poller logout with %s during rotation (intervening model refusal: %s)",
+    async (code, intervening, source, state) => {
+      const model = "opus";
+      const stream = {
+        ...unusableA,
+        profile_id: "b",
+        model,
+        code: "capability_refused" as const,
+        source: "attempt_stream" as const,
+        observed_at: "2026-07-17T11:59:59Z",
+      };
       const unusable = [
-        { ...unusableA, profile_id: "b", code, source, observed_at: "2026-07-17T11:59:59Z" },
+        { ...unusableA, profile_id: "b", code, source, observed_at: "2026-07-17T11:59:58Z" },
+        ...(intervening ? [stream] : []),
       ];
       const quota = {
         snapshots: [],
@@ -1347,10 +1358,11 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
       };
       const result = await rotateSpecOnTypedLimit({
         ...base,
+        spec: { ...spec, model_hint: model },
         triedProfiles: new Set(),
         liveUnusable: [...unusable, ...pollerCredentialRejections(quota)],
         probeReadyProfiles: (observed) =>
-          readyProfilesForRotation({ ...base, current: a, observed, quota, unusable }),
+          readyProfilesForRotation({ ...base, current: a, observed, quota, unusable, model }),
       });
       const path = "poolExhausted.problem.context.signInAccounts";
       expect(result).toHaveProperty("poolExhausted.code", "credential_pool_exhausted");

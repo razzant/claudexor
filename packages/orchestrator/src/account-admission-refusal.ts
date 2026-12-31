@@ -8,7 +8,6 @@ import {
   signInEvidence,
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
-import { pollerCredentialRejections } from "./credential-differential.js";
 import { poolCredentialMarks } from "./credential-profiles.js";
 
 /** A decision made before dispatch, not a failed adapter process. */
@@ -103,12 +102,12 @@ export function refuseUnavailableAskRows(
 export function poolExhaustionCandidates(
   ctx: AccountResolutionContext,
   ready: ReadonlySet<string>,
+  marks: AccountResolutionContext["unusable"],
   statuses?: ReadonlyMap<string, CredentialProfileStatus>,
 ) {
   const { harnessId, registry, policy, snapshots, model, requestKind } = ctx;
   const rules = new AccountRules({ ...ctx, facts: ctx.quota.accountFacts });
   const headroomThreshold = policy.headroom_threshold;
-  const marks = [...ctx.unusable, ...pollerCredentialRejections(ctx.quota)];
   return registry
     .filter((row) => row.harness_id === harnessId && row.credential_kind !== "api_key")
     .map((row): PoolExhaustionCandidate => {
@@ -117,18 +116,15 @@ export function poolExhaustionCandidates(
       const incompatible = ctx.excludedProfileIds?.has(row.profile_id);
       if (!incompatible && !outsidePolicy && !rule.excluded && rule.weeklyKeepPercent === 100)
         return { profile_id: row.profile_id, ...fullWeeklyHold };
-      const { breach: rawBreach, block: observed } = rules.limits({
+      const { breach: rawBreach, block } = rules.limits({
         snapshots,
         profile: row,
         headroomThreshold,
         model,
         requestKind,
       });
-      // An active provider block outranks a personal weekly reserve (quotaRefusalBasis).
-      // A collective headroom breach still speaks for a dated block, while never hiding
-      // a refusal with no reopening time (#558) from the terminal's fold.
-      const breach = observed && rawBreach?.weekly_keep_percent ? null : rawBreach;
-      const block = breach && !observed?.reopening ? null : observed;
+      // Keep the controlling block for the reset fold, including an unknown reopening (#558).
+      const breach = block && rawBreach?.weekly_keep_percent ? null : rawBreach;
       const status = statuses?.get(row.profile_id);
       const dead = poolCredentialUnusable(row, {
         unusable: poolCredentialMarks(marks, status),

@@ -7,7 +7,7 @@ import {
   type QuotaRequestKind,
 } from "@claudexor/schema";
 import type { AccountLimits, AccountRule } from "./account-policy.js";
-import { fullWeeklyHold, type QuotaBlock } from "./credential-cooldown.js";
+import { fullWeeklyHold, quotaRefusalResetsAt, type QuotaBlock } from "./credential-cooldown.js";
 import {
   effectiveLimitAction,
   limitSubjectRoute,
@@ -47,14 +47,20 @@ export function quotaRefusalBasis(
   };
 }
 
-/** When the refusal's controlling evidence says to recheck: the block's own
- * release when a provider block decides, else the breaching window's reset.
- * An earliest recheck instant, not a promise the whole account is ready then. */
-export function quotaRefusalResetsAt(
-  breach: HeadroomBreach | null,
-  block: QuotaBlock | null,
-): string | null {
-  return block ? block.resets_at : (breach?.resets_at ?? null);
+export { quotaRefusalResetsAt };
+
+/** A full weekly reserve has a zero usage threshold even without a reading. */
+export function reserveActions(refusal?: QuotaRefusal, resetsAt?: string | null): string[] {
+  if (refusal?.basis !== "owner_reserve") return [];
+  if (resetsAt != null)
+    return [
+      "Your saved quota reserve (headroom_threshold or the account's weekly reserve) holds the account back, not a provider limit; wait for the reset, choose another account, or change the reserve in Settings",
+    ];
+  if (refusal.threshold !== 0 && refusal.usedRatio === null && refusal.constraintId === null)
+    return ["Weekly usage is unknown. Check the reserve again after a fresh poll"];
+  return [
+    "Your reserve leaves no quota for new work. Choose another account or change the reserve in Settings",
+  ];
 }
 
 /** What a person reads about an account its own rules hold back, or null when none does. */

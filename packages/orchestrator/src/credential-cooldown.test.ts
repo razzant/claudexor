@@ -638,6 +638,32 @@ describe("credentialPoolExhausted reset fold (dead-subject exclusion)", () => {
   const resetsAt = (failure: Error): string | null =>
     (failure as Error & { resetsAt: string | null }).resetsAt;
 
+  it.each([
+    ["provider cooldown", { resets_at: FUTURE }, {}, FUTURE],
+    ["undated block", { resets_at: null }, {}, null],
+    ["unknown reopening", { resets_at: null, reopening: "unknown" }, {}, null],
+    ["threshold alone", null, {}, SUBJECT_RESET],
+    ["weekly reserve alone", null, { weekly_keep_percent: 20 }, SUBJECT_RESET],
+  ] as const)("folds only the controlling reset (%s)", (_, cooldown, reserve, expected) => {
+    const failure = credentialPoolExhausted({
+      harnessId: "cursor",
+      profileId: null,
+      reason: "vendor_limit_rejected",
+      candidates: [
+        memberRow("a", null, {
+          rejected: "already_tried",
+          headroom: { resets_at: SUBJECT_RESET, used_ratio: 0.95, ...reserve },
+          cooldown,
+        }),
+      ],
+      subjectLimit: null,
+    });
+    expect(failure.resetsAt).toBe(expected);
+    expect(failure).toHaveProperty("problem.context.resetsAt", expected);
+    if (!cooldown || !("reopening" in cooldown))
+      expect(failure).toHaveProperty("problem.context.quotaResetsAt", expected);
+  });
+
   it.each([true, false])(
     "includes the subject reset only for a usable credential (revoked=%s)",
     (revoked) => {
