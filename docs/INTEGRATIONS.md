@@ -292,18 +292,22 @@ architecture reference. For a caller this means:
   so the engine does not replace one with the other. Cold preparation
   may also query `--help` and `--version` with provider keys and selectors
   removed. Only the inference launch receives the conversation.
-- Repeated requests can consume extra quota. `usage` gives the CLI's top-level
-  counters. They can omit auxiliary calls that contribute to `total_cost_usd`.
-  A helper in `modelUsage` does not identify the answering model. On a visible
-  repeat, `cost.provenance` describes the
-  reported responses, retries and continuations and, when known, the last
-  response's input. Billing stays `unknown`; `valuationUsd` is an estimate only
-  when every reported model gives a list-price basis, otherwise null.
-- A text reply that the CLI cut and then resumed returns `incomplete` with no
-  message, because the stream does not show whether the next response continued
-  or restarted it, and the quota may already be spent. Any other doubtful stream
-  is withheld the same way. Creating another operation to try again is your
-  decision.
+- Repeats can consume extra quota. The CLI's `usage` may omit auxiliary calls
+  included in `total_cost_usd`. A helper in `modelUsage` need not be the answering
+  model. On visible repeats, `cost.provenance` lists reported responses, retries,
+  continuations and the last input when known. Billing stays `unknown`.
+  `valuationUsd` is null unless every model reports a list-price basis.
+- A cut and resumed reply returns `incomplete` without a message. The stream
+  cannot tell a continuation from a fresh answer. You decide whether to retry.
+- The `apiError` field in `problem.context` identifies `connection_failed` or
+  `no_response` only on a complete, non-cancelled stream with one terminal API
+  error and a null or absent HTTP status. More specific outcomes such as a
+  content refusal take precedence. For either symptom, `problem.code` and
+  `failure.cause` are `transport_unknown`. A connection failure may add `errorCode` in
+  the same context (`ECONNRESET`, `ENOTFOUND` or `ECONNREFUSED`). Both return
+  no message and `retryable: false`. The outcome is `unknown` or, after generation
+  started, `incomplete`. Even with zero reported usage and no visible retries, delivery
+  remains uncertain.
 - A conversation that is too long returns `context_overflow` (`failure.cause`
   `context_overflow`, scope `request`), so shorten it before the next
   operation; `terminalReason` tells the two refusals apart. `blocking_limit` is
