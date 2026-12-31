@@ -6,6 +6,7 @@ import {
   type QuotaRefusal,
   type QuotaRequestKind,
 } from "@claudexor/schema";
+import type { AccountLimits, AccountRule } from "./account-policy.js";
 import { fullWeeklyHold, type QuotaBlock } from "./credential-cooldown.js";
 import {
   effectiveLimitAction,
@@ -54,6 +55,21 @@ export function quotaRefusalResetsAt(
   block: QuotaBlock | null,
 ): string | null {
   return block ? block.resets_at : (breach?.resets_at ?? null);
+}
+
+/** What a person reads about an account its own rules hold back, or null when none does. */
+export function heldByRule(
+  rule: Pick<AccountRule, "excluded"> & { weeklyKeepPercent?: number },
+  breach: HeadroomBreach | null,
+): string | null {
+  if (rule.weeklyKeepPercent === 100 || breach?.weekly_keep_percent === 100)
+    return fullWeeklyHold.held;
+  if (rule.excluded === "manual_only") return "manual only; pin it to use it";
+  if (rule.excluded === "extra_usage_enabled") return "paid extra usage is on; pin it to use it";
+  if (!breach?.weekly_keep_percent) return null;
+  return breach.used_ratio === null
+    ? `current weekly usage is unknown, so its ${breach.weekly_keep_percent}% weekly reserve cannot be checked`
+    : `weekly reserve of ${breach.weekly_keep_percent}% reached${breach.resets_at ? `; resets ${breach.resets_at}` : ""}`;
 }
 
 /** What a person reads about the usage that keeps an account from new work: the provider's
@@ -192,6 +208,24 @@ export type QuotaRefusalError = Error & {
   quotaRefusal: QuotaRefusal | null;
   resetsAt: string | null;
 };
+
+/** D-U6: a strict pin refuses a fresh spent window with its reset if known.
+ * Unknown or stale usage alone cannot refuse (D3). A live block still can
+ * because its deadline is absolute (A4). Of the per-account rules only a
+ * weekly reserve binds a pin, even when the week cannot be read. */
+export function pinnedQuotaRefusal(
+  profileId: string,
+  harnessId: string,
+  rule: AccountRule,
+  { breach, block }: AccountLimits,
+): QuotaRefusalError | null {
+  // A provider block outranks the owner's reserve whatever the threshold
+  // (#318): a spent window is never relabelled as a discretionary reserve.
+  if ((breach || block) && rule.weeklyKeepPercent === 100)
+    return fullWeeklyReserveRefusal(profileId, harnessId, breach, block);
+  if (block) return pinnedWindowBlocked(profileId, harnessId, block, breach);
+  return breach ? subscriptionWindowExhausted(profileId, harnessId, breach) : null;
+}
 
 /** Preserve the admission basis and the hold separately for later catalog and family folds. */
 export function fullWeeklyReserveRefusal(

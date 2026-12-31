@@ -12,9 +12,9 @@ import {
   type CredentialProfileEvidence,
 } from "./account-evidence.js";
 import { vendorCredentialObservation } from "./credential-profiles.js";
-import { quotaRefusalBasis } from "./quota-refusal-scope.js";
+import { heldByRule, quotaRefusalBasis } from "./quota-refusal-scope.js";
 import { registeredSubscriptions } from "./account-pool.js";
-import { fullWeeklyHold, profileQuotaBlock, type QuotaBlock } from "./credential-cooldown.js";
+import { profileQuotaBlock, type QuotaBlock } from "./credential-cooldown.js";
 import {
   limitSubjectRoute,
   profileHeadroomBreach,
@@ -29,6 +29,8 @@ import {
   usageReadings,
   windowGoverns,
 } from "./weekly-reset-order.js";
+
+export { heldByRule };
 
 /**
  * INV-135: manual and known extra-usage exclusions yield only to a pin. A weekly
@@ -557,21 +559,6 @@ function weeklyKeepBreach(args: {
     resets_at: null,
     weekly_keep_percent: keepPercent,
   };
-}
-
-/** What a person reads about an account its own rules hold back, or null when none does. */
-export function heldByRule(
-  rule: Pick<AccountRule, "excluded"> & { weeklyKeepPercent?: number },
-  breach: HeadroomBreach | null,
-): string | null {
-  if (rule.weeklyKeepPercent === 100 || breach?.weekly_keep_percent === 100)
-    return fullWeeklyHold.held;
-  if (rule.excluded === "manual_only") return "manual only; pin it to use it";
-  if (rule.excluded === "extra_usage_enabled") return "paid extra usage is on; pin it to use it";
-  if (!breach?.weekly_keep_percent) return null;
-  return breach.used_ratio === null
-    ? `current weekly usage is unknown, so its ${breach.weekly_keep_percent}% weekly reserve cannot be checked`
-    : `weekly reserve of ${breach.weekly_keep_percent}% reached${breach.resets_at ? `; resets ${breach.resets_at}` : ""}`;
 }
 
 /** One eligible account's place among those of its harness. */

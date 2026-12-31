@@ -1,9 +1,7 @@
 import type { QuotaRequestKind } from "@claudexor/schema";
 import {
-  fullWeeklyReserveRefusal,
-  pinnedWindowBlocked,
+  pinnedQuotaRefusal,
   quotaRefusalWithScope,
-  subscriptionWindowExhausted,
   usageRefusalText,
 } from "./quota-refusal-scope.js";
 import type {
@@ -228,10 +226,6 @@ export async function resolveAccountForRun(
   const rulesOver = ({ accountFacts }: VendorQuotaObservations) =>
     new AccountRules({ registry, harnessId, policy, facts: accountFacts });
   if (ctx.pinnedProfile) {
-    // D-U6: a strict pin refuses a fresh spent window with its reset if known.
-    // Unknown or stale usage alone cannot refuse (D3). A live block still can
-    // because its deadline is absolute (A4). Of the per-account rules only a
-    // weekly reserve binds a pin, even when the week cannot be read.
     const pinned = selectLogin(ctx.pinnedProfile, ctx.bindingGeneration);
     // A7: a prior typed auth/credential failure is stronger than the adapter's
     // bounded stale LKG. Check the ledger before quota or stale admission so a
@@ -246,18 +240,17 @@ export async function resolveAccountForRun(
       },
     );
     if (dead) throw pinnedCredentialUnusable(pinned.profile_id, harnessId, dead);
-    // A provider block outranks the owner's reserve whatever the threshold
-    // (#318): a spent window is never relabelled as a discretionary reserve.
     const rules = rulesOver(quota);
-    const { breach, block } = rules.limits({ ...usageOf, snapshots, profile: pinned });
-    if (!breach && !block) return pinned;
-    const refusal =
-      rules.of(pinned.profile_id).weeklyKeepPercent === 100
-        ? fullWeeklyReserveRefusal(pinned.profile_id, harnessId, breach, block)
-        : block
-          ? pinnedWindowBlocked(pinned.profile_id, harnessId, block, breach)
-          : subscriptionWindowExhausted(pinned.profile_id, harnessId, breach!);
+    const limits = rules.limits({ ...usageOf, snapshots, profile: pinned });
+    const refusal = pinnedQuotaRefusal(
+      pinned.profile_id,
+      harnessId,
+      rules.of(pinned.profile_id),
+      limits,
+    );
+    if (!refusal) return pinned;
     // Window, usage, reset and basis all describe the refusal's controlling evidence.
+    const { breach } = limits;
     const basis = refusal.quotaRefusal;
     if (
       ctx.creditAdmission &&
