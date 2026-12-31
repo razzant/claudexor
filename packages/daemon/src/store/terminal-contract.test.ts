@@ -6,7 +6,15 @@ import { controlApiFetch } from "../../../cli/src/live.js";
 import { followCommand } from "../../../cli/src/ops-commands.js";
 import { sqlControlReadSources } from "../../../cli/src/sql-daemon-queries.js";
 import { readEventReplayBatch } from "../../../control-api/src/event-replay-batch.js";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
@@ -1270,7 +1278,8 @@ it.each(["failed", "succeeded", "cancelled", "interrupted"] as const)(
     }
     await f.store.close();
 
-    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", f.root);
+    // readToken() accepts only a canonical runtime root; the OS temp path may be an alias.
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", realpathSync.native(f.root));
     cleanup.push(() => {
       vi.unstubAllEnvs();
     });
