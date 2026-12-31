@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { git as runGit, objectIds } from "../test-support/git.js";
+import { git, objectIds } from "../test-support/git.js";
 import { captureWorkingTreeTransient } from "./git.js";
 import { GitOperationError } from "./git-observed.js";
 import { repositoryObjectFormat } from "./git-result.js";
@@ -61,12 +61,6 @@ function temp(prefix: string): string {
   dirs.push(dir);
   return dir;
 }
-/** Auto-maintenance a command starts here finishes before it returns: since Git 2.55 a
- * detached one keeps `objects/maintenance.lock` after `git commit`, which the object
- * inventory would read as a write. */
-const git: typeof runGit = (repo, args, env, input) =>
-  runGit(repo, ["-c", "maintenance.autoDetach=false", ...args], env, input);
-
 /** The store has no refs. Pack by ID and remove the loose copies. */
 function packStore(store: string): string {
   const env = storeEnv(store);

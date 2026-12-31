@@ -2,11 +2,15 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { bindCredentialMutationWindow } from "@claudexor/core";
 import { DurableJournal } from "./store/test-support/fixtures/legacy/journal/index.js";
 import {
   ControlQuotaResponse,
+  CredentialProfile,
   POLL_REPEATED_AT,
   QuotaSnapshot,
+  USAGE_CONFIRMED_AT,
+  emptyResourceFacet,
   observedResourceFacet,
   type QuotaFreshness,
 } from "@claudexor/schema";
@@ -19,7 +23,13 @@ import { SqlEventLedger } from "./store/event-store.js";
 import { EngineStore } from "./store/store.js";
 import { createPartition, currentGeneration } from "./store/partitions.js";
 import { insertEventInTx, restoreEventSequenceInTx } from "./store/retention.js";
-import { decodeJournalCursor } from "./store/cursors.js";
+import { decodeJournalCursor, readJournalEvents } from "./store/cursors.js";
+import { POLICY_POLL } from "./account-policy-polls.js";
+import {
+  parseCodexAccountResources,
+  parseCodexRateLimitsResponse,
+} from "../../harness-codex/src/quota.js";
+import { AccountRules } from "../../orchestrator/src/account-policy.js";
 import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
 
 const START = Date.parse("2026-10-10T12:00:00.000Z");
@@ -167,6 +177,467 @@ function codexPoll(
       : {}),
   };
 }
+
+describe("account policy observations", () => {
+  const clock = () => new Date(time);
+  const alias = { harness: "codex", profile_id: "alias" };
+  const ids = ["work", "alias", "other", "legacy"];
+  function poll(): Required<QuotaRefreshResult> {
+    const credit = {
+      status: "available",
+      resetType: "codexRateLimits",
+      expiresAt: START / 1000 + 90,
+    };
+    const response = {
+      rateLimits: {
+        planType: "same plan",
+        primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: START / 1000 + 300 },
+        secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: START / 1000 + 86400 },
+      },
+      rateLimitResetCredits: {
+        availableCount: 3,
+        credits: [
+          { ...credit, id: "redeemed", status: "redeemed", expiresAt: START / 1000 + 1 },
+          { ...credit, id: "unknown", resetType: "other", expiresAt: START / 1000 + 2 },
+          { ...credit, id: "not-yet", grantedAt: START / 1000 + 30, expiresAt: START / 1000 + 45 },
+          { ...credit, id: "active" },
+        ],
+      },
+    };
+    return {
+      snapshots: ids.flatMap((id) => parseCodexRateLimitsResponse(response, clock(), id)),
+      resources: ids.map((id) => parseCodexAccountResources(response, id, clock())),
+      codexCreditPayers: ids.slice(0, 3).map((profileId) => ({
+        profileId,
+        payerId: profileId === "other" ? OTHER_PAYER : CODEX_PAYER,
+        observedAt: clock().toISOString(),
+        ordinaryUsageAllowed: true,
+      })),
+      absences: [],
+    };
+  }
+  const facts = (owner: QuotaRegistry) =>
+    Object.fromEntries(owner.readAccountPolicyFacts().map((row) => [row.profile_id, row]));
+
+  it("pairs only same-poll user and workspace proof, privately, through SQL reopen", async () => {
+    const { ledger, store } = await fixture();
+    const result = poll();
+    const registry = new QuotaRegistry(ledger, [async () => result], clock);
+    await registry.refresh();
+    const rows = facts(registry);
+    expect(rows.work).toMatchObject({
+      bonus_expires_at: at(90_000),
+      shared_key: expect.any(String),
+    });
+    expect(rows.alias?.shared_key).toBe(rows.work?.shared_key);
+    expect(rows.other?.shared_key).not.toBe(rows.work?.shared_key);
+    expect(rows.legacy).toBeUndefined();
+    expect(JSON.stringify(rows)).not.toContain(CODEX_PAYER);
+    expect(JSON.stringify(ledger.records(0, [POLICY_POLL]))).not.toContain(CODEX_PAYER);
+    expect(
+      readJournalEvents(store, "global")
+        .filter((e) => e.type === POLICY_POLL)
+        .map((e) => e.payload),
+    ).toEqual([null, null, null]);
+    expect(registry.read()).not.toHaveProperty("accountFacts");
+    await store.close();
+    const reopened = (await fixture()).ledger;
+    const replay = new QuotaRegistry(reopened, [async () => result], clock);
+    expect(facts(replay)).toEqual(rows);
+    expect(replay.codexCredits.read("work")).toBeUndefined();
+    result.codexCreditPayers[0]!.observedAt = at(-1);
+    await replay.refresh(CODEX_TARGET);
+    expect(facts(replay).work).toBeUndefined();
+    expect(facts(replay).alias).toEqual(rows.alias);
+    replay.removeSubject("codex", "alias");
+    expect(facts(new QuotaRegistry(reopened, [], clock)).alias).toBeUndefined();
+    expect(reopened.records(0, [POLICY_POLL])).toHaveLength(2);
+  });
+
+  it("never reuses an old allowance on a failed login or a changed precheck", async () => {
+    const { ledger } = await fixture();
+    const original = "sha256:" + CODEX_PAYER;
+    const replacement = "sha256:" + OTHER_PAYER;
+    const full = poll();
+    for (const proof of full.codexCreditPayers) proof.payerId = "sha256:" + proof.payerId;
+    const failed = (digest: string): QuotaRefreshResult => ({
+      snapshots: [],
+      resources: [
+        {
+          target: CODEX_TARGET,
+          codex_precheck_digest: digest,
+          resets: {
+            ...emptyResourceFacet(),
+            last_attempt_at: clock().toISOString(),
+            last_error: "refresh_failed",
+          },
+        },
+      ],
+    });
+    let answer: QuotaRefreshResult | Promise<QuotaRefreshResult> = full;
+    const registry = new QuotaRegistry(ledger, [async () => answer], clock);
+    await registry.refresh();
+    const prior = facts(registry).work;
+    expect(prior?.shared_key).toBeDefined();
+    answer = failed(original);
+    await registry.refresh(CODEX_TARGET);
+    expect(facts(registry).work).toEqual(prior);
+    answer = failed(replacement);
+    await registry.refresh(CODEX_TARGET);
+    expect(facts(registry).work).toBeUndefined();
+    expect(JSON.stringify(registry.readResources())).not.toContain(replacement);
+    expect(facts(new QuotaRegistry(ledger, [], clock)).work).toBeUndefined();
+
+    answer = full;
+    await registry.refresh();
+    const scope = { harnessId: "codex", profileId: "work" };
+    bindCredentialMutationWindow((h, id) => (!h || h === "codex") && (!id || id === "work"));
+    try {
+      registry.noteCredentialChange(undefined, scope);
+      await registry.refresh(CODEX_TARGET);
+      expect(facts(registry).work).toBeUndefined();
+      expect(facts(registry).alias?.bonus_expires_at).toBeUndefined();
+    } finally {
+      bindCredentialMutationWindow(null);
+    }
+    expect(facts(new QuotaRegistry(ledger, [], clock)).work).toBeUndefined();
+    let release!: (r: QuotaRefreshResult) => void;
+    answer = new Promise((done) => (release = done));
+    const delayed = registry.refresh(CODEX_TARGET);
+    registry.noteCredentialChange(undefined, scope);
+    answer = failed(original);
+    release(full);
+    await delayed;
+    expect(facts(new QuotaRegistry(ledger, [], clock)).work).toBeUndefined();
+    full.codexCreditPayers[0]!.payerId = replacement;
+    answer = full;
+    await registry.refresh(CODEX_TARGET);
+    const next = facts(registry);
+    expect(next.work?.shared_key).toBe(next.other?.shared_key);
+    expect(next.work?.shared_key).not.toBe(next.alias?.shared_key);
+    expect(JSON.stringify(next)).not.toContain(replacement);
+  });
+
+  it("fences both aliases on reset, including delayed replies and same-tick readback", async () => {
+    const { ledger, store } = await fixture();
+    let resolve!: (result: QuotaRefreshResult) => void;
+    let wait = false;
+    const registry = new QuotaRegistry(
+      ledger,
+      [async () => (wait ? new Promise<QuotaRefreshResult>((done) => (resolve = done)) : poll())],
+      clock,
+    );
+    await registry.refresh();
+    wait = true;
+    const delayed = registry.refresh();
+    time += 100;
+    registry.invalidateAccountResources(CODEX_TARGET);
+    resolve(poll()); // result stamped at delivery
+    await delayed;
+    for (const owner of [registry, new QuotaRegistry(ledger, [], clock)]) {
+      const rows = facts(owner);
+      expect(
+        owner
+          .readAdmission()
+          .snapshots.filter((s) => ["work", "alias"].includes(s.subject.subject_id!))
+          .map((s) => s.freshness),
+      ).toEqual(["unknown", "unknown"]);
+      expect(rows.work?.shared_key).toBe(rows.alias?.shared_key);
+      expect(rows.work?.bonus_expires_at).toBeUndefined();
+      expect(rows.alias?.bonus_expires_at).toBeUndefined();
+      expect(rows.other?.bonus_expires_at).toBe(at(90_000));
+    }
+    wait = false;
+    await registry.refresh(alias);
+    expect(facts(registry).alias?.bonus_expires_at).toBe(at(90_000));
+    await store.close();
+    const reopened = (await fixture()).ledger;
+    const replay = new QuotaRegistry(reopened, [], clock);
+    expect(facts(replay)).toEqual(facts(registry));
+    replay.noteCredentialChange(undefined, { harnessId: "codex", profileId: "work" });
+    const loggedIn = facts(new QuotaRegistry(reopened, [], clock));
+    expect(loggedIn.work).toBeUndefined();
+    expect(loggedIn.alias?.bonus_expires_at).toBeUndefined();
+    expect(loggedIn.alias?.shared_key).toBeDefined();
+    expect(loggedIn.other).toEqual(facts(registry).other);
+  });
+
+  it("keeps a newly proved alias but retires its in-flight readings on a shared reset", async () => {
+    const { ledger, store } = await fixture();
+    let release!: (result: QuotaRefreshResult) => void;
+    let wait = false;
+    const registry = new QuotaRegistry(
+      ledger,
+      [async () => (wait ? new Promise<QuotaRefreshResult>((done) => (release = done)) : poll())],
+      clock,
+    );
+    await registry.refresh(CODEX_TARGET);
+    wait = true;
+    const delayed = registry.refresh();
+    time += 10;
+    registry.invalidateAccountResources(CODEX_TARGET);
+    const batch = poll(); // First answer for alias. The source dates it on delivery.
+    for (const resource of batch.resources) {
+      resource.balances = codexPoll(1, false).resources![0]!.balances;
+    }
+    release(batch);
+    await delayed;
+    const check = (owner: QuotaRegistry) => {
+      const rows = facts(owner);
+      expect(rows.alias?.shared_key).toBe(rows.work?.shared_key);
+      expect(rows.alias?.bonus_expires_at).toBeUndefined();
+      expect(rows.other?.bonus_expires_at).toBe(at(90_000));
+      const usage = owner.readAdmission().snapshots;
+      const resources = owner.readResources();
+      expect(usage.find((s) => s.subject.subject_id === "alias")?.freshness).toBe("unknown");
+      expect(usage.find((s) => s.subject.subject_id === "other")?.freshness).toBe("fresh");
+      const balances = (id: string) =>
+        resources.find((r) => r.target.profile_id === id)?.balances.freshness;
+      expect(balances("alias")).toBe("stale");
+      expect(balances("other")).toBe("fresh");
+      expect(owner.codexCredits.read("alias")).toBeUndefined();
+    };
+    check(registry);
+    expect(registry.codexCredits.read("other")).toBeDefined();
+    await store.close();
+    const reopened = (await fixture()).ledger;
+    const replay = new QuotaRegistry(reopened, [async () => poll()], clock);
+    check(replay);
+    await replay.refresh(alias);
+    expect(facts(replay).alias?.bonus_expires_at).toBe(at(90_000));
+    expect(replay.codexCredits.read("alias")).toBeDefined();
+  });
+
+  it("keeps the alias's own usage confirmation through a peer login and SQL reopen", async () => {
+    const { ledger, store } = await fixture();
+    const registry = new QuotaRegistry(ledger, [async () => poll()], clock);
+    await registry.refresh();
+    time += 350_000;
+    await registry.refresh();
+    time += 10;
+    registry.noteCredentialChange(undefined, { harnessId: "codex", profileId: "work" });
+    await store.close();
+    const replay = new QuotaRegistry((await fixture()).ledger, [], clock);
+    const confirmation = (id: string) =>
+      replay.readAdmission().snapshots.find((s) => s.subject.subject_id === id)?.[
+        USAGE_CONFIRMED_AT
+      ];
+    expect(confirmation("work")).toBeUndefined();
+    expect(confirmation("alias")).toBe(at(350_000));
+    time += 300_000;
+    expect(confirmation("alias")).toBeUndefined();
+  });
+
+  it("retries a login marker without a balance and forgets a removed peer before retry", async () => {
+    const { ledger, store } = await fixture();
+    const registry = new QuotaRegistry(ledger, [async () => poll()], clock);
+    await registry.refresh();
+    const append = ledger.appendBatch.bind(ledger);
+    let failed = false;
+    vi.spyOn(ledger, "appendBatch").mockImplementation((rows) => {
+      if (!failed && rows.some((row) => row.type === POLICY_POLL)) {
+        failed = true;
+        throw new Error("Synthetic policy write failure");
+      }
+      return append(rows);
+    });
+    registry.noteCredentialChange(undefined, { harnessId: "codex", profileId: "work" });
+    expect(failed).toBe(true);
+    expect(facts(registry).work).toBeUndefined();
+    expect(facts(registry).alias?.bonus_expires_at).toBeUndefined();
+    registry.removeSubject("codex", "alias");
+    await store.close();
+    const replay = new QuotaRegistry((await fixture()).ledger, [], clock);
+    expect(facts(replay)).toEqual({ other: facts(registry).other });
+  });
+
+  it.each(["missing", "incomplete", "partial", "legacy", "failed"] as const)(
+    "a peer's %s reset inventory leaves the confirmed bonus until a proven spend",
+    async (kind) => {
+      const { ledger } = await fixture();
+      const full = () => {
+        const batch = poll();
+        for (const payer of batch.codexCreditPayers) payer.payerId = "sha256:" + payer.payerId;
+        return batch;
+      };
+      let batch = full();
+      const registry = new QuotaRegistry(ledger, [async () => batch], clock);
+      await registry.refresh();
+      time += 10;
+      batch = full();
+      const aliasRow = batch.resources[1]!;
+      const resets = aliasRow.resets!;
+      if (kind === "missing") delete aliasRow.resets;
+      if (kind === "incomplete") resets.value![0]!.grants = null;
+      if (kind === "partial") {
+        const offer = resets.value![0]!;
+        offer.grants = [{ ...offer.grants!.at(-1)!, expires_at: at(120_000) }];
+      }
+      if (kind === "failed") resets.last_error = "refresh_failed";
+      if (kind === "legacy") {
+        aliasRow.codex_precheck_digest = "sha256:" + CODEX_PAYER;
+        batch.codexCreditPayers.splice(1, 1);
+        resets.value![0]!.available_count = 0;
+      }
+      await registry.refresh(alias);
+      for (const owner of [registry, new QuotaRegistry(ledger, [], clock)]) {
+        const rows = facts(owner);
+        expect(rows.alias?.shared_key).toBe(rows.work?.shared_key);
+        expect(rows.work?.bonus_expires_at).toBe(at(90_000));
+        if (kind === "partial") expect(rows.alias?.bonus_expires_at).toBe(at(120_000));
+      }
+      time += 10;
+      batch = full();
+      batch.resources[1]!.resets!.value = [];
+      await registry.refresh(alias);
+      expect(facts(registry).work?.bonus_expires_at).toBeUndefined();
+      expect(facts(new QuotaRegistry(ledger, [], clock)).work?.bonus_expires_at).toBeUndefined();
+    },
+  );
+
+  it("retires older shared deadlines on an observed spend and ignores a late old poll", async () => {
+    const { ledger } = await fixture();
+    const initial = poll();
+    let result = initial;
+    const registry = new QuotaRegistry(ledger, [async () => result], clock);
+    await registry.refresh();
+    time += 10;
+    result = poll();
+    result.resources[0]!.resets!.value![0]!.available_count = 0;
+    await registry.refresh(CODEX_TARGET);
+    expect(facts(registry).work?.bonus_expires_at).toBeUndefined();
+    expect(facts(registry).alias?.bonus_expires_at).toBeUndefined();
+    result = initial;
+    await registry.refresh(alias);
+    expect(facts(registry).alias?.bonus_expires_at).toBeUndefined();
+    registry.removeSubject("codex", "work");
+    const replay = new QuotaRegistry(ledger, [], clock);
+    expect(facts(replay).alias?.bonus_expires_at).toBeUndefined();
+    expect(facts(replay).other?.bonus_expires_at).toBe(at(90_000));
+  });
+
+  const week = (used_ratio: number | null, resets_at: string | null) => ({
+    id: "weekly",
+    label: "Weekly",
+    used_ratio,
+    window_seconds: 604_800,
+    resets_at,
+    cooldown_until: null,
+  });
+  const gemini = { applies_to_model_prefixes: ["gemini-"], applies_to_unspecified_model: true };
+  /** One poll of three logins: a started week, and two that nobody used, so they have no reset. */
+  const usagePolls = () =>
+    [
+      { harness: "claude", subject_id: "used", window: week(0.11, at(4 * 86_400_000)) },
+      { harness: "claude", subject_id: "unused", window: week(0, null) },
+      { harness: "agy", subject_id: "agy", window: { ...week(0, null), ...gemini } },
+    ].map(({ harness, subject_id, window }) =>
+      QuotaSnapshot.parse({
+        subject: { harness, subject_id, credential_route: "vendor_native", plan_label: null },
+        source: harness === "agy" ? "agy_command_usage" : "claude_oauth_usage",
+        observed_at: clock().toISOString(),
+        freshness: "fresh",
+        constraints: [window],
+      }),
+    );
+  /** The accounts a 20% weekly reserve, or a live refusal, keeps from new work. */
+  const held = (owner: QuotaRegistry) =>
+    usagePolls().flatMap(({ subject: { harness, subject_id } }) => {
+      const profile = CredentialProfile.parse({
+        profile_id: subject_id,
+        harness_id: harness,
+        display_name: subject_id,
+        credential_kind: "config_dir_login",
+        isolation_locator: "/tmp/fixture",
+      });
+      const { breach, block } = new AccountRules({
+        registry: [profile],
+        harnessId: harness,
+        policy: { accounts: { [profile.profile_id]: { weekly_keep_percent: 20 } } },
+      }).limits({ ...owner.readAdmission(), profile, headroomThreshold: 1, now: time });
+      return breach || block ? [profile.profile_id] : [];
+    });
+
+  it("lets a weekly reserve count polls that repeat the journaled figures, through SQL reopen", async () => {
+    const { ledger, store } = await fixture();
+    const registry = new QuotaRegistry(ledger, [async () => ({ snapshots: usagePolls() })], clock);
+    for (const delta of [0, 361_200, 25 * 3_600_000]) {
+      time = START + delta;
+      await registry.refresh();
+    }
+    await store.close();
+    const replay = new QuotaRegistry((await fixture()).ledger, [], clock);
+    for (const owner of [registry, replay]) expect(held(owner)).toEqual([]);
+    // The journal has only the first poll in full, and by that one every other reader ages it.
+    const first = { observed_at: at(), freshness: "stale" };
+    expect(replay.readAdmission().snapshots).toMatchObject([first, first, first]);
+    // Without another poll the week is unknown again five minutes later, as in the daemon.
+    time += 300_000;
+    for (const owner of [registry, replay]) expect(held(owner)).toEqual([]);
+    time += 1;
+    for (const owner of [registry, replay]) expect(held(owner)).toEqual(["used", "unused", "agy"]);
+  });
+
+  const used = { harness: "claude", profile_id: "used" };
+  type Poll = (result: QuotaRefreshResult) => Promise<unknown>;
+  it.each<[string, (owner: QuotaRegistry, poll: Poll) => unknown, boolean?]>([
+    [
+      "a login",
+      (owner) => owner.noteCredentialChange(undefined, { harnessId: "claude", profileId: "used" }),
+    ],
+    ["a reset", (owner) => owner.invalidateAccountResources(used)],
+    [
+      "a poll without a usable answer",
+      (_owner, poll) => poll({ snapshots: [{ ...usagePolls()[0]!, freshness: "unknown" }] }),
+    ],
+    [
+      "polls of other accounts alone",
+      (_owner, poll) => {
+        time += 361_200;
+        return poll({ snapshots: usagePolls().slice(1) });
+      },
+    ],
+    [
+      "a provider's refusal",
+      (owner) => {
+        const until = { window_seconds: null, cooldown_until: at(86_400_000) };
+        const constraints = [{ ...week(null, null), ...until, id: "cooldown" }];
+        owner.upsert({ ...usagePolls()[0]!, source: "claude_api_retry", constraints });
+      },
+    ],
+    // The daemon still has its last reading in memory. After a restart the next poll must bring it.
+    [
+      "a reply about paid usage alone",
+      (_owner, poll) =>
+        poll({
+          snapshots: [],
+          resources: [
+            { target: used, spending: observedResourceFacet([], "claude_oauth_usage", clock()) },
+          ],
+        }),
+      false,
+    ],
+  ])("no longer counts a repeated poll after %s", async (_name, event, daemonHolds = true) => {
+    const { ledger } = await fixture();
+    let answer: QuotaRefreshResult;
+    const registry = new QuotaRegistry(ledger, [async () => answer], clock);
+    const poll: Poll = (result) => {
+      answer = result;
+      return registry.refresh();
+    };
+    const holds = (owner: QuotaRegistry) => held(owner).includes("used");
+    await poll({ snapshots: usagePolls() });
+    time += 361_200;
+    await poll({ snapshots: usagePolls() });
+    expect(holds(new QuotaRegistry(ledger, [], clock))).toBe(false);
+    time += 1000;
+    await event(registry, poll);
+    expect([registry, new QuotaRegistry(ledger, [], clock)].map(holds)).toEqual([
+      daemonHolds,
+      true,
+    ]);
+  });
+});
 
 describe("native Codex quota evidence", () => {
   it("keeps a confirmed 90% ordinary denial through SQL reopen, without reviving credit proof", async () => {
@@ -715,5 +1186,51 @@ describe("QuotaRegistry over SQL EventLedger", () => {
     expect([...seen].sort()).toEqual([...TYPES].sort());
     expect(sql.read().snapshots).toEqual([]);
     expect(new QuotaRegistry(ledger, [], () => new Date(time)).read().snapshots).toEqual([]);
+  });
+
+  it("skips setup history when an undated poll already retired legacy spending", async () => {
+    const { ledger } = await fixture();
+    const target = { harness: "claude", profile_id: "legacy-paid" };
+    ledger.append("quota.resources.observed", {
+      version: 1,
+      observation: {
+        target,
+        spending: observedResourceFacet(
+          [
+            {
+              id: "extra_usage",
+              label: "Extra",
+              enabled: true,
+              used: null,
+              limit: null,
+              unit: "credits",
+              currency: null,
+              decimal_places: null,
+              resets_at: null,
+              reason: null,
+            },
+          ],
+          "claude_oauth_usage",
+          new Date(time),
+        ),
+      },
+    });
+    const replay = () =>
+      new QuotaRegistry(ledger, [], () => new Date(time)).readAccountPolicyFacts();
+    const spy = vi.spyOn(ledger, "records");
+    expect(replay()).toEqual([
+      { harness_id: "claude", profile_id: target.profile_id, extra_usage_enabled: true },
+    ]);
+    expect(spy).toHaveBeenCalledWith(0, ["setup.job.saved"]);
+    time += 300;
+    ledger.append("quota.poll.undated", {
+      version: 1,
+      target,
+      scope: "any_request",
+      observed_at: at(300),
+    });
+    spy.mockClear();
+    expect(replay()).toEqual([]);
+    expect(spy.mock.calls.some(([, types]) => types.includes("setup.job.saved"))).toBe(false);
   });
 });

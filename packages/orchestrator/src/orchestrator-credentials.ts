@@ -8,6 +8,7 @@
  * reads over the host's config and deps.
  */
 import type {
+  AccountPolicyFact,
   AuthPreference,
   CredentialProfile,
   CredentialUnusableObservation,
@@ -125,6 +126,9 @@ export interface CredentialResolutionHost {
   registry(): AdapterRegistry;
   quotaSnapshots(): readonly QuotaAdmissionSnapshot[];
   quotaAbsences(): readonly QuotaAbsence[];
+  /** What the same quota authority knows of each account's sharing, bonus reset and paid
+   * extra usage (account-policy.ts); absent = nothing known. */
+  accountFacts?(): readonly AccountPolicyFact[];
   credentialUnusable(): readonly CredentialUnusableObservation[];
   recordCredentialUnusable(obs: CredentialUnusableObservation): void;
   credentialObserverFactory?(): CredentialExecutionObserverFactory | undefined;

@@ -4,6 +4,12 @@ const ENV = {
   ...process.env,
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",
+  // Since Git 2.55 the maintenance that `git commit` leaves in the background holds
+  // `objects/maintenance.lock` until it ends, so a listing of the object directory would
+  // see that file come and go. What a command starts here ends before it returns.
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.autoDetach",
+  GIT_CONFIG_VALUE_0: "false",
   GIT_AUTHOR_NAME: "t",
   GIT_AUTHOR_EMAIL: "t@example.invalid",
   GIT_COMMITTER_NAME: "t",

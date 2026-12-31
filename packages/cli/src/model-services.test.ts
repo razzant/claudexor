@@ -22,6 +22,7 @@ import {
   GlobalConfig,
   ModelCallRequest,
   ModelCallResult,
+  ModelFailureFact,
   type HarnessModel,
   QuotaAbsence,
   QuotaSnapshot,
@@ -527,6 +528,119 @@ describe("production model service composition", () => {
       credentialProfileId: "a",
     });
   });
+
+  /** Save these rules for Codex accounts, as Settings does. */
+  const savePolicy = (f: Awaited<ReturnType<typeof fixture>>, profile_policy: object) => {
+    const { credential_profiles } = f.cfg;
+    f.cfg.harnesses.codex = GlobalConfig.parse({
+      credential_profiles,
+      harnesses: { codex: { profile_policy } },
+    }).harnesses.codex!;
+  };
+  /** The provider proved that a and b spend one allowance. */
+  const shareAllowance = (f: Awaited<ReturnType<typeof fixture>>) => {
+    const read = f.quota.readAdmission.bind(f.quota);
+    const accountFacts = ["a", "b"].map((profile_id) => ({
+      harness_id: "codex",
+      profile_id,
+      shared_key: "one-workspace",
+    }));
+    vi.spyOn(f.quota, "readAdmission").mockImplementation((now) => ({
+      ...read(now),
+      accountFacts,
+    }));
+  };
+
+  it("a model call and its catalog keep the owner's rules for single accounts (INV-135)", async () => {
+    const f = await fixture();
+    const observed_at = new Date().toISOString();
+    const resets_at = new Date(Date.now() + 86_400_000).toISOString();
+    for (const [subject_id, used_ratio] of [
+      ["a", 0.1],
+      ["b", 0.6],
+    ] as const)
+      f.quota.upsert({
+        subject: {
+          harness: "codex",
+          credential_route: "vendor_native",
+          plan_label: null,
+          subject_id,
+        },
+        source: "codex_app_server",
+        observed_at,
+        freshness: "fresh",
+        constraints: [
+          {
+            id: "codex:secondary",
+            label: "weekly",
+            used_ratio,
+            window_seconds: 604_800,
+            resets_at,
+            cooldown_until: null,
+          },
+        ],
+      });
+    /** The account that a call was sent on, or why nothing was sent. */
+    const sent = async (account?: ModelCallRequest["account"]) => {
+      const { dispatch, problem } = await f.run(account);
+      return dispatch.route?.credentialProfileId ?? problem;
+    };
+    const catalog = async () => (await f.services.routes.modelCatalog("codex")).credentialProfileId;
+    const pinA = { mode: "pin", profileId: "a" } as const;
+    expect([await sent(), await catalog()]).toEqual(["a", "a"]);
+    savePolicy(f, { accounts: { a: { role: "manual" } } });
+    expect([await sent(), await catalog(), await sent(pinA)]).toEqual(["b", "b", "a"]);
+    // A weekly reserve holds for a pin too.
+    savePolicy(f, { accounts: { a: { weekly_keep_percent: 95 } } });
+    expect([await sent(), await catalog()]).toEqual(["b", "b"]);
+    expect(await sent(pinA)).toMatchObject({
+      code: "subscription_window_exhausted",
+      context: { refusal_basis: "owner_reserve", constraint_id: "codex:secondary" },
+    });
+    // With both held back the refusal names each rule, and nothing was sent.
+    const calls = f.invoke.mock.calls.length;
+    savePolicy(f, { accounts: { a: { role: "manual" }, b: { weekly_keep_percent: 40 } } });
+    expect(await sent()).toMatchObject({
+      message: expect.stringContaining(
+        `held back by account settings: "a" (manual only; pin it to use it), "b" (weekly reserve of 40% reached; resets ${resets_at})`,
+      ),
+      context: {
+        heldAccounts: [{ credentialProfileId: "a" }, { credentialProfileId: "b" }],
+      },
+    });
+    expect(f.invoke).toHaveBeenCalledTimes(calls);
+  });
+
+  it("a usage limit on one login of a proven allowance is the last call sent on either (INV-135)", async () => {
+    const f = await fixture();
+    shareAllowance(f);
+    f.failures.a = "subscription_window_exhausted";
+    expect((await f.run()).dispatch.route?.credentialProfileId).toBe("a");
+    for (const account of [{ mode: "auto" }, { mode: "pin", profileId: "b" }] as const)
+      expect(await f.run(account)).toMatchObject({
+        dispatch: { state: "not_started" },
+        problem: { code: "subscription_window_exhausted" },
+      });
+    expect(f.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["manual", "shared"])(
+    "offers no other account after an overload when the only one is %s (INV-135)",
+    async (reason) => {
+      const overloaded = async (rule: boolean) => {
+        const f = await fixture();
+        if (rule && reason === "manual") savePolicy(f, { accounts: { b: { role: "manual" } } });
+        if (rule && reason === "shared") shareAllowance(f);
+        f.failures.a = "provider_failed";
+        f.failureContext.a = {
+          failure: { cause: "overload", scope: "provider", generation: "not_started" },
+        };
+        const failure = (await f.run()).problem?.context.failure;
+        return ModelFailureFact.parse(failure).otherCleanAccountsAvailable;
+      };
+      expect([await overloaded(false), await overloaded(true)]).toEqual([true, false]);
+    },
+  );
 
   it.each(["model_unavailable", "model_capability_refused"])(
     "retains a dispatched %s with explicit model_not_found at model scope",

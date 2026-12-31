@@ -119,33 +119,31 @@ extension AppModel {
 
     // MARK: Auto-switch-at-quota (batch-6 item b)
 
-    /// The harnesses the auto-switch toggle targets: config_dir_login families
-    /// with a SECOND ENABLED account row registered (unified account model —
-    /// every identity is a row, rotation draws only from the enabled pool, so
-    /// it needs ≥2 enabled rows). A harness whose extra rows are disabled
-    /// cannot rotate, so it is excluded — the old hardcoded [claude, codex] set
-    /// patched harnesses that had nothing to switch to (owner: "renders but
-    /// doesn't activate").
+    /// Count the enabled, verified allowances in the engine's automatic pool.
+    /// Management and explicit pins continue to use every original row.
     var autoBalanceHarnessIds: [String] {
-        let serverEligible: Set<String>
-        if accountsNextUpAuthorityFresh[activeExecutionLocation] == true {
-            serverEligible = Set(activeAccountPools.compactMap { pool in
-                if case .profile = pool.nextUp { return pool.harnessId }
-                return nil
-            })
-        } else {
-            serverEligible = []
+        guard accountsNextUpAuthorityFresh[activeExecutionLocation] == true else { return [] }
+        let pools = activeAccountPools.filter {
+            if case .profile = $0.nextUp { return true }
+            return false
+        }
+        let ready = activeCredentialProfiles.filter {
+            $0.profile.enabled && $0.profile.credentialKind != "api_key"
+                && $0.status.availability == "available" && $0.status.verification == "passed"
+        }
+        var counted: [String: Set<String>] = [:]
+        let subscriptions = ready.compactMap { entry -> (harnessId: String, enabled: Bool?)? in
+            let id = entry.profile.harnessId, profile = entry.profile.profileId
+            if let policy = pools.first(where: { $0.harnessId == id })?.policy {
+                guard let row = policy.accounts.first(where: { $0.profileId == profile }),
+                      row.excludedReason == nil, row.role != "manual",
+                      !counted[id, default: []].contains(profile) else { return nil }
+                counted[id, default: []].formUnion(row.sharedWith)
+            }
+            return (id, true)
         }
         return AccountsAutoBalance.eligibleHarnessIds(
-            profiles: activeCredentialProfiles.map {
-                // Ambiguous and server-unavailable rows are not rotation
-                // candidates. Valid pools keep every verified enabled row.
-                let serverReady = $0.status.availability == "available"
-                    && $0.status.verification == "passed"
-                return (harnessId: $0.profile.harnessId,
-                        enabled: $0.profile.enabled && serverReady)
-            },
-            serverEligibleHarnessIds: serverEligible)
+            profiles: subscriptions, serverEligibleHarnessIds: Set(pools.map(\.harnessId)))
     }
 
     /// Aggregated auto-switch state across the eligible harnesses. `mixed` (they
@@ -153,10 +151,9 @@ extension AppModel {
     /// the control. Reads the per-harness `profile_limit_action` from settings;
     /// an ABSENT value is the engine's stored `auto` default (A6).
     var autoBalanceState: AccountsAutoBalance.State {
-        if let pending = autoBalanceOverride {
-            // While a save round-trips, reflect the optimistic choice — but only
-            // when there is actually an eligible harness to have set.
-            if autoBalanceHarnessIds.isEmpty { return .unavailable }
+        if let pending = autoBalanceOverrides[activeExecutionLocation] {
+            // The write itself expires the old pool. Keep showing the
+            // choice made under that pool until the location's save settles.
             switch pending {
             case .rotate: return .on
             case .auto: return .auto
@@ -182,9 +179,11 @@ extension AppModel {
             return (id, HarnessSettingsPatch(profileLimitAction: value))
         })
         guard !patch.isEmpty else { return }
-        accountsNextUpAuthorityFresh[activeExecutionLocation] = false
-        autoBalanceOverride = choice
-        defer { autoBalanceOverride = nil }
-        _ = await saveSettings(SettingsUpdateRequest(harnesses: patch))
+        let location = activeExecutionLocation
+        let generation = executionLocationGeneration(for: location)
+        accountsNextUpAuthorityFresh[location] = false
+        autoBalanceOverrides[location] = choice
+        _ = await saveSettings(SettingsUpdateRequest(harnesses: patch), at: location, admittedGeneration: generation)
+        if executionLocationGeneration(for: location) == generation { autoBalanceOverrides[location] = nil }
     }
 }

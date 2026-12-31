@@ -123,6 +123,13 @@ export async function admitRunCreditDispatch(
   )
     return deny();
   const verify = (modelToCheck: string | null, fingerprint?: string | null) => {
+    if (telemetry.lastCreditSessionId !== spec.session_id) {
+      const held = route.familyMemberBlock?.(profile, modelToCheck, {
+        credit: true,
+        limitedProfiles: telemetry.limitedProfiles,
+      });
+      if (held) return deny(held.message);
+    }
     let current: CreditAdmission | undefined;
     try {
       current = route.readAccountCredits?.(profile, modelToCheck, fingerprint);

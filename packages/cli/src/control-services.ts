@@ -35,7 +35,7 @@ import {
   globalConfigVersion,
 } from "./status-projection-cache.js";
 import { vendorVerifiedProfileStatus } from "@claudexor/orchestrator";
-import { profileDoctorStatus } from "./accounts-projection.js";
+import { accountCatalogQuota, profileDoctorStatus } from "./accounts-projection.js";
 import { createNativeHomeRetention } from "./native-home-retention.js";
 import { createRetentionRunner } from "./retention-service.js";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
@@ -289,7 +289,7 @@ export function controlServices(
             ...input,
             cwd: NO_PROJECT_ROOT,
             config: loadConfig(NO_PROJECT_ROOT).global,
-            quota: { ...quotaRegistry().read(), honored: accounts.unusable.honored() },
+            quota: accountCatalogQuota(quotaRegistry(), accounts),
             unusable: accounts.unusable.live(),
             loginReadiness: accounts.loginReadiness,
           })

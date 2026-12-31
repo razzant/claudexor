@@ -71,6 +71,8 @@ export interface RouterCandidate {
    * (conservative any-subject matching). Profile A's cooldown must never
    * exclude profile B or the default on the same harness+route. */
   credentialSubjectId?: string | null;
+  /** Other subjects of the same allowance, for pace ranking only. */
+  sharedWith?: readonly string[];
 }
 
 export interface RouteContext {
@@ -199,6 +201,7 @@ function autoSlack(candidate: RouterCandidate, ctx: RouteContext): number | null
     candidate.credentialSubjectId,
     ctx.now,
     quotaModelOf(candidate),
+    candidate.sharedWith,
   );
 }
 

@@ -65,6 +65,8 @@ export interface PreProgressRefusalMemory {
   bind?: (harnessId: string, profileId: string) => unknown;
   /** Moves when a credential change voids the account's verdicts. */
   generation(harnessId: string, profileId: string): number;
+  /** The selected login's own epoch, unaffected by other accounts' sign-ins. */
+  bindingGeneration?(harnessId: string, profileId: string): number;
   record(
     value: Omit<PreProgressRefusalObservation, "observed_at" | "expires_at">,
     binding?: unknown,
@@ -77,6 +79,10 @@ export interface PreProgressRefusalMemory {
   ): void;
   /** Durable last-served facts; absent = nothing durable (library embedders). */
   services?: AccountServiceMemory | null;
+}
+
+export function loginGeneration(memory?: PreProgressRefusalMemory) {
+  return memory?.bindingGeneration?.bind(memory);
 }
 
 /** The soft ordering facts one refusal memory holds about a harness's accounts. */

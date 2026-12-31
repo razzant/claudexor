@@ -126,6 +126,113 @@
             "weekly_reset_first"
           ],
           "description": "Account order of this harness's automatic choices: default, or weekly_reset_first (the account whose current seven-day quota window resets soonest goes first). Writing default removes the stored setting. Absent on a read = an engine without this setting."
+        },
+        "accountPolicy": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "profileId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "allOf": [
+                    {
+                      "pattern": "\\S"
+                    },
+                    {
+                      "pattern": "^(?!__proto__$)"
+                    }
+                  ],
+                  "description": "User-supplied string that must contain visible content, not just whitespace."
+                },
+                "expectedRegistration": {
+                  "type": "object",
+                  "properties": {
+                    "credential_kind": {
+                      "$ref": "#/definitions/ControlHarnessSettingsPatch/properties/defaultModel/anyOf/0"
+                    },
+                    "created_at": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1,
+                          "description": "ISO-8601 timestamp string."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "ISO-8601 timestamp string."
+                    },
+                    "isolation_locator": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "secret_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "credential_kind"
+                  ],
+                  "additionalProperties": false,
+                  "description": "Match the displayed profile registration at write time. Missing coordinates mean null."
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "auto",
+                    "manual",
+                    "reserve"
+                  ]
+                },
+                "weeklyKeepPercent": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              },
+              "required": [
+                "profileId",
+                "role"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "profileId": {
+                  "$ref": "#/definitions/ControlHarnessSettingsPatch/properties/accountPolicy/anyOf/0/properties/profileId"
+                },
+                "expectedRegistration": {
+                  "$ref": "#/definitions/ControlHarnessSettingsPatch/properties/accountPolicy/anyOf/0/properties/expectedRegistration"
+                },
+                "role": {
+                  "$ref": "#/definitions/ControlHarnessSettingsPatch/properties/accountPolicy/anyOf/0/properties/role"
+                },
+                "weeklyKeepPercent": {
+                  "$ref": "#/definitions/ControlHarnessSettingsPatch/properties/accountPolicy/anyOf/0/properties/weeklyKeepPercent"
+                }
+              },
+              "required": [
+                "profileId",
+                "weeklyKeepPercent"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Update one subscription's role, weekly reserve or both. Omitted fields keep their saved values. Use auto to clear the role and 0 to clear the reserve."
+        },
+        "prioritizeExpiringBonus": {
+          "type": "boolean"
+        },
+        "skipExtraUsage": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

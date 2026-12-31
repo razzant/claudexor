@@ -487,13 +487,12 @@ export class BudgetLedger {
     credentialSubjectId?: string | null,
     now: number = Date.now(),
     model?: string | null,
+    sharedWith?: readonly string[],
   ): number | null {
     const latest = new Map<string, BudgetObservation>();
     for (const observation of this.observationsFor(harnessId)) {
       if (observation.kind !== "quota_constraint" || !observation.constraint_id) continue;
-      // Subject- and route-scoped like cooldowns (rounds 17-18); the latest
-      // key includes route+subject so two routes' same-named windows never
-      // overwrite each other.
+      // Keep same-named windows on separate subjects and routes independent.
       if (
         credentialSubjectId !== undefined &&
         (observation.subject_id ?? null) !== credentialSubjectId
@@ -515,7 +514,10 @@ export class BudgetLedger {
         observation,
       );
     }
-    const slacks: number[] = [];
+    // One proven allowance has one binding (minimum) slack. Never sum aliases.
+    const slacks = (sharedWith ?? []).flatMap(
+      (id) => this.bindingPaceSlack(harnessId, credentialRoute, id, now, model) ?? [],
+    );
     const addSlack = ({
       used_ratio,
       window_seconds,
@@ -544,11 +546,8 @@ export class BudgetLedger {
     return slacks.length > 0 ? Math.min(...slacks) : null;
   }
 
-  /** Fresh snapshots for a harness+route, optionally pinned to ONE credential
-   * subject (release wave round-16 #2): when the caller knows the effective
-   * subject — a profile id, or null for the engine default — only that
-   * subject's windows apply, so profile A's exhaustion never cools profile B
-   * or the default. `undefined` = subject unknown, conservative any-subject. */
+  /** Fresh snapshots for this harness and route. Only the named subject's
+   * windows apply. Null means default, undefined means any subject (#2). */
   private snapshotsFor(
     harnessId: string,
     credentialRoute: CredentialRoute,

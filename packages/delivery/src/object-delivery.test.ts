@@ -57,8 +57,14 @@ const ENV = {
   GIT_COMMITTER_NAME: "t",
   GIT_COMMITTER_EMAIL: "t@example.invalid",
 };
+/** What a command starts here ends before it returns: since Git 2.55 the maintenance that
+ * `git commit` leaves in the background holds `objects/maintenance.lock`, which a listing
+ * of the object directory would read as a write. */
 const git = (repo: string, args: string[]) =>
-  execFileSync("git", ["-C", repo, ...args], { env: ENV, maxBuffer: 1 << 26 })
+  execFileSync("git", ["-C", repo, "-c", "maintenance.autoDetach=false", ...args], {
+    env: ENV,
+    maxBuffer: 1 << 26,
+  })
     .toString("utf8")
     .trim();
 const lines = (n: number, edit: Record<number, string> = {}) =>

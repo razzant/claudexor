@@ -1,17 +1,16 @@
-import type { ModelAdapter } from "@claudexor/core";
 import { loadConfigCached } from "@claudexor/config";
 import { ModelOperations, ModelCapabilityLedger } from "@claudexor/daemon";
 import { createClaudeModelAdapter } from "@claudexor/harness-claude";
 import { createCodexModelAdapter } from "@claudexor/harness-codex";
-import type { AccountPoolCause } from "@claudexor/orchestrator";
+import { loginGenerationChanged, type AccountPoolCause } from "@claudexor/orchestrator";
 import {
   ControlModelCatalogResponse,
   ControlModelAccountCatalogResponse,
-  type CredentialProfile,
   type CreditApproval,
   type ImageCallRequest,
   type ModelAccountChoice,
   type ModelInputRequirements,
+  type ModelRoute,
   type ModelRoutingEvidence,
 } from "@claudexor/schema";
 import {
@@ -85,8 +84,13 @@ export function createModelServices(deps: Dependencies) {
   const capabilities = deps.capabilities ?? new ModelCapabilityLedger(unusable.credentials);
   const lifetime = new AbortController();
   const readiness = new ModelLoginReadiness(capabilities.credentials);
-  const { admitAccount, recheck, pickAccount, quotaEvidence, admissionEvidence } =
-    createModelAccountAdmission({ deps, capabilities, config, registry, readiness });
+  const { admitAccount, recheck, pickAccount, admissionEvidence } = createModelAccountAdmission({
+    deps,
+    capabilities,
+    config,
+    registry,
+    readiness,
+  });
   /** The picked account's live facts for the caller's selector and, when the
    * selected read resolved it, for that exact model too: a `default` that is
    * Opus meets a weekly Opus window. An unresolved selector names no model;
@@ -142,7 +146,12 @@ export function createModelServices(deps: Dependencies) {
       const admitted = await measureModelPreparation("admission", () =>
         admitAccount(source, account, model, signal),
       );
-      const creditFor = modelCreditFor(options.creditApproval, deps.quota, config);
+      const creditFor = modelCreditFor(
+        options.creditApproval,
+        deps.quota,
+        config,
+        account.mode === "pin" ? account : null,
+      );
       if (account.mode === "auto")
         seedProfileFingerprints(observations, admitted.profiles, source.credentialHarness);
       const admissionCauses = new Set<AccountPoolCause>();
@@ -191,10 +200,7 @@ export function createModelServices(deps: Dependencies) {
 
   /** Images share readiness, quota and credential generations, with explicit
    * request-kind scope and no text catalog membership requirement. */
-  const resolveImage = async (
-    request: ImageCallRequest,
-    signal: AbortSignal,
-  ): Promise<{ profile: CredentialProfile; adapter: ModelAdapter }> => {
+  const resolveImage = async (request: ImageCallRequest, signal: AbortSignal) => {
     signal = readSignal(signal);
     const source = getSource(request.source);
     const image = source.adapter.image;
@@ -205,7 +211,7 @@ export function createModelServices(deps: Dependencies) {
         404,
       );
     const admitted = await admitAccount(source, request.account, request.model, signal);
-    const profile = await pickAccount({
+    const { profile } = await pickAccount({
       account: request.account,
       model: request.model,
       admitted,
@@ -213,8 +219,23 @@ export function createModelServices(deps: Dependencies) {
       catalogRefusals: new Map(),
       requestKind: "image",
     });
+    const epoch = () =>
+      unusable.credentials.bindingGeneration(admitted.harnessId, profile.profile_id);
+    let selected = epoch();
     return {
       profile,
+      async checkDispatch(route: ModelRoute) {
+        const { refusal } = await recheck(admitted, request.model, "image", profile.profile_id);
+        if (refusal) throw refusal;
+        const current = epoch();
+        if (!Number.isFinite(selected) && Number.isFinite(current)) selected = current;
+        if (
+          route.source !== request.source ||
+          route.credentialProfileId !== profile.profile_id ||
+          loginGenerationChanged(selected, current)
+        )
+          throw modelError("auth_changed", "The selected image account changed before dispatch.");
+      },
       adapter: {
         ...source.adapter,
         image: withImageAccountEvidence(image, {
@@ -512,7 +533,7 @@ export function createModelServices(deps: Dependencies) {
         signal?: AbortSignal,
       ) => {
         const source = getSource(sourceId);
-        const context = { config: config(), quota: quotaEvidence(), unusable: unusable.live() };
+        const context = { config: config(), quota: admissionEvidence(), unusable: unusable.live() };
         const adapter = registry.get(source.credentialHarness);
         const accounts = await enumerateAccountCatalogs({
           observationKey: `model-source:${sourceId}`,

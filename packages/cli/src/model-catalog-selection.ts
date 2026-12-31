@@ -78,8 +78,8 @@ export function capableAlternative(
   return seen.some((binding) => binding === undefined || !capabilities.changed(binding));
 }
 
-/** Live per-operation discovery. Listed beats advisory misses; marks beat
- * neither. Preference orders within a tier. A pin keeps exact admission. */
+/** Live per-operation discovery. Within a funding tier, listed beats advisory
+ * misses and marks beat neither. A pin keeps exact admission. */
 export async function selectModelCatalog(args: {
   adapter: ModelAdapter;
   reuseCatalog?: boolean;
@@ -131,16 +131,21 @@ export async function selectModelCatalog(args: {
     excluded: Set<string>,
     refusals: Map<string, ControlProblem>,
     useCredits: boolean,
-  ) => Promise<CredentialProfile>;
+  ) => Promise<{ profile: CredentialProfile; onCredits: boolean }>;
 }): Promise<ModelCatalogSelection> {
   const excluded = new Set(args.excluded);
   const refusals = new Map<string, ControlProblem>();
   // Absent: no catalog was attempted (e.g. quota changed during a login probe).
   // Null: the catalog failed. A successful read stays available across tiers.
   const ordinaryCatalogs = new Map<string, CatalogRead | null>();
-  const fallback: Array<{ selection: ModelCatalogSelection; priority: number; bound: number }> = [];
-  const nextFallback = () =>
-    fallback.sort((a, b) => a.priority - b.priority || a.bound - b.bound).shift();
+  const fallback: Array<{
+    selection: ModelCatalogSelection;
+    tier: number;
+    priority: number;
+    bound: number;
+  }> = [];
+  const fundingTier = (credit?: CreditAdmission, standby?: boolean) =>
+    (credit ? 2 : 0) + Number(standby === true);
   let lastBusy: ModelCatalogSelection | undefined;
   let useCredits = args.allowCredits === true && args.account.mode === "pin";
   // Nothing is selected on a read a newer, different read of that account
@@ -167,7 +172,11 @@ export async function selectModelCatalog(args: {
   const judge = async (profile: CredentialProfile, read: CatalogRead) => {
     const { catalog } = read;
     const id = profile.profile_id;
-    let { refusal, creditAdmission } = await args.recheck(profile, useCredits, read.catalogRead);
+    let { refusal, creditAdmission, reserve } = await args.recheck(
+      profile,
+      useCredits,
+      read.catalogRead,
+    );
     args.signal.throwIfAborted();
     if (
       (creditAdmission && !modelCreditMatchesRoute(creditAdmission, catalog)) ||
@@ -184,17 +193,59 @@ export async function selectModelCatalog(args: {
     }
     if (refusal && args.account.mode === "pin") throw refusal;
     if (refusal) refusals.set(id, refusalProblem(refusal));
-    return { refusal, creditAdmission };
+    return { refusal, creditAdmission, reserve };
   };
   const rechecked = async (selection: ModelCatalogSelection) => {
     const { refusal, creditAdmission } = await judge(selection.profile, selection);
     return refusal ? null : { ...selection, creditAdmission };
   };
+  // A retained read can move in either direction during another login or catalog wait.
+  // Rank the local verdicts once, before reserving any paid candidate. A busy probe
+  // stays last within its funding source and cannot serve during a shared outage.
+  const refreshFunding = async (outage = false) => {
+    for (const candidate of fallback.splice(0)) {
+      const { selection } = candidate;
+      if (outage && args.requireBoundFallbackOnOutage && !selection.binding?.fingerprint) continue;
+      const { refusal, creditAdmission, reserve } = await judge(selection.profile, selection);
+      if (refusal) continue;
+      candidate.selection = { ...selection, creditAdmission };
+      candidate.tier = fundingTier(creditAdmission, reserve);
+      fallback.push(candidate);
+    }
+    if (!outage && lastBusy) lastBusy = (await rechecked(lastBusy)) ?? undefined;
+  };
+  const rankedFallbacks = () =>
+    fallback.sort((a, b) => a.tier - b.tier || a.priority - b.priority || a.bound - b.bound);
+  // The pool can offer a payer while an earlier catalog still has included usage.
+  // Keep that pick while checking the retained reads, so a busy login that drops
+  // out neither strands the payer nor makes the pool repeat its login probes.
+  const retainedChoice = async (anotherPayer: boolean) => {
+    await refreshFunding();
+    for (const candidate of rankedFallbacks().splice(0)) {
+      const { selection } = candidate;
+      if (selection.creditAdmission) {
+        if (lastBusy && !lastBusy.creditAdmission) break;
+        // An unread payer may beat a reserve, an advisory miss or a marked row.
+        if (
+          anotherPayer &&
+          (candidate.tier > fundingTier(selection.creditAdmission) || candidate.priority >= 0)
+        ) {
+          fallback.push(candidate);
+          continue;
+        }
+      }
+      if (reserve(selection)) return selection;
+      if (lastBusy === selection) lastBusy = (await rechecked(selection)) ?? undefined;
+    }
+    if (lastBusy && (!anotherPayer || !lastBusy.creditAdmission))
+      return fresh({ ...lastBusy, reason: "marked_fallback" });
+    return null;
+  };
   for (;;) {
     args.signal.throwIfAborted();
-    let profile: CredentialProfile;
+    let picked: Awaited<ReturnType<typeof args.pick>>;
     try {
-      profile = await args.pick(excluded, refusals, useCredits);
+      picked = await args.pick(excluded, refusals, useCredits);
     } catch (error) {
       const pool = ControlProblem.safeParse(
         error && typeof error === "object" && "problem" in error ? error.problem : null,
@@ -205,7 +256,12 @@ export async function selectModelCatalog(args: {
         pool.data.context.networkScope === "shared_endpoint"
       )
         throw error;
-      const candidate = nextFallback();
+      if (useCredits && (fallback.length || lastBusy)) {
+        const chosen = await retainedChoice(false);
+        if (chosen) return chosen;
+        continue;
+      }
+      const candidate = rankedFallbacks().shift();
       if (!candidate) {
         // A busy probe alone did not bar generation when the catalog was healthy.
         const busy = lastBusy && (await rechecked(lastBusy));
@@ -240,6 +296,11 @@ export async function selectModelCatalog(args: {
       if (selection && reserve(selection)) return selection;
       continue;
     }
+    if (picked.onCredits && (fallback.length || lastBusy)) {
+      const chosen = await retainedChoice(true);
+      if (chosen) return chosen;
+    }
+    const { profile } = picked;
     const id = profile.profile_id;
     excluded.add(id);
     const kept = useCredits ? ordinaryCatalogs.get(id) : undefined;
@@ -258,11 +319,12 @@ export async function selectModelCatalog(args: {
       // the already-read candidates, in their ordinary priority order.
       // The outage rides with the kept candidate: the operation must not
       // pick and read again after the shared endpoint is proven down.
-      for (let candidate = nextFallback(); candidate; candidate = nextFallback()) {
+      if (useCredits) await refreshFunding(true);
+      for (const candidate of rankedFallbacks()) {
         args.signal.throwIfAborted();
         if (args.requireBoundFallbackOnOutage && !candidate.selection.binding?.fingerprint)
           continue;
-        const selection = await rechecked(candidate.selection);
+        const selection = useCredits ? candidate.selection : await rechecked(candidate.selection);
         // Generation and credits keep a bound read only while it is current.
         // An ordinary catalog read passes over only a proven stale binding.
         if (
@@ -283,7 +345,7 @@ export async function selectModelCatalog(args: {
       throw sharedCatalogOutage(outage, refusals, args.admissionCauses);
     }
     const { catalog, catalogRead, binding } = read;
-    const { refusal, creditAdmission } = await judge(profile, read);
+    const { refusal, creditAdmission, reserve: standby } = await judge(profile, read);
     if (refusal || (args.unmarkedOnly && stale(read))) continue;
     if (args.excludedFingerprint && catalog.accountFingerprint === args.excludedFingerprint)
       continue;
@@ -349,6 +411,14 @@ export async function selectModelCatalog(args: {
     const substituted =
       subMarks.isMarked(profile.profile_id, catalog.accountFingerprint) &&
       args.account.preferredProfileId !== profile.profile_id;
+    // Funding can change again during this catalog read.
+    const tier = fundingTier(creditAdmission, standby);
+    if (creditAdmission && (fallback.length || lastBusy)) await refreshFunding();
+    // An included pick may have been a binding, before any siblings were tried.
+    const deferred =
+      (creditAdmission && !picked.onCredits) ||
+      fallback.some((prior) => prior.tier < tier) ||
+      (creditAdmission && lastBusy && !lastBusy.creditAdmission);
     // A conversation whose native history was produced on its preferred account
     // replays only there: while that account carries no capability row and has
     // no live refusal or overload mark it stays first even when its catalog
@@ -356,6 +426,7 @@ export async function selectModelCatalog(args: {
     // preferred account yields to clean siblings.
     if (
       state === null &&
+      !deferred &&
       !yielded &&
       args.account.mode === "auto" &&
       args.account.preferredProfileId === profile.profile_id &&
@@ -402,7 +473,7 @@ export async function selectModelCatalog(args: {
       creditAdmission,
       reason,
     };
-    if (listed && !marked) {
+    if (listed && !marked && !deferred) {
       if (reserve(selected)) return selected;
       continue;
     }
@@ -416,7 +487,9 @@ export async function selectModelCatalog(args: {
       Boolean(args.boundHistory?.(profile.profile_id, catalog.accountFingerprint));
     fallback.push({
       selection: selected,
-      priority: state === "probing" ? 3 : marked && state !== null ? 2 : marked ? 1 : 0,
+      tier,
+      priority:
+        state === "probing" ? 3 : marked && state !== null ? 2 : marked ? 1 : listed ? -1 : 0,
       bound: boundMatch ? 0 : 1,
     });
   }

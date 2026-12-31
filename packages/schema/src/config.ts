@@ -9,7 +9,13 @@ import {
 import { EffortHint } from "./harness.js";
 import { CredentialProfile } from "./credential-profile.js";
 import { PaidBudget, PaidFallback, QualityTierSet, RoutingGoal } from "./budget.js";
-import { ProfileLimitAction, ProfileOrder } from "./profile-policy.js";
+import {
+  AccountPolicies,
+  accountPolicyTargetProblem,
+  ProfileLimitAction,
+  ProfileOrder,
+  profilePolicySupport,
+} from "./profile-policy.js";
 import { TestCommandGrant, TestCommandInvocation } from "./task.js";
 
 /** Largest persisted finite interaction wait. It stays comfortably below the
@@ -142,7 +148,7 @@ export const TrustConfig = z
 export type TrustConfig = z.infer<typeof TrustConfig>;
 
 /** Claudexor v3 global user config (~/.claudexor/v3/config.yaml). */
-export const GlobalConfig = z
+const GlobalConfigBase = z
   .object({
     version: z.literal(1).default(1).describe("Config format version."),
     /** Automatic-expiry policy for one interaction wait. Positive milliseconds
@@ -345,7 +351,8 @@ export const GlobalConfig = z
       ),
     harnesses: z
       .record(
-        z.string(),
+        // Reject an own key Zod would silently discard, including its policy.
+        z.string().regex(/^(?!__proto__$)/, "unsupported harness id"),
         z
           .object({
             enabled: z
@@ -429,6 +436,19 @@ export const GlobalConfig = z
                 // No default on purpose: the parsed value is written back, and
                 // an engine without this key refuses the whole config.
                 order: ProfileOrder.optional(),
+                accounts: AccountPolicies.optional(),
+                prioritize_expiring_bonus: z
+                  .literal(true)
+                  .optional()
+                  .describe(
+                    "Give priority to accounts with expiring bonus resets. Never applies a reset.",
+                  ),
+                skip_extra_usage: z
+                  .literal(true)
+                  .optional()
+                  .describe(
+                    "Skip Claude accounts with known enabled extra usage during automatic selection.",
+                  ),
               })
               .strict()
               .default({})
@@ -478,6 +498,40 @@ export const GlobalConfig = z
   .describe(
     "Claudexor v3 global user config (~/.claudexor/v3/config.yaml): routing, budget, runtime, and per-harness settings.",
   );
+
+const policySupport = profilePolicySupport();
+/** Keep .shape available for derived defaults and captured execution preferences. */
+export const GlobalConfig = Object.assign(
+  GlobalConfigBase.superRefine(({ harnesses, credential_profiles }, ctx) => {
+    for (const [harness, { profile_policy: policy }] of Object.entries(harnesses)) {
+      const support = Object.hasOwn(policySupport, harness) ? policySupport[harness] : undefined;
+      const problem = (path: string[], message: string) =>
+        ctx.addIssue({
+          code: "custom",
+          path: ["harnesses", harness, "profile_policy", ...path],
+          message,
+        });
+      if (policy.skip_extra_usage && !support?.includes("skipExtraUsage"))
+        problem(["skip_extra_usage"], "This harness does not report extra usage");
+      if (policy.prioritize_expiring_bonus && !support?.includes("prioritizeExpiringBonus"))
+        problem(["prioritize_expiring_bonus"], "This harness does not report bonus resets");
+      for (const [id, rule] of Object.entries(policy.accounts ?? {})) {
+        const target = accountPolicyTargetProblem(
+          credential_profiles,
+          harness,
+          id,
+          rule.weekly_keep_percent,
+        );
+        if (target) problem(["accounts", id], target);
+        if (!support?.includes("role"))
+          problem(["accounts", id], "This harness does not support subscription policies");
+        else if (rule.weekly_keep_percent && !support.includes("weeklyKeepPercent"))
+          problem(["accounts", id, "weekly_keep_percent"], "This harness reports no weekly usage");
+      }
+    }
+  }),
+  { shape: GlobalConfigBase.shape },
+);
 export type GlobalConfig = z.infer<typeof GlobalConfig>;
 
 /** The fully-resolved effective config after precedence merge. */

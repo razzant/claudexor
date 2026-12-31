@@ -23,6 +23,7 @@ import { ImportContext, importError } from "./import-context.js";
 import { CODEX_INCLUDED_USAGE } from "../codex-included-usage.js";
 import { CODEX_CREDIT_RETIREMENT } from "../codex-credit-retirement.js";
 import { UNDATED_POLL } from "../undated-polls.js";
+import { POLICY_POLL } from "../account-policy-polls.js";
 
 const EVENT_ONLY = new Set([
   "quota.projection.updated",
@@ -35,6 +36,7 @@ const EVENT_ONLY = new Set([
   CODEX_INCLUDED_USAGE,
   CODEX_CREDIT_RETIREMENT,
   UNDATED_POLL,
+  POLICY_POLL,
   "quota.subject.removed",
   "thread.head.updated",
   "setup.job.log",

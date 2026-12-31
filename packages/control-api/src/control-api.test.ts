@@ -904,6 +904,11 @@ describe("DaemonControlApiServer", () => {
           location: "header",
           enum: ["1"],
         }),
+        expect.objectContaining({
+          name: "x-claudexor-account-policy",
+          location: "header",
+          enum: ["1"],
+        }),
         attachmentLimitsHeader,
       ]);
       expect(credentialProfiles?.responseSchema).toBe("ControlCredentialProfilesQueryResponse");

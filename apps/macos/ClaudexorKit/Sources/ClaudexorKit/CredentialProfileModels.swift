@@ -38,7 +38,15 @@ public struct CredentialProfileEntry: Codable, Sendable, Identifiable, Equatable
         /// local path: the profile's non-secret identity arrives on the entry's
         /// `identity` field, projected daemon-side (INV-067).
         public let isolationLocator: String?
+        public let createdAt: String?
+        /// Managed slot name only. The client never opens the store.
+        public let secretRef: String?
         public let enabled: Bool
+
+        public var policyRegistration: AccountPolicyRegistration {
+            AccountPolicyRegistration(credentialKind: credentialKind, createdAt: createdAt,
+                                      isolationLocator: isolationLocator, secretRef: secretRef)
+        }
 
         enum CodingKeys: String, CodingKey {
             case profileId = "profile_id"
@@ -46,6 +54,8 @@ public struct CredentialProfileEntry: Codable, Sendable, Identifiable, Equatable
             case displayName = "display_name"
             case credentialKind = "credential_kind"
             case isolationLocator = "isolation_locator"
+            case createdAt = "created_at"
+            case secretRef = "secret_ref"
             case enabled
         }
     }
@@ -171,11 +181,56 @@ public struct HarnessAccountPool: Decodable, Sendable, Equatable {
     /// The account order `nextUp` was picked by (`default`, `weekly_reset_first`),
     /// from the same calculation. nil from an engine that does not report it.
     public let order: String?
+    /// The effective account-selection rules of this same calculation. nil from
+    /// an engine that does not report them.
+    public let policy: AccountPoolPolicy?
 
     enum CodingKeys: String, CodingKey {
         case harnessId = "harness_id"
         case nextUp = "next_up"
-        case order
+        case order, policy
+    }
+}
+
+/// One pool's effective account-selection rules (`accountPools[].policy`, sent
+/// with `X-Claudexor-Account-Policy`). The engine owns every value; clients
+/// show it and never rank accounts from it.
+public struct AccountPoolPolicy: Decodable, Sendable, Equatable {
+    public struct Account: Decodable, Sendable, Equatable {
+        public let profileId: String
+        /// "auto" | "manual" | "reserve", after shared accounts are combined.
+        public let role: String
+        public let weeklyKeepPercent: Int
+        /// Other profile ids confirmed to spend the same allowance.
+        public let sharedWith: [String]
+        /// Started week for the pool's default model, when known.
+        public let weeklyResetsAt: String?
+        public let bonusExpiresAt: String?
+        /// nil = unknown, never "off".
+        public let extraUsageEnabled: Bool?
+        /// Why the account is not picked by itself, in the engine's words.
+        public let excludedReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case profileId = "profile_id"
+            case role
+            case weeklyKeepPercent = "weekly_keep_percent"
+            case sharedWith = "shared_with"
+            case weeklyResetsAt = "weekly_resets_at"
+            case bonusExpiresAt = "bonus_expires_at"
+            case extraUsageEnabled = "extra_usage_enabled"
+            case excludedReason = "excluded_reason"
+        }
+    }
+
+    public let accounts: [Account]
+    public let prioritizeExpiringBonus: Bool
+    public let skipExtraUsage: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case accounts
+        case prioritizeExpiringBonus = "prioritize_expiring_bonus"
+        case skipExtraUsage = "skip_extra_usage"
     }
 }
 

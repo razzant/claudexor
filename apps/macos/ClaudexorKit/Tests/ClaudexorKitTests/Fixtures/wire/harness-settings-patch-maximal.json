@@ -18,6 +18,18 @@
     "web": "live",
     "authPreference": "subscription",
     "profileLimitAction": "rotate",
-    "profileOrder": "weekly_reset_first"
+    "profileOrder": "weekly_reset_first",
+    "accountPolicy": {
+      "profileId": "work",
+      "expectedRegistration": {
+        "credential_kind": "config_dir_login",
+        "created_at": "2026-07-19T12:00:00.000Z",
+        "isolation_locator": "/fixture/work"
+      },
+      "role": "reserve",
+      "weeklyKeepPercent": 20
+    },
+    "prioritizeExpiringBonus": true,
+    "skipExtraUsage": true
   }
 }

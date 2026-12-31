@@ -25,10 +25,16 @@ extension AppModel {
     /// Header refresh keeps the credit read independent of the quota result and
     /// bound to the connection selected at the click, even across the quota await.
     func refreshAccountsAndCredits() {
+        let location = activeExecutionLocation
         let creditConnection = activeAccountCreditConnection
         Task {
-            _ = await refreshAccounts()
-            if let creditConnection { await refreshAccountCredits(creditConnection) }
+            _ = await refreshAccounts(locationID: location)
+            guard let creditConnection, isCurrentCreditConnection(creditConnection) else { return }
+            // The pool has effective rules. Fetch this account's own settings
+            // too, since the CLI may have changed them while Accounts was open.
+            let pools = location == .local ? accountPools : remoteAccountPools[location] ?? []
+            if pools.contains(where: { $0.policy != nil }) { await refreshSettings(locationID: location) }
+            await refreshAccountCredits(creditConnection)
         }
     }
 

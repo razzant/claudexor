@@ -229,7 +229,7 @@ function collectPaths(objectBody, prefix, out) {
   }
 }
 
-/** All key paths of a named `export const <schemaName> = z.object({…})`. */
+/** Follow either the exported object or its named base before superRefine. */
 function extractSchemaPaths(sourceText, schemaName) {
   const startRe = new RegExp(`export const ${schemaName}\\s*=`);
   const m = startRe.exec(sourceText);
@@ -237,6 +237,12 @@ function extractSchemaPaths(sourceText, schemaName) {
   let slice = sourceText.slice(m.index + m[0].length);
   const end = /\nexport (?:const|type) /.exec(slice);
   if (end) slice = slice.slice(0, end.index);
+  const refined = /^\s*Object\.assign\(\s*(\w+)\.superRefine\(/.exec(slice);
+  if (refined) {
+    const base = new RegExp(`^const ${refined[1]}\\s*=\\s*z\\b`, "m").exec(sourceText);
+    if (!base) throw new Error(`retired-key-check: missing base for ${schemaName}`);
+    slice = sourceText.slice(base.index, m.index);
+  }
   const objIdx = indexOfCombinator(slice, "object");
   if (objIdx < 0) throw new Error(`retired-key-check: no z.object in ${schemaName}`);
   const out = new Set();
@@ -317,6 +323,17 @@ function fail(msg) {
 
 function selfTest() {
   const base = extractSchemaPaths(SELFTEST_SCHEMA, "GlobalConfig");
+  const refined = SELFTEST_SCHEMA.replace(
+    "export const GlobalConfig =",
+    "const GlobalConfigBase =",
+  ).replace(
+    "export type GlobalConfig",
+    "export const GlobalConfig = Object.assign(GlobalConfigBase.superRefine(check), { shape: GlobalConfigBase.shape });\nexport type GlobalConfig",
+  );
+  if (
+    JSON.stringify([...extractSchemaPaths(refined, "GlobalConfig")]) !== JSON.stringify([...base])
+  )
+    fail("refining a named base changed the persisted paths");
   // 1. Extraction resolves the real config.ts shapes.
   for (const expected of [
     "version",

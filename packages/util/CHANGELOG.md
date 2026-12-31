@@ -1,5 +1,13 @@
 # @claudexor/util
 
+## 6.12.1
+
+### Patch Changes
+
+- d20be77: Delayed event-loop logs report slow Codex message handling and event conversion separately, along with completed and active store maintenance work. The new timing fields omit message content, paths and IDs. Existing log entries still include paths and the process ID.
+- d879e42: When the daemon's event loop is delayed, its log now shows how much CPU time the main thread used and which measured SQLite, file and process calls took the most time. Command cleanup is broken down by phase. The new labels contain no file paths, command arguments or SQL text.
+- 8e6c610: Long directory copies report progress and cleanup in the run timeline and CLI `follow`. Preparation skips flushing temporary working files. Saved inputs and results keep their existing flushes. Stop takes precedence if a write fails at the same time. When a journal batch contains only best-effort messages and all bytes were written, a close error goes to active barriers only.
+
 ## 6.12.0
 
 ### Patch Changes

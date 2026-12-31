@@ -61,7 +61,8 @@ export async function refreshCodexQuota(
 ): Promise<QuotaRefreshResult> {
   const snapshots: QuotaSnapshot[] = [];
   const absences: QuotaAbsence[] = [];
-  const resources: AccountResourceObservation[] = [];
+  const resources: NonNullable<QuotaRefreshResult["resources"]> = [];
+  const prechecks = new Map<string, string | null>();
   const codexCreditPayers: NonNullable<QuotaRefreshResult["codexCreditPayers"]> = [];
   for (const candidate of codexQuotaCandidates(options.cycle?.target)) {
     const subject = {
@@ -119,6 +120,7 @@ export async function refreshCodexQuota(
     try {
       const at = new Date();
       const before = candidate.subjectId === null ? null : codexCreditPollIdentity(candidate.home);
+      if (candidate.subjectId !== null) prechecks.set(candidate.subjectId, before?.payerId ?? null);
       const result = await requestCodexAccount(
         candidate.home,
         options.baseEnv,
@@ -151,7 +153,6 @@ export async function refreshCodexQuota(
           after.payerId === before.payerId &&
           after.version === before.version;
         const confirmed = unchanged ? evidence : null;
-        resources.push(codexResources(root, candidate.subjectId, at, confirmed, !unchanged));
         if (confirmed && before?.payerId)
           codexCreditPayers.push({
             profileId: candidate.subjectId,
@@ -167,6 +168,12 @@ export async function refreshCodexQuota(
           unchanged &&
           (preId || namedWorkspace !== null) &&
           windows.some((snapshot) => snapshot.constraints.some((c) => c.used_ratio !== null));
+        resources.push({
+          ...codexResources(root, candidate.subjectId, at, confirmed, !unchanged),
+          // Both sides of this numeric read saw the same user and workspace.
+          // This can match an existing allowance, never attest a new one.
+          ...(legacyMeasurement ? { codex_precheck_digest: before.payerId } : {}),
+        });
         if (!confirmed && !legacyMeasurement) {
           absences.push({
             ...subjectOfAbsence(candidate.subjectId),
@@ -187,6 +194,7 @@ export async function refreshCodexQuota(
     if (id === null || resources.some((row) => row.target.profile_id === id)) continue;
     resources.push({
       target: { harness: "codex", profile_id: id },
+      ...(prechecks.has(id) ? { codex_precheck_digest: prechecks.get(id) } : {}),
       ...Object.fromEntries(
         ["balances", "spending", "resets", "diagnostics"].map((key) => [
           key,

@@ -493,6 +493,51 @@
                       "weekly_reset_first"
                     ],
                     "description": "Account order of this harness's automatic choices. weekly_reset_first = among accounts that may be chosen now, the one whose current seven-day quota window resets soonest goes first; accounts without a known date (an unused week has none) follow in the default order. Absent = the default order. An engine without this key refuses a config that has it: reset the order to default before installing an older engine."
+                  },
+                  "accounts": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "manual",
+                            "reserve"
+                          ]
+                        },
+                        "weekly_keep_percent": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 100
+                        }
+                      },
+                      "additionalProperties": false,
+                      "minProperties": 1
+                    },
+                    "propertyNames": {
+                      "minLength": 1,
+                      "allOf": [
+                        {
+                          "pattern": "\\S"
+                        },
+                        {
+                          "pattern": "^(?!__proto__$)"
+                        }
+                      ]
+                    },
+                    "description": "Subscription policies keyed by profile id. Manual requires a pin. Reserve follows ordinary accounts. A weekly reserve of 1–100% includes any margin for delayed readings and work already running.",
+                    "minProperties": 1
+                  },
+                  "prioritize_expiring_bonus": {
+                    "type": "boolean",
+                    "const": true,
+                    "description": "Give priority to accounts with expiring bonus resets. Never applies a reset."
+                  },
+                  "skip_extra_usage": {
+                    "type": "boolean",
+                    "const": true,
+                    "description": "Skip Claude accounts with known enabled extra usage during automatic selection."
                   }
                 },
                 "additionalProperties": false,
@@ -546,6 +591,9 @@
             },
             "additionalProperties": false,
             "description": "Per-harness settings."
+          },
+          "propertyNames": {
+            "pattern": "^(?!__proto__$)"
           },
           "default": {},
           "description": "Per-harness settings keyed by harness id."

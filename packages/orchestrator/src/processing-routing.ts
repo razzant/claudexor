@@ -27,6 +27,7 @@ import { withheldCostBasis } from "./auth-route-classification.js";
 import { admittedLaneAuthPreference } from "./credential-profiles.js";
 import { isDispatchRefusal } from "./modelGovernance.js";
 import type { LaneAccountSubject } from "./lane-admission.js";
+import { preparedLogin } from "./account-policy.js";
 import {
   isFamilyUnservedRefusal,
   prepareFamilyAccount,
@@ -114,6 +115,12 @@ export async function prepareRoutedProcessing(
           harnessId,
           route.authRouteEstimate,
           route.authModes,
+        );
+      const chosen = route.quotaAdmission?.profile;
+      if (chosen && route.familyMemberBlock?.loginGeneration)
+        route.quotaAdmission.profile = preparedLogin(
+          chosen,
+          route.familyMemberBlock.loginGeneration,
         );
       if (!input.processingPreference && !route.adapter.prepareProcessing) return;
       route.processingAllowPaid =
@@ -332,6 +339,14 @@ export async function prepareReviewerProcessing(
 ): Promise<ReviewerSpec[]> {
   return Promise.all(
     reviewers.map(async (original) => {
+      const rules = families?.accountRules;
+      if (original.credentialProfile && rules) {
+        const profile = preparedLogin(
+          original.credentialProfile,
+          () => rules(original.adapter.id).bindingGeneration,
+        );
+        original = { ...original, credentialProfile: profile };
+      }
       let reviewer = original;
       const preference = reviewer.processingPreference ?? input.processingPreference;
       if (!preference && !reviewer.adapter.prepareProcessing) return reviewer;

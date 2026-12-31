@@ -762,12 +762,13 @@ async function* runCodex(
       yield* withCodexVendorFailure(decorated, spec, env, thread, { appServer: true });
       return;
     }
-    admitCodexPhysicalSend(
-      { spec, env, managedSubscription: authRoute === "subscription" },
-      model,
-      false,
-    );
     const stream = runtime.runCliHarness({
+      admitSend: () =>
+        admitCodexPhysicalSend(
+          { spec, env, managedSubscription: authRoute === "subscription" },
+          model,
+          false,
+        ),
       program: CODEX_PROGRAM,
       bin: resolveCodexBin(),
       args,

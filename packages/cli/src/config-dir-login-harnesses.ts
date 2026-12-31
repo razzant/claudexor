@@ -1,10 +1,6 @@
 /**
- * ONE owner for the "this harness supports isolated config-dir/HOME login
- * profiles" fact (INV-122; roast A4, bounded derivation). Its three consumer
- * sites — profile registration (`profile-registration.ts`), the CLI
- * profile-login gate and that gate's canonical login-dir resolution
- * (`credential-commands.ts`) — all read THIS module instead of each
- * hand-maintaining a copy. Membership means: the vendor's native subscription
+ * Registration, the CLI login gate and login-dir resolution share the
+ * schema's membership list with account settings. The vendor's subscription
  * login can be relocated into a Claudexor-owned profile dir
  * (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / the cursor and agy profile HOMEs).
  *
@@ -19,8 +15,9 @@ import { canonicalProfileConfigDir } from "@claudexor/harness-claude";
 import { canonicalCodexProfileHome } from "@claudexor/harness-codex";
 import { canonicalCursorProfileHome } from "@claudexor/harness-cursor";
 import { canonicalGrokProfileHome } from "@claudexor/harness-grok";
+import { CONFIG_DIR_LOGIN_HARNESSES } from "@claudexor/schema";
 
-export const CONFIG_DIR_LOGIN_HARNESSES = ["claude", "codex", "cursor", "agy", "grok"] as const;
+export { CONFIG_DIR_LOGIN_HARNESSES };
 export type ConfigDirLoginHarness = (typeof CONFIG_DIR_LOGIN_HARNESSES)[number];
 
 export function isConfigDirLoginHarness(value: string): value is ConfigDirLoginHarness {
