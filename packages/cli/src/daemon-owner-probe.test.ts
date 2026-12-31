@@ -101,7 +101,7 @@ const missingSocket = () => new DaemonTransportError("health", "unavailable", { 
 const unavailable = { code: "daemon_unavailable", retryable: true };
 const busy = { code: "daemon_busy", retryable: true };
 beforeEach(() => {
-  root = mkdtempSync(join(realpathSync(tmpdir()), "probe-"));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "probe-")));
   vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
   vi.stubEnv("CLAUDEXOR_DAEMON_SOCK", undefined);
   vi.stubEnv("CLAUDEXOR_DAEMON_OWNER", "standalone");

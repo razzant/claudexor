@@ -73,7 +73,7 @@ describe("Windows writer-lock discovery and #929 probe gating", () => {
     };
   }
 
-  function stubControlNormal(port = 43123) {
+  function stubControlNormal(port = 43123, servingMode = "normal") {
     daemon.readToken() ?? daemon.ensureToken();
     writeFileSync(
       join(root, "daemon/control-api.json"),
@@ -87,7 +87,7 @@ describe("Windows writer-lock discovery and #929 probe gating", () => {
         compatible: true,
         operationsPath: "/v2/operations",
         engine: { version: CLAUDEXOR_VERSION, sha: "5".repeat(40), entry: "fixture" },
-        servingMode: "normal",
+        servingMode,
       });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -129,6 +129,7 @@ describe("Windows writer-lock discovery and #929 probe gating", () => {
         /* already released */
       }
     }
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -479,6 +480,59 @@ describe("Windows writer-lock discovery and #929 probe gating", () => {
     },
   );
 
+  it.each(["start", "ensure", "cancel"] as const)(
+    "uses a positive 21s tagged birth check within the startup deadline (%s)",
+    async (action) => {
+      vi.useFakeTimers();
+      const grant = acquireGrant();
+      const slot = grant.lease.path;
+      const ownerPath = join(slot, "owner.json");
+      const owner = readFileSync(ownerPath);
+      const tag = readdirSync(slot).find((name) => name.startsWith("win32-lock-v1."))!;
+      grant.release();
+      mkdirSync(slot);
+      writeFileSync(ownerPath, owner);
+      writeFileSync(join(slot, tag), "");
+      const health = vi
+        .spyOn(daemon.DaemonClient.prototype, "health")
+        .mockRejectedValue(missingSocket());
+      vi.mocked(core.executeWin32ProcessTimesAsync).mockImplementationOnce(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve({ status: 4, stdout: "", stderr: "" }), 21_000),
+          ),
+      );
+      vi.mocked(launch.launchDetachedDaemon).mockImplementationOnce(() => {
+        stubControlNormal();
+        health.mockResolvedValue({
+          ok: true,
+          pid: 4242,
+          servingMode: "normal",
+          controlEndpoint: "http://127.0.0.1:43123",
+        });
+        return mockChild();
+      });
+
+      const stop = new AbortController();
+      const pending =
+        action === "start"
+          ? captureText(() => daemonCommand(parseArgs(["daemon", "start"]), true))
+          : discovery.ensureDaemon(90_000, stop.signal).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20_500);
+      expect(launch.launchDetachedDaemon).not.toHaveBeenCalled();
+      if (action === "cancel") stop.abort(childExit);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const result = await pending;
+      if (action === "cancel") {
+        expect(result).toBe(childExit);
+        expect(launch.launchDetachedDaemon).not.toHaveBeenCalled();
+      } else {
+        expect(result).toMatchObject(action === "start" ? { code: 0 } : { pid: 4242 });
+        expect(launch.launchDetachedDaemon).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
   it("validates raw owner pre-PowerShell, aborts races, and rechecks generation", async () => {
     const protoRead = vi.spyOn(core.ProcessIdentityService.prototype, "read");
     const first = acquireGrant();
@@ -503,7 +557,9 @@ describe("Windows writer-lock discovery and #929 probe gating", () => {
     writeFileSync(join(slot, tagName), "");
 
     await expect(assertAbsent(new AbortController().signal)).rejects.toMatchObject(busy);
-    await expect(assertAbsent(new AbortController().signal, "start")).resolves.toBeUndefined();
+    await expect(assertAbsent(new AbortController().signal, "start")).resolves.toBe(
+      "tagged_recovery",
+    );
     expect(asyncSpy).not.toHaveBeenCalled();
 
     // 2. Conflicting key with `identity: null` never spawns async PowerShell and blocks startup.
@@ -652,6 +708,49 @@ describe("Windows writer-lock discovery and #929 probe gating", () => {
       }),
     ).rejects.toBe(childExit);
   });
+
+  it.each([true, false])(
+    "keeps the refused recovery handshake only if the damaged writer lock is still held (%s)",
+    async (released) => {
+      vi.useFakeTimers();
+      const winner = acquireGrant();
+      const ownerPath = join(winner.lease.path, "owner.json");
+      stubControlNormal(43123, "recovery_only");
+      let refused = false;
+      vi.spyOn(daemon.DaemonClient.prototype, "health")
+        .mockResolvedValueOnce({
+          ok: true,
+          pid: winner.lease.owner.pid,
+          servingMode: "recovery_only",
+          controlEndpoint: "http://127.0.0.1:43123",
+        })
+        .mockImplementation(async () => {
+          if (!refused) {
+            refused = true;
+            writeFileSync(ownerPath, Buffer.alloc(64));
+            if (released) winner.release();
+          }
+          throw missingSocket();
+        });
+      const pending = discovery
+        .waitForDaemonReady(
+          1_000,
+          mockChild(process.pid + 1, () => refused),
+        )
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await pending).toMatchObject(
+        released
+          ? { code: "daemon_start_failed", context: { lastKnownServingMode: "recovery_only" } }
+          : { engine: { servingMode: "recovery_only" } },
+      );
+      expect(unexpectedLaunch).not.toHaveBeenCalled();
+      expect(readFileSync(ownerPath)).toEqual(Buffer.alloc(64));
+      expect(
+        existsSync(daemon.writerLeaseTombstonePath(winner.lease.path, winner.lease.owner)),
+      ).toBe(false);
+    },
+  );
 
   it("re-verifies under the lock on launch and skips sync identity reads", async () => {
     const protoRead = vi.spyOn(core.ProcessIdentityService.prototype, "read");

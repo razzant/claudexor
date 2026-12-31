@@ -367,6 +367,7 @@ export function inspectDaemonWriterLease(
   const path = writerLeasePath(socketPath);
   const anchor = writerLeaseAnchorPath(socketPath);
   const uncertain = () => !guard?.covers(anchor) && windowsWriterMayBeActive(anchor);
+  const sameRecord = guard ? sameDaemonLeaseOwnerRecord : sameOwner;
   const unknown = { status: "unknown", path, reason: "lease_unstable" } as const;
   const fs = filesystem(deps);
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -375,7 +376,7 @@ export function inspectDaemonWriterLease(
     if (raw.status !== "owned") return raw;
     const capability = classifyDaemonLeaseOwner(raw.owner, deps);
     const confirmed = inspectWriterLeasePath(path, fs);
-    if (confirmed.status === "owned" && sameOwner(confirmed.owner, raw.owner)) {
+    if (confirmed.status === "owned" && sameRecord(confirmed.owner, raw.owner)) {
       if (capability.status === "proven_stale" && uncertain()) return unknown;
       return { ...confirmed, capability };
     }
@@ -483,7 +484,12 @@ function claimGeneration(
 ): DaemonWriterLease {
   // The second argument is a published compatibility boundary: read only `identity`.
   const { identity } = deps;
-  const effectiveDeps: DaemonWriterLeaseDependencies = { ...acquisitionDeps, identity };
+  const effectiveDeps: DaemonWriterLeaseDependencies = {
+    identity,
+    observation: acquisitionDeps.observation,
+    probeProcess: acquisitionDeps.probeProcess,
+    filesystem: acquisitionDeps.filesystem,
+  };
   const token = randomUUID();
   const locked = guard?.coversSlot(anchor, path) ? guard : undefined;
   const previousTag = () => (allowTagRecovery ? locked?.previous(path) : undefined);

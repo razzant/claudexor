@@ -7207,7 +7207,7 @@ contender cannot quarantine a live successor. Acquisition is the only
 quarantine mutator and tombstones have no automatic GC. On Windows the
 following additional proof applies to generations published under the new lock.
 
-**Windows root writer lock.**
+#### Windows root writer lock
 
 Before reading or installing the barrier, the Windows daemon takes an OS file
 lock in its private daemon directory via Node's built-in SQLite.
@@ -7225,9 +7225,10 @@ stale slot from establishing absence while the lock is held.
 For compatibility a daemon still occupies the legacy address, publishing each
 nested or same-directory custom slot with one directory rename and an empty
 canonical lowercase `win32-lock-v1.<pid>.<token>` tag (non-canonical letter case
-or duplicate tags fail closed as `lease_unstable`, and any link or non-regular
-file at `owner.json` classifies as `invalid_lease_path` on Windows rather than
-`owner_malformed`). Only a successor holding an already-existing
+or duplicate tags fail closed as `lease_unstable`; tag files must be singly
+linked). A symbolic link, junction or other non-regular entry at `owner.json`
+classifies as `invalid_lease_path` on Windows; regular `owner.json` is not
+checked for hard links. Only a successor holding an already-existing
 `root-writer-lock.sqlite` under a valid canonical barrier (also verified under
 the held lock for direct custom pipes, while unbarriered standalone direct pipes
 still work without tag recovery) may recover a slot carrying one unambiguous
@@ -7248,9 +7249,12 @@ standalone `ensureDaemon` check `recoverableWindowsWriterLease` under a
 non-blocking exclusive lock on the existing `root-writer-lock.sqlite` and
 re-verify under `acquireRootAuthority` (waiting within the startup deadline if a
 concurrent autostart exits pre-claim while another writer holds that lock),
-whereas passive `connectDaemonIfRunning`, `waitForDaemonReady`, `rotate-token`,
-`status`, unaccepted `stop` and external ownership never take the exclusive lock
-and stay `daemon_busy`. After an accepted `claudexor.shutdown` RPC on Windows,
+whereas passive `connectDaemonIfRunning`, `waitForDaemonReady` without a launch,
+`rotate-token`, `status`, unaccepted `stop` and external ownership never take
+the exclusive lock and stay `daemon_busy`. After a launch, socket refusal plus
+a free existing lock and a damaged slot tagged for the previously answering
+writer invalidates its saved recovery handshake; the wait cannot start or
+recover another daemon. After an accepted `claudexor.shutdown` RPC on Windows,
 operator `Stop` passively waits for pinned-generation lock release or lease
 absence (POSIX keeps immediate refusal on initial `unknown`); a tag never grants
 signal authority, raises the floor, repairs a broken marker or proves child
@@ -7316,8 +7320,9 @@ nonzero. The current global generation must be ready;
 a logically damaged project generation stays isolated while healthy projects
 serve. Physical corruption closes product admission for the whole store.
 `daemon start` and standalone `ensureDaemon` allow 20s to attach, 90s overall
-for launch, `pending` or recovery. External attach gets 10s. Windows identity
-checks can outlast attachment (30s helper within the overall deadline).
+for launch, `pending` or recovery. External attach gets 10s. A positive Windows
+tagged recovery check started within attachment may finish in the overall
+deadline (30s birth helper); attachment silence keeps its original bound.
 A missing address gets 10s within budget or the rest of an explicit launch.
 Caller cancellation wins, then child exit unless another socket PID or live
 lease proves a winner. Polling reserves up to 50ms to schedule the last probe.

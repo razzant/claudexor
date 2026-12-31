@@ -56,6 +56,7 @@ import {
   acquireDaemonWriterLease,
   inspectDaemonWriterLease,
   resolveWriterLeaseFilesystem,
+  sameDaemonLeaseOwnerRecord,
   writerLeaseAnchorPath,
   writerLeasePath,
   ROOT_AUTHORITY_MARKER_FILE,
@@ -453,8 +454,10 @@ function claimRoot(
       if (
         claim.status !== "owned" ||
         claim.path !== rootClaim.path ||
-        claim.owner.pid !== rootClaim.owner.pid ||
-        claim.owner.token !== rootClaim.owner.token
+        (guard
+          ? claim.capability.status === "proven_stale" ||
+            !sameDaemonLeaseOwnerRecord(claim.owner, rootClaim.owner)
+          : claim.owner.pid !== rootClaim.owner.pid || claim.owner.token !== rootClaim.owner.token)
       ) {
         throw rootAuthorityRefusal(
           "root_authority_grant_stale",

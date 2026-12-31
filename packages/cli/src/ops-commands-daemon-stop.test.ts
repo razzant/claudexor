@@ -349,8 +349,11 @@ describe("ordinary daemon stop writer-owner pin", () => {
               }
             : { identity: unknownIdentity, probeProcess: () => undefined };
         try {
-          const held = await runStop(socket, unknownIdentity, probeDeps, 2);
-          expect(held.outcome.outcome, mode).toBe("still_alive");
+          const held = await runStop(socket, unknownIdentity, probeDeps, 12);
+          expect(held.outcome, mode).toMatchObject({
+            outcome: "still_alive",
+            detail: expect.stringContaining("SIGKILL withheld"),
+          });
           expect(held.kill).not.toHaveBeenCalled();
 
           // Simulate unclean exit after accepting Stop: lock closes while tagged slot remains.

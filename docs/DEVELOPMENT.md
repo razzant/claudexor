@@ -619,6 +619,9 @@ Tests and local smokes must never touch real user state:
   with zeroed or missing `owner.json` followed by `daemon start` and CLI autostart on
   the same `storeId`, and bidirectional transitions against the sealed 6.12.1 writer
   fixture.
+  Before deleting its private root, the built-daemon fixture waits for the
+  exact detached writer to exit after Stop, since the process can still hold
+  its inherited working directory after releasing the lease.
   It drives the built daemon and CLI over the default endpoint in a private root
   and prints one timing line, which is an observation and not a gate. Its
   mismatched birth is seeded on a witness process the test owns, and it signals

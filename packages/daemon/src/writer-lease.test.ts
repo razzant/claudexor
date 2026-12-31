@@ -421,6 +421,50 @@ describe("legacy acquisition dependency compatibility", () => {
     expect(reads).toBe(1);
     lease.release();
   });
+
+  it("uses inherited acquisition dependencies when replacing a stale owner", () => {
+    const prior = { pid: process.pid, token: "previous" };
+    seedOwner(prior);
+    const reads: string[] = [];
+    class AcquisitionDependencies {
+      get observation(): ProcessObservationReader {
+        return {
+          observe: (pid) =>
+            observation({
+              status: "unknown",
+              pid,
+              platform: process.platform,
+              reason: "permission_denied",
+            }),
+        };
+      }
+      probeProcess(pid: number): void {
+        expect(pid).toBe(prior.pid);
+        throw errno("ESRCH");
+      }
+      get filesystem(): NonNullable<DaemonWriterLeaseDependencies["filesystem"]> {
+        return {
+          readText: (path) => {
+            reads.push(path);
+            return readFileSync(path, "utf8");
+          },
+        };
+      }
+    }
+    const lease = acquireDaemonWriterLease(
+      socketPath,
+      { identity: sourceFor(observation(known(process.pid))) },
+      new AcquisitionDependencies(),
+    );
+    try {
+      expect(reads).toContain(join(leasePath, "owner.json"));
+      expect(
+        readFileSync(join(writerLeaseTombstonePath(leasePath, prior), "owner.json"), "utf8"),
+      ).toContain('"token":"previous"');
+    } finally {
+      lease.release();
+    }
+  });
 });
 
 describe("daemon lease-owner capability", () => {

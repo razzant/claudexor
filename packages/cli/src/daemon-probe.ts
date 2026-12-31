@@ -158,10 +158,12 @@ export async function assertAbsent(
   signal = AbortSignal.timeout(DAEMON_RPC_TIMEOUT_MS),
   purpose?: ProbeOptions["purpose"],
   onLease?: LeaseObserver,
-  launching = false,
+  launchState?: { launched: boolean; refusedWriterPid?: number },
 ) {
+  const { launched, refusedWriterPid } = launchState ?? {};
   const mayRecover =
-    !launching && daemonOwner() !== "external" && (purpose === "start" || purpose === "ensure");
+    !launched && daemonOwner() !== "external" && (purpose === "start" || purpose === "ensure");
+  let taggedRecovery = false;
   const canonical = canonicalDefaultSocketPath();
   const paths = new Set([canonical]);
   if (daemonOwner() !== "external") paths.add(defaultSocketPath());
@@ -174,21 +176,34 @@ export async function assertAbsent(
       onLease?.(lease, path);
       continue;
     }
-    // Only active pre-launch startup or autostart may finish a flat migration or
-    // attempt lock-proven Windows slot recovery; actual takeover re-verifies under
-    // acquireRootAuthority's exclusive root lock.
     if (
       mayRecover &&
-      ((lease.status === "unknown" &&
-        lease.path === writerLeaseAnchorPath(canonical) &&
-        interruptedRootMigration(lease.path, lease.reason)) ||
-        recoverableWindowsWriterLease(path, canonical, lease))
+      lease.status === "unknown" &&
+      lease.path === writerLeaseAnchorPath(canonical) &&
+      interruptedRootMigration(lease.path, lease.reason)
     ) {
+      continue;
+    }
+    // After launch the same proof may invalidate a refused writer's old
+    // handshake. Only the pre-launch caller may use it to start a daemon.
+    const refusedTag =
+      launched &&
+      daemonOwner() !== "external" &&
+      refusedWriterPid !== undefined &&
+      lease.status === "unknown"
+        ? (windowsWriterTag(lease.path) ?? undefined)
+        : undefined;
+    if (
+      (mayRecover || (refusedTag && refusedTag.pid === refusedWriterPid)) &&
+      recoverableWindowsWriterLease(path, canonical, lease, refusedTag)
+    ) {
+      taggedRecovery = true;
       continue;
     }
     onLease?.(lease, path);
     throw daemonBusy(NoDaemonReply);
   }
+  return taggedRecovery ? ("tagged_recovery" as const) : undefined;
 }
 
 function closed(error: unknown) {
@@ -210,16 +225,16 @@ async function socketProbe(
   signal: AbortSignal,
   onLease?: LeaseObserver,
   expectedToken?: string,
+  refusedWriterPid?: number,
 ) {
   const { purpose, launch, signal: host } = opts ?? {};
-  const launching = !!launch;
+  const launchState = { launched: !!launch };
   const token = readToken();
   if (expectedToken && token !== expectedToken) throw daemonBusy();
   const expired = () => Date.now() >= deadline || signal.aborted;
   if (expired()) throw daemonBusy(NoDaemonReply);
   if (!token) {
-    await assertAbsent(signal, purpose, onLease, launching);
-    return null;
+    return (await assertAbsent(signal, purpose, onLease, launchState)) ?? null;
   }
   const path = daemonOwner() === "external" ? canonicalDefaultSocketPath() : defaultSocketPath();
   const client = new DaemonClient(path, token);
@@ -239,12 +254,13 @@ async function socketProbe(
     if (readToken() !== token) throw daemonBusy(expectedToken ? CliError : NoDaemonReply);
     if (expired()) throw daemonBusy(NoDaemonReply);
     if (refused(error.cause)) {
-      await assertAbsent(signal, purpose, onLease, launching);
-      return null;
+      return (
+        (await assertAbsent(signal, purpose, onLease, { ...launchState, refusedWriterPid })) ?? null
+      );
     }
     if (purpose) throw daemonBusy(NoDaemonReply);
     // Only read-only discovery rechecks a closed socket.
-    if (!opts || !closed(error)) await assertAbsent(signal, purpose, onLease, launching);
+    if (!opts || !closed(error)) await assertAbsent(signal, purpose, onLease, launchState);
     throw error;
   }
 }
@@ -278,7 +294,7 @@ function publishedAddress(legacy: boolean, known?: ControlApiAddress) {
 }
 
 async function controlProbe(
-  socket: NonNullable<Awaited<ReturnType<typeof socketProbe>>>,
+  socket: Extract<Awaited<ReturnType<typeof socketProbe>>, { client: DaemonClient }>,
   addr: ControlApiAddress,
   deadline: AbortSignal,
   end: number,
@@ -378,7 +394,8 @@ export async function probeDaemon(
     }
     observeWriter(lease.owner.pid);
   };
-  const probeSocket = (token?: string) => socketProbe(end(), opts, signal, onLease, token);
+  const probeSocket = (token?: string, refusedWriterPid?: number) =>
+    socketProbe(end(), opts, signal, onLease, token, refusedWriterPid);
   const checkLaunch = async (handshook?: { pid?: number }) => {
     const failure = launch?.failure();
     if (!launch || !failure || otherWriter) return;
@@ -408,7 +425,7 @@ export async function probeDaemon(
       const known = prior?.connection.addr;
       if (prior) checkGeneration(prior.connection.addr, pointer(prior.legacy, true));
       if (expired()) break;
-      const socket = await probeSocket(known?.token).catch((error) => {
+      const socket = await probeSocket(known?.token, prior?.connection.pid).catch((error) => {
         if (prior && !expired() && readFailure(error) === "silence")
           checkGeneration(prior.connection.addr, pointer(prior.legacy, true));
         if (!closed(error) || signal.aborted || expired()) throw error;
@@ -418,18 +435,22 @@ export async function probeDaemon(
         });
       });
       opts.signal?.throwIfAborted();
-      observeWriter(socket?.health.pid);
-      if (!socket) {
+      if (!socket || socket === "tagged_recovery") {
         // Only a completed absence check covers every lease path.
         otherWriter = false;
         recordEngineSkew(null);
         const departed = phase !== "socket_wait";
         if (departed) problem = unavailable("daemon stopped during discovery");
         if (!launch && purpose !== "wait") {
-          if (expired() || (departed && purpose !== "start")) break;
+          // A positive tagged proof can finish after the attach window. Only
+          // that proof may use the remainder of the overall startup budget.
+          const tooLate =
+            socket === "tagged_recovery" ? Date.now() >= deadline || signal.aborted : expired();
+          if (tooLate || (departed && purpose !== "start")) break;
           return null;
         }
       } else {
+        observeWriter(socket.health.pid);
         phase = last ? "normal_admission_wait" : "control_api_wait";
         const { controlEndpoint: endpoint, servingMode } = socket.health;
         if (!expired()) {

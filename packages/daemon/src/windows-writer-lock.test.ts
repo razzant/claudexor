@@ -968,6 +968,46 @@ describe("Windows writer-lock edge invariants (cross-platform)", () => {
     }
   }
 
+  it("advances the floor only for the same Windows owner without stale evidence", () => {
+    withWin32Platform(() => {
+      const { root } = profile();
+      const laterBirth = { ...winBirth, startToken: "win32:133000000000000778" };
+      let observed = laterBirth;
+      const input = { socketPath: root, canonicalSocketPath: root, version: "6.12.0" };
+      const grant = acquireRootAuthority({
+        ...input,
+        identity: { self: () => winBirth, read: () => observed },
+      });
+      const ownerPath = join(grant.lease.path, "owner.json");
+      const markerPath = join(grant.anchorPath, ROOT_AUTHORITY_MARKER_FILE);
+      const originalOwner = readFileSync(ownerPath);
+      const originalMarker = readFileSync(markerPath);
+      const stale = expect.objectContaining({ code: "root_authority_grant_stale" });
+      try {
+        expect(() => grant.advanceFloor()).toThrow(stale); // same record, now a stale birth
+        writeFileSync(ownerPath, JSON.stringify({ ...grant.lease.owner, identity: laterBirth }));
+        expect(() => grant.advanceFloor()).toThrow(stale); // matching birth, changed record
+        expect(readFileSync(markerPath)).toEqual(originalMarker);
+        writeFileSync(ownerPath, originalOwner);
+        observed = winBirth;
+        expect(grant.advanceFloor().floor).toBe(input.version);
+      } finally {
+        grant.release();
+      }
+
+      const pidOnly = acquireRootAuthority({
+        ...input,
+        identity: { self: () => unknownWin32(process.pid), read: knownReader.read },
+      });
+      try {
+        expect(pidOnly.lease.owner.identity).toBeUndefined();
+        expect(pidOnly.advanceFloor().floor).toBe(input.version);
+      } finally {
+        pidOnly.release();
+      }
+    });
+  });
+
   it("refuses non-file owner.json, bad tags, and missing locks over tagged slots", () => {
     withWin32Platform(() => {
       // 1. Junction or directory at owner.json inside a tagged slot is invalid_lease_path, never owner_malformed.
@@ -1059,7 +1099,7 @@ describe("Windows writer-lock edge invariants (cross-platform)", () => {
                 ? `WIN32-LOCK-V1.${ownerRecord.pid}.${ownerRecord.token}`
                 : tagCase === "mixed_prefix"
                   ? `Win32-Lock-v1.${ownerRecord.pid}.${ownerRecord.token}`
-                  : `win32-lock-v1.${ownerRecord.pid}.${ownerRecord.token.toUpperCase()}`;
+                  : `win32-lock-v1.${ownerRecord.pid}.ABCDEF00-0000-4000-8000-000000000000`;
             writeFileSync(join(slot, badName), "");
           }
           grant.release();

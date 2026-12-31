@@ -16,15 +16,19 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  compareProcessBirth,
   executeWin32ProcessTimes,
   ProcessIdentityService,
   type KnownProcessIdentity,
 } from "@claudexor/core";
 import {
   canonicalDefaultSocketPath,
+  DaemonClient,
   inspectDaemonWriterLease,
+  inspectRawDaemonWriterLease,
   isWindowsPipePath,
   readRootAuthority,
+  readToken,
   ROOT_AUTHORITY_MARKER_FILE,
   writerLeaseAnchorPath,
   writerLeasePath,
@@ -181,11 +185,47 @@ function createFixture() {
   };
   const owned: Owned[] = [];
   let detachedMayRun = false;
+  let detachedBirth: KnownProcessIdentity | undefined;
+  const identity = new ProcessIdentityService({ runWin32Reader: executeWin32ProcessTimes });
   const noteDetachedLaunch = () => {
     detachedMayRun = true;
   };
-  const noteDetachedStopped = () => {
+  const readDetachedBirth = () => {
+    const lease = inspectRawDaemonWriterLease(canonicalDefaultSocketPath());
+    return lease.status === "owned" ? lease.owner.identity : undefined;
+  };
+  const noteDetachedServing = (expectedPid?: unknown) => {
+    detachedBirth = readDetachedBirth();
+    expect(detachedBirth, "serving detached daemon must publish its birth identity").toBeDefined();
+    if (expectedPid !== undefined) expect(detachedBirth?.pid).toBe(expectedPid);
+  };
+  const noteDetachedStopped = async () => {
+    // A Stop receipt can precede process exit. The detached daemon inherits
+    // the fixture's cwd, which Windows can refuse to remove while it is in use.
+    const owner = detachedBirth;
+    if (!owner) {
+      throw new Error(`no birth identity for possibly launched detached daemon; kept ${root}`);
+    }
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const current = identity.read(owner.pid);
+      if (current.status === "missing" || compareProcessBirth(owner, current) === "different") {
+        break;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `detached daemon pid ${owner.pid} did not prove exit; kept ${root}: ${JSON.stringify(current)}`,
+        );
+      }
+      await delay(150);
+    }
     detachedMayRun = false;
+    detachedBirth = undefined;
+  };
+  const track = (child: ChildProcess, label: string, startedAt: number) => {
+    const entry = observeChild(child, label, startedAt);
+    owned.push(entry);
+    return entry;
   };
   const launch = (label: string, args: readonly string[]): Owned => {
     const startedAt = performance.now();
@@ -195,9 +235,7 @@ function createFixture() {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
-    const entry = observeChild(child, label, startedAt);
-    owned.push(entry);
-    return entry;
+    return track(child, label, startedAt);
   };
   const finish = (label: string, args: readonly string[]): Promise<Finished> =>
     waitForClose(launch(label, args), 120_000);
@@ -210,7 +248,7 @@ function createFixture() {
       ["-e", "process.on('message', (m) => process.send(m)); setInterval(() => {}, 1000);"],
       { cwd: root, env, stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true },
     );
-    owned.push(observeChild(child, "witness", startedAt));
+    track(child, "witness", startedAt);
     const answers = () =>
       new Promise<void>((done, fail) => {
         if (child.exitCode !== null || child.signalCode !== null) {
@@ -246,7 +284,7 @@ function createFixture() {
     return [
       ...owned.map((entry) => entry.diagnostics()),
       ...filesBelow(anchor),
-      `--- ${log}\n${existsSync(log) ? readFileSync(log, "utf8").slice(-16_384) : "(absent)"}`,
+      filesBelow(log).join("\n").slice(-16_384),
     ].join("\n");
   };
 
@@ -258,38 +296,37 @@ function createFixture() {
       const closed = (ms: number) =>
         Promise.race([finished.then(() => true), delay(ms, false, { ref: false })]);
       if (await closed(0)) return;
-      child.kill();
+      if (child.exitCode === null && child.signalCode === null) child.kill();
       if (await closed(10_000)) return;
-      child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       if (!(await closed(10_000))) notes.push(`${label} pid ${child.pid} did not close`);
     };
     for (const entry of owned) await closeOwned(entry);
     if (notes.length > 0) return [...notes, `kept ${root}`];
 
     const socket = canonicalDefaultSocketPath();
-    if (detachedMayRun || inspectDaemonWriterLease(socket).status !== "absent") {
-      if (existsSync(CLI) && existsSync(join(config, "daemon", "token"))) {
-        const stopEntry = observeChild(
-          spawn(process.execPath, [CLI, "daemon", "stop", "--json"], {
-            cwd: root,
-            env,
-            stdio: ["ignore", "pipe", "pipe"],
-            windowsHide: true,
-          }),
-          "dispose graceful stop",
-          performance.now(),
-        );
+    if (detachedMayRun) {
+      detachedBirth ??= readDetachedBirth();
+      const token = readToken();
+      // The CLI's operator Stop can escalate. Cleanup only requests a graceful
+      // shutdown on the fixture's private socket, then waits for its own birth.
+      let stopError: unknown;
+      if (token && inspectDaemonWriterLease(socket).status !== "absent") {
         try {
-          await waitForClose(stopEntry, 30_000);
-        } catch {
-          await closeOwned(stopEntry);
+          await new DaemonClient(socket, token).shutdown();
+        } catch (error) {
+          stopError = error;
         }
       }
-      if (inspectDaemonWriterLease(socket).status !== "absent") {
-        notes.push("detached daemon stop unconfirmed; keeping private root intact");
-        return [...notes, `kept ${root}`];
+      try {
+        await noteDetachedStopped();
+      } catch (error) {
+        if (stopError) notes.push(`fixture shutdown RPC: ${String(stopError)}`);
+        return [...notes, String(error)];
       }
-      detachedMayRun = false;
+    }
+    if (inspectDaemonWriterLease(socket).status !== "absent") {
+      return [`writer lease still present after cleanup; kept ${root}`];
     }
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     return notes;
@@ -299,12 +336,28 @@ function createFixture() {
     env,
     launch,
     finish,
+    track,
     startWitness,
     noteDetachedLaunch,
+    noteDetachedServing,
     noteDetachedStopped,
     diagnostics,
     dispose,
   };
+}
+
+async function disposeFixture(fixture: ReturnType<typeof createFixture>, failed: boolean) {
+  if (failed) console.error(fixture.diagnostics());
+  try {
+    const notes = await fixture.dispose();
+    if (notes.length) throw new Error(`fixture cleanup incomplete:\n${notes.join("\n")}`);
+  } catch (error) {
+    if (failed) console.error("fixture cleanup incomplete:", error);
+    else {
+      console.error(fixture.diagnostics());
+      throw error;
+    }
+  }
 }
 
 interface Served {
@@ -362,6 +415,7 @@ async function awaitServing(daemon: Owned): Promise<Served> {
 
 it("reports the exit and both output tails when a child exits before serving", async () => {
   const fixture = createFixture();
+  let failed = true;
   try {
     const child = fixture.launch("early exit fixture", [
       "-e",
@@ -370,8 +424,9 @@ it("reports the exit and both output tails when a child exits before serving", a
     await expect(awaitServing(child)).rejects.toThrow(
       /exited before serving\n.*code=23 signal=null closeObserved=true\nstdout tail: out-marker\nstderr tail: err-marker/,
     );
+    failed = false;
   } finally {
-    expect(await fixture.dispose()).toEqual([]);
+    await disposeFixture(fixture, failed);
   }
 });
 
@@ -556,12 +611,7 @@ it("runs the built daemon's writer lease through its default endpoint and stop p
   } finally {
     // A failed soft check lets the lifecycle reach `failed = false`; the test is red all the same.
     failed ||= task.result?.state === "fail";
-    if (failed) console.error(fixture.diagnostics());
-    const notes = await fixture.dispose();
-    if (notes.length > 0) {
-      if (failed) console.error(notes.join("\n"));
-      else throw new Error(`fixture cleanup incomplete:\n${notes.join("\n")}`);
-    }
+    await disposeFixture(fixture, failed);
   }
 }, 300_000);
 
@@ -596,17 +646,15 @@ it.runIf(process.platform === "win32")(
   async ({ task }) => {
     const fixture = createFixture();
     let failed = true;
-    const extraChildren: Owned[] = [];
     const spawnExtra = (label: string, args: readonly string[], ipc = false): Owned => {
+      const startedAt = performance.now();
       const child = spawn(process.execPath, args, {
         cwd: REPO_ROOT,
         windowsHide: true,
         env: { ...fixture.env, CX_LEGACY_VERSION: CLAUDEXOR_VERSION },
         stdio: ipc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
       });
-      const entry = observeChild(child, label, performance.now());
-      extraChildren.push(entry);
-      return entry;
+      return fixture.track(child, label, startedAt);
     };
     try {
       const socket = canonicalDefaultSocketPath();
@@ -701,6 +749,7 @@ it.runIf(process.platform === "win32")(
       });
       expect(cliStartedJson.alreadyRunning).toBeUndefined();
       expect((await handshakePublishedStore()).storeId).toBe(before.storeId);
+      fixture.noteDetachedServing(cliStartedJson.pid);
       expect(
         readFileSync(join(writerLeaseTombstonePath(active, crashZeroOwner), "owner.json")),
       ).toEqual(damaged);
@@ -717,7 +766,7 @@ it.runIf(process.platform === "win32")(
       ]);
       expect(stopStarted.code, stopStarted.stderr).toBe(0);
       expect(inspectDaemonWriterLease(socket).status).toBe("absent");
-      fixture.noteDetachedStopped();
+      await fixture.noteDetachedStopped();
 
       // 3. New owned ChildProcess crashes with missing owner.json -> real CLI autostart
       // (`project list`) reopens the exact same storeId.
@@ -738,6 +787,7 @@ it.runIf(process.platform === "win32")(
       expect(autostart.code, autostart.stderr).toBe(0);
       expect(JSON.parse(autostart.stdout)).toMatchObject({ projects: [] });
       expect((await handshakePublishedStore()).storeId).toBe(before.storeId);
+      fixture.noteDetachedServing();
       expect(existsSync(writerLeaseTombstonePath(active, crashMissingOwner))).toBe(true);
 
       const blockedAfterAutostart = await fixture.finish("contender after autostart", [DAEMON]);
@@ -763,7 +813,7 @@ it.runIf(process.platform === "win32")(
       ]);
       expect(stopAutostart.code, stopAutostart.stderr).toBe(0);
       expect(inspectDaemonWriterLease(socket).status).toBe("absent");
-      fixture.noteDetachedStopped();
+      await fixture.noteDetachedStopped();
 
       const v6Entry = spawnExtra(
         "v6 hold after clean stop",
@@ -798,35 +848,26 @@ it.runIf(process.platform === "win32")(
         "--json",
       ]);
       expect(afterV6Crash.code, afterV6Crash.stderr).toBe(0);
-      expect(JSON.parse(afterV6Crash.stdout)).toMatchObject({
+      const afterV6CrashJson = JSON.parse(afterV6Crash.stdout) as Record<string, unknown>;
+      expect(afterV6CrashJson).toMatchObject({
         ready: true,
         pid: expect.any(Number),
         servingMode: "normal",
       });
       expect((await handshakePublishedStore()).storeId).toBe(before.storeId);
+      fixture.noteDetachedServing(afterV6CrashJson.pid);
       expect(existsSync(writerLeaseTombstonePath(active, v6Acquired.owner))).toBe(true);
       await witness.answers();
 
       const finalStop = await fixture.finish("final stop", [CLI, "daemon", "stop", "--json"]);
       expect(finalStop.code, finalStop.stderr).toBe(0);
       expect(inspectDaemonWriterLease(socket).status).toBe("absent");
-      fixture.noteDetachedStopped();
+      await fixture.noteDetachedStopped();
       await witness.answers();
       failed = false;
     } finally {
-      for (const extra of extraChildren) {
-        if (extra.child.exitCode === null && extra.child.signalCode === null) {
-          try {
-            extra.child.kill("SIGKILL");
-          } catch {
-            /* already exited */
-          }
-          await Promise.race([extra.finished, delay(10_000, undefined, { ref: false })]);
-        }
-      }
       failed ||= task.result?.state === "fail";
-      if (failed) console.error(fixture.diagnostics());
-      expect(await fixture.dispose()).toEqual([]);
+      await disposeFixture(fixture, failed);
     }
   },
   300_000,
