@@ -44,6 +44,7 @@ import {
   isReleasedEnvelope,
   processStartTime,
   readEnvelopeCustody,
+  readEnvelopeCustodyStrict,
   readEnvelopeOwner,
   readEnvelopeRecoveryRecord,
   recoverOrphanCustody,
@@ -72,23 +73,46 @@ export interface OrphanSweep {
   orphans: OrphanRemoval[];
 }
 
+// A deferred sweep has not rebuilt the pointers that Continue needs. Keep
+// these holds across ticket removal until a new startup does the recovery.
+let deferred: Set<string> | undefined;
+let inventoryIncomplete = false;
+
+export function assertRecoveryReady(runId: string): void {
+  if (!deferred || (!inventoryIncomplete && !deferred.has(runId))) return;
+  throw Object.assign(new Error("Workspace recovery deferred; restart after Windows Job cleanup"), {
+    code: "workspace_still_in_use",
+    status: 409,
+    retryable: true,
+    context: { predecessor: runId, processes: [], omitted: 0 },
+    requiredActions: ["After Windows Job cleanup, restart the daemon and retry Continue."],
+  });
+}
+
 /** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
-export async function sweepOrphanWorkspaces(quiet?: PreparationQuietRead): Promise<OrphanSweep> {
+export async function sweepOrphanWorkspaces(
+  quiet?: PreparationQuietRead,
+  defer = false,
+): Promise<OrphanSweep> {
+  deferred = defer ? new Set() : undefined;
+  inventoryIncomplete = defer;
   const sweep: OrphanSweep = { actions: [], orphans: [] };
   const { actions } = sweep;
   for (const runtime of await occupiedNamespaces(actions)) {
     // Before anything is read through it.
     const link = namespaceLink(runtime, "workspaces");
     if (link) actions.push(`kept namespace ${runtime}: ${link}`);
-    else await sweepEnvelopeNamespace(runtime, sweep, quiet);
+    else await sweepEnvelopeNamespace(runtime, sweep, quiet, deferred);
   }
   // Explicitly ephemeral runs keep their envelopes in the one-shot namespace (#503).
   // Like retention, this never follows a linked store: it may hold another one's envelopes.
   const oneShot = oneShotRuntimeDir();
   const linked = [oneShot, join(oneShot, "workspaces")].find(presentButNotPlainDirectory);
   if (linked) actions.push(`kept namespace ${linked}: not a plain directory`);
-  else await sweepEnvelopeNamespace(oneShot, sweep, quiet);
-  actions.push(...sweepReadOnlyHomes());
+  else await sweepEnvelopeNamespace(oneShot, sweep, quiet, deferred);
+  // In inventory-only mode every action reports a gap in the traversal.
+  if (defer) inventoryIncomplete = actions.length > 0;
+  else actions.push(...sweepReadOnlyHomes());
   return sweep;
 }
 
@@ -166,6 +190,7 @@ async function sweepEnvelopeNamespace(
   runtimeRoot: string,
   { actions, orphans }: OrphanSweep,
   quiet?: PreparationQuietRead,
+  holds?: Set<string>,
 ): Promise<void> {
   const workspacesDir = join(runtimeRoot, "workspaces");
   for (const taskId of listed(workspacesDir, actions)) {
@@ -177,6 +202,15 @@ async function sweepEnvelopeNamespace(
       continue;
     }
     for (const attemptId of listed(taskDir, actions)) {
+      if (holds) {
+        const base = join(taskDir, attemptId);
+        if (presentButNotPlainDirectory(base)) actions.push(`cannot inventory envelope ${base}`);
+        else {
+          const custody = readEnvelopeCustodyStrict(base);
+          if (custody && custody.continuation_eligible !== false) holds.add(custody.holder_run_id);
+        }
+        continue;
+      }
       // One envelope that cannot be read or repaired stays, and stops no other.
       const verdict = await sweepEnvelope(runtimeRoot, taskId, attemptId, quiet).catch(
         (error: unknown) =>

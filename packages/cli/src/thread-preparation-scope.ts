@@ -19,24 +19,46 @@
  * attempt releases them once a read proves the end (`ensureThreadWorktree`).
  * `closeAfter` settles a scope whose turn failed before a run existed.
  */
+import { join } from "node:path";
+import { daemonDir } from "@claudexor/daemon";
 import {
   noteCleanupFault,
+  PreparationHeld,
   probeGitCapability,
   type PreparationQuietRead,
 } from "@claudexor/workspace";
-import { preparationQuiet, withinRunScope, type ScopeReapOutcome } from "@claudexor/core";
+import {
+  pendingWindowsJobs,
+  preparationQuiet,
+  WINDOWS_JOB_UNCONFIRMED,
+  withinRunScope,
+  type ScopeReapOutcome,
+} from "@claudexor/core";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type { DaemonRunScopeIndex } from "./run-scope-index.js";
 import { reapSources } from "./run-scope-index-rows.js";
 
 /** The release criterion with the scope's index row while it exists (r10 B). */
 export function daemonPreparationQuiet(index: DaemonRunScopeIndex): PreparationQuietRead {
-  return preparationQuietFor(index);
+  return preparationQuietFor(
+    index,
+    process.platform === "win32" ? join(daemonDir(), "windows-jobs") : undefined,
+  );
 }
 
 /** The same over anything that lists the index's entries. */
-export function preparationQuietFor(index: { list(): RunScopeEntry[] }): PreparationQuietRead {
-  return (facts) => {
+export function preparationQuietFor(
+  index: { list(): RunScopeEntry[] },
+  windowsJobs?: string,
+): PreparationQuietRead {
+  return async (facts) => {
+    // The ticket outlives its index row. Neither an operator confirmation nor
+    // a saved cleanup basis can override a pending or unreadable Job record.
+    if (windowsJobs && facts.marker) {
+      const pending = await pendingWindowsJobs(windowsJobs).catch(() => null);
+      if (!pending || pending.has(facts.marker))
+        return { status: "held", reasons: [WINDOWS_JOB_UNCONFIRMED] };
+    }
     const entry = facts.marker
       ? index.list().find((item) => item.marker === facts.marker)
       : undefined;
@@ -114,7 +136,13 @@ export async function withinPreparationScope<T>(
   } catch (error) {
     throw await preparation.closeAfter(error);
   }
-  await preparation.settleScope();
+  const outcome = await preparation.settleScope();
+  if (outcome?.completenessReason === WINDOWS_JOB_UNCONFIRMED)
+    throw new PreparationHeld(
+      `No agent started: ${WINDOWS_JOB_UNCONFIRMED} after workspace preparation`,
+      { unresolved: [WINDOWS_JOB_UNCONFIRMED] },
+      { reason: "scope_unsettled", groups: [] },
+    );
   return result;
 }
 

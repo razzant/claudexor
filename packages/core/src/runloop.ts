@@ -2,6 +2,7 @@ import { measureWork } from "@claudexor/util";
 import { prepareNativeProgram, type NativeProgramRun } from "./native-program.js";
 import type { HarnessEvent, HarnessRunSpec, HarnessProgram } from "@claudexor/schema";
 import { spawnProcess, type ChildStdin } from "./proc.js";
+import { WindowsJobLost } from "./windows-run-job.js";
 import type { WindowsConsolePolicy } from "./runtime-env.js";
 import type { ProcessTreeTerminationOutcome, ReapProcessTreeOptions } from "./process-tree.js";
 
@@ -252,6 +253,7 @@ async function* runCliHarnessObserved(
     opts.session?.onIo?.(null, spec.session_id);
   };
   let handlingControl = false;
+  let jobPending = false;
   let checkAfterControl: (() => boolean) | undefined;
   const closeStdinIf: CloseStdinIf = (ready) => {
     // A control handler that already has stdin may still be writing its reply.
@@ -302,6 +304,7 @@ async function* runCliHarnessObserved(
         continue;
       }
       if (ev.type === "exit") {
+        jobPending = ev.jobPending === true;
         exitCode = ev.code;
         exitSignal = ev.signal;
         outputDrainTruncated = ev.drain === "truncated";
@@ -370,13 +373,14 @@ async function* runCliHarnessObserved(
     }
   } catch (err) {
     sawError = true;
-    spawnFailed = true;
-    if (!launched) opts.onTerminationConfirmed?.();
+    jobPending = err instanceof WindowsJobLost;
+    spawnFailed = !jobPending;
+    if (!launched && spawnFailed) opts.onTerminationConfirmed?.();
     yield {
       type: "error",
       session_id: spec.session_id,
       ts: ts(),
-      error: `${label} failed to start: ${err instanceof Error ? err.message : String(err)}`,
+      error: `${label} ${jobPending ? "lost supervision" : "failed to start"}: ${err instanceof Error ? err.message : String(err)}`,
     };
   } finally {
     closeSessionStdin();
@@ -426,6 +430,7 @@ async function* runCliHarnessObserved(
     payload["dropped_unrecognized_events"] = droppedUnrecognizedEvents;
   if (aborted) payload["aborted"] = true;
   if (exitCode !== null) payload["exit_code"] = exitCode;
+  if (jobPending) payload["windows_job_pending"] = true;
   if (opts.reportObservedExit && (exitCode !== null || exitSignal !== null))
     payload["process_exit_observed"] = true;
   if (outputDrainTruncated) payload["output_drain"] = "truncated";

@@ -14,6 +14,7 @@ import { statSync } from "node:fs";
 import { RunScope, type ControlRunStartRequest } from "@claudexor/schema";
 import type { RunInput } from "@claudexor/orchestrator";
 import { retainedEnvelopeInChain, runFilesExpired } from "@claudexor/workspace";
+import { assertRecoveryReady } from "./orphan-sweeper.js";
 
 interface ChainRecord {
   runId?: string;
@@ -74,6 +75,7 @@ export function continuationForRun(
   const chainIds = new Set(chain.map(({ runId }) => runId));
   const unresolvedAncestors = new Set<string>();
   for (const record of chain) {
+    if (record.runId) assertRecoveryReady(record.runId);
     const parent = paramsOf(record)["continueFrom"];
     if (typeof parent === "string" && !chainIds.has(parent)) unresolvedAncestors.add(parent);
     if (record.runId && !record.runDir) unresolvedAncestors.add(record.runId);

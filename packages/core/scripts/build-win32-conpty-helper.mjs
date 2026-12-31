@@ -32,6 +32,7 @@ const helperOutput = resolve(
 compile(helperSource, helperOutput, []);
 verifyWin32ConptyHelperCustody([helperOutput]);
 verifyProbe(helperOutput);
+verifyProbe(helperOutput, "--probe-run-job", "claudexor-run-job-v1");
 
 let fixtureOutput = null;
 if (options.withTestChild || options.fixtureOut) {
@@ -156,8 +157,8 @@ function verifyStaticCrtDependencies(path, environment) {
   return null;
 }
 
-function verifyProbe(path) {
-  const result = spawnSync(path, ["--probe"], {
+function verifyProbe(path, mode = "--probe", protocol = "claudexor-conpty-helper-v1") {
+  const result = spawnSync(path, [mode], {
     encoding: "utf8",
     windowsHide: true,
     timeout: 5_000,
@@ -167,7 +168,7 @@ function verifyProbe(path) {
   if (result.status !== 0 || result.signal !== null) {
     fail(`ConPTY helper probe failed with status ${String(result.status)}`);
   }
-  if ((result.stdout ?? "") !== "claudexor-conpty-helper-v1\tx64\n") {
+  if ((result.stdout ?? "") !== `${protocol}\tx64\n`) {
     fail("ConPTY helper probe returned the wrong protocol or architecture marker");
   }
   if ((result.stderr ?? "").length !== 0) {

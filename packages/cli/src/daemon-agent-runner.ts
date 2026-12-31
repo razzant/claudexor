@@ -180,7 +180,7 @@ export function createDaemonAgentRunner(deps: {
     const deadlineHeld = ctx.deadlineScope?.holds() === true;
     // What a crashed daemon left running in the folder this start gets ends before
     // anything is prepared there, or the start is refused with the process named (#888).
-    // Undefined on Windows, where nothing can be looked for: a start goes as it always did.
+    // On Windows a native launch can leave a pending ticket without a surviving root PID.
     const workFolder = reusedFolder({
       request: p,
       continuation,

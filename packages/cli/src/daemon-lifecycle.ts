@@ -7,6 +7,7 @@
  * there so a socket-RPC stop gets the same bounded termination.
  */
 import { join } from "node:path";
+import { WINDOWS_JOB_UNCONFIRMED } from "@claudexor/core";
 import { measureSync } from "@claudexor/util";
 import { isDelayedLoopWindow, LOOP_FACTS_WINDOW_MS, startLoopFacts } from "@claudexor/daemon";
 import { reclaimClaudeModelScratch } from "@claudexor/harness-claude";
@@ -71,7 +72,11 @@ export async function runStartupCrashGc(
   deps: Pick<LifecycleDeps, "daemonDir" | "diagnostics" | "logPath"> & {
     /** The run-scope index: unresolved scopes of dead daemon generations are
      * settled or disclosed here, BEFORE the workspace sweep. */
-    runScopes?: { settleDeadOwners(): Promise<string[]>; list?(): RunScopeEntry[] };
+    runScopes?: {
+      settleDeadOwners(): Promise<string[]>;
+      list?(): RunScopeEntry[];
+      hasPendingWindowsJobs?(): Promise<boolean>;
+    };
   },
 ): Promise<(signal: AbortSignal) => Promise<void>> {
   const pidsPath = join(deps.daemonDir, "pids.json");
@@ -99,10 +104,15 @@ export async function runStartupCrashGc(
     lifecycleDiagnostic(deps, { stage: "crash_gc_sweep", message: `sweep: ${action}` });
   let orphans: OrphanRemoval[] = [];
   try {
+    // Not all envelopes still name a preparation marker. Inventory their
+    // holders without changing files while an earlier Job may be writing.
+    const defer = await deps.runScopes?.hasPendingWindowsJobs?.();
+    if (defer) swept(`workspace sweep deferred: ${WINDOWS_JOB_UNCONFIRMED}`);
     const sweep = await sweepOrphanWorkspaces(
       deps.runScopes?.list
         ? preparationQuietFor({ list: () => deps.runScopes?.list?.() ?? [] })
         : undefined,
+      defer,
     );
     sweep.actions.forEach(swept);
     orphans = sweep.orphans;

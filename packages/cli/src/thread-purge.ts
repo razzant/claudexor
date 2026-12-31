@@ -17,6 +17,7 @@
  * exactly the directories this owner deletes, so the retention pass retries a
  * purge until they are gone and never loops on a directory it cannot own.
  */
+import { WINDOWS_JOB_UNCONFIRMED } from "@claudexor/core";
 import type { ProjectThreadPort } from "@claudexor/daemon";
 import type { Thread, ThreadExportDigestEntry } from "@claudexor/schema";
 import { existsSync, statSync } from "node:fs";
@@ -104,6 +105,10 @@ export function threadPurgeEffect(noProjectRoot: string, laneStores?: LaneCreden
     repository?: ThreadPurgeRepository,
     signal?: AbortSignal,
   ): Promise<string[]> => {
+    // Startup replays purges before crash GC. Lanes and even a ready tree can
+    // lack a preparation marker: leave the deletion obligation open on doubt.
+    if (await daemonRunScopeIndex().hasPendingWindowsJobs())
+      throw new Error(`Thread purge deferred: ${WINDOWS_JOB_UNCONFIRMED}`);
     const root = thread.repo?.root ?? noProjectRoot;
     const parents = [join(projectRuntimeDir(root), "lanes")];
     // A conditional retirement deletes only lane bytes its export holds. On every

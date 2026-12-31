@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { WorkspaceError, type ScopeReapOutcome } from "@claudexor/core";
+import { WINDOWS_JOB_UNCONFIRMED, WorkspaceError, type ScopeReapOutcome } from "@claudexor/core";
 import { ensureDir, ownedProjectRuntimeDir, projectRuntimeDir } from "@claudexor/util";
 import {
   branchDeleteIfPresent,
@@ -84,8 +84,8 @@ function preparedTree(projectRoot: string, threadId: string): string {
  * refuses with nothing spawned. That first record is `early` — it owns nothing
  * of the thread — and is rewritten with what the preparation owns before the
  * first step that changes the thread. The record goes last, on success, and
- * only after `settleScope` found no live or unreadable known member; the accepted
- * handover is saved before unlink. A tree with a record is
+ * only after `settleScope` found no live or unreadable known member or pending
+ * Job; the accepted handover is saved before unlink. A tree with a record is
  * never reused: the record's release runs first and, while what an earlier stop
  * left may still run, refuses with what is held. A failed preparation settles
  * its scope and then releases what it made, or refuses with what stays held
@@ -253,9 +253,10 @@ export async function ensureThreadWorktree(
  * After a successful preparation, its scope's settlement: a member it found
  * alive after the ladder, or a known member it could not read, may still write
  * in the tree — the record stays (held) and the turn is refused with them; the
- * next attempt hands the tree over once a read proves their end. A settlement
+ * next attempt hands the tree over once a read proves their end. An unconfirmed
+ * Windows Job also holds, even without an individual PID. A settlement
  * that only could not prove the scope empty (a failed or deadline-bound census,
- * a settlement that threw, a host with no census) names no such member: a
+ * a POSIX settlement that threw, a host with no census) names no such member: a
  * healthy preparation goes on, and the scope's index entry stays unresolved for
  * the existing later settlement and the next start (INV-144).
  */
@@ -263,8 +264,18 @@ async function settledScope(
   settle: (() => Promise<ScopeReapOutcome | null>) | undefined,
   tree: string,
 ): Promise<void> {
-  const outcome = await settle?.().catch(() => null);
-  if (!outcome || (outcome.survivors.length === 0 && outcome.unreadable.length === 0)) return;
+  const outcome = await settle?.().catch((error: unknown) => {
+    // On Windows a rejected settlement gives no answer for the Job owner.
+    if (process.platform === "win32") throw error;
+    return null;
+  });
+  if (
+    !outcome ||
+    (outcome.completenessReason !== WINDOWS_JOB_UNCONFIRMED &&
+      outcome.survivors.length === 0 &&
+      outcome.unreadable.length === 0)
+  )
+    return;
   const unresolved = scopeUnresolved(outcome);
   holdThreadPreparation(tree, { reason: "scope_unsettled", groups: [] });
   throw new PreparationHeld(
@@ -282,7 +293,8 @@ function scopeUnresolved(outcome: ScopeReapOutcome): string[] {
     reasons.push(`survivors ${outcome.survivors.map((member) => member.pid).join(", ")}`);
   if (outcome.unreadable.length > 0)
     reasons.push(`unreadable ${outcome.unreadable.map((member) => member.pid).join(", ")}`);
-  if (outcome.incomplete) reasons.push("settlement incomplete (its deadline expired)");
+  if (outcome.completenessReason === WINDOWS_JOB_UNCONFIRMED) reasons.push(WINDOWS_JOB_UNCONFIRMED);
+  else if (outcome.incomplete) reasons.push("settlement incomplete (its deadline expired)");
   return reasons.length > 0 ? reasons : ["not settled"];
 }
 
@@ -337,12 +349,22 @@ async function afterFailedPreparation(
       noteCleanupFault(error, fault);
     }
   }
-  await options.settleScope?.().catch((fault: unknown) => noteCleanupFault(error, fault));
+  const jobUnconfirmed = await options.settleScope?.().then(
+    (outcome) => outcome?.completenessReason === WINDOWS_JOB_UNCONFIRMED,
+    (fault: unknown) => {
+      noteCleanupFault(error, fault);
+      return process.platform === "win32";
+    },
+  );
   let left: unknown;
   try {
+    // A failed checkout cannot use the ordinary Windows platform-limit cleanup
+    // exception while its own Job may still be writing. Preserve any stop facts.
+    const quiet: PreparationQuietRead | undefined = jobUnconfirmed
+      ? async () => ({ status: "held", reasons: [WINDOWS_JOB_UNCONFIRMED] })
+      : options.quiet;
     // An unconfirmed stop is on the record by now: only a proven end releases it.
-    if (recorded)
-      await releaseThreadPreparation(projectRoot, path, options.quiet, { platformLimit: true });
+    if (recorded) await releaseThreadPreparation(projectRoot, path, quiet, { platformLimit: true });
     else assertThreadTreeReady(path);
   } catch (fault) {
     left = fault;

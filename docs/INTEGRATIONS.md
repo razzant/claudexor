@@ -1735,7 +1735,7 @@ and `runId`, counts the others (`omitted`) and names the `folder`. A later Retry
 `continueFrom` under a new key, looks again. A Stop ends this wait at once with a 409 whose code
 is its reason (`user_cancelled` if it named none).
 
-If membership or folder use remains uncertain, work starts. The **new run's observers**
+On macOS and Linux, if membership or folder use remains uncertain, work starts. The **new run's observers**
 receive a warning in the timeline and event stream (`harness.event`, `type: status`,
 `source: claudexor`, `phase: workspace.previous_run_unconfirmed`). It names up to five
 earlier runs and counts the rest. CLI text runs and `follow` show it, and `--json-stream`
@@ -1743,10 +1743,18 @@ carries the event. The macOS turn card shows it after following the run or loadi
 details, locally or remotely. Clients reading only a terminal result (including CLI
 `--json`) or thread history can miss it. The executor receives no prompt about it.
 
-A request that names no access goes by the project's default. If that changes between read-only and
-writing after the check, the start is refused with a retryable 409 `access_default_changed`:
-start it again, and it goes by the new one. Windows has neither the check nor these refusals
-([limits](ARCHITECTURE.md)).
+On Windows the daemon checks pending Job tickets before folder reuse. A ticket outside
+its live scopes that matches the folder or cannot be placed, or a failure to read the
+list or compare folders, refuses the start with a retryable 409 `workspace_still_in_use`.
+The context names the `folder` with `processes: []` and `omitted: 0`: no PID is known.
+Retry after cleanup. If a Job delayed workspace recovery at startup, Continue can
+return the same 409 with `predecessor` instead of `folder`. Restart the daemon
+after cleanup before retrying so it can recover the copy. For a lost helper,
+see [Job limits and recovery](ARCHITECTURE.md#run-process-scope).
+
+On all three platforms a request that names no access goes by the project's default.
+If that changes between read-only and writing after the check, the start is refused
+with a retryable 409 `access_default_changed`: start it again to use the new default.
 
 Only a saved, replayable job allows manual Retry. In that case the HTTP
 problem adds `context.turnRetryable: true` and the stored turn has

@@ -1711,7 +1711,7 @@ flag beside `DETACHED_PROCESS`): the child owns an invisible console, and every
 console program it or its descendants start without flags of their own (shells,
 `git`, MCP servers, the native program behind an npm wrapper) inherits that
 console instead of opening a window. A descendant that detaches again or asks
-for a new console is outside it. The Windows tree kill is
+for a new console is outside it. Outside a daemon run Job (see [run process scope](#run-process-scope)), the Windows tree kill is
 `taskkill /PID <root> /T /F` (`process-tree.ts`), which follows parent links and
 needs no process group; the child also joins libuv's kill-on-close Job, so it
 normally ends with the daemon process. Its descendants never join that Job: they
@@ -7756,8 +7756,60 @@ The daemon's own runs are settled without this record, at their terminal and in 
 what is found is signalled at once, also while the index cannot be written. A process that then
 drops the marker and leaves the group is known to a later attempt only if the entry already had
 it by pid and birth.
+**Windows run Jobs.** In a Windows daemon scope `spawnRunOwned` uses the shipped
+Windows x64 helper in `--run-job` mode, not a pseudoconsole. A separate helper per
+launch pins the daemon by process handle before asking it for permission over fd 3.
+It holds an anonymous, non-inheritable kill-on-close Job with neither breakaway flag.
+The target is created suspended with the Job in `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+and only the three standard handles on the inheritance list. The async launch
+notification gives its actual PID before execution. The caller's streams connect
+directly to the target. Failure to establish this boundary refuses that launch;
+there is no uncontained fallback. Setup, explicit shared launches and embedders
+without the daemon's index are unchanged. The launch command includes the helper
+and ticket paths, so the Windows command-line limit can be reached earlier.
+
+A target exit and pipe drain can finish one command while its descendants remain
+in the run. Cancellation stops that launch's Job. At the run barrier the daemon
+closes scope admission, requests termination of remaining Jobs and awaits their
+zero active-process counts within the same settlement budget. The helper also
+terminates on daemon loss or control disconnect. Losing the host above a surviving
+daemon is not such a disconnect. A service that starts work outside this process
+lineage is not covered. A zero count proves neither that the intended files were
+finished nor that a capture made inside the run was quiescent. In particular a
+delayed second write can be prevented, leaving only the first. When stopping
+remaining descendants after root exit, the helper reports this to the daemon;
+`final/process_scope.yaml` then warns that work may be partial. Settlement does
+not change the command verdict or make deferred messages eligible on Windows.
+The compact API summary does not carry the full reason. A command in the
+CLI stream can report `windows_job_pending` beside its actual exit: that exit
+alone is not sufficient to release a Claude session writer. Supervision loss
+after launch is not a failed spawn or evidence of direct exit.
+After the barrier, Git checks of an unfinished copy and its disposal each use
+a fresh bounded Job scope. A late callback still holds its closed scope, which
+cannot launch more commands. A lost cleanup ticket has no folder placement.
+
+Before permission to create the target the helper exclusively creates a unique
+`daemon/windows-jobs/<marker>.<nonce>.pending`. It retires this ticket only on
+non-launch or after measuring zero. Unknown termination leaves the scope incomplete;
+a lost helper can trigger kernel cleanup without clearing the ticket. Before
+reusing a folder the daemon checks tickets outside scheduler-owned live scopes
+against recorded folders by filesystem identity. A match, missing placement or
+unreadable comparison refuses reuse (`workspace_still_in_use`) until cleanup;
+a missing placement can therefore hold unrelated reused folders too. An
+unconfirmed Job holds preparation handoff and release. While earlier tickets
+remain, startup workspace sweep and thread purge defer even unrelated cleanup
+because not all envelopes or lanes retain their scope marker. At such a startup
+the sweep only inventories envelope holders. Until a restart runs recovery,
+Continue refuses chains with those holders (all chains if the inventory was
+incomplete). Otherwise a missing retention pointer could silently give the
+successor a fresh copy without the interrupted edits. After loss
+of both observers (including power loss), verify termination independently before
+manually archiving a leftover ticket with the daemon stopped. Do not remove live
+tickets. This assumes a local, intact private directory and stable folder names;
+there is no recovery of deleted evidence or of processes predating this protocol.
+
 Limits are disclosed, never failures: Windows has no environment census
-(`tree_only`, and such entries are retired after disclosure); on macOS SIP
+(`tree_only`, entries without pending Jobs retire after disclosure); on macOS SIP
 hides Apple platform-binary environments, so a system binary started in the
 background by a shell that exited before any capture cannot be ruled out —
 `completeness` is `not_provable` there even when settled, and `complete` only
@@ -7868,7 +7920,7 @@ folder before launch and adds the canonical name when available.
   the Stop's reason (`user_cancelled` if it named none). A start that holds a deadline is never
   replayed, so a turn it refused, or that was stopped during the check, offers no Retry and can
   be sent again: a plan takes new answers.
-- If the check cannot confirm a leftover or determine who used the folder, the entry
+- On macOS and Linux, if the check cannot confirm a leftover or determine who used the folder, the entry
   stays and the start proceeds. Before any executor starts, the engine warns observers
   of the new run (`workspace.previous_run_unconfirmed`). The warning is absent from the
   executor prompt. See [who receives it](INTEGRATIONS.md#refused-turns).
@@ -7879,9 +7931,7 @@ read-only and writing since the check, the start is refused with a retryable 409
 `access_default_changed` before the run is announced, a kept envelope is adopted or an
 agent starts; the next start goes by the new default.
 
-The check does not reach everything. Windows has no census, so there is none of this: its
-entries retire at daemon start without proof, no folder is recorded, and no start is warned
-about or refused. Only the same folder counts, so work in a subfolder is not checked. An
+The check does not reach everything. Windows has no census; its separate Job ticket check is described above. Only the same folder counts, so work in a subfolder is not checked. An
 entry is not found by another name of its folder while the disk does not tell what that is
 called: the start goes on with the warning, and the daemon log names the folder. An entry
 that still has a link as the given name follows it to where it leads now. An entry without
@@ -7905,6 +7955,9 @@ remain explicitly unknown beside the recognized rows; only an unusable file is
 moved aside. An
 `unresolved` entry's `outcome` carries `incomplete`, `completeness_reason` and
 `duration_ms`, and later attempts add `late_attempts` and `last_attempt_at`.
+On Windows an unconfirmed Job can leave an `unresolved` entry without an
+`outcome` or `settled_at`. Its pending ticket, not the presence of a summary,
+holds folder reuse.
 Its compact schema, in the field names the daemon writes:
 `{ "schema_version": 1, "entries": [ ... ] }`; per entry `run_id`
 (`thread-preparation:<job id>` for a thread's worktree preparation), `marker`,
@@ -7923,8 +7976,8 @@ copy under a shifted clock. Rows without a group basis precede those with one so
 readers still find the latest group leader last. Only group ids above 1 count. Optional
 `folders` (absolute paths of the folders the run works in that a later start may be given,
 each by its canonical name, or as it was given until the disk told that; empty when a check
-found that an older engine's run had none; absent when the run has only fresh copies, on
-Windows, and on rows no check has placed), with `copies_unread` (`true`) while an older
+found that an older engine's run had none; absent when the run has only fresh copies or
+on rows no check has placed, including older Windows rows), with `copies_unread` (`true`) while an older
 engine's run has files that could not be read for the copies it worked in; every
 birth is `ps -o lstart=` text under the C locale in local time
 (`Mon Oct 12 14:08:47 2026`, 1 s resolution) and is only ever compared with

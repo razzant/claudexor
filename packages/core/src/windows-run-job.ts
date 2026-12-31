@@ -1,0 +1,338 @@
+import { EventEmitter } from "node:events";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { mkdir, readdir } from "node:fs/promises";
+import { isAbsolute, join, toNamespacedPath } from "node:path";
+import type { Duplex } from "node:stream";
+import { fileURLToPath } from "node:url";
+import type { ProcessTreeTerminationOutcome } from "./process-tree.js";
+import { isRunScopeMarkerName } from "./process-scope.js";
+
+// Only a scope opened by this daemon owns a Job. An inherited host marker
+// must not enroll setup, the quota poller or other shared launches.
+interface Job {
+  stop(): void;
+  empty: Promise<boolean>;
+}
+interface Scope {
+  directory: string;
+  active?: Set<string>;
+  live: Set<Job>;
+  pruned?: boolean;
+  lost: boolean;
+  closed: boolean;
+}
+const scopes = new Map<string, Scope>();
+const controls = new WeakMap<ChildProcess, Job>();
+export const WINDOWS_JOB_UNCONFIRMED = "Windows Job termination not confirmed";
+
+/** A direct exit is not evidence that a session writer is gone. Allow the
+ * helper's trailing empty frame to arrive, never stop a live service here. */
+export function pendingWriter(child: ChildProcess): Promise<boolean> | undefined {
+  const job = controls.get(child);
+  return job && boundedEmpty([job], 100).then((empty) => !empty);
+}
+
+export async function openWindowsJobs(
+  marker: string,
+  directory: string,
+  active?: Set<string>,
+): Promise<void> {
+  if (!isRunScopeMarkerName(marker) || scopes.has(marker)) throw new Error("Invalid Job scope");
+  await mkdir(directory, { recursive: true });
+  scopes.set(marker, { directory, active, live: new Set(), lost: false, closed: false });
+}
+
+/** Snapshot this association in the async launch context: a late continuation
+ * still belongs to the closed scope, not to an unscoped plain spawn. */
+export function windowsJobScope(marker: string | undefined): Scope | undefined {
+  return marker ? scopes.get(marker) : undefined;
+}
+
+/** A pending file exists before the permission to create a process. Only
+ * the native owner can retire it, after no launch or an observed zero. */
+export async function pendingWindowsJobs(directory: string): Promise<Set<string>> {
+  let files: string[];
+  try {
+    files = await readdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set();
+    throw error;
+  }
+  return new Set(files.filter((f) => f.endsWith(".pending")).map((f) => f.split(".")[0]!));
+}
+
+async function boundedEmpty(jobs: Job[], ms: number): Promise<boolean> {
+  if (!jobs.length) return true;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      Promise.all(jobs.map((j) => j.empty)).then((results) => results.every(Boolean)),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), Math.max(0, ms));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function settleWindowsJobs(
+  marker: string,
+  ms: number,
+  onPruned?: () => void,
+): Promise<boolean> {
+  const scope = scopes.get(marker);
+  if (!scope) return true;
+  scope.closed = true;
+  const jobs = [...scope.live];
+  for (const job of jobs) job.stop();
+  const empty = await boundedEmpty(jobs, ms);
+  scopes.delete(marker);
+  if (scope.pruned) onPruned?.();
+  return empty && !scope.lost;
+}
+
+/** Creation was authorized but the helper could not report the actual exit. */
+export class WindowsJobLost extends Error {
+  readonly code = "windows_job_unconfirmed";
+  constructor(cause: Error) {
+    super("Windows Job supervision lost; command termination unconfirmed", { cause });
+  }
+}
+
+export function stopWindowsJob(child: ChildProcess): boolean {
+  const job = controls.get(child);
+  job?.stop();
+  return !!job;
+}
+
+/** A direct close alone cannot release a session writer that belongs to a Job. */
+export function afterWindowsJob(child: ChildProcess, confirmed: () => void): void {
+  const job = controls.get(child);
+  if (!job) confirmed();
+  else
+    void job.empty.then((empty) => {
+      if (empty) confirmed();
+    });
+}
+
+export function cancelWindowsJob(
+  child: ChildProcess,
+  ms: number,
+): Promise<ProcessTreeTerminationOutcome> | undefined {
+  const job = controls.get(child);
+  if (!job) return undefined;
+  job.stop();
+  return boundedEmpty([job], ms).then((empty) =>
+    empty
+      ? { state: "confirmed", pgids: [] }
+      : {
+          state: "unconfirmed",
+          survivors: [],
+          unresolved: child.pid ? [{ pgid: child.pid, reason: "windows_job_unconfirmed" }] : [],
+        },
+  );
+}
+
+function helperPath(): string {
+  const adjacent = fileURLToPath(new URL("./native/claudexor-conpty-helper.exe", import.meta.url));
+  const dev = fileURLToPath(new URL("../dist/native/claudexor-conpty-helper.exe", import.meta.url));
+  const candidate = import.meta.url.endsWith("/src/windows-run-job.ts") ? dev : adjacent;
+  if (!lstatSync(candidate).isFile()) throw new Error("Invalid Windows Job helper");
+  return candidate;
+}
+
+function launchError(binary: string, number: number): Error {
+  const codes: Record<number, string> = {
+    2: "ENOENT",
+    3: "ENOENT",
+    5: "EACCES",
+    193: "ENOEXEC",
+    1223: "ECANCELED",
+    1460: "ETIMEDOUT",
+  };
+  return Object.assign(new Error(`Windows Job launch failed (${number})`), {
+    code: codes[number] ?? "EIO",
+    path: binary,
+  });
+}
+
+/** The helper's own exit is NEVER the program's exit. Present only the
+ * ChildProcess operations used at the five internal launch sites. Streams
+ * go directly to the target. Closing them cannot drop custody of the Job. */
+export function spawnWindowsJob(
+  scope: Scope,
+  marker: string,
+  binary: string,
+  args: readonly string[],
+  options: SpawnOptions,
+  launch: (file: string, args: string[], options: SpawnOptions) => ChildProcess,
+  onLaunched?: () => void,
+): ChildProcess {
+  if (scope.closed || scope.lost) throw new Error("Windows Job scope no longer accepts launches");
+  if (!isAbsolute(binary))
+    throw Object.assign(new Error("Windows Job requires a resolved program"), {
+      code: "ENOENT",
+      path: binary,
+    });
+  if (
+    !Array.isArray(options.stdio) ||
+    options.stdio.length !== 3 ||
+    options.shell ||
+    options.windowsVerbatimArguments
+  )
+    throw new Error("Unsupported Windows Job launch shape");
+  const ticket = toNamespacedPath(join(scope.directory, `${marker}.${randomUUID()}.pending`));
+  const helper = launch(
+    helperPath(),
+    [
+      "--run-job",
+      String(process.pid),
+      ticket,
+      options.detached ? "none" : "hidden",
+      binary,
+      ...args,
+    ],
+    {
+      ...options,
+      windowsHide: true,
+      detached: true,
+      stdio: [...options.stdio, "pipe"],
+    },
+  );
+  const control = helper.stdio[3] as Duplex | null;
+  let resolve!: (empty: boolean) => void;
+  let stopped = false,
+    ended = false,
+    failed = false,
+    permitted = false;
+  const job: Job = {
+    empty: new Promise<boolean>((done) => {
+      resolve = done;
+    }),
+    stop() {
+      if (stopped || ended) return;
+      stopped = true;
+      control?.write("S");
+    },
+  };
+  scope.live.add(job);
+  const target = Object.assign(new EventEmitter(), {
+    stdin: helper.stdin,
+    stdout: helper.stdout,
+    stderr: helper.stderr,
+    pid: undefined as number | undefined,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill: () => {
+      job.stop();
+      return true;
+    },
+  });
+  const child = target as unknown as ChildProcess;
+  const exited = () => target.exitCode !== null || target.signalCode !== null;
+  controls.set(child, job);
+  const watchdog = setTimeout(() => fail(new Error("Windows Job launch timed out")), 35_000);
+  const finish = (empty: boolean) => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(watchdog);
+    scope.live.delete(job);
+    if (!empty) scope.lost = true;
+    resolve(empty);
+  };
+  const fail = (err: Error) => {
+    if (ended || failed) return;
+    failed = true;
+    control?.destroy();
+    finish(!permitted);
+    // The target's own exit remains valid. Its pipes may still contain
+    // buffered data: let the consumer apply its normal drain policy.
+    if (exited()) return;
+    target.stdin?.destroy();
+    target.stdout?.destroy();
+    target.stderr?.destroy();
+    target.emit("error", permitted ? new WindowsJobLost(err) : err);
+  };
+  helper.once("error", fail);
+  if (!control) {
+    if (helper.pid) queueMicrotask(() => fail(new Error("Missing Windows Job control pipe")));
+    return child;
+  }
+  let outputs = 0;
+  const close = () => {
+    if (exited() && outputs === 0) target.emit("close", target.exitCode, target.signalCode);
+  };
+  for (const output of [target.stdout, target.stderr])
+    if (output) {
+      outputs++;
+      output.once("close", () => {
+        outputs--;
+        close();
+      });
+    }
+  const receive = (line: string) => {
+    if (ended) return;
+    if (line === "ready" && !permitted) {
+      if (stopped || scope.closed) {
+        job.stop();
+        return;
+      }
+      permitted = true;
+      control.write("G");
+      return;
+    }
+    if (line === "pruned" && target.pid) {
+      scope.pruned = true;
+      return;
+    }
+    if (line === "empty" && exited()) {
+      finish(true);
+      return;
+    }
+    const frame = /^(started|exit|stopped|error|fault) (\d{1,10})$/.exec(line);
+    const value = Number(frame?.[2]);
+    if (frame && value <= 0xffffffff) {
+      if (frame[1] === "error" && !target.pid) {
+        permitted = false;
+        fail(launchError(binary, value));
+        return;
+      }
+      if (frame[1] === "started" && permitted && value > 0 && !target.pid) {
+        target.pid = value;
+        clearTimeout(watchdog);
+        try {
+          onLaunched?.();
+          target.emit("spawn");
+        } catch (error) {
+          fail(error as Error);
+          return;
+        }
+        if (!stopped) control.write("R");
+        return;
+      }
+      if ((frame[1] === "exit" || frame[1] === "stopped") && target.pid && !exited()) {
+        if (frame[1] === "stopped") target.signalCode = "SIGKILL";
+        else target.exitCode = value;
+        target.stdin?.destroy();
+        target.emit("exit", target.exitCode, target.signalCode);
+        close();
+        return;
+      }
+    }
+    fail(new Error("Windows Job helper failed during launch or supervision"));
+  };
+  let partial = "";
+  control.setEncoding("ascii");
+  control.on("data", (chunk: string) => {
+    const frames = (partial + chunk).split("\n");
+    partial = frames.pop()!;
+    for (const line of frames) receive(line);
+    if (partial.length > 64) fail(new Error("Invalid Windows Job control frame"));
+  });
+  control.on("error", (error) => fail(error));
+  control.once("close", () => fail(new Error("Windows Job control lost")));
+  return child;
+}

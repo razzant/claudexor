@@ -12,7 +12,7 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { waitForRead } from "@claudexor/core";
+import { waitForRead, withinTerminalJobs } from "@claudexor/core";
 import { emitBestEffort, type EventLog } from "@claudexor/event-log";
 import {
   RunResumable,
@@ -184,7 +184,7 @@ async function worthKeeping(
   if ([...attempts].some((id) => existsSync(sessionCapsuleFile(join(attemptsDir, id))))) {
     return true;
   }
-  return (await envelopeTreeChanged(env)) === true;
+  return (await withinTerminalJobs(() => envelopeTreeChanged(env))) === true;
 }
 
 /**
@@ -224,7 +224,7 @@ export async function releaseEnvelope(
         }
       }
     : undefined;
-  await wsm.dispose(env, onReleaseStarted);
+  await withinTerminalJobs(() => wsm.dispose(env, onReleaseStarted));
 }
 
 /** A copy has a slot but no adapter attempt yet. Only a failed removal
