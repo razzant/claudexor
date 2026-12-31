@@ -63,6 +63,9 @@ export interface RunContinuation {
   from?: ContinueFromSource | null;
   /** What that consumed plan leaves for a later fallback or checkpoint attempt. */
   planned?: ContinuationPlan | null;
+  /** Called when an unfinished keepable envelope cannot be checked or retained
+   * before restart, so Continue refuses until recovery instead of starting fresh. */
+  onRetentionUnconfirmed?: (runId: string) => void;
 }
 
 /**
@@ -92,12 +95,14 @@ export function forRun(
   const finish = async (facts: RunOutcomeFacts) => {
     for (const { wsm, env, runs } of pending.values()) {
       await settleCandidateEnvelope(wsm, env, {
+        runId,
         runs,
         signal: input.signal,
         attemptsDir: paths.attemptsDir,
         log,
         facts,
         adopted: adopted.has(env.id),
+        onRetentionUnconfirmed: input.continuation?.onRetentionUnconfirmed,
       });
       pending.delete(env.id);
     }
@@ -184,7 +189,7 @@ async function worthKeeping(
   if ([...attempts].some((id) => existsSync(sessionCapsuleFile(join(attemptsDir, id))))) {
     return true;
   }
-  return (await withinTerminalJobs(() => envelopeTreeChanged(env))) === true;
+  return (await withinTerminalJobs(() => envelopeTreeChanged(env), [env.worktree_path])) === true;
 }
 
 /**
@@ -224,7 +229,12 @@ export async function releaseEnvelope(
         }
       }
     : undefined;
-  await withinTerminalJobs(() => wsm.dispose(env, onReleaseStarted));
+  const inPlace = env.worktree_path === env.repo_root;
+  const folders =
+    !inPlace && env.workspace_kind !== "directory"
+      ? [env.worktree_path, env.repo_root]
+      : [env.worktree_path];
+  await withinTerminalJobs(() => wsm.dispose(env, onReleaseStarted), folders);
 }
 
 /** A copy has a slot but no adapter attempt yet. Only a failed removal
@@ -290,12 +300,14 @@ async function settleCandidateEnvelope(
   wsm: WorkspaceManager,
   env: WorkspaceEnvelope,
   ctx: {
+    runId: string;
     runs: readonly (CandidateRun | undefined)[];
     signal?: AbortSignal;
     attemptsDir: string;
     log?: EventLog;
     facts: RunOutcomeFacts;
     adopted: boolean;
+    onRetentionUnconfirmed?: (runId: string) => void;
   },
 ): Promise<void> {
   let stage: SettlementStage = "custody";
@@ -330,6 +342,7 @@ async function settleCandidateEnvelope(
       bytes: retained.bytes,
     };
   } catch (error) {
+    if (stage === "custody" || stage === "retain") ctx.onRetentionUnconfirmed?.(ctx.runId);
     settlementFailed(ctx.log, env, stage, error);
     throw error;
   }

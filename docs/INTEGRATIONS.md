@@ -1828,16 +1828,31 @@ carries the event. The macOS turn card shows it after following the run or loadi
 details, locally or remotely. Clients reading only a terminal result (including CLI
 `--json`) or thread history can miss it. The executor receives no prompt about it.
 
-On Windows the daemon checks pending Job tickets before folder reuse. A ticket outside
-its live scopes that matches the folder or cannot be placed, or a failure to read the
-list or compare folders, refuses the start with a retryable 409 `workspace_still_in_use`.
-The context names the `folder` with `processes: []` and `omitted: 0`: no PID is known.
-Retry after cleanup. If Windows workspace recovery is incomplete, Continue can
-return the same 409 with `predecessor` instead of `folder`. Restart the daemon
-after resolving pending Jobs, possible live owners or inventory errors in the startup
-log, so it can recover the copy. A full Windows restart can
-let startup archive a previous boot's tickets automatically. For a lost helper,
-see [Job limits and recovery](ARCHITECTURE.md#run-process-scope).
+On Windows the daemon checks pending Job tickets before folder reuse, before
+auto-initializing an uninitialized repository root (`git init` on a fresh envelope
+or new isolated thread; healthy Git repositories are unaffected), and during
+startup Continue custody recovery using one shared folder-identity rule. A ticket
+outside its live scopes that matches the folder (including symlink/junction/case
+aliases), cannot be placed, points at a disappeared user folder, or fails
+comparison refuses reuse with a retryable 409 `workspace_still_in_use`. A provably
+different project — including creating a first isolated thread worktree before its
+directory exists, working in another project, or continuing another project's
+edited copy — is not blocked by an unrelated placed ticket on the same boot, while
+global orphan deletion and thread purge remain deferred. The context names the
+`folder` with `processes: []` and `omitted: 0`: no PID is known. Retry after
+cleanup. If Windows workspace recovery is incomplete or an unfinished copy could
+not be retained before restart, Continue returns the same 409 with `predecessor`
+instead of `folder` and never silently switches to a fresh copy. Restart the
+daemon after resolving pending Jobs, possible live owners or inventory errors in
+the startup log, so it can recover the copy. A full Windows restart can let
+startup archive a previous boot's tickets automatically. When a run's Windows Job
+has to force-stop descendants that kept running after root exit, the run emits a
+warning (`harness.event`, `type: status`, `source: claudexor`,
+`phase: process_scope.descendants_stopped`) before terminal commit: timelines mark
+it `warning`, CLI text runs, `follow`, compact terminal summaries and `inspect`
+display it, and `--json-stream` carries the event while keeping
+`ControlProcessScope` unchanged. For a lost helper, see
+[Job limits and recovery](ARCHITECTURE.md#run-process-scope).
 
 On all three platforms a request that names no access goes by the project's default.
 If that changes between read-only and writing after the check, the start is refused

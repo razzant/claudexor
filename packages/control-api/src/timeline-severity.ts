@@ -2,6 +2,7 @@ import {
   commandOutcomeUnconfirmed,
   FallbackReason,
   isPreviousRunUnconfirmed,
+  isProcessScopeDescendantsStopped,
 } from "@claudexor/schema";
 
 const WARNING_EVENT_TYPES = new Set([
@@ -49,8 +50,13 @@ export function timelineSeverity(
     )
       return "warning";
   }
-  // #888: an earlier run's process may still be changing this run's folder.
-  if (type === "harness.event" && isPreviousRunUnconfirmed(payload)) return "warning";
+  // #888 / Windows run Jobs: warn when an earlier run may still touch this folder
+  // or when remaining descendants had to be force-stopped after root exit.
+  if (
+    type === "harness.event" &&
+    (isPreviousRunUnconfirmed(payload) || isProcessScopeDescendantsStopped(payload))
+  )
+    return "warning";
   if (WARNING_EVENT_TYPES.has(type)) return "warning";
   return "info";
 }

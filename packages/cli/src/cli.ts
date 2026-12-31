@@ -33,12 +33,15 @@ import {
   type ModeKind,
   type ProviderFamily,
   RunFailure,
+  RunProcessScopeOutcome,
   RunTelemetry,
   StructuredOutputConformance,
   TaskContract,
   type TestCommandInvocation,
   CaptureChangeInventory,
   captureInventoryLines,
+  PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
+  WINDOWS_JOB_DESCENDANTS_STOPPED_REASON,
   runOutcomeLabel,
   acceptedReceiptMetadata,
   CONTROL_STORE_IDENTITY_HEADER,
@@ -1136,6 +1139,17 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
         for (const action of failure.nextActions) print(`next action: ${action}`);
         const inventory = failure.captureFailure?.inventory;
         if (inventory) for (const line of captureInventoryLines(inventory)) print(line);
+      }
+      {
+        const processScope = RunProcessScopeOutcome.safeParse(
+          store.readYaml(join(paths.finalDir, "process_scope.yaml")),
+        );
+        if (processScope.success) {
+          if (processScope.data.completeness_reason === WINDOWS_JOB_DESCENDANTS_STOPPED_REASON)
+            print(`warning: ${PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT}`);
+          else if (processScope.data.incomplete && processScope.data.completeness_reason)
+            print(`warning: process scope incomplete (${processScope.data.completeness_reason})`);
+        }
       }
       {
         // Structured-output contract receipt (only present when the run was

@@ -6,16 +6,28 @@ import { preparationStopSummary } from "@claudexor/workspace";
 import type { DaemonClient } from "@claudexor/daemon";
 import { mergeDaemonRunOutcome } from "./daemon-outcome.js";
 import {
+  CONTROL_ACCOUNT_ORDER_HEADER,
+  CONTROL_ACCOUNT_POLICY_HEADER,
+  CONTROL_CAPABILITIES_HEADER,
+  CONTROL_CONTINUITY_DEGRADED_HEADER,
+  CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_PROFILE_REASONS_HEADER,
+  CONTROL_PROTOCOL_MAJOR,
+  CONTROL_QUOTA_SOURCES_HEADER,
+  CONTROL_ROUTE_RECEIPT_HEADER,
   RunOutcomeFacts,
   attachmentReadWarning,
   continuityLabel,
   isPreviousRunUnconfirmed,
+  isProcessScopeDescendantsStopped,
   laneSwitchedFromPayload,
   processExitCode,
+  readFailureCodesVersion,
   runOutcomeLabel,
   unconfirmedAttachmentReads,
   WorkspacePreparedPayload,
   workspacePreparationSummary,
+  type FailureCodesVersion,
 } from "@claudexor/schema";
 import { print, printJsonLine } from "./cli-io.js";
 import { CliError, handshakeRefusalError, NoDaemonReply } from "./cli-error.js";
@@ -95,7 +107,8 @@ export function formatRunEventLine(ev: Record<string, unknown>): string | null {
         typeof p["text"] === "string"
       )
         return truncate(`${p["title"]} · ${p["text"]}`, 300);
-      if (isPreviousRunUnconfirmed(p)) return `WARNING: ${String(p["text"])}`;
+      if (isPreviousRunUnconfirmed(p) || isProcessScopeDescendantsStopped(p))
+        return `WARNING: ${String(p["text"])}`;
       if (
         sub === "status" &&
         detail?.["auth_status_stale"] === true &&
@@ -281,20 +294,6 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
   };
 }
 
-// Re-export the schema's protocol major at the stable CLI/MCP/ACP import path.
-import {
-  CONTROL_ACCOUNT_ORDER_HEADER,
-  CONTROL_ACCOUNT_POLICY_HEADER,
-  CONTROL_CAPABILITIES_HEADER,
-  CONTROL_CONTINUITY_DEGRADED_HEADER,
-  CONTROL_FAILURE_CODES_HEADER,
-  CONTROL_PROFILE_REASONS_HEADER,
-  CONTROL_PROTOCOL_MAJOR,
-  CONTROL_QUOTA_SOURCES_HEADER,
-  CONTROL_ROUTE_RECEIPT_HEADER,
-  readFailureCodesVersion,
-  type FailureCodesVersion,
-} from "@claudexor/schema";
 export { CONTROL_PROTOCOL_MAJOR };
 
 // Only the handshake of this concrete connection can expand its vocabulary.

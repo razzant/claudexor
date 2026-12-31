@@ -44,6 +44,7 @@ import {
   turnContinuityRecord,
 } from "./thread-continuity-context.js";
 import { continuationForRun } from "./continue-from-run.js";
+import { holdUnrecoveredRun } from "./orphan-sweeper.js";
 import { createRunTimeLimit } from "./run-time-limit.js";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
 import {
@@ -190,6 +191,7 @@ export function createDaemonAgentRunner(deps: {
       daemonRunScopeIndex(),
       ctx.jobId,
       deadlineHeld ? (marker) => ctx.deadlineScope!.attach(marker) : undefined,
+      p.scope.kind === "project" ? [repoRoot] : [],
     );
     const {
       executionRoot: threadExecutionRoot,
@@ -226,7 +228,14 @@ export function createDaemonAgentRunner(deps: {
         threads,
         // This job is already running: Stop reaches its thread worktree preparation.
         signal: ctx.signal,
-        preparation: { ...preparation, beforeUse: workFolder?.beforeUse },
+        preparation: {
+          ...preparation,
+          beforeUse: async (tree) => {
+            await workFolder?.beforeUse?.(tree);
+            await preparation.noteFolder?.(tree);
+          },
+          beforeProjectMutation: workFolder?.beforeProjectMutation,
+        },
       });
     });
     const executionRoot = p.execution.workspaceRoot ?? threadExecutionRoot;
@@ -316,7 +325,10 @@ export function createDaemonAgentRunner(deps: {
         onLiveAttempt: (attempt) => liveInputs.register(attempt),
         threadId,
         executionRoot,
-        continuation,
+        continuation:
+          continuation.retain && daemonRunScopeIndex().windowsJobsDir?.()
+            ? { ...continuation, onRetentionUnconfirmed: holdUnrecoveredRun }
+            : continuation,
         retryOf: p.retryOf ?? null,
         projectGitInitialization,
         unconfirmedPreviousRuns: workFolder?.unconfirmed,

@@ -20,7 +20,9 @@ import {
   type ScopeReapOptions,
   type ScopeReapOutcome,
 } from "@claudexor/core";
+import { emitBestEffort } from "@claudexor/event-log";
 import {
+  processScopeDescendantsStopped,
   RunProcessScopeOutcome,
   type RunProcessScopeOutcome as RunProcessScopeOutcomeType,
 } from "@claudexor/schema";
@@ -47,6 +49,12 @@ export interface RunScopeCustodian {
    * this run after a crash, and there is nothing to wait for.
    */
   recordFolder?(marker: string, folder: string): Promise<void> | undefined;
+  /**
+   * Windows Job path only: recheck and record an uninitialized repository root before
+   * auto-init mutates it (`git init`/baseline commit). No-op on POSIX and never called
+   * on an already-healthy Git repository.
+   */
+  beforeAutoInit?(marker: string, folder: string, signal?: AbortSignal): Promise<void>;
 }
 
 /**
@@ -277,6 +285,13 @@ export async function openRunScopeCustody(
     if (!announcedContext || recorded) return;
     recorded = true;
     await writeRunScopeFacts(announcedContext, marker, outcome);
+    if (outcome.prunedDescendants && !announcedContext.log.terminalCommitted()) {
+      try {
+        emitBestEffort(announcedContext.log, "harness.event", processScopeDescendantsStopped());
+      } catch {
+        // Best effort: never fail an already-terminal run on notice emission.
+      }
+    }
   };
   return {
     marker,

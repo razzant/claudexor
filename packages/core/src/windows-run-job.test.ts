@@ -8,12 +8,14 @@ import { Duplex, PassThrough } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { mintRunScopeMarker } from "./process-scope.js";
+import { withinRunScope, withinTerminalJobs } from "./run-spawn.js";
 import {
   cancelWindowsJob,
   openWindowsJobs,
   pendingWindowsJobs,
   settleWindowsJobs,
   spawnWindowsJob,
+  WINDOWS_JOB_UNCONFIRMED,
   windowsJobScope,
 } from "./windows-run-job.js";
 
@@ -202,4 +204,54 @@ it("drains both pipes after exit even when control is lost before empty", async 
   expect(data).toEqual(["out:last answer", "err:last diagnostic"]);
   expect(close.mock.calls).toEqual([[0, null]]);
   expect(await settleWindowsJobs(marker, 0)).toBe(false);
+});
+
+it("shares in-flight settlement across concurrent callers and forwards pruned", async () => {
+  const { marker, spawn, frame, control } = await fixture();
+  const child = spawn();
+  child.on("error", () => {});
+  await frame("ready");
+  await frame("started 202");
+  await frame("exit 0");
+  const prunedA = vi.fn();
+  const prunedB = vi.fn();
+  const first = settleWindowsJobs(marker, 5_000, prunedA);
+  const second = settleWindowsJobs(marker, 5_000, prunedB);
+  await frame("pruned");
+  await frame("empty");
+  expect(await Promise.all([first, second])).toEqual([true, true]);
+  expect(prunedA).toHaveBeenCalledTimes(1);
+  expect(prunedB).toHaveBeenCalledTimes(1);
+  control.destroy();
+});
+
+it("registers and retires placed terminal Jobs before launch and after settlement", async () => {
+  const marker = mintRunScopeMarker();
+  const active = new Set<string>([marker]);
+  const calls: Array<{
+    op: string;
+    marker: string;
+    folders?: readonly string[];
+    settled?: boolean;
+  }> = [];
+  await openWindowsJobs(marker, tmpdir(), active, undefined, {
+    open: async (m, folders) => {
+      calls.push({ op: "open", marker: m, folders });
+    },
+    finish: async (m, settled) => {
+      expect(active.has(m)).toBe(true);
+      calls.push({ op: "finish", marker: m, settled });
+    },
+  });
+  await withinRunScope(marker, async () => {
+    expect(await settleWindowsJobs(marker, 0)).toBe(true);
+    active.delete(marker);
+    const value = await withinTerminalJobs(async () => "ok", ["/proj-a/copy", "/proj-a/copy"]);
+    expect(value).toBe("ok");
+  });
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toMatchObject({ op: "open", folders: ["/proj-a/copy"] });
+  expect(calls[1]).toEqual({ op: "finish", marker: calls[0]!.marker, settled: true });
+  expect(active.size).toBe(0);
+  expect(WINDOWS_JOB_UNCONFIRMED).toContain("not confirmed");
 });

@@ -1,0 +1,26 @@
+import { expect, it } from "vitest";
+import {
+  isProcessScopeDescendantsStopped,
+  PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
+  PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE,
+  processScopeDescendantsStopped,
+} from "./process-scope-descendants-stopped.js";
+
+it("builds and recognizes the force-stopped descendants status payload by typed fields", () => {
+  const status = processScopeDescendantsStopped();
+  expect(status).toEqual({
+    type: "status",
+    source: "claudexor",
+    phase: "process_scope.descendants_stopped",
+    title: PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE,
+    text: PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
+  });
+  expect(isProcessScopeDescendantsStopped({ ...status, title: "other", text: "other" })).toBe(true);
+  for (const other of [
+    { ...status, type: "message" },
+    { ...status, source: "codex" },
+    { ...status, phase: "workspace.previous_run_unconfirmed" },
+    { type: "status", text: status.text },
+  ])
+    expect(isProcessScopeDescendantsStopped(other)).toBe(false);
+});

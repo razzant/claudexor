@@ -45,12 +45,23 @@ export async function ensureWriteModeGitBoundary(
   signal?: AbortSignal,
   ensureRepository: (
     repoRoot: string,
-    options: { signal?: AbortSignal },
+    options: { signal?: AbortSignal; beforeMutation?: () => Promise<AbortSignal | undefined> },
   ) => Promise<EnsureGitRepositoryResult> = ensureGitRepository,
+  onBeforeMutation?: (signal?: AbortSignal) => Promise<void> | undefined,
 ): Promise<GitPreconditionFailure | null> {
   if (repoRoot === NO_PROJECT_ROOT) return null;
   try {
-    const result = await ensureRepository(repoRoot, { signal });
+    const result = await ensureRepository(repoRoot, {
+      signal,
+      ...(onBeforeMutation
+        ? {
+            beforeMutation: async () => {
+              await onBeforeMutation(signal);
+              return signal;
+            },
+          }
+        : {}),
+    });
     if (result.initialized || result.baselineCommitted) {
       log.emit("project.git.initialized", {
         repo_root: repoRoot,
@@ -80,22 +91,32 @@ export async function ensureWriteModeGitBoundary(
     // is evidence that a provider process failed. A typed boundary-root
     // refusal (home/filesystem root, INV-075) names its own remediations —
     // forward them instead of the generic advice; the reason stays unchanged.
-    const refusal = error instanceof GitBoundaryRootRefusedError ? error : null;
+    const typedActions =
+      error instanceof GitBoundaryRootRefusedError
+        ? error.requiredActions
+        : error &&
+            typeof error === "object" &&
+            "requiredActions" in error &&
+            Array.isArray(error.requiredActions) &&
+            error.requiredActions.every((item): item is string => typeof item === "string") &&
+            error.requiredActions.length > 0
+          ? error.requiredActions
+          : null;
     const reason: RunReason = "workspace_unavailable";
     writeFailure(store, paths, {
       phase: "workspace",
       category: "project",
       safeMessage: message,
       runDir: paths.root,
-      nextActions: refusal
-        ? refusal.requiredActions
-        : prerequisite
+      nextActions:
+        typedActions ??
+        (prerequisite
           ? [error.capability.remediation ?? "Install Git and retry", "Retry the run"]
           : [
               "Check the project folder permissions",
               "Initialize git manually (git init)",
               "Retry the run",
-            ],
+            ]),
     });
     await store.writeTextAsync(
       join(paths.finalDir, "summary.md"),

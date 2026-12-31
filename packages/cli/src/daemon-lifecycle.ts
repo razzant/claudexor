@@ -14,7 +14,11 @@ import { reclaimClaudeModelScratch } from "@claudexor/harness-claude";
 import { loopStallMessage } from "./daemon-rare-history.js";
 import { logLine } from "./log-line.js";
 import { PidsSnapshotWriter, reapRecordedOrphans, writePidsSnapshot } from "./orphan-reaper.js";
-import { sweepOrphanWorkspaces, type OrphanRemoval } from "./orphan-sweeper.js";
+import {
+  sweepOrphanWorkspaces,
+  type OrphanRemoval,
+  type WindowsJobSweepCheck,
+} from "./orphan-sweeper.js";
 import { preparationQuietFor } from "./thread-preparation-scope.js";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type {
@@ -76,6 +80,8 @@ export async function runStartupCrashGc(
       settleDeadOwners(): Promise<string[]>;
       list?(): RunScopeEntry[];
       hasPendingWindowsJobs?(): Promise<boolean | undefined>;
+      windowsJobCheck?(): Promise<WindowsJobSweepCheck | undefined>;
+      windowsJobsDir?(): string | undefined;
     };
   },
 ): Promise<(signal: AbortSignal) => Promise<void>> {
@@ -104,15 +110,22 @@ export async function runStartupCrashGc(
     lifecycleDiagnostic(deps, { stage: "crash_gc_sweep", message: `sweep: ${action}` });
   let orphans: OrphanRemoval[] = [];
   try {
-    // Not all envelopes still name a preparation marker. Inventory their
-    // holders without changing files while an earlier Job may be writing.
-    const defer = await deps.runScopes?.hasPendingWindowsJobs?.();
+    // Not all envelopes still name a preparation marker. Keep global deletion
+    // protection while any earlier Job is pending, while recovering continuation
+    // custody for envelopes provably disjoint from pending tickets.
+    const windowsCheck = deps.runScopes?.windowsJobCheck
+      ? await deps.runScopes.windowsJobCheck()
+      : await deps.runScopes?.hasPendingWindowsJobs?.();
+    const defer = typeof windowsCheck === "boolean" ? windowsCheck : windowsCheck?.pending;
     if (defer) swept(`workspace sweep deferred: ${WINDOWS_JOB_UNCONFIRMED}`);
     const sweep = await sweepOrphanWorkspaces(
       deps.runScopes?.list
-        ? preparationQuietFor({ list: () => deps.runScopes?.list?.() ?? [] })
+        ? preparationQuietFor(
+            { list: () => deps.runScopes?.list?.() ?? [] },
+            deps.runScopes.windowsJobsDir?.(),
+          )
         : undefined,
-      defer,
+      windowsCheck,
     );
     sweep.actions.forEach(swept);
     orphans = sweep.orphans;

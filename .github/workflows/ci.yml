@@ -326,6 +326,7 @@ jobs:
         run: >
           pnpm vitest run packages/schema/src/schema.test.ts
           packages/schema/src/platform-auth-policy.test.ts
+          packages/schema/src/process-scope-descendants-stopped.test.ts
           packages/core/src/process-identity.test.ts
           packages/core/src/process-tree.test.ts
           packages/core/src/proc-windows-hide.test.ts

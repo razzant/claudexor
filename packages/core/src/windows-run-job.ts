@@ -11,6 +11,10 @@ import { isRunScopeMarkerName } from "./process-scope.js";
 
 // Only a scope opened by this daemon owns a Job. An inherited host marker
 // must not enroll setup, the quota poller or other shared launches.
+export interface TerminalJobRegistrar {
+  open(marker: string, folders: readonly string[]): Promise<void>;
+  finish(marker: string, settled: boolean): Promise<void>;
+}
 interface Job {
   stop(): void;
   empty: Promise<boolean>;
@@ -19,7 +23,9 @@ interface Scope {
   directory: string;
   boot: string | undefined;
   active?: Set<string>;
+  terminal?: TerminalJobRegistrar;
   live: Set<Job>;
+  settling?: Promise<boolean>;
   pruned?: boolean;
   lost: boolean;
   closed: boolean;
@@ -40,10 +46,19 @@ export async function openWindowsJobs(
   directory: string,
   active?: Set<string>,
   boot?: string,
+  terminal?: TerminalJobRegistrar,
 ): Promise<void> {
   if (!isRunScopeMarkerName(marker) || scopes.has(marker)) throw new Error("Invalid Job scope");
   await mkdir(directory, { recursive: true });
-  scopes.set(marker, { directory, active, boot, live: new Set(), lost: false, closed: false });
+  scopes.set(marker, {
+    directory,
+    active,
+    boot,
+    terminal,
+    live: new Set(),
+    lost: false,
+    closed: false,
+  });
 }
 
 /** Snapshot this association in the async launch context: a late continuation
@@ -88,12 +103,17 @@ export async function settleWindowsJobs(
   const scope = scopes.get(marker);
   if (!scope) return true;
   scope.closed = true;
-  const jobs = [...scope.live];
-  for (const job of jobs) job.stop();
-  const empty = await boundedEmpty(jobs, ms);
-  scopes.delete(marker);
+  if (!scope.settling) {
+    const jobs = [...scope.live];
+    for (const job of jobs) job.stop();
+    scope.settling = boundedEmpty(jobs, ms).then((empty) => {
+      scopes.delete(marker);
+      return empty && !scope.lost;
+    });
+  }
+  const settled = await scope.settling;
   if (scope.pruned) onPruned?.();
-  return empty && !scope.lost;
+  return settled;
 }
 
 /** Creation was authorized but the helper could not report the actual exit. */

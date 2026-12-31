@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { makeOutcomeFacts, previousRunUnconfirmed, RunEvent } from "@claudexor/schema";
+import {
+  makeOutcomeFacts,
+  previousRunUnconfirmed,
+  processScopeDescendantsStopped,
+  RunEvent,
+} from "@claudexor/schema";
 import { DaemonClient } from "@claudexor/daemon";
 import { followCommand } from "./ops-commands.js";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
@@ -214,6 +219,11 @@ describe("claudexor follow", () => {
 
   it("prints an earlier run that may still have a process here as a warning (#888)", () => {
     const payload = previousRunUnconfirmed(["run-earlier"]);
+    expect(formatRunEventLine({ type: "harness.event", payload })).toBe(`WARNING: ${payload.text}`);
+  });
+
+  it("prints force-stopped Windows Job descendants as a warning", () => {
+    const payload = processScopeDescendantsStopped();
     expect(formatRunEventLine({ type: "harness.event", payload })).toBe(`WARNING: ${payload.text}`);
   });
 

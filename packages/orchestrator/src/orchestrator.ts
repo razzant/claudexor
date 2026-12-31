@@ -2917,6 +2917,8 @@ export class Orchestrator {
         runId,
         mode,
         prepSignal(input),
+        undefined,
+        (sig) => this.deps.runScopes?.beforeAutoInit?.(input.runScopeMarker ?? "", execRoot, sig),
       );
       if (gitPreconditionError) {
         return {
@@ -4514,6 +4516,8 @@ export class Orchestrator {
         runId,
         mode,
         prepSignal(input),
+        undefined,
+        (sig) => this.deps.runScopes?.beforeAutoInit?.(input.runScopeMarker ?? "", execRoot, sig),
       );
       if (gitPreconditionError) {
         return {

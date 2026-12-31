@@ -7993,43 +7993,68 @@ and ticket paths, so the Windows command-line limit can be reached earlier.
 A target exit and pipe drain can finish one command while its descendants remain
 in the run. Cancellation stops that launch's Job. At the run barrier the daemon
 closes scope admission, requests termination of remaining Jobs and awaits their
-zero active-process counts within the same settlement budget. The helper also
-terminates on daemon loss or control disconnect. Losing the host above a surviving
-daemon is not such a disconnect. A service that starts work outside this process
-lineage is not covered. A zero count proves neither that the intended files were
-finished nor that a capture made inside the run was quiescent. In particular a
-delayed second write can be prevented, leaving only the first. When stopping
-remaining descendants after root exit, the helper reports this to the daemon;
-`final/process_scope.yaml` then warns that work may be partial. Settlement does
-not change the command verdict or make deferred messages eligible on Windows.
-The compact API summary does not carry the full reason. A command in the
-CLI stream can report `windows_job_pending` beside its actual exit: that exit
-alone is not sufficient to release a Claude session writer. Supervision loss
-after launch is not a failed spawn or evidence of direct exit.
-After the barrier, Git checks of an unfinished copy and its disposal each use
-a fresh bounded Job scope. A late callback still holds its closed scope, which
-cannot launch more commands. A lost cleanup ticket has no folder placement.
+zero active-process counts within the same settlement budget, keeping the scope's
+active registration until settlement completes. The helper also terminates on
+daemon loss or control disconnect. Losing the host above a surviving daemon is
+not such a disconnect. A service that starts work outside this process lineage is
+not covered. A zero count proves neither that the intended files were finished nor
+that a capture made inside the run was quiescent. In particular a delayed second
+write can be prevented, leaving only the first. When stopping remaining
+descendants after root exit, the helper reports this to the daemon;
+`final/process_scope.yaml` records that work may be partial, and before deferred
+terminal commit the run emits a standard `harness.event` warning (`type: status`,
+`source: claudexor`, `phase: process_scope.descendants_stopped`) so timelines,
+live streams, compact CLI output and `claudexor inspect` surface the warning
+without widening the strict `ControlProcessScope` wire schema. Settlement does not
+change the command verdict or make deferred messages eligible on Windows. A
+command in the CLI stream can report `windows_job_pending` beside its actual exit:
+that exit alone is not sufficient to release a Claude session writer. Supervision
+loss after launch is not a failed spawn or evidence of direct exit.
+After the barrier, Git checks of an unfinished copy and its disposal each use a
+fresh bounded Job scope (`withinTerminalJobs`) that records its known folder
+placement before launch and retires on clean settlement. A late callback inside a
+settled run scope is refused without falling back outside Job protection. On
+Windows only, thread preparation (`threadPreparationScope`) records its known
+folders before mutating launches, and both fresh-envelope auto-init
+(`beforeAutoInit`) and isolated-thread auto-init (`beforeProjectMutation`)
+recheck uninitialized repository roots against pending tickets before running
+`git init` (healthy Git repositories skip `beforeMutation`, so fresh-copy work
+is unaffected, and POSIX behavior is unchanged).
 
 Before permission to create the target the helper exclusively creates a unique
 `daemon/windows-jobs/<marker>.<nonce>[.<boot>.<checksum>].pending`. The name
 carries any boot evidence at creation, with no second write. The helper retires it only on
-non-launch or after measuring zero. Unknown termination leaves the scope incomplete;
-a lost helper can trigger kernel cleanup without clearing the ticket. Before
-reusing a folder the daemon checks tickets outside scheduler-owned live scopes
-against recorded folders by filesystem identity. A match, missing placement or
-unreadable comparison refuses reuse (`workspace_still_in_use`) until cleanup;
-a missing placement can therefore hold unrelated reused folders too. An
-unconfirmed Job holds preparation handoff and release. While earlier tickets
-remain, startup workspace sweep and thread purge defer even unrelated cleanup
-because not all envelopes or lanes retain their scope marker. At such a startup
-the sweep only inventories envelope holders. Until a restart runs recovery,
-Continue refuses chains with those holders (all chains if the inventory was
-incomplete). Otherwise a missing retention pointer could silently give the
-successor a fresh copy without the interrupted edits. Even after all tickets
-clear, a Windows sweep that cannot recover a pointer (including when a reused
-PID looks like a live owner) keeps the affected holder blocked until a successful
-startup sweep. If traversal or custody reads cannot identify the holders, this
-can block all Continue requests; check startup diagnostics before retrying.
+non-launch or after measuring zero; a pause or folder rename never clears a ticket.
+Unknown termination leaves the scope incomplete; a lost helper can trigger kernel
+cleanup without clearing the ticket. Both folder reuse and startup Continue
+custody recovery share one folder-comparison rule: tickets outside live scopes are
+checked against recorded folders using native realpath resolution, directory
+device/inode identity and conservative Windows case/short-name handling. A
+provably different target — including a not-yet-created isolated thread worktree
+(`ENOENT`) when the pending ticket's existing directory is elsewhere, or another
+project's copy — is allowed. A matching alias (symlink, junction, case), dangling
+link, unresolved parent traversal, missing placement, disappeared/renamed user
+folder (even one whose suffix mimics a runtime path outside this daemon's
+canonical config directory) or unreadable comparison refuses reuse
+(`workspace_still_in_use`) until cleanup; only absent engine-owned runtime trees
+strictly under this daemon's resolved config directory can be distinguished from
+another path. An unconfirmed Job holds
+preparation handoff and release. While earlier tickets remain, global deletion
+protection stays on: startup workspace sweep releases or deletes no orphans,
+skips read-only tmp-home deletion, and thread purge defers even unrelated cleanup
+because not all envelopes or lanes retain their scope marker. At such a startup,
+the sweep still recovers continuation custody pointers for dead-owner envelopes
+whose folder is provably disjoint from every pending ticket, while holding
+affected, unplaced, live-owner or unreadable envelopes. On Windows, a live run
+whose unfinished copy cannot be checked or retained before restart is also held
+in memory (`holdUnrecoveredRun`). Until a restart runs recovery, Continue refuses
+chains with held `holder_run_id` entries (all chains if inventory was incomplete),
+even if a pending ticket disappears belatedly, so a missing retention pointer
+never silently gives the successor a fresh copy without the interrupted edits. Even after
+all tickets clear, a Windows sweep that cannot recover a pointer (including when a
+reused PID looks like a live owner) keeps the affected holder blocked until a
+successful startup sweep. If traversal or custody reads cannot identify the holders,
+this can block all Continue requests; check startup diagnostics before retrying.
 
 Under root authority, before purge replay and the sweep, the daemon measures
 one Windows boot stamp for recovery and new launches. It archives a ticket in

@@ -42,7 +42,8 @@ import { reapSources } from "./run-scope-index-rows.js";
 export function daemonPreparationQuiet(index: DaemonRunScopeIndex): PreparationQuietRead {
   return preparationQuietFor(
     index,
-    process.platform === "win32" ? join(daemonDir(), "windows-jobs") : undefined,
+    index.windowsJobsDir?.() ??
+      (process.platform === "win32" ? join(daemonDir(), "windows-jobs") : undefined),
   );
 }
 
@@ -76,6 +77,8 @@ export interface ThreadPreparationScope {
    * it before handing the tree over, and after a failure before its release. */
   settleScope: () => Promise<ScopeReapOutcome | null>;
   quiet: PreparationQuietRead;
+  /** Record a folder this preparation touches (before or after scope opening). */
+  noteFolder?: (folder: string) => Promise<void>;
   /** After the turn failed before its run: the scope is settled (if it was not
    * yet), then the same error is returned to throw. */
   closeAfter(error: unknown): Promise<unknown>;
@@ -86,12 +89,22 @@ export function threadPreparationScope(
   jobId: string,
   /** run-deadline/1: hand the marker to the run's warden before the first Git child. */
   onOpened?: (marker: string) => Promise<void>,
+  /** Known folders this preparation may touch (recorded durably before first launch). */
+  initialFolders: readonly string[] = [],
 ): ThreadPreparationScope {
   const scopeId = `${PREPARATION_ID}${jobId}`;
   const quiet = daemonPreparationQuiet(index);
+  // POSIX preparations own their hold via preparation.json and never place folders in the
+  // scope index (#888); Windows Job tickets outlive preparation.json so folders are placed there.
+  const tracksFolders = Boolean(index.windowsJobsDir?.());
+  const noted = new Set<string>(tracksFolders ? initialFolders.filter(Boolean) : []);
   let marker: string | null = null;
   let opened: Promise<{ marker: string }> | null = null;
   let settlement: Promise<ScopeReapOutcome | null> | null = null;
+  const record = async (m: string, folder: string): Promise<void> => {
+    const writing = index.recordFolder?.(m, folder);
+    if (writing) await writing;
+  };
   const settle = (): Promise<ScopeReapOutcome | null> => {
     if (marker === null) return Promise.resolve(null);
     settlement ??= index.settle(scopeId, marker);
@@ -100,10 +113,18 @@ export function threadPreparationScope(
   return {
     quiet,
     settleScope: settle,
+    noteFolder: tracksFolders
+      ? async (folder: string) => {
+          if (!folder || noted.has(folder)) return;
+          noted.add(folder);
+          if (marker) await record(marker, folder);
+        }
+      : undefined,
     // Once: the turn's Git preflight may open it before the worktree preparation.
     openScope: () =>
       (opened ??= (async () => {
         ({ marker } = await index.open(scopeId, { requireDurable: true }));
+        for (const folder of noted) await record(marker, folder);
         await onOpened?.(marker);
         return { marker };
       })()),

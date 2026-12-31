@@ -2,6 +2,8 @@ import {
   attachmentReadFact,
   isTerminalLifecycle,
   acceptedReceiptMetadata,
+  PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
+  PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE,
   taskGroupReceiptMetadata,
   type ModeKind,
   type RunOutcomeFacts,
@@ -47,9 +49,30 @@ export function terminalRunDetailLines(detail: Record<string, unknown> | null): 
       ? failure.nextActions.map((action) => `  next: ${action}`)
       : []),
     ...terminalRunRouteLines(detail),
+    ...terminalProcessScopeWarningLines(detail),
     ...terminalDelegationLines(projectDelegation(detail)),
     ...creditAdmissionLines(creditAttempts(detail)),
   ];
+}
+
+function terminalProcessScopeWarningLines(detail: Record<string, unknown> | null): string[] {
+  const timeline = detail?.["timeline"];
+  if (!Array.isArray(timeline)) return [];
+  const hit = timeline.find((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const row = entry as Record<string, unknown>;
+    return (
+      row["type"] === "harness.event" &&
+      row["severity"] === "warning" &&
+      row["title"] === PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE
+    );
+  }) as Record<string, unknown> | undefined;
+  if (!hit) return [];
+  const text =
+    typeof hit["detail"] === "string" && hit["detail"].trim()
+      ? hit["detail"].trim()
+      : PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT;
+  return [`  warning: ${text}`];
 }
 
 /** Disclose engine substitutions and declared access limits in the ordinary CLI result. */

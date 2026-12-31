@@ -28,6 +28,13 @@ import {
   processBirthReader,
 } from "./lib/win32-observed-processes.mjs";
 import { jobTicketName } from "../packages/core/dist/windows-job-ticket.js";
+import {
+  mintRunScopeMarker,
+  openWindowsJobs,
+  runCaptureRaw,
+  settleWindowsJobs,
+  withinRunScope,
+} from "../packages/core/dist/index.js";
 
 const daemonEntry = resolve(import.meta.dirname, "../packages/cli/dist/claudexord.js");
 const observer = resolve(
@@ -87,9 +94,38 @@ async function fixture(role, dir) {
   process.exitCode = 1;
 }
 
+async function editB(dir) {
+  const file = (name) => join(dir, name);
+  assert.equal(read(change), "fake-implement deterministic change\n");
+  writeFileSync("B_EDITED_MARKER.txt", "edited-before-crash");
+  writeFileSync(
+    file("ready.json.tmp"),
+    JSON.stringify({ pid: process.pid, parent: process.ppid, cwd: process.cwd() }),
+  );
+  renameSync(file("ready.json.tmp"), file("ready.json"));
+  const deadline = performance.now() + 120_000;
+  while (performance.now() < deadline) {
+    if (!existsSync(dir) || existsSync(file("cleanup")) || existsSync(file("finish"))) return;
+    await delay(25);
+  }
+  writeFileSync(file("edit-b.timeout"), "watchdog");
+  process.exitCode = 1;
+}
+
+function verifyB(dir) {
+  const content = read("B_EDITED_MARKER.txt");
+  assert.equal(content, "edited-before-crash");
+  appendFileSync(
+    join(dir, "observed.jsonl"),
+    `${JSON.stringify({ cwd: realpathSync.native(process.cwd()), content })}\n`,
+  );
+}
+
 function prepare(root) {
-  const [repo, config, home, temp] = ["repo", "c", "h", "temp"].map((name) => join(root, name));
-  for (const dir of [repo, config, home, temp]) mkdirSync(dir);
+  const [repo, repoB, config, home, temp] = ["repo", "repo-b", "c", "h", "temp"].map((name) =>
+    join(root, name),
+  );
+  for (const dir of [repo, repoB, config, home, temp]) mkdirSync(dir);
   const gitBin = process.env.PATH.split(delimiter).find(
     (dir) => dir && existsSync(join(dir, "git.exe")),
   );
@@ -137,25 +173,29 @@ function prepare(root) {
     join(config, "config.yaml"),
     JSON.stringify({ harnesses, credential_profiles: [] }),
   );
-  const git = (...args) =>
-    execFileSync(join(gitBin, "git.exe"), args, {
-      cwd: repo,
-      env,
-      windowsHide: true,
-      timeout: 15_000,
-    });
-  git("init", "-q");
-  git(
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=test@example.invalid",
-    "commit",
-    "--allow-empty",
-    "-qm",
-    "fixture",
-  );
-  return { repo, config, env };
+  const initGit = (cwd) => {
+    const git = (...args) =>
+      execFileSync(join(gitBin, "git.exe"), args, {
+        cwd,
+        env,
+        windowsHide: true,
+        timeout: 15_000,
+      });
+    git("init", "-q");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-qm",
+      "fixture",
+    );
+  };
+  initGit(repo);
+  initGit(repoB);
+  return { repo, repoB, config, env };
 }
 
 function connect(config) {
@@ -166,7 +206,7 @@ function connect(config) {
   assert.equal(tokenPath, join(dir, "token"));
   const token = read(tokenPath).trim();
   assert(token.length > 0);
-  return async (path, body) => {
+  const raw = async (path, body) => {
     const response = await fetch(`http://${host}:${port}/v2${path}`, {
       method: body ? "POST" : "GET",
       redirect: "error",
@@ -181,9 +221,15 @@ function connect(config) {
       body: JSON.stringify(body),
     });
     const text = await response.text();
-    assert(response.ok, `${path} ${response.status}: ${text}`);
-    return JSON.parse(text);
+    return { status: response.status, ok: response.ok, text, body: text ? JSON.parse(text) : null };
   };
+  const api = async (path, body) => {
+    const result = await raw(path, body);
+    assert(result.ok, `${path} ${result.status}: ${result.text}`);
+    return result.body;
+  };
+  api.raw = raw;
+  return api;
 }
 
 async function exercise(root) {
@@ -194,7 +240,7 @@ async function exercise(root) {
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     throw error;
   }
-  const { repo, config, env } = sandbox;
+  const { repo, repoB, config, env } = sandbox;
   const births = processBirthReader(observer, Infinity, (file, args, opts) =>
     spawnSync(file, args, { ...opts, cwd: root, env }),
   );
@@ -385,12 +431,241 @@ async function exercise(root) {
         if (scenario === "success") {
           const record = read(join(result.summary.runDir, "final", "process_scope.yaml"));
           assert.match(record, /work may be partial/);
+          assert(
+            result.timeline.some(
+              (row) =>
+                row.type === "harness.event" &&
+                row.severity === "warning" &&
+                row.title === "Background processes force-stopped at run end" &&
+                /may be partial/i.test(row.detail ?? ""),
+            ),
+            `success: missing pruned-descendants warning in timeline`,
+          );
         }
       }
       console.log(
         `${scenario}: ${expected}, checks=${result.runFacts?.outcome.checks ?? "unknown"}, both gone, bytes=${read(target)}`,
       );
       originals = [];
+    }
+
+    // Neighboring projects A/B on the same Windows boot: a pending ticket for A must
+    // refuse A (409) without blocking first isolated thread creation in B (ENOENT before
+    // creation), direct work in B, or Continue on B adopting B's previously edited copy.
+    await api("/projects", { root: repo });
+    await api("/projects", { root: repoB });
+    const waitTerminal = (runId, label) =>
+      until(`${label}: terminal`, async () => {
+        const result = await api(`/runs/${runId}`);
+        return (
+          ["succeeded", "failed", "cancelled", "interrupted"].includes(result.summary.state) &&
+          result
+        );
+      });
+    const aDir = join(root, "neighbor-a");
+    const bDir = join(root, "neighbor-b");
+    const verifyDir = join(root, "neighbor-b-verify");
+    for (const d of [aDir, bDir, verifyDir]) {
+      mkdirSync(d);
+      dirs.push(d);
+    }
+    rmSync(join(repo, change), { force: true });
+    const runB = await api("/runs", {
+      prompt: "Create interrupted edited copy in project B",
+      scope: { kind: "project", root: repoB },
+      mode: "agent",
+      review: false,
+      harnesses: ["fake-implement"],
+      primaryHarness: "fake-implement",
+      tests: [
+        {
+          program: process.execPath,
+          args: [import.meta.filename, "edit-b", bDir],
+          envAllowlist: [],
+        },
+      ],
+    });
+    assert(runB.runId, "project B isolated run did not start");
+    const turnA = await api(`/threads/${thread.id}/turns`, {
+      prompt: "Hold project A on same boot",
+      mode: "agent",
+      review: false,
+      attempts: 1,
+      tests: [
+        {
+          program: process.execPath,
+          args: [import.meta.filename, "gate", aDir],
+          envAllowlist: [],
+        },
+      ],
+    });
+    assert(turnA.runId, "project A turn did not start");
+    await until("neighbor-a and neighbor-b ready", async () => {
+      if (existsSync(join(aDir, "writer.json")) && existsSync(join(bDir, "ready.json")))
+        return true;
+      for (const id of [runB.runId, turnA.runId]) {
+        const st = (await api(`/runs/${id}`)).summary.state;
+        if (["succeeded", "failed", "cancelled", "interrupted"].includes(st))
+          throw new Error(`Neighbor run ${id} ended early: ${st}`);
+      }
+    });
+    const aGate = { ...JSON.parse(read(join(aDir, "gate.json"))), role: "gate" };
+    const aWriter = { ...JSON.parse(read(join(aDir, "writer.json"))), role: "writer" };
+    const bReady = { ...JSON.parse(read(join(bDir, "ready.json"))), role: "edit-b" };
+    const bCopyPath = realpathSync.native(bReady.cwd);
+    assert.notEqual(
+      bCopyPath,
+      realpathSync.native(repoB),
+      "runB must run in an isolated copy, not live repoB",
+    );
+    assert.equal(
+      existsSync(join(repoB, "B_EDITED_MARKER.txt")),
+      false,
+      "B_EDITED_MARKER.txt must not appear in live repoB",
+    );
+    originals = observeProcesses([aGate, aWriter, bReady], births);
+    const tickets = join(config, "daemon", "windows-jobs");
+    const liveTicketA = readdirSync(tickets).find(
+      (name) => name.startsWith(`${aGate.marker}.`) && name.endsWith(".pending"),
+    );
+    assert(liveTicketA, "missing live native ticket for project A");
+    await killDaemon();
+    await expectProcessesGone(originals, births, 10_000, "neighbor processes survived crash");
+    originals = [];
+    // Wait for both killed helpers to clear their live tickets before planting the
+    // simulated same-boot pending ticket for project A (already placed on repo in run-scopes.json).
+    await until(
+      "old helpers cleared tickets",
+      () => readdirSync(tickets).every((name) => !name.endsWith(".pending")),
+      10_000,
+    );
+    writeFileSync(join(tickets, liveTicketA), "");
+    await start();
+    assert(existsSync(join(tickets, liveTicketA)), "same-boot ticket for A must stay pending");
+
+    const refusedA = await api.raw("/runs", {
+      prompt: "Live reuse of project A while ticket pending",
+      scope: { kind: "project", root: repo },
+      execution: { isolation: "live" },
+      mode: "agent",
+      review: false,
+      attempts: 1,
+      harnesses: ["fake-implement"],
+      primaryHarness: "fake-implement",
+    });
+    assert.equal(
+      refusedA.status,
+      409,
+      `expected 409 on project A, got ${refusedA.status}: ${refusedA.text}`,
+    );
+    assert.equal(refusedA.body?.code, "workspace_still_in_use");
+
+    // First isolated thread in project B (tree does not exist yet -> ENOENT before creation).
+    const threadB = await api("/threads", {
+      scope: { kind: "project", root: repoB },
+      mode: "agent",
+      workspace: "isolated",
+      primaryHarness: "fake-implement",
+      eligibleHarnesses: ["fake-implement"],
+    });
+    const turnB = await api(`/threads/${threadB.id}/turns`, {
+      prompt: "First isolated thread turn in project B",
+      mode: "agent",
+      review: false,
+      attempts: 1,
+    });
+    assert(turnB.runId, "first isolated thread turn in B did not start");
+    const turnBResult = await waitTerminal(turnB.runId, "project B first isolated thread");
+    assert.equal(turnBResult.summary.state, "succeeded");
+
+    // Direct work in project B succeeds while A's ticket is pending.
+    const liveB = await api("/runs", {
+      prompt: "Live work in project B",
+      scope: { kind: "project", root: repoB },
+      execution: { isolation: "live" },
+      mode: "agent",
+      review: false,
+      attempts: 1,
+      harnesses: ["fake-implement"],
+      primaryHarness: "fake-implement",
+    });
+    assert(liveB.runId, "live run in B did not start");
+    const liveBResult = await waitTerminal(liveB.runId, "project B live work");
+    assert.equal(liveBResult.summary.state, "succeeded");
+
+    // Continue on project B adopts B's previously edited copy over HTTP on the same boot.
+    assert.equal((await api(`/runs/${runB.runId}`)).summary.state, "interrupted");
+    const continuedB = await api("/runs", {
+      prompt: "Continue project B edited copy",
+      continueFrom: runB.runId,
+      review: false,
+      tests: [
+        {
+          program: process.execPath,
+          args: [import.meta.filename, "verify-b", verifyDir],
+          envAllowlist: [],
+        },
+      ],
+    });
+    assert(continuedB.runId, "Continue on project B did not start");
+    const continuedBResult = await waitTerminal(continuedB.runId, "project B Continue");
+    assert.equal(continuedBResult.summary.state, "succeeded");
+    assert.equal(continuedBResult.runFacts.outcome.checks, "passed");
+    const verifiedB = read(join(verifyDir, "observed.jsonl"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert(verifiedB.length >= 1, "verify-b gate did not run");
+    for (const entry of verifiedB) assert.equal(entry.content, "edited-before-crash");
+    assert.equal(
+      verifiedB[0].cwd,
+      bCopyPath,
+      "Continue candidate gate must run in runB's original edited copy",
+    );
+    console.log(
+      "neighbor-a/b: A refused (409), B isolated thread + live + Continue with edited copy succeeded",
+    );
+
+    // Clean up A's simulated ticket and prove A unblocks.
+    rmSync(join(tickets, liveTicketA), { force: true });
+    rmSync(join(repo, change), { force: true });
+    const unblockedA = await api("/runs", {
+      prompt: "Project A after ticket cleared",
+      scope: { kind: "project", root: repo },
+      execution: { isolation: "live" },
+      mode: "agent",
+      review: false,
+      attempts: 1,
+      harnesses: ["fake-implement"],
+      primaryHarness: "fake-implement",
+    });
+    const unblockedResult = await waitTerminal(unblockedA.runId, "project A unblocked");
+    assert.equal(unblockedResult.summary.state, "succeeded");
+
+    // Refusal before launch without uncontained fallback when Job ticket creation fails.
+    const blockedJobs = join(root, "blocked-jobs");
+    const refusalProof = join(root, "refused-proof.txt");
+    const refusalMarker = mintRunScopeMarker();
+    await openWindowsJobs(refusalMarker, blockedJobs);
+    rmSync(blockedJobs, { recursive: true, force: true });
+    writeFileSync(blockedJobs, "block ticket directory");
+    try {
+      await assert.rejects(
+        withinRunScope(refusalMarker, () =>
+          runCaptureRaw(process.execPath, [
+            "-e",
+            `require("node:fs").writeFileSync(${JSON.stringify(refusalProof)}, "RAN")`,
+          ]),
+        ),
+      );
+      assert.equal(
+        existsSync(refusalProof),
+        false,
+        "command must not start outside Job protection",
+      );
+      console.log("refusal-before-launch: target never started, zero bytes written");
+    } finally {
+      await settleWindowsJobs(refusalMarker, 5000);
     }
   } finally {
     if (daemon?.pid && daemon.exitCode === null && daemon.signalCode === null) await killDaemon();
@@ -403,6 +678,10 @@ async function exercise(root) {
 if (process.platform !== "win32") throw new Error("This test requires native Windows");
 if (["gate", "writer"].includes(process.argv[2])) {
   await fixture(process.argv[2], process.argv[3]);
+} else if (process.argv[2] === "edit-b") {
+  await editB(process.argv[3]);
+} else if (process.argv[2] === "verify-b") {
+  verifyB(process.argv[3]);
 } else {
   for (const entry of [daemonEntry, observer]) assert(existsSync(entry), `Build missing: ${entry}`);
   await exercise(mkdtempSync(join(realpathSync.native(tmpdir()), "cx-wj-")));

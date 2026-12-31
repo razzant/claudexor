@@ -107,6 +107,8 @@ export async function ensureThreadWorktree(
     /** Told the tree's address before anything there is released, made or run. A throw refuses
      * the preparation and leaves all as it was. */
     beforeUse?: (tree: string) => Promise<void>;
+    /** Called before auto-initializing an uninitialized project root (not on healthy Git). */
+    beforeProjectMutation?: () => Promise<void>;
     /** Test seam: the platform whose step-boundary rule applies (`userLockStep`). */
     platform?: NodeJS.Platform;
   } = {},
@@ -164,7 +166,10 @@ export async function ensureThreadWorktree(
     // (INV-075). In-place read-only work remains untouched.
     const gitInitialization = await ensureGitRepository(projectRoot, {
       signal: stepSignal,
-      beforeMutation: begin,
+      beforeMutation: async () => {
+        await options.beforeProjectMutation?.();
+        return begin();
+      },
       ...(platform ? { platform } : {}),
     });
     if (gitInitialization.initialized || gitInitialization.baselineCommitted)

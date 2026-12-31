@@ -1,7 +1,238 @@
-import { pendingWindowsJobs } from "@claudexor/core";
-import { stat } from "node:fs/promises";
+import { realpath } from "node:fs";
+import { lstat, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import {
+  openWindowsJobs,
+  pendingWindowsJobs,
+  recoverWindowsJobs,
+  settleWindowsJobs,
+  type TerminalJobRegistrar,
+} from "@claudexor/core";
+import { userConfigDir } from "@claudexor/util";
+import { absentPath } from "@claudexor/workspace";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type { UnclearedRun } from "./run-scope-recheck.js";
+import type { WindowsJobSweepCheck } from "./orphan-sweeper.js";
+
+const realpathNative = promisify(realpath.native);
+
+export interface InspectedWindowsFolder {
+  path: string;
+  id?: string;
+  gone?: true;
+  missingTail?: readonly string[];
+}
+
+export interface WindowsTicketScopeContext {
+  directory: string;
+  entries: () => readonly RunScopeEntry[];
+  active: ReadonlySet<string>;
+  /** This daemon's runtime config root (defaults to `userConfigDir()`). */
+  runtimeRoot?: string;
+}
+
+export interface WindowsTicketScanCache {
+  pending?: Set<string> | null;
+  folders: Map<string, Promise<InspectedWindowsFolder | null>>;
+  runtimeRoot?: Promise<string | undefined>;
+}
+
+function createWindowsTicketScanCache(): WindowsTicketScanCache {
+  return { folders: new Map() };
+}
+
+function canonicalKey(path: string, platform: NodeJS.Platform = process.platform): string {
+  let normalized = path;
+  if (platform === "win32") {
+    if (/^\\\\\?\\UNC\\/i.test(normalized)) normalized = `\\\\${normalized.slice(8)}`;
+    else if (/^\\\\\?\\[A-Za-z]:\\/.test(normalized)) normalized = normalized.slice(4);
+    normalized = normalized.replace(/\//g, "\\");
+    while (normalized.length > 3 && normalized.endsWith("\\")) normalized = normalized.slice(0, -1);
+    return normalized
+      .split("\\")
+      .map((segment, index) => (index === 0 ? segment : segment.replace(/[. ]+$/, "")))
+      .join("\\")
+      .toLowerCase();
+  }
+  while (normalized.length > 1 && normalized.endsWith("/")) normalized = normalized.slice(0, -1);
+  return normalized;
+}
+
+/** Engine-owned runtime tree under this daemon's resolved config root only.
+ * A user folder with a matching suffix outside `runtimeRoot` never qualifies. */
+function ownedRuntimeSubpath(
+  folder: string,
+  runtimeRoot: string | undefined,
+  platform: NodeJS.Platform,
+): boolean {
+  if (!runtimeRoot) return false;
+  const sep = platform === "win32" ? "\\" : "/";
+  const base = canonicalKey(runtimeRoot, platform);
+  const key = canonicalKey(folder, platform);
+  const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+  if (!key.startsWith(prefix)) return false;
+  const rest = key.slice(prefix.length).split(sep);
+  if (rest.some((segment) => !segment || segment === "." || segment === "..")) return false;
+  if (
+    rest.length === 5 &&
+    rest[0] === "projects" &&
+    /^[0-9a-f]{64}$/i.test(rest[1]!) &&
+    rest[2] === "threads" &&
+    rest[4] === "tree"
+  )
+    return true;
+  if (
+    rest.length === 6 &&
+    rest[0] === "projects" &&
+    /^[0-9a-f]{64}$/i.test(rest[1]!) &&
+    rest[2] === "workspaces" &&
+    rest[5] === "tree"
+  )
+    return true;
+  return (
+    rest.length === 5 && rest[0] === "one-shot" && rest[1] === "workspaces" && rest[4] === "tree"
+  );
+}
+
+/** Resolve aliases (symlinks, junctions, subst, 8.3 short names, case) and distinguish
+ * genuine absence (`ENOENT` with a clean existing directory ancestor) from dangling links,
+ * `..` traversals over missing segments, non-directories, or unreadable paths. */
+async function inspectWindowsFolder(
+  folder: string,
+  signal?: AbortSignal,
+): Promise<InspectedWindowsFolder> {
+  if (signal?.aborted) throw signal.reason;
+  if (!folder) throw new Error("Empty folder path");
+  try {
+    const resolved = await realpathNative(folder);
+    const at = await stat(resolved, { bigint: true });
+    return at.ino && at.isDirectory()
+      ? { path: resolved, id: `${at.dev}:${at.ino}` }
+      : { path: resolved };
+  } catch (error) {
+    if (!absentPath(error)) throw error;
+    const link = await lstat(folder).catch((lerr: unknown) => {
+      if (absentPath(lerr)) return null;
+      throw lerr;
+    });
+    if (link) throw new Error(`Unresolved link at ${folder}`);
+    if (folder.split(/[\\/]/).includes(".."))
+      throw new Error(`Unresolved parent traversal in ${folder}`);
+    const parent = dirname(folder);
+    const name = basename(folder);
+    if (parent === folder) throw error;
+    const base = await inspectWindowsFolder(parent, signal);
+    if (!base.gone && !base.id)
+      throw new Error(`Ancestor directory identity unavailable for ${folder}`);
+    if (name === "." || name === "") return { ...base, gone: true };
+    return {
+      path: join(base.path, name),
+      gone: true,
+      missingTail: [...(base.missingTail ?? []), name],
+    };
+  }
+}
+
+/** Shared rule for both reuse and startup recovery: returns false ONLY when `target`
+ * is provably different from `recorded`. Never clears a ticket on absence or rename. */
+export function windowsFoldersMayOverlap(
+  target: InspectedWindowsFolder,
+  recorded: InspectedWindowsFolder,
+  platform: NodeJS.Platform = process.platform,
+  runtimeRoot?: string,
+): boolean {
+  if (canonicalKey(target.path, platform) === canonicalKey(recorded.path, platform)) return true;
+  if (recorded.id) {
+    if (target.id) return target.id === recorded.id;
+    // Recorded directory exists on disk; a genuinely absent target cannot be it.
+    return !target.gone;
+  }
+  if (!recorded.gone) return true;
+  // A missing user folder may have been renamed to target. Only absent engine-owned
+  // trees under this daemon's real runtime namespace can be ruled out on another path.
+  if (!ownedRuntimeSubpath(recorded.path, runtimeRoot, platform)) return true;
+  if (platform === "win32") {
+    const ambiguous = (segments?: readonly string[]) =>
+      segments?.some((segment) => segment.includes("~")) === true;
+    if (ambiguous(recorded.missingTail) || ambiguous(target.missingTail)) return true;
+  }
+  return false;
+}
+
+function inspectCached(
+  folder: string,
+  signal: AbortSignal | undefined,
+  cache?: WindowsTicketScanCache,
+): Promise<InspectedWindowsFolder | null> {
+  if (cache?.folders.has(folder)) return cache.folders.get(folder)!;
+  const reading = inspectWindowsFolder(folder, signal).catch((error: unknown) => {
+    if (signal?.aborted) throw error;
+    return null;
+  });
+  cache?.folders.set(folder, reading);
+  return reading;
+}
+
+function resolveRuntimeRoot(
+  raw: string,
+  signal: AbortSignal | undefined,
+  cache?: WindowsTicketScanCache,
+): Promise<string | undefined> {
+  const read = async (): Promise<string | undefined> => {
+    const info = await inspectCached(raw, signal, cache);
+    if (!info || (!info.id && !info.gone)) return undefined;
+    if (process.platform === "win32" && info.missingTail?.some((segment) => segment.includes("~")))
+      return undefined;
+    return info.path;
+  };
+  if (!cache) return read();
+  cache.runtimeRoot ??= read();
+  return cache.runtimeRoot;
+}
+
+/** One shared check for reuse (`checkWindowsTickets`) and startup custody recovery
+ * (`orphan-sweeper.ts`). True means a pending ticket outside `active` may still
+ * touch `folder` (or ownership/identity cannot be proven). */
+export async function windowsTicketsBlockFolder(
+  context: WindowsTicketScopeContext,
+  folder: string,
+  signal?: AbortSignal,
+  cache?: WindowsTicketScanCache,
+): Promise<boolean> {
+  if (signal?.aborted) throw signal.reason;
+  const readPending = () => pendingWindowsJobs(context.directory).catch(() => null);
+  const pending = cache && cache.pending !== undefined ? cache.pending : await readPending();
+  if (cache && cache.pending === undefined) cache.pending = pending;
+  if (!pending) return true;
+  const outside = [...pending].filter((marker) => !context.active.has(marker));
+  if (outside.length === 0) return false;
+  const target = await inspectCached(folder, signal, cache);
+  if (!target) return true;
+  const runtimeRoot = await resolveRuntimeRoot(
+    context.runtimeRoot ?? userConfigDir(),
+    signal,
+    cache,
+  );
+  const entries = context.entries();
+  for (const marker of outside) {
+    if (signal?.aborted) throw signal.reason;
+    const previous = entries.find((e) => e.marker === marker);
+    if (!previous?.folders?.length) {
+      // Directory reads are asynchronous. A live scope may have removed its
+      // ticket AND left active while our listing was in flight.
+      const refreshed = await readPending();
+      if (!refreshed || refreshed.has(marker)) return true;
+      continue;
+    }
+    for (const other of previous.folders) {
+      const recorded = await inspectCached(other, signal, cache);
+      if (!recorded || windowsFoldersMayOverlap(target, recorded, process.platform, runtimeRoot))
+        return true;
+    }
+  }
+  return false;
+}
 
 /** No PID is a safe signal target here. A lost helper is not cleanup.
  * Only startup can archive a ticket from a proven earlier boot. */
@@ -12,7 +243,9 @@ export async function checkWindowsTickets(
   entries: readonly RunScopeEntry[],
   active: ReadonlySet<string>,
 ): Promise<UnclearedRun[]> {
-  const refuse = (): never => {
+  if (
+    await windowsTicketsBlockFolder({ directory, entries: () => entries, active }, folder, signal)
+  ) {
     throw Object.assign(
       new Error("No agent started: an earlier Windows Job may still write to this workspace."),
       {
@@ -25,24 +258,121 @@ export async function checkWindowsTickets(
         context: { folder, processes: [], omitted: 0 },
       },
     );
-  };
-  const pending = await pendingWindowsJobs(directory).catch(refuse);
-  for (const marker of pending) {
-    if (signal.aborted) throw signal.reason;
-    if (active.has(marker)) continue; // normal live-run concurrency belongs to the scheduler
-    const previous = entries.find((e) => e.marker === marker);
-    if (!previous?.folders?.length) {
-      // Directory reads are asynchronous. A live terminal Job may have
-      // removed its ticket AND left active while our listing was in flight.
-      if ((await pendingWindowsJobs(directory).catch(refuse)).has(marker)) return refuse();
-      continue;
-    }
-    const here = await stat(folder, { bigint: true }).catch(refuse);
-    for (const other of previous.folders) {
-      const there = await stat(other, { bigint: true }).catch(refuse);
-      if (!here.ino || !there.ino || (here.ino === there.ino && here.dev === there.dev))
-        return refuse();
-    }
   }
   return [];
+}
+
+/** Windows Job scope bookkeeping owned by DaemonRunScopeIndex: keeps active markers
+ * until settlement finishes, records placed terminal Jobs, and shares one folder rule. */
+export class WindowsJobScopeBridge {
+  private readonly active = new Set<string>();
+  private boot?: string;
+  private readonly terminal: TerminalJobRegistrar;
+
+  constructor(
+    readonly directory: string,
+    private readonly deps: {
+      load: () => RunScopeEntry[];
+      remove: (marker: string) => void;
+      own: (entry: RunScopeEntry) => RunScopeEntry;
+      owner: () => Promise<RunScopeEntry["owner"]>;
+      now: () => string;
+      publish: (what: string) => Promise<boolean>;
+      log: (message: string) => void;
+    },
+  ) {
+    this.terminal = {
+      open: async (marker, folders) => {
+        const owner = await deps.owner();
+        const normalized = [
+          ...new Set(folders.map((f) => (f.split(/[\\/]/).includes("..") ? f : resolve(f)))),
+        ];
+        const entry = deps.own({
+          marker,
+          run_id: `terminal-job:${marker.slice(-8)}`,
+          owner,
+          state: "open",
+          opened_at: deps.now(),
+          scope_start: null,
+          root_groups: [],
+          captured: [],
+          folders: normalized,
+        });
+        deps.load().push(entry);
+        await deps.publish(`terminal job ${entry.run_id}`);
+      },
+      finish: async (marker, settled) => {
+        if (settled) {
+          deps.remove(marker);
+          await deps.publish(`retire terminal job ${marker}`);
+          return;
+        }
+        const entry = deps.load().find((item) => item.marker === marker);
+        if (entry) {
+          entry.state = "unresolved";
+          deps.log(`Windows Job termination not confirmed for ${entry.run_id}`);
+          await deps.publish(`unresolved terminal job ${marker}`);
+        }
+      },
+    };
+  }
+
+  async open(marker: string): Promise<void> {
+    await openWindowsJobs(marker, this.directory, this.active, this.boot, this.terminal);
+    this.active.add(marker);
+  }
+
+  async abortOpen(marker: string): Promise<void> {
+    if (!this.active.has(marker)) return;
+    try {
+      await settleWindowsJobs(marker, 0);
+    } finally {
+      this.active.delete(marker);
+    }
+  }
+
+  async settle(marker: string, deadlineMs: number): Promise<{ empty: boolean; pruned: boolean }> {
+    if (!this.active.has(marker)) return { empty: true, pruned: false };
+    let pruned = false;
+    try {
+      const empty = await settleWindowsJobs(marker, deadlineMs, () => {
+        pruned = true;
+      });
+      return { empty, pruned };
+    } finally {
+      this.active.delete(marker);
+    }
+  }
+
+  async recover(log: (message: string) => void): Promise<void> {
+    this.boot = await recoverWindowsJobs(this.directory, log);
+  }
+
+  async pendingOutsideActive(): Promise<boolean> {
+    try {
+      const pending = await pendingWindowsJobs(this.directory);
+      return [...pending].some((marker) => !this.active.has(marker));
+    } catch {
+      return true;
+    }
+  }
+
+  async sweepCheck(): Promise<WindowsJobSweepCheck> {
+    const pending = await this.pendingOutsideActive();
+    if (!pending) return { pending: false };
+    const cache = createWindowsTicketScanCache();
+    const context: WindowsTicketScopeContext = {
+      directory: this.directory,
+      entries: () => this.deps.load(),
+      active: this.active,
+    };
+    return {
+      pending: true,
+      isBlocked: (folder) => windowsTicketsBlockFolder(context, folder, undefined, cache),
+    };
+  }
+
+  recheck(folder: string, signal: AbortSignal): Promise<UnclearedRun[]> {
+    return checkWindowsTickets(this.directory, folder, signal, this.deps.load(), this.active);
+  }
 }

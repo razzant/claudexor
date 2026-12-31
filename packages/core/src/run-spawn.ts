@@ -47,6 +47,7 @@ export {
   pendingWindowsJobs,
   settleWindowsJobs,
   cancelWindowsJob,
+  type TerminalJobRegistrar,
 } from "./windows-run-job.js";
 import { registerChildProcess, type LiveChildProcess } from "./process-registry.js";
 import {
@@ -111,25 +112,44 @@ export function recoverWindowsJobs(directory: string, log: (message: string) => 
 
 /** Git for a kept copy is intentional work AFTER the run's barrier. Give it
  * a fresh private Job scope, never reopen the original to late continuations.
- * Its pending ticket has no recorded placement, so a crash holds reuse. */
-export async function withinTerminalJobs<T>(work: () => Promise<T>): Promise<T> {
+ * When known `folders` are supplied, record placement before launch so a lost
+ * ticket holds only those folders; without placement a lost ticket holds all. */
+export async function withinTerminalJobs<T>(
+  work: () => Promise<T>,
+  folders: readonly string[] = [],
+): Promise<T> {
   const prior = bounded.getStore()?.jobs;
   if (!prior?.closed) return work();
   if (prior.lost || prior.live.size) throw new Error(WINDOWS_JOB_UNCONFIRMED);
   const marker = mintRunScopeMarker();
-  await openWindowsJobs(marker, prior.directory, prior.active, prior.boot);
+  const placed = [...new Set(folders.filter(Boolean))];
+  if (placed.length > 0 && prior.terminal) {
+    await prior.terminal.open(marker, placed);
+  }
+  try {
+    await openWindowsJobs(marker, prior.directory, prior.active, prior.boot, prior.terminal);
+  } catch (error) {
+    if (placed.length > 0 && prior.terminal)
+      await prior.terminal.finish(marker, true).catch(() => {});
+    throw error;
+  }
   // Only this daemon may recognize its own live terminal Git as scheduled
   // work. Even the next daemon with the same data directory must not.
   prior.active?.add(marker);
+  let settled = false;
   try {
     return await withinRunScope(marker, work);
   } finally {
     try {
-      if (!(await settleWindowsJobs(marker, scopeReapDeadlineMs()))) {
+      settled = await settleWindowsJobs(marker, scopeReapDeadlineMs());
+      if (!settled) {
         prior.lost = true;
         throw new Error(WINDOWS_JOB_UNCONFIRMED);
       }
     } finally {
+      if (placed.length > 0 && prior.terminal) {
+        await prior.terminal.finish(marker, settled).catch(() => {});
+      }
       prior.active?.delete(marker);
     }
   }
@@ -214,7 +234,7 @@ export function spawnRunOwned<T extends ChildProcess = ChildProcess>(
       if (value === SCOPE_MARKER_VALUE && fences.get(name)?.()) throw new RunScopeSpentError(name);
   for (const observer of launchObservers) observer({ binary, args, marker, shared: store?.shared });
   const jobs = store?.jobs ?? windowsJobScope(marker);
-  if (jobs && marker && !run.spawnFn) {
+  if (process.platform === "win32" && jobs && marker && !run.spawnFn) {
     // The publication scanner can also ask for a bare git or tar. Resolve
     // it against the requested PATH, never the helper's working directory.
     const target = isAbsolute(binary)

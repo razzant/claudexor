@@ -120,7 +120,8 @@ export function reusedFolder(start: {
   protectedPaths: readonly string[];
   threads: Pick<ProjectThreadPort, "getThread">;
   commands: Pick<CommandQueries, "select">;
-  index: Pick<DaemonRunScopeIndex, "checksFolders" | "recheckFolder" | "recordFolder">;
+  index: Pick<DaemonRunScopeIndex, "checksFolders" | "recheckFolder" | "recordFolder"> &
+    Partial<Pick<DaemonRunScopeIndex, "windowsJobsDir">>;
   signal: AbortSignal;
   /** The job holds a deadline: its turn can be sent again, but never replayed by Retry. */
   deadlineHeld: boolean;
@@ -181,6 +182,7 @@ export function reusedFolder(start: {
     if (held.length > 0) throw refusal(stillInUse(folder, held));
     unconfirmed.push(...uncleared.map((run) => run.runId));
   };
+  const projectRoot = request.scope.kind === "project" ? request.scope.root : undefined;
   return {
     unconfirmed,
     /** Asked before the start prepares its workspace. */
@@ -190,6 +192,9 @@ export function reusedFolder(start: {
     },
     /** Asked by the preparation that alone tells the folder, before it touches it. */
     beforeUse: own() === undefined ? look : undefined,
+    /** Windows only: check the project root before isolated-thread prep auto-initializes it. */
+    beforeProjectMutation:
+      index.windowsJobsDir?.() && projectRoot ? () => look(projectRoot) : undefined,
     /** Asked once the workspace is resolved, before an agent is launched in it. The copy a
      * run may leave to a successor is recorded where it is made or adopted. */
     async record(marker: string, resolved: string | undefined): Promise<void> {

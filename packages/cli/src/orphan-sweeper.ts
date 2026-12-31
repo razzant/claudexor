@@ -73,10 +73,23 @@ export interface OrphanSweep {
   orphans: OrphanRemoval[];
 }
 
+export interface WindowsJobSweepCheck {
+  pending: boolean;
+  /** Shared folder-disjointness rule: true when a pending ticket may touch `folder`. */
+  isBlocked?: (folder: string) => Promise<boolean>;
+}
+
 // Archiving a Windows ticket permits a sweep, not necessarily recovery of
 // every pointer. A recycled PID can still keep the only edited copy hidden.
 let deferred: Set<string> | undefined;
 let inventoryIncomplete = false;
+
+/** Hold a run whose unfinished copy could not be checked or retained before restart,
+ * so Continue refuses with 409 instead of silently starting on a fresh copy. */
+export function holdUnrecoveredRun(runId: string): void {
+  deferred ??= new Set();
+  deferred.add(runId);
+}
 
 export function assertRecoveryReady(runId: string): void {
   if (!deferred || (!inventoryIncomplete && !deferred.has(runId))) return;
@@ -94,14 +107,16 @@ export function assertRecoveryReady(runId: string): void {
 /** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
 export async function sweepOrphanWorkspaces(
   quiet?: PreparationQuietRead,
-  pendingJobs?: boolean,
+  pendingJobs?: boolean | WindowsJobSweepCheck,
 ): Promise<OrphanSweep> {
-  deferred = pendingJobs === undefined ? undefined : new Set();
-  inventoryIncomplete = true;
+  const pending = typeof pendingJobs === "boolean" ? pendingJobs : pendingJobs?.pending;
+  const isBlocked = typeof pendingJobs === "object" ? pendingJobs.isBlocked : undefined;
+  deferred = pending === undefined ? undefined : new Set();
+  inventoryIncomplete = pending !== undefined;
   const sweep: OrphanSweep = { actions: [], orphans: [] };
   const { actions } = sweep;
   const gaps: string[] = [];
-  const inventory = { gaps, holds: deferred, only: !!pendingJobs };
+  const inventory: Inventory = { gaps, holds: deferred, only: !!pending, isBlocked };
   for (const runtime of await occupiedNamespaces(gaps)) {
     // Before anything is read through it.
     const link = namespaceLink(runtime, "workspaces");
@@ -114,9 +129,9 @@ export async function sweepOrphanWorkspaces(
   const linked = [oneShot, join(oneShot, "workspaces")].find(presentButNotPlainDirectory);
   if (linked) gaps.push(`kept namespace ${linked}: not a plain directory`);
   else await sweepEnvelopeNamespace(oneShot, sweep, inventory, quiet);
-  inventoryIncomplete = gaps.length > 0;
+  inventoryIncomplete = pending !== undefined && gaps.length > 0;
   for (const gap of gaps) actions.push(gap);
-  if (!pendingJobs) actions.push(...sweepReadOnlyHomes());
+  if (!pending) actions.push(...sweepReadOnlyHomes());
   return sweep;
 }
 
@@ -193,6 +208,7 @@ interface Inventory {
   gaps: string[];
   holds: Set<string> | undefined;
   only: boolean;
+  isBlocked?: (folder: string) => Promise<boolean>;
 }
 
 function holdUnrecovered(base: string, { holds, gaps }: Inventory): void {
@@ -231,18 +247,19 @@ async function sweepEnvelopeNamespace(
         continue;
       }
       const hold = () => holdUnrecovered(base, inventory);
-      if (inventory.only) {
+      const verdict = await sweepEnvelope(
+        runtimeRoot,
+        taskId,
+        attemptId,
+        hold,
+        inventory,
+        quiet,
+      ).catch((error: unknown) => {
         hold();
-        continue;
-      }
-      const verdict = await sweepEnvelope(runtimeRoot, taskId, attemptId, hold, quiet).catch(
-        (error: unknown) => {
-          hold();
-          return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`;
-        },
-      );
+        return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`;
+      });
       if (typeof verdict === "string") actions.push(verdict);
-      else orphans.push(verdict);
+      else if (verdict) orphans.push(verdict);
     }
   }
 }
@@ -257,14 +274,18 @@ function listed(dir: string, actions: string[]): string[] {
   }
 }
 
-/** Keep or repair one envelope, saying which and why, or release it as an orphan. */
+/** Keep or repair one envelope, saying which and why, or release it as an orphan.
+ * Under pending Windows Jobs (`inventory.only`), global deletion protection stays on
+ * (no orphan is released or removed), while envelopes provably disjoint from pending
+ * tickets still recover their continuation custody pointers. */
 async function sweepEnvelope(
   runtimeRoot: string,
   taskId: string,
   attemptId: string,
   hold: () => void,
+  inventory: Inventory,
   quiet?: PreparationQuietRead,
-): Promise<string | OrphanRemoval> {
+): Promise<string | OrphanRemoval | null> {
   const base = join(runtimeRoot, "workspaces", taskId, attemptId);
   const removal = (under: string): OrphanRemoval => {
     const envelope = `orphan envelope ${taskId}/${attemptId} under ${under}`;
@@ -273,7 +294,17 @@ async function sweepEnvelope(
         ? `disposed ${envelope}`
         : `left the rest of ${envelope} to the next start`;
   };
-  if (isReleasedEnvelope(base)) return removal(runtimeRoot);
+  if (isReleasedEnvelope(base)) return inventory.only ? null : removal(runtimeRoot);
+  let pendingCustodyPath: string | undefined;
+  if (inventory.only) {
+    if (!inventory.isBlocked) {
+      hold();
+      return null;
+    }
+    const custody = readEnvelopeCustodyStrict(base);
+    if (!custody) return null;
+    pendingCustodyPath = custody.envelope.worktree_path;
+  }
   const recovery = readEnvelopeRecoveryRecord(base);
   const execRoot = recovery?.executionRoot ?? null;
   const kept = (reason: string): string => {
@@ -298,6 +329,8 @@ async function sweepEnvelope(
     return kept(
       `its stopped preparation may still run (${preparation.reasons.join("; ")})${preparation.operatorMayConfirm ? "; 'claudexor gc preparations' shows it, and releases it once you confirm its processes ended" : ""}`,
     );
+  if (pendingCustodyPath !== undefined && (await inventory.isBlocked!(pendingCustodyPath)))
+    return kept("pending Windows Job may still write to this workspace");
   const held = await recoverOrphanCustody(base);
   if (held) {
     // A capture-refused source is kept for inspection only, not continuation.
@@ -307,6 +340,8 @@ async function sweepEnvelope(
         : "for continueFrom";
     return `${held === "kept" ? "kept retained" : "retained interrupted"} envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot} ${purpose}`;
   }
+  if (inventory.only)
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: deferred while Windows Job cleanup is pending`;
   if (!execRoot) return kept("no execution root");
   // An in-place envelope, a live directory's included, may still own a folder in a missing
   // root, which may be a disk that is away. A private clone or a directory copy left nothing

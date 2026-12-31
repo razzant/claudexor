@@ -73,6 +73,8 @@ export interface ScopeReapOutcome {
   durationMs: number;
   /** Same-uid process environments the marker census could not read (absent: none counted). */
   censusUnreadable?: number;
+  /** Windows Job descendants remained after command exit and were force-stopped. */
+  prunedDescendants?: boolean;
 }
 
 type MemberBirth =
