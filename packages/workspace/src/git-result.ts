@@ -6,7 +6,7 @@ import {
   type GitObjectResult as GitObjectResultValue,
 } from "@claudexor/schema";
 import { WorkspaceError } from "@claudexor/core";
-import { gitObserved } from "./git-observed.js";
+import { gitObserved, GitOperationError } from "./git-observed.js";
 
 /**
  * The canonical descriptor of digest v1 (E). Keys are fixed and sorted, values
@@ -54,9 +54,19 @@ export function verifiedGitObjectResult(value: unknown): GitObjectResultValue | 
   return parsed.data.digest === gitResultDigest(parsed.data) ? parsed.data : null;
 }
 
-export async function repositoryObjectFormat(
+export function repositoryObjectFormat(
   repo: string,
   env?: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<GitObjectFormat> {
+  return probeFormat(repo, env, "compat", signal);
+}
+
+/** Pruning needs the exact ID width: reading a SHA-256 index as SHA-1 hides every live object. */
+export async function probeFormat(
+  repo: string,
+  env: Record<string, string> | undefined,
+  use: "compat" | "prune",
   signal?: AbortSignal,
 ): Promise<GitObjectFormat> {
   const result = await gitObserved(repo, ["rev-parse", "--show-object-format"], {
@@ -65,10 +75,17 @@ export async function repositoryObjectFormat(
     allowFailure: true,
     signal,
   });
-  const format = result.stdout.trim();
-  // Git before 2.29 has no --show-object-format and only knows SHA-1.
+  const format = use === "prune" ? result.stdout.replace(/\r?\n$/, "") : result.stdout.trim();
+  if (result.code === 0 && (format === "sha1" || format === "sha256")) return format;
+  if (use === "prune") {
+    const reason = result.code === 0 ? "unrecognized output" : `exit ${result.code}`;
+    throw new GitOperationError(
+      "capture_failed",
+      `Cannot determine Git object format (${reason}). Pruning refused.`,
+    );
+  }
+  // Older Git can echo an unknown option and exit successfully.
   if (result.code !== 0 || format === "" || format === "--show-object-format") return "sha1";
-  if (format === "sha1" || format === "sha256") return format;
   throw new WorkspaceError(`unsupported Git object format: ${format}`);
 }
 

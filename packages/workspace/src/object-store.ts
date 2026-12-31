@@ -16,7 +16,7 @@ import { waitForRead, WorkspaceError } from "@claudexor/core";
 import { projectRuntimeDir } from "@claudexor/util";
 import { gitObserved, GitOperationError } from "./git-observed.js";
 import { throwIfCancelled } from "./git-run.js";
-import { repositoryObjectFormat, repositoryObjectFormatOrNull } from "./git-result.js";
+import { probeFormat, repositoryObjectFormat, repositoryObjectFormatOrNull } from "./git-result.js";
 import { liveObjects } from "./object-store-reachability.js";
 import { liveRootRecords, retainedPairOf, writeRootRecord } from "./object-store-roots.js";
 import { clearStoreSkeleton, removePack, retireEmptyObjectStore } from "./object-store-retire.js";
@@ -432,7 +432,7 @@ export async function pruneProjectObjectStore(
     store,
     graceMs: options.graceMs ?? OBJECT_STORE_GRACE_MS,
     dryRun: options.dryRun,
-    objectFormat: await repositoryObjectFormat(store, storeEnv(store)),
+    objectFormat: await probeFormat(store, storeEnv(store), "prune"),
     ...(options.retiredOwners ? { retiredOwners: options.retiredOwners } : {}),
     ...(options.retireEmpty ? { retireEmpty: true } : {}),
     ...(options.quiet ? { quiet: options.quiet } : {}),
