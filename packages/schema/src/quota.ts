@@ -313,14 +313,20 @@ export type QuotaSnapshot = z.infer<typeof QuotaSnapshot>;
  * `observed_at`, by which it ages for admission. */
 export const POLL_REPEATED_AT = Symbol.for("claudexor.quota.pollRepeatedAt");
 
+/** When the account's own usage poll last repeated these figures, if that was within the last five
+ * minutes and the journal has only its time. The weekly reserve alone counts the reading from then;
+ * for every other reader it still ages by its own `observed_at`. */
+export const USAGE_CONFIRMED_AT = Symbol.for("claudexor.quota.usageConfirmedAt");
+
 /** In-process admission evidence only. It is not a measured quota window or
- * part of the persisted/public QuotaSnapshot contract. The weekly order alone
- * reads the last two (INV-135), which block and admit nothing. `datesNoWeek`:
+ * part of the persisted/public QuotaSnapshot contract. Only the weekly order
+ * and the weekly reserve read the last three (INV-135). `datesNoWeek`:
  * this poll dates the week for no request, or for image requests alone. */
 export type QuotaAdmissionSnapshot = QuotaSnapshot & {
   includedUsageDenied?: true;
   datesNoWeek?: "any_request" | "ordinary_usage";
   [POLL_REPEATED_AT]?: string;
+  [USAGE_CONFIRMED_AT]?: string;
 };
 
 /** Stable vendor-window identity, independent of its measured value, reset,

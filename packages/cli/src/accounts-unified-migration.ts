@@ -38,6 +38,7 @@ import { AccountsUnifiedMigrationFile as MigrationFileSchema } from "@claudexor/
 import { migrateDefaultLanes, rollbackProfileLanes } from "@claudexor/workspace";
 import { EXTERNAL_DAEMON_REMEDY } from "./daemon-owner.js";
 import { invalidateStatusProjections } from "./status-projection-cache.js";
+import { assertRemovalKeepsPool, withoutProfile } from "./profile-policy-settings.js";
 import { noProjectRepoRoot, nowIso, userConfigDir } from "@claudexor/util";
 
 /** The harnesses whose legacy default stores auto-register (cursor's host
@@ -472,6 +473,16 @@ export function rollbackAccountsUnifiedMigration(
     const record = Object.prototype.hasOwnProperty.call(file, target) ? file[target] : undefined;
     if (!record) continue;
     const rowId = record.row_id;
+    const current = loadConfig(noProjectRepoRoot()).global;
+    const registered = current.credential_profiles.find(
+      (p) => p.harness_id === target && p.profile_id === rowId,
+    );
+    if (registered && !sameLocator(registered.isolation_locator, record.locator))
+      throw Object.assign(
+        new Error(`Cannot roll back '${target}/${rowId}': another registration now uses this id.`),
+        { status: 409, code: "config_error" },
+      );
+    if (registered) assertRemovalKeepsPool(current, target, rowId);
     if (target === "codex") readAccountCreditGrants();
     // Phase ROLLING_BACK persists BEFORE the first reverse step: a crash
     // mid-rollback must not leave a record whose phase claims a completed
@@ -493,12 +504,15 @@ export function rollbackAccountsUnifiedMigration(
       // the record's exact locator, so a later hand-registered same-id row
       // pointing elsewhere is never silently deleted.
       if (!row || !sameLocator(row.isolation_locator, record.locator)) return config;
+      assertRemovalKeepsPool(config, target, rowId);
+      const harness = config.harnesses[target];
       return {
         ...config,
         harnesses: {
           ...config.harnesses,
           [target]: {
-            ...config.harnesses[target],
+            ...harness,
+            ...(harness && { profile_policy: withoutProfile(harness.profile_policy, rowId) }),
             native_credentials_enabled: row.enabled,
           },
         },

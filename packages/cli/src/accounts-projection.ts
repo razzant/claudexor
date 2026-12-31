@@ -10,24 +10,30 @@
  */
 import type {
   AccountIdentity,
+  AccountPolicyFact,
   ControlHarnessAccountPool,
   CredentialProfile,
   CredentialProfileStatus,
   CredentialUnusableObservation,
   QuotaSnapshot,
 } from "@claudexor/schema";
-import { estimateEffectiveAuthRoute } from "@claudexor/schema";
+import { estimateEffectiveAuthRoute, profilePolicySupport } from "@claudexor/schema";
 import { loadConfig } from "@claudexor/config";
 import {
+  AccountRules,
+  accountPoolRows,
   effectiveAuthPreference,
   composeCredentialProfileEvidence,
+  heldByRule,
   probeCredentialProfileStatus,
   profileStatusAdmits,
   selectFromAccountPool,
+  usageRefusalText,
+  weeklyResetAt,
   type VendorQuotaObservations,
 } from "@claudexor/orchestrator";
 import type { HarnessStatus } from "@claudexor/gateway";
-import type { AccountEvidence } from "@claudexor/daemon";
+import type { AccountEvidence, QuotaRegistry } from "@claudexor/daemon";
 import { credentialProfilePolicyState } from "@claudexor/core";
 import type { ModelLoginReadiness } from "./model-login-readiness.js";
 import {
@@ -38,6 +44,11 @@ import {
 import { seedProfileFingerprints } from "./model-clean-sibling.js";
 import { buildGateway, buildRegistry } from "./registry.js";
 import { WEEKLY_ORDER_HARNESSES } from "./settings-service.js";
+
+/** The same shared limits as raw model discovery, including current text denials. */
+export function accountCatalogQuota(registry: QuotaRegistry, accounts: AccountEvidence) {
+  return { ...registry.read(), ...registry.readAdmission(), honored: accounts.unusable.honored() };
+}
 
 /**
  * Doctor readiness projection for one credential profile (INV-135) — the ONE
@@ -142,6 +153,8 @@ export async function accountPoolsProjection(
     profiles?: readonly { profile: CredentialProfile; status: CredentialProfileStatus }[];
     quota?: VendorQuotaObservations;
     unusable?: readonly CredentialUnusableObservation[];
+    /** The account facts of the same admission read as `quotaSnapshots`. */
+    accountFacts?: readonly AccountPolicyFact[];
   },
 ): Promise<ControlHarnessAccountPool[]> {
   const cfg = loadConfig(repoRoot).global;
@@ -185,12 +198,52 @@ export async function accountPoolsProjection(
     readyProfiles.set(entry.profile.harness_id, ready);
   }
   seedProfileFingerprints(accounts.observations, cfg.credential_profiles);
+  const supported = profilePolicySupport();
   return harnessIds.map((harnessId): ControlHarnessAccountPool => {
     const h = cfg.harnesses[harnessId];
+    const headroomThreshold = h?.profile_policy?.headroom_threshold ?? 1;
+    const model = h?.default_model ?? null;
     // One value picks the account and is reported beside it, so a reader never
     // has to join next_up with settings of another moment (INV-135).
     const order = WEEKLY_ORDER_HARNESSES.has(harnessId) ? h?.profile_policy?.order : undefined;
-    const pool = { harness_id: harnessId, order: order ?? "default" } as const;
+    const rules = new AccountRules({
+      registry: cfg.credential_profiles,
+      harnessId,
+      policy: h?.profile_policy,
+      facts: snapshot?.accountFacts,
+    });
+    const rotationEligible = h?.profile_policy?.rotation_eligible ?? [];
+    const inRotation = (id: string) =>
+      rotationEligible.length === 0 || rotationEligible.includes(id);
+    const now = Date.now();
+    const judged = accountPoolRows(cfg.credential_profiles, harnessId).map((profile) => {
+      const id = profile.profile_id;
+      const rule = rules.of(id);
+      const request = { profile, headroomThreshold, model, now };
+      const limits = rules.limits({ ...request, snapshots: quotaSnapshots });
+      const week = weeklyResetAt({ ...request, snapshots: limits.readings });
+      const outside = inRotation(id) ? null : "outside the saved rotation list (rotation_eligible)";
+      return { id, rule, limits, outside, week, held: heldByRule(rule, limits.breach) };
+    });
+    const policy = {
+      accounts: judged.map(({ id, rule, outside, week, held }) => ({
+        profile_id: id,
+        role: rule.role,
+        weekly_keep_percent: rule.weeklyKeepPercent,
+        shared_with: [...rule.registeredPeers],
+        weekly_resets_at: week === null ? null : new Date(week).toISOString(),
+        bonus_expires_at: rule.bonusExpiresAt,
+        extra_usage_enabled: rule.extraUsageEnabled,
+        excluded_reason: outside ?? held,
+      })),
+      prioritize_expiring_bonus: rules.bonusFirst,
+      skip_extra_usage: h?.profile_policy?.skip_extra_usage === true,
+    };
+    const pool = {
+      harness_id: harnessId,
+      order: order ?? "default",
+      ...(Object.hasOwn(supported, harnessId) ? { policy } : {}),
+    } as const;
     if (h?.enabled === false) {
       return {
         ...pool,
@@ -216,20 +269,18 @@ export async function accountPoolsProjection(
     // next_up must never advertise a row the runtime would not select: a
     // NON-EMPTY rotation_eligible list restricts the runtime's candidates
     // (staticRotationCandidates), so the projection applies the same filter.
-    const rotationEligible = h?.profile_policy?.rotation_eligible ?? [];
     const ready = readyProfiles.get(harnessId) ?? new Set<string>();
     const eligibleReady =
-      rotationEligible.length > 0
-        ? new Set([...ready].filter((id) => rotationEligible.includes(id)))
-        : ready;
+      rotationEligible.length > 0 ? new Set([...ready].filter(inRotation)) : ready;
     const selection = selectFromAccountPool({
       registry: cfg.credential_profiles,
       harnessId,
       snapshots: quotaSnapshots,
       readyProfileIds: eligibleReady,
-      headroomThreshold: h?.profile_policy?.headroom_threshold ?? 1,
+      headroomThreshold,
       order,
-      model: h?.default_model ?? null,
+      rules,
+      model,
       // Same pool owner as run admission, so a row with a live refusal or
       // overload mark is not advertised ahead of its clean siblings, and the
       // row that last served the default model leads its unknown-headroom ties.
@@ -265,15 +316,30 @@ export async function accountPoolsProjection(
         entry.profile.credential_kind !== "api_key" &&
         !profileStatusAdmits(entry.profile, entry.status, { unpinned: true }),
     );
+    // Once a rule holds an account back, no one sentence is true of all of them: each says
+    // its own reason, in the order the pool terminal judges them.
+    const whyNot = ({ id, rule, limits, outside, held }: (typeof judged)[number]): string => {
+      if (outside) return outside;
+      const status = unready.find((entry) => entry.profile.profile_id === id)?.status;
+      return (
+        heldByRule(rule, null) ??
+        (status && (status.detail ?? `${status.availability}/${status.verification}`)) ??
+        (limits.block ? null : held) ??
+        usageRefusalText(limits.breach, limits.block) ??
+        "not ready"
+      );
+    };
     return {
       ...pool,
       next_up: {
         kind: "none",
-        reason:
-          selection.outcome === "exhausted"
+        // The rotation list alone keeps the existing readiness or exhaustion explanation.
+        reason: judged.some(({ held }) => held !== null)
+          ? `no enabled account can be chosen automatically (${judged.map((row) => `${row.id}: ${whyNot(row)}`).join("; ")})`
+          : selection.outcome === "exhausted"
             ? selection.reopening === "unknown"
               ? "every enabled account is unavailable, and the vendor refused further usage on at least one with no reopening time named, so no reset is known (the paid API-key route requires the explicit api_key preference)"
-              : `${selection.reserveOnly ? `every enabled account has reached its saved quota reserve (headroom_threshold ${Math.round((h?.profile_policy?.headroom_threshold ?? 1) * 100)}%) while the provider still reports quota left` : "every enabled account is over its quota window"}${selection.resets_at ? ` (earliest reset ${selection.resets_at})` : ""}; unpinned runs wait for the reset (the paid API-key route requires the explicit api_key preference)`
+              : `${selection.reserveOnly ? `every enabled account has reached its saved quota reserve (headroom_threshold ${Math.round(headroomThreshold * 100)}%) while the provider still reports quota left` : "every enabled account is over its quota window"}${selection.resets_at ? ` (earliest reset ${selection.resets_at})` : ""}; unpinned runs wait for the reset (the paid API-key route requires the explicit api_key preference)`
             : unready.length > 0
               ? `no enabled account is ready (${unready
                   .map(

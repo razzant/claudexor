@@ -59,7 +59,7 @@ export {
 export { ControlRouteControl, ControlWebEvidence } from "./control-web-evidence.js";
 import { DelegatedChildRunIds, RunDelegationInfo } from "./delegation.js";
 import { HARNESS_INACTIVITY_TIMEOUT_DEFAULT_MS, InteractionTimeoutValue } from "./config.js";
-import { ControlProfileOrder, ControlProfileOrders, ProfileLimitAction } from "./profile-policy.js";
+import { ControlProfileSettings } from "./profile-policy.js";
 import { RuntimeConcurrencyState } from "./runtime-concurrency.js";
 import { RunContinuityReceipt, RunResumable } from "./run-continuity.js";
 import { ContinueCarrierPreference, ControlRetainedEnvelope } from "./run-continuation.js";
@@ -1504,19 +1504,13 @@ export const ControlSettingsSnapshot = z
               "Default web policy for this harness.",
             ),
             authPreference: AuthPreference.default("auto"),
-            /** Profile-selection policy (INV-135): what happens when the
-             * selected account hits its quota. Drives the app's auto-switch
-             * control read-back (tri-state since `auto` became the default). */
-            profileLimitAction: ProfileLimitAction.default("auto").describe(
-              "Profile-selection limit action: auto (kind-aware default — rotate for subscription subjects, fail for metered), fail (stop), ask (record), rotate (auto-switch to the next eligible account).",
-            ),
-            profileOrder: ControlProfileOrder.optional(),
+            ...ControlProfileSettings.read,
           })
           .describe("Per-harness settings."),
       )
       .default({})
       .describe("Per-harness settings keyed by harness id."),
-    profileOrders: ControlProfileOrders.optional(),
+    ...ControlProfileSettings.support,
     notes: z.array(z.string()).default([]).describe("Admission notes of this write (INV-104)."),
   })
   .describe("Effective settings snapshot served by GET /settings.");
@@ -1561,12 +1555,7 @@ export const ControlHarnessSettingsPatch = z
       .describe("New fallback model; null clears it."),
     web: ExternalContextPolicy.optional().describe("New default web policy."),
     authPreference: AuthPreference.optional().describe("New auth route preference."),
-    /** Auto-switch accounts on quota limits (INV-135): rotate forces rotation
-     * on, fail forces it off, auto restores the kind-aware default. */
-    profileLimitAction: ProfileLimitAction.optional().describe(
-      "New profile-selection limit action (auto | fail | ask | rotate).",
-    ),
-    profileOrder: ControlProfileOrder.optional(),
+    ...ControlProfileSettings.patch,
   })
   .strict()
   .describe(
@@ -1596,7 +1585,10 @@ export const ControlSettingsUpdateRequest = z
     paidBudgetPerRun: PaidBudget.optional().describe("New global incremental-cash budget per run."),
     authPreference: AuthPreference.optional().describe("New global auth route preference."),
     harnesses: z
-      .record(NonBlankString, ControlHarnessSettingsPatch)
+      .record(
+        NonBlankString.regex(/^(?!__proto__$)/, "unsupported harness id"),
+        ControlHarnessSettingsPatch,
+      )
       .optional()
       .describe("Per-harness settings patches keyed by harness id."),
   })

@@ -711,6 +711,48 @@ describe("native continuation onto the last same-model paid tier", () => {
     ]);
   });
 
+  it("first paid send cannot reuse a newly proven alias of an in-run limit", async () => {
+    let linked = false;
+    const written: string[] = [];
+    const output = await run({
+      mode: "ask",
+      profiles: ["a", "c"],
+      snapshots: [spent("c")],
+      deps: {
+        accountCredits: (profile, model, _config, fingerprint) =>
+          approval(profile, model, fingerprint),
+        accountFacts: () =>
+          linked
+            ? ["a", "c"].map((profile_id) => ({
+                harness_id: "fake",
+                profile_id,
+                shared_key: "same",
+              }))
+            : [],
+      },
+      input: { paidBudget: { kind: "unlimited" } },
+      *script({ profile, spec, emit }) {
+        if (profile === "c") {
+          linked = true;
+          (spec.extra["beforeAccountCreditSend"] as (fingerprint: string) => void)(
+            "exact-owned-store",
+          );
+        }
+        written.push(profile);
+        yield emit({ type: "started" });
+        if (profile === "a") return yield* limit(emit);
+        yield emit({ type: "completed" });
+      },
+    });
+    expect(linked).toBe(true);
+    expect(written).toEqual(["a"]);
+    expect(output.result.lifecycle).toBe("failed");
+    const telemetry = parse(
+      readFileSync(join(output.result.runDir, "final", "telemetry.yaml"), "utf8"),
+    );
+    expect(telemetry.attempts[0].credit_admissions).toBeUndefined();
+  });
+
   it("does not replay a paid try whose generation outcome is unknown", async () => {
     const output = await run({
       mode: "ask",

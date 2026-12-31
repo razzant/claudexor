@@ -1,3 +1,7 @@
+/** Harnesses with named subscription login profiles. The CLI supplies each
+ * member's config-dir resolver. These pools support account roles. */
+export const CONFIG_DIR_LOGIN_HARNESSES = ["claude", "codex", "cursor", "agy", "grok"] as const;
+
 /**
  * Which harnesses have a DEFAULT credential store — a place a vendor login
  * lands when no named account is selected.

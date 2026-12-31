@@ -6,14 +6,12 @@ import type {
 import { redactSecrets } from "@claudexor/util";
 import { codexAccountFingerprint } from "@claudexor/harness-codex";
 import {
+  AccountRules,
   BOUND_YIELD_OBSERVATION_KINDS,
   applicableCredentialUnusable,
   composeCredentialProfileEvidence,
-  limitSubjectRoute,
   liveSoftObservationMarks,
   probeCredentialProfileStatus,
-  profileHeadroomBreach,
-  profileQuotaBlock,
   profileStatusAdmits,
   staticRotationCandidates,
   type SoftObservationRecord,
@@ -174,14 +172,18 @@ function candidateEligibleNow(args: {
   currentProfileId: string;
   currentFingerprint: string | null;
   headroomThreshold: number;
+  rules: AccountRules;
   quota: VendorQuotaObservations;
   unusable: readonly CredentialUnusableObservation[];
   capabilities: ModelCapabilityLedger;
   observations: AccountObservationLedger;
   now: number;
 }): boolean {
-  const { profile, harnessId, model, now } = args;
+  const { profile, harnessId, model, headroomThreshold, rules, now } = args;
   if (!profile.enabled || profile.profile_id === args.currentProfileId) return false;
+  // Neither an account no automatic choice may take, nor the current one's own allowance.
+  const { excluded, sharedWith } = rules.of(profile.profile_id);
+  if (excluded || sharedWith.includes(args.currentProfileId)) return false;
   const fingerprints = args.observations.fingerprintsFor(harnessId);
   const currentFp = args.currentFingerprint ?? fingerprints.get(args.currentProfileId) ?? null;
   const fp = fingerprints.get(profile.profile_id) ?? null;
@@ -202,31 +204,16 @@ function candidateEligibleNow(args: {
     )
   )
     return false;
-  if (
-    profileHeadroomBreach(
-      args.quota.snapshots,
-      harnessId,
-      profile.profile_id,
-      args.headroomThreshold,
-      model,
-      "text",
-      now,
-    )
-  )
-    return false;
-  if (
-    profileQuotaBlock(
-      args.quota.snapshots,
-      harnessId,
-      profile.profile_id,
-      limitSubjectRoute(profile),
-      model,
-      undefined,
-      "text",
-    )
-  )
-    return false;
-  return true;
+  const { snapshots } = args.quota;
+  const { breach, block } = rules.limits({
+    snapshots,
+    profile,
+    headroomThreshold,
+    model,
+    requestKind: "text",
+    now,
+  });
+  return !breach && !block;
 }
 
 /**
@@ -267,11 +254,18 @@ export async function otherCleanAccountsAvailable(args: {
     const profiles = cfg.credential_profiles.filter(
       (p) => p.harness_id === args.harnessId && p.credential_kind === "config_dir_login",
     );
+    const quota = args.readQuota();
     return {
       harnessEnabled: harnessCfg?.enabled !== false,
       policy,
       profiles,
-      quota: args.readQuota(),
+      rules: new AccountRules({
+        registry: profiles,
+        harnessId: args.harnessId,
+        policy,
+        facts: quota.accountFacts,
+      }),
+      quota,
       unusable: args.readUnusable(),
     };
   };
@@ -286,6 +280,7 @@ export async function otherCleanAccountsAvailable(args: {
     policy: initial.policy,
     current: null,
     excluded: new Set([args.currentProfileId]),
+    rules: initial.rules,
   }).filter((profile) =>
     candidateEligibleNow({
       profile,
@@ -294,6 +289,7 @@ export async function otherCleanAccountsAvailable(args: {
       currentProfileId: args.currentProfileId,
       currentFingerprint: args.currentFingerprint,
       headroomThreshold: initial.policy.headroom_threshold,
+      rules: initial.rules,
       quota: initial.quota,
       unusable: initial.unusable,
       capabilities: args.capabilities,
@@ -328,6 +324,7 @@ export async function otherCleanAccountsAvailable(args: {
           currentProfileId: args.currentProfileId,
           currentFingerprint: args.currentFingerprint,
           headroomThreshold: live.policy.headroom_threshold,
+          rules: live.rules,
           quota: live.quota,
           unusable: live.unusable,
           capabilities: args.capabilities,

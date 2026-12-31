@@ -241,9 +241,9 @@ export async function main(): Promise<void> {
       },
     });
     Object.assign(services, recovery);
-    bindCredentialMutationWindow((harness, profileId) => {
+    bindCredentialMutationWindow((...args) => {
       if (!setup) throw recoveryOnlyRefusal("setup");
-      return setup.current().credentialMutationOpen(harness, profileId);
+      return setup.current().credentialMutationOpen(...args);
     });
     let address: { host: string; port: number } | null = null;
     let controlStarting: Promise<void> | null = null;

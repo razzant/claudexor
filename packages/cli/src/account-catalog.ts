@@ -4,6 +4,7 @@ import {
   type HarnessAdapter,
 } from "@claudexor/core";
 import {
+  AccountRules,
   composeCredentialProfileEvidence,
   applicableCredentialUnusable,
   profileQuotaBlock,
@@ -137,8 +138,15 @@ async function accountAvailability(
       canReadCatalog: false,
     };
   }
+  // Inventory is available to explicit pins, including manual accounts. A
+  // shared vendor block must still be visible on each affected inventory.
+  const rules = new AccountRules({
+    registry: context.config.credential_profiles,
+    harnessId: profile.harness_id,
+    facts: context.quota.accountFacts,
+  });
   const blocked = profileQuotaBlock(
-    context.quota.snapshots,
+    rules.readings(context.quota.snapshots, profile.profile_id),
     profile.harness_id,
     profile.profile_id,
     profile.credential_kind === "api_key" ? "api_key" : "local_session",

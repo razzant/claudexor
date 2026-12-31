@@ -118,6 +118,7 @@ extension AppModel {
         client requestClient: GatewayClient,
         generation: UInt64
     ) async -> String? {
+        let policyInvalidation = accountPolicyInvalidations[locationID]
         do {
             let response = try await requestClient.credentialProfiles()
             guard accountsRegistryGenerations[locationID] == generation,
@@ -125,7 +126,7 @@ extension AppModel {
             else { return nil }
             storeCredentialProfiles(
                 response.profiles, accountPools: response.accountPools,
-                at: locationID)
+                at: locationID, policyInvalidation: policyInvalidation)
             // Plain responses contain an unfenced next_up. Keep its stable row
             // fields, but never authorize routing from it.
             accountsNextUpAuthorityFresh[locationID] = false

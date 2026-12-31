@@ -10,12 +10,11 @@ import {
 } from "@claudexor/schema";
 import {
   ACCOUNT_ORDER_HEADER,
+  ACCOUNT_POLICY_HEADER,
   PROFILE_REASONS_HEADER,
   queryParam,
   resumeHeader,
   STORE_IDENTITY_HEADER,
-} from "./operation-parameters.js";
-import {
   CAPABILITIES_HEADER,
   FAILURE_CODES_HEADER,
   ROUTE_RECEIPT_HEADER,
@@ -38,6 +37,7 @@ import { descriptor, jsonOperation as j } from "./operation-descriptor.js";
 import { TASK_GROUP_RUNS_OPERATION_DRAFTS } from "./task-group-routes.js";
 import { HARNESS_MODELS_OPERATION } from "./harness-models-route.js";
 
+const settingsRead = { parameters: [ACCOUNT_POLICY_HEADER] };
 const operations: ControlOperationDescriptor[] = [
   j(
     "POST",
@@ -115,11 +115,10 @@ const operations: ControlOperationDescriptor[] = [
     ],
   }),
   ...ACCOUNT_RESOURCE_OPERATION_DRAFTS.map(descriptor),
-  // Unified account model (INV-135 rewrite): the pool-authority read. Its
-  // catalog presence is also the feature marker clients detect (absent from
-  // 3.5.0 engines), per INV-138 a generated capability, never hand-declared.
+  // The pool read also marks unified accounts for clients (INV-135, INV-138).
+  // Engines through 3.5.0 omit it from the generated catalog.
   j("GET", "/v2/account-pools", "read_only", null, "ControlAccountPoolsResponse", {
-    parameters: [ACCOUNT_ORDER_HEADER],
+    parameters: [ACCOUNT_ORDER_HEADER, ACCOUNT_POLICY_HEADER],
   }),
   j(
     "POST",
@@ -377,8 +376,9 @@ const operations: ControlOperationDescriptor[] = [
   j("POST", "/v2/trust", "mutating", "ControlTrustUpdateRequest", "ControlTrustState", {
     idempotency: "natural",
   }),
-  j("GET", "/v2/settings", "read_only", null, "ControlSettingsSnapshot"),
+  j("GET", "/v2/settings", "read_only", null, "ControlSettingsSnapshot", settingsRead),
   j("POST", "/v2/settings", "mutating", "ControlSettingsUpdateRequest", "ControlSettingsSnapshot", {
+    ...settingsRead,
     idempotency: "natural",
   }),
   j("GET", "/v2/secrets", "read_only", null, "ControlSecretListResponse"),

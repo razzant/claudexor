@@ -610,7 +610,7 @@ claudexor profiles disable claude work     # Enabled toggle: a disabled account 
 claudexor profiles enable claude work
 claudexor profiles remove claude work      # remove the binding + any Claudexor-owned state/managed secret
 claudexor secrets set claude_oauth:work --from-env TOKEN_VAR
-claudexor agent "fix the parser" --profile work   # explicit per-run pin always wins
+claudexor agent "fix the parser" --profile work   # use this account or refuse
 ```
 
 Accounts are **symmetric**: every row has the same **Enabled** toggle for pool
@@ -618,17 +618,13 @@ membership (there is no user-settable "active" account) and the
 same **Remove** (removal deletes the binding and any Claudexor-owned state or
 managed secret, provably: a partial cleanup is a typed retryable error, never a
 silent half-delete; a vendor credential for the OS user may be left unchanged).
-An UNPINNED run routes through the quota-aware **pool** of enabled,
-signed-in accounts. In the default order the freshest-headroom account wins,
-unknown-quota accounts rank after known headroom but before exhausted ones, and
-ties break deterministically. An unpinned chat thread is **sticky**: it stays on the
-account it started with while that account is ready, and switches to a pool
-sibling only with a disclosed lane switch. An explicit pin (per-run
-`--profile`, or the composer's per-thread account chip) is STRICT — exactly
-that account or a typed refusal (`subscription_window_exhausted` when the
-quota window is spent and no credits are admitted, or when it reached a saved
-`headroom_threshold` below 100%; `quotaRefusal.basis` tells the two apart),
-never a silent rotation.
+An unpinned run uses the **pool** of enabled, ready subscriptions. By default
+the pool prefers more headroom, then unknown quota. Recent refusals for the
+requested model can move an account back. An unpinned thread keeps its account
+while eligible and reports any switch. Pinning an account with `--profile` or
+the composer's account chip gives you that account or a typed refusal. For
+`subscription_window_exhausted`, check `quotaRefusal.basis` to distinguish a
+saved reserve from a provider limit. A pin never rotates.
 `claudexor profiles` shows the informational **next-up** verdict — the first
 candidate in ordinary pool order for the configured default model — computed
 server-side by the same routing owner (`accountPools`; also
@@ -659,7 +655,7 @@ Windows agy uses the current OS user's Credential Manager identity while the
 binding HOME scopes vendor state. Each harness may declare a typed
 `profile_policy` (`limit_action: auto|fail|ask|rotate`; the default `auto`
 rotates subscription accounts and fails metered ones; plus the opt-in account
-order below): reactive rotation moves
+order and rules below): reactive rotation moves
 pool-selected accounts on typed vendor limits and on a session that died before
 any work. After progress, Agent and Ask can also move saved work past a
 verification or organization subscription refusal from the current attempt's
@@ -688,20 +684,70 @@ claudexor settings set harness.codex.profile_order default   # back to the defau
 In the macOS app it is **Account order** in the harness's row under Settings →
 Harnesses. The setting covers new automatic choices and the switch to another
 account at a limit; it does not turn switching on or off. A pinned account stays
-pinned, a thread keeps its account while that account is ready, and an account
+pinned, a thread keeps its account while it remains eligible, and an account
 that is spent, signed out or at its saved reserve is not picked because of its
 date. An account whose five-hour window is nearly used up can still come first,
 because the date is compared before the quota left; a long task may then hit
 that limit, and with `limit_action: fail` it stops there.
-Accounts whose week has not started, or whose reset is unknown, come after
-the dated ones. With the routing goal `auto`, the account picked in each harness
+Within the same priority group, accounts without a known date follow dated ones.
+An unused week has no date. With the routing goal `auto`, the account picked in each harness
 can also change which harness runs. `claudexor profiles` names the order beside
 the next account for an ordinary run; a single model request can still use
 another one.
 
-Set the order back to `default` before you install an engine version without this
-setting: it refuses a config that contains the key. Details:
-[account order](docs/ARCHITECTURE.md#account-order-weekly-reset-first).
+Details: [account order](docs/ARCHITECTURE.md#account-order-weekly-reset-first).
+
+### Set rules for single accounts
+
+All of these are off by default:
+
+```bash
+# pick "team" only after ordinary accounts, and keep 20% of its week
+claudexor settings set harness.codex.account_policy '{"profileId":"team","role":"reserve","weeklyKeepPercent":20}'
+# allow "desktop" only when explicitly pinned
+claudexor settings set harness.claude.account_policy '{"profileId":"desktop","role":"manual"}'
+claudexor settings set harness.codex.prioritize_expiring_bonus true
+claudexor settings set harness.claude.skip_extra_usage true
+```
+
+- **Role.** A new automatic choice tries ordinary (`auto`) accounts before
+  `reserve` accounts. A thread can stay on an eligible reserve account.
+  Switching to `manual` requires a pin even for the next turn.
+- **Weekly reserve.** For managed logins (`config_dir_login`) on Claude Code,
+  Codex and Antigravity, keep 1–100% of the week. With a 20% reserve, the account
+  takes no new work, even when pinned, if 20% or less remains or the remaining
+  share is unknown. Include a margin for delayed readings and work already
+  running. Claude setup tokens support roles only.
+- **Expiring bonus resets.** Claude Code and Codex can prioritize expiring
+  weekly resets. Redeeming a reset remains a separate action.
+- **Paid extra usage.** Skip Claude accounts known to have it on, even if they
+  have quota left. Unknown status still allows automatic selection.
+  A pin can use a skipped account. To prevent charges, disable extra usage at Anthropic.
+
+In the current pool order, a recent refusal moves an account behind unmarked
+accounts of its own role. Even a marked ordinary account precedes a reserve.
+Among unmarked accounts of one role the earliest date you asked to order by wins
+(week's end, bonus expiry or the sooner of both). Codex logins confirmed to
+share one allowance are counted as one with no setting needed. They use the
+highest weekly reserve saved on any of them, a disabled one included, while only
+enabled ones set the role, readings and dates; `claudexor profiles` and the macOS
+row warn about it. A pin overrides roles and
+the extra-usage skip; weekly reserves, provider limits and payment permissions
+still apply. A sign-in temporarily sets aside what polls learned about the
+affected accounts (shared allowance, extra usage, bonus dates).
+
+`claudexor settings show` lists saved rules. Send `profileId` and just the fields
+you want to change. Set `role` to `auto` to clear the role or `weeklyKeepPercent`
+to `0` to clear the reserve. On macOS, see **Selection** in the
+account's row, where a role is saved as you pick it and the weekly share when you
+press **Apply** or Return; the switches are under Settings → Harnesses. API clients need
+`X-Claudexor-Account-Policy: 1` for the new fields in both `GET` and `POST /v2/settings`
+responses. Before installing an engine without these rules, clear them all, and
+set `profile_order` back to `default` if it also predates account order: an engine
+refuses a config that keeps a setting it does not know. See [account order and rules](docs/INTEGRATIONS.md#account-order-and-rules)
+for the wire format and these steps, and
+[the full behavior](docs/ARCHITECTURE.md#rules-for-single-accounts) including
+sign-ins and `claudexor review`.
 
 ### Continue with purchased credits
 
@@ -721,9 +767,12 @@ Use the exact `harness/profile` and payer ID shown by `list`. Enabling asks you
 to confirm the payer in a terminal. On the same engine, the CLI and macOS app
 share the permission, including for supported background requests; other clients
 need their own grant. When another suitable account still has included usage
-for the same model, Automatic uses that account before credits. Credits for
-the selected model come before a configured fallback. A pin can only use its
-chosen account and that account's grant. The quota display keeps measured usage.
+for the same model, Automatic uses that account before credits. If a reserve
+holds back an otherwise eligible account, Automatic skips credits for the whole
+pool, even when the protected week's usage is unknown. You can still pin a
+different account with its own grant. A pin checks only that account and any
+limits on its shared allowance. Credits for the selected model come before a
+configured fallback. The quota display keeps measured usage.
 
 You can revoke permission in Resources or the CLI. This stops future admissions
 under that grant; an already started turn can still use credits. A confirmed

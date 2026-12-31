@@ -112,7 +112,16 @@
             "repeatable": false,
             "enum": ["1"],
             "schemaRef": null,
-            "description": "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`."
+            "description": "Send `1` to receive `order` on every account pool, the account order used to pick `next_up`. Omit it to leave `order` out."
+          },
+          {
+            "name": "x-claudexor-account-policy",
+            "location": "header",
+            "required": false,
+            "repeatable": false,
+            "enum": ["1"],
+            "schemaRef": null,
+            "description": "Send `1` to receive account policy controls in Settings responses and effective `policy` on account pools, including confirmed shared allowances."
           },
           {
             "name": "x-claudexor-attachment-input-limits",

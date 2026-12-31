@@ -18,7 +18,11 @@ import {
   type ControlSetupJobSnapshot,
 } from "@claudexor/schema";
 import { ensureCanonicalPrivateDirectory, hashJson, redactSecrets } from "@claudexor/util";
-import { initialSetupJob, reduceSetupJob } from "./setup-job-reducer.js";
+import {
+  hasUnconfirmedSetupTermination,
+  initialSetupJob,
+  reduceSetupJob,
+} from "./setup-job-reducer.js";
 
 export const ACTIVE_SETUP_STATES = new Set<ControlSetupJob["state"]>([
   "queued",
@@ -28,6 +32,19 @@ export const ACTIVE_SETUP_STATES = new Set<ControlSetupJob["state"]>([
 export const TERMINAL_SETUP_STATES = new Set<ControlSetupJob["state"]>([
   ...TERMINAL_CONTROL_SETUP_JOB_STATES,
 ]);
+
+export type SetupWindowFacts = Pick<
+  ControlSetupJob,
+  "state" | "execution" | "outcome" | "terminationReconciliation"
+>;
+
+/** Whether this permitted login is unfinished or its termination is unproven (#363). */
+export function credentialMutationWindowOpenFor(job: SetupWindowFacts): boolean {
+  return (
+    Boolean(job.execution?.permitIssuedAt) &&
+    (ACTIVE_SETUP_STATES.has(job.state) || hasUnconfirmedSetupTermination(job))
+  );
+}
 
 export interface SetupJobPaths {
   dir: string;
@@ -54,6 +71,7 @@ export class SetupJobProjection {
   readonly artifactsDir: string;
   private readonly persistence: SetupJobPersistence;
   private readonly jobs = new Map<string, ControlSetupJob>();
+  private readonly openWindowJobs = new Map<string, ControlSetupJob>();
   private readonly now: () => Date;
   private semanticRecovery: Extract<JournalRecoveryState, { status: "recovery_required" }> | null =
     null;
@@ -147,7 +165,7 @@ export class SetupJobProjection {
     this.ensureJobDir(this.paths(job.jobId).dir);
     this.persistence.append("setup.job.saved", { job, binding }, operation);
     const stored = cloneJob(job);
-    this.jobs.set(job.jobId, stored);
+    this.storeJob(stored);
     if (binding) this.rememberBinding(binding);
     return cloneJob(stored);
   }
@@ -213,6 +231,14 @@ export class SetupJobProjection {
   some(predicate: (job: Readonly<ControlSetupJob>) => boolean): boolean {
     this.assertAvailable();
     for (const job of this.jobs.values()) if (predicate(job)) return true;
+    return false;
+  }
+
+  /** Read-only predicate over permitted active or termination-unconfirmed jobs (#363):
+   * settled setup history never adds to hot credential-mutation window reads. */
+  someOpenWindow(predicate: (job: Readonly<ControlSetupJob>) => boolean): boolean {
+    this.assertAvailable();
+    for (const job of this.openWindowJobs.values()) if (predicate(job)) return true;
     return false;
   }
 
@@ -312,7 +338,7 @@ export class SetupJobProjection {
       try {
         const current = this.jobs.get(parsed.data.jobId);
         const next = current ? reduceSetupJob(current, parsed.data) : initialSetupJob(parsed.data);
-        this.jobs.set(next.jobId, cloneJob(next));
+        this.storeJob(cloneJob(next));
         if (record.payload?.binding !== undefined) {
           const binding = parseBinding(record.payload.binding);
           if (!binding || binding.jobId !== next.jobId) {
@@ -378,6 +404,12 @@ export class SetupJobProjection {
     }
   }
 
+  private storeJob(stored: ControlSetupJob): void {
+    this.jobs.set(stored.jobId, stored);
+    if (credentialMutationWindowOpenFor(stored)) this.openWindowJobs.set(stored.jobId, stored);
+    else this.openWindowJobs.delete(stored.jobId);
+  }
+
   private ensureJobDir(dir: string): void {
     if (existsSync(dir)) {
       if (!this.validExistingJobDir(dir)) {
@@ -434,4 +466,6 @@ export type SetupJobStorePort = Pick<
   | "snapshot"
   | "events"
   | "appendLog"
->;
+> & {
+  someOpenWindow?: SetupJobProjection["someOpenWindow"];
+};

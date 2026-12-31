@@ -74,6 +74,8 @@ interface ModelOperationServices {
   ): Promise<{
     adapter: ModelAdapter;
     profile: CredentialProfile;
+    /** Image operations can refuse the send but never authorize text credits. */
+    checkDispatch?: (route: ModelRoute) => Promise<void>;
   }>;
   now?: () => Date;
   warn?: (message: string) => void;

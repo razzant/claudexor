@@ -374,7 +374,7 @@ async function invokeModelOperation(
     signal.throwIfAborted();
     if (!deps.resolveImage)
       throw operationError("model_source_unavailable", "No image-capable model source", 404);
-    const { adapter, profile } = await deps.resolveImage(request, signal);
+    const { adapter, profile, checkDispatch } = await deps.resolveImage(request, signal);
     if (!adapter.image)
       throw operationError(
         "model_source_unavailable",
@@ -382,6 +382,11 @@ async function invokeModelOperation(
         404,
       );
     signal.throwIfAborted();
+    if (checkDispatch)
+      gated(async (route) => {
+        await checkDispatch(route);
+        return undefined;
+      });
     return ImageCallResult.parse(
       await adapter.image.invoke(request, {
         profile,

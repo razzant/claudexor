@@ -747,20 +747,31 @@ frequency and volume are. The contracts:
     order** (Settings → Harnesses) other than `Default`, the next-up row also names
     it under its quota line, `Account order: Soonest weekly reset first`, in the
     picker's words and with no control; a narrow host wraps it to a second line.
-    The order comes with the pick in one Accounts answer, never from Settings, so
-    one refresh updates both, whoever changed it. A Settings read that shows
-    another order than the pick's only withdraws it: badge and line stay away
-    until Refresh. The line appears only with the badge: `Default` and an engine
-    that does not report the order show the row as before. The popover adds
-    accounts inline
+    One Accounts response supplies the pick and its order. A conflicting
+    Settings read withdraws both until Refresh. The line requires the badge
+    and a reported, non-default order.
+
+    **Account selection** follows `profilePolicySupport`. In `Selection`,
+    changing the role (`Automatic`, `Reserve`, `Manual only`) saves only that
+    field. The weekly reserve waits for Apply or Return, including after a
+    stepper click. Cancel discards the draft. A blank is invalid, 0 explicitly
+    clears this account's reserve. Claude setup tokens offer only the role.
+    Field drafts and retries belong to the displayed registration and connection.
+    They survive rename and Enabled changes. Replacement retires them.
+
+    The pool supplies the effective rule, shared limit, paid extra usage and
+    the default model's weekly renewal beside bonus expiry. Shared rows show
+    `This account` and `In effect`. Disabled sharers contribute only their reserve.
+    Settings and resource changes withdraw outdated details until the next
+    pool read. Only affected rows label saved rules. Skip reasons and pick
+    order require a current next-up verdict. The popover adds accounts inline
     (harness + optional name → `POST /v2/credential-profiles`, then that
     account's native login in ONE action — "Add & log in" and every account-row
     login open the AuthSheet already starting the login, no second click) and
     toggles "Auto-switch accounts at quota limit"
-    (the per-harness `profileLimitAction` rotate/fail); a quota refresh and
-    the full per-window quota detail stay one click away. Two subscriptions
-    of one vendor NEVER merge — quota keys on
-    `(harness, credential route, profile)`. The account list + add + remove
+    (`profileLimitAction`) for harnesses with two ready, eligible subscriptions.
+    Confirmed sharers count once for switching. Every row retains its own
+    management controls, permissions and quota detail. The account list + add + remove
     block is ONE shared component (`AccountsSurface`, SSOT): the Settings
     Harness Doctor's "Manage" sheet hosts the same surface scoped to its
     family — account control is never forked per surface. "Add another
@@ -831,8 +842,10 @@ frequency and volume are. The contracts:
     initial display-only quota read; it never launches the expensive provider
     snapshot. Explicit Refresh/Retry and exact login verification consume the
     location-scoped atomic snapshot containing profiles, readiness, Workspace
-    Git, quota, `next_up`, and the exact quota-event cursor. A live quota marker
-    expires `next_up`, labels the last-known quota **Stale** with its observation
+    Git, quota, `next_up`, and the exact quota-event cursor. Only the observer
+    replaying from that cursor expires the snapshot on quota events. General
+    events and display reads can also retire cached selection details.
+    A live marker labels the last-known quota **Stale** with its observation
     time, and coalesces a display-only quota read into one in-flight request plus
     at most one trailing request. There is no app timer and no automatic vendor
     resnapshot loop. Registry loading, quota-display loading, and foreground
@@ -1730,7 +1743,10 @@ views in the shared design-system files; screens compose them.
   [orders the engine lists for that harness](ARCHITECTURE.md#account-order-weekly-reset-first)
   (`Default`, `Soonest weekly reset first`). It is absent when the engine lists none.
   Accounts offers no second control: it only names a non-default order on its
-  next-up row (§4).
+  next-up row (§4). Below it, where the engine supports them, two checkboxes
+  set the harness switches: `Prioritize accounts with an expiring bonus reset`
+  (ordering only, a reset is never applied) and
+  `Skip accounts with paid extra usage on`.
 
   The interaction-wait setting is one explicit choice: **15 minutes by default**
   (or another positive finite number of minutes), or **No automatic expiry**.

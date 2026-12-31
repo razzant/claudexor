@@ -21,6 +21,7 @@ import {
   type CredentialMutationSubject,
 } from "./credential-status-invalidation.js";
 import { observedUpdate } from "./setup-credential-window.js";
+import { ensureBootstrapProfile } from "./profile-registration.js";
 import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
 
 // Select the offline fixture for every dynamic program observation.
@@ -95,6 +96,52 @@ const failingQuota = () =>
     },
   }) as unknown as QuotaRegistry;
 const readiness = { invalidate() {} };
+
+it.each(["codex", "claude"] as const)(
+  "limits an unnamed %s login to the row at its known default store",
+  (harness) => {
+    const root = mkdtempSync(join(process.env.CLAUDEXOR_CONFIG_DIR!, "login-policy-"));
+    vi.stubEnv("CLAUDEXOR_CONFIG_DIR", root);
+    vi.stubEnv("CLAUDEXOR_CODEX_NATIVE_HOME", undefined);
+    vi.stubEnv("CLAUDEXOR_CLAUDE_NATIVE_DIR", undefined);
+    try {
+      const other = {
+        ...work,
+        profile_id: `${harness}-default`,
+        harness_id: harness,
+        isolation_locator: join(root, "other"),
+      };
+      updateGlobalConfig((cfg) => ({ ...cfg, credential_profiles: [other] }));
+      const journal = memoryEventLedger(new Date().toISOString());
+      const mark = (profile_id: string) =>
+        journal.append("quota.policy.poll", {
+          version: 1,
+          target: { harness, profile_id },
+          observed_at: new Date().toISOString(),
+          ...(harness === "claude" ? { extra: true } : { binding: "sha256:" + "a".repeat(64) }),
+        });
+      const open = () => new QuotaRegistry(journal);
+      const login = (quota: QuotaRegistry) =>
+        setupLoginObserver({ quota, accounts }, readiness, () => {});
+      mark(other.profile_id);
+      login(open())(harness, null, false);
+      expect(open().readAccountPolicyFacts()).toEqual([]); // No row proved the scope.
+      const home = ensureBootstrapProfile(harness);
+      mark(other.profile_id);
+      mark(home.profile_id);
+      const quota = open();
+      const [sibling] = quota.readAccountPolicyFacts();
+      expect(sibling?.profile_id).toBe(other.profile_id);
+      for (const completed of [false, true]) {
+        login(quota)(harness, null, completed);
+        expect(quota.readAccountPolicyFacts()).toEqual([sibling]);
+        expect(open().readAccountPolicyFacts()).toEqual([sibling]);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 describe("a credential change the daemon observes voids the cached Claude picker (#572)", () => {
   beforeAll(() => mkdirSync(work.isolation_locator as string, { recursive: true }));

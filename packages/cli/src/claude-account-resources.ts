@@ -4,6 +4,7 @@ import {
   type AccountResetOffer,
 } from "@claudexor/schema";
 import { claudeResourceReason, claudeResetDescription } from "@claudexor/harness-claude";
+import type { QuotaRefreshResult } from "@claudexor/daemon";
 
 export const objectValue = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -24,7 +25,7 @@ export function parseClaudeAccountResources(
   value: unknown,
   profileId: string,
   at: Date,
-): AccountResourceObservation {
+): NonNullable<QuotaRefreshResult["resources"]>[number] {
   const root = objectValue(value) ?? {};
   const result: AccountResourceObservation = {
     target: { harness: "claude", profile_id: profileId },
@@ -48,7 +49,13 @@ export function parseClaudeAccountResources(
     ]);
   const offers: AccountResetOffer[] = [];
   const cedar = objectValue(root["cedar_ember"]);
+  const active: boolean[] = [];
   if (cedar) {
+    const programActive =
+      cedar["eligible"] === true &&
+      (cedar["exhausted"] == null || cedar["exhausted"] === false) &&
+      cedar["ineligible_reason"] == null &&
+      (cedar["cooldown_until"] == null || instant(cedar["cooldown_until"]) !== null);
     const grants = Array.isArray(cedar["grants"])
       ? cedar["grants"].flatMap((raw) => {
           const grant = objectValue(raw);
@@ -56,6 +63,15 @@ export function parseClaudeAccountResources(
           const clears = Array.isArray(grant["clears"])
             ? grant["clears"].filter((s): s is string => typeof s === "string")
             : [];
+          // The right can exist before a limit is reached. Keep this source
+          // evidence separate from what the reset action may redeem now.
+          const next = cedar["next_grant_id"];
+          active.push(
+            programActive &&
+              (next == null || next === grant["id"]) &&
+              (grant["paused"] == null || grant["paused"] === false) &&
+              (grant["starts_at"] == null || instant(grant["starts_at"]) !== null),
+          );
           return [
             {
               id: grant["id"] as string,
@@ -64,8 +80,7 @@ export function parseClaudeAccountResources(
               available_count: count(grant["resets_left"]),
               total_count: count(grant["resets_total"]),
               usable_now:
-                grant["paused"] === true ||
-                (text(cedar["next_grant_id"]) !== null && cedar["next_grant_id"] !== grant["id"])
+                grant["paused"] === true || (text(next) !== null && next !== grant["id"])
                   ? false
                   : bool(grant["usable_now"]),
               starts_at: instant(grant["starts_at"]),
@@ -129,7 +144,7 @@ export function parseClaudeAccountResources(
       grants: null,
     });
   if (offers.length) result.resets = facet(offers);
-  return result;
+  return cedar ? Object.assign(result, { claude_active_grants: active }) : result;
 }
 
 export function parseClaudePrepaid(

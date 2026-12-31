@@ -26,6 +26,8 @@ import {
   type ModelGovernedRoute,
 } from "./modelGovernance.js";
 import { ProcessingBudgetAdmissionError } from "./processing-dispatch.js";
+import { AccountRules, selectLogin } from "./account-policy.js";
+import { familyMemberBlock } from "./family-account-admission.js";
 
 describe("runModelGovernedRoute", () => {
   it("uses the exact spawn profile/state and refuses before adapter.run", async () => {
@@ -1090,6 +1092,46 @@ describe("family/<key> selectors at the per-spawn gate", () => {
       /* consume */
     }
   };
+
+  it.each(["after choice", "during preparation", "unrelated"] as const)(
+    "binds the selected login before a family read: %s",
+    async (change) => {
+      const sent: HarnessRunSpec[] = [];
+      const route = carrier(sent);
+      const epoch = new Map<string, number>();
+      const read = (_h: string, id: string) => epoch.get(id) ?? 0;
+      const registry = [profile("a"), profile("b")];
+      route.familyMemberBlock = familyMemberBlock(
+        () => [],
+        "agy",
+        "local_session",
+        undefined,
+        undefined,
+        {
+          pinned: true,
+          rules: () => new AccountRules({ registry, harnessId: "agy", bindingGeneration: read }),
+        },
+      );
+      if (change === "after choice") {
+        route.quotaAdmission.profile = selectLogin(registry[0]!, read);
+        epoch.set("a", 1);
+      }
+      const prepare = route.adapter.prepareProcessing!;
+      route.adapter.prepareProcessing = async (input) => {
+        const result = await prepare(input);
+        if (change !== "after choice") epoch.set(change === "unrelated" ? "b" : "a", 1);
+        return result;
+      };
+      const request = consume(route, spec("a", "max"));
+      if (change === "unrelated") await request;
+      else
+        await expect(request).rejects.toMatchObject({
+          accountScoped: true,
+          message: expect.stringContaining("login changed"),
+        });
+      expect(sent).toHaveLength(change === "unrelated" ? 1 : 0);
+    },
+  );
 
   it("each spawn resolves from its own account; the selector stays the requested model", async () => {
     const runSpecs: HarnessRunSpec[] = [];

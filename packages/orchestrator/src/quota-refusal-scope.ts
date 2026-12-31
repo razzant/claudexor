@@ -20,7 +20,9 @@ import type { CredentialProfile } from "@claudexor/schema";
  * a future reset, or a live cooldown) outranks the owner's reserve whatever the
  * threshold or check order; a breach at 100% is provider-reported spending; a
  * breach below 100% is the owner's saved reserve while the provider still
- * reports quota left. Authentication and billing are never quota bases.
+ * reports quota left. So is an account's weekly reserve that no current reading
+ * can check: its usage and window are null, never guessed. Authentication and
+ * billing are never quota bases.
  */
 export function quotaRefusalBasis(
   breach: HeadroomBreach | null,
@@ -37,7 +39,7 @@ export function quotaRefusalBasis(
   }
   if (!breach) return null;
   return {
-    basis: breach.used_ratio >= 1 ? "provider_window" : "owner_reserve",
+    basis: (breach.used_ratio ?? 0) >= 1 ? "provider_window" : "owner_reserve",
     constraintId: breach.constraint_id,
     usedRatio: breach.used_ratio,
     threshold: breach.threshold,
@@ -52,6 +54,22 @@ export function quotaRefusalResetsAt(
   block: QuotaBlock | null,
 ): string | null {
   return block ? block.resets_at : (breach?.resets_at ?? null);
+}
+
+/** What a person reads about the usage that keeps an account from new work: the provider's
+ * limit or the saved collective reserve, null when neither does. An account's own weekly
+ * reserve is told first, in the words of `heldByRule`. */
+export function usageRefusalText(
+  breach: HeadroomBreach | null,
+  block: QuotaBlock | null,
+): string | null {
+  if (block?.reopening) return "the vendor refused further usage, with no reopening time named";
+  const refusal = quotaRefusalBasis(breach, block);
+  if (!refusal) return null;
+  const resetsAt = quotaRefusalResetsAt(breach, block);
+  const cause =
+    refusal.basis === "owner_reserve" ? "saved quota reserve reached" : "quota window exhausted";
+  return `${cause}${resetsAt ? ` (resets ${resetsAt})` : ""}`;
 }
 
 /**
@@ -180,10 +198,15 @@ export function subscriptionWindowExhausted(
   breach: HeadroomBreach,
 ): QuotaRefusalError {
   const refusal = quotaRefusalBasis(breach, null)!;
+  const { constraint_id: window, used_ratio: used, weekly_keep_percent: keep } = breach;
   const evidence =
-    refusal.basis === "owner_reserve"
-      ? `has reached its saved quota reserve (${breach.constraint_id} at ${percent(breach.used_ratio)} used, headroom_threshold ${percent(breach.threshold)}); the provider still reports quota left`
-      : `is over a provider-reported spent window (${breach.constraint_id} at ${percent(breach.used_ratio)})`;
+    used === null
+      ? `keeps ${keep}% of its week in reserve, and no current reading shows how much is left`
+      : refusal.basis !== "owner_reserve"
+        ? `is over a provider-reported spent window (${window} at ${percent(used)})`
+        : keep === undefined
+          ? `has reached its saved quota reserve (${window} at ${percent(used)} used, headroom_threshold ${percent(breach.threshold)}); the provider still reports quota left`
+          : `has reached its saved weekly reserve of ${keep}% (${window} at ${percent(used)} used); the provider still reports quota left`;
   return Object.assign(
     new Error(
       `credential profile "${profileId}" (${harnessId}) ${evidence}; a pinned account never rotates` +

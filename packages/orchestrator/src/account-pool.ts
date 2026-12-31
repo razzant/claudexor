@@ -13,14 +13,13 @@ import type {
   QuotaSnapshot,
 } from "@claudexor/schema";
 import { quotaConstraintAppliesToModel } from "@claudexor/budget";
-import { profileQuotaBlock } from "./credential-cooldown.js";
-import { limitSubjectRoute, profileHeadroomBreach } from "./credential-profile-rotation.js";
 import {
   liveSoftObservationMarks,
   type SoftObservationRecord,
 } from "./account-observations-ordering.js";
+import { AccountRules, compareAccountOrder, type AccountOrderKey } from "./account-policy.js";
 import { quotaRefusalBasis, quotaRefusalResetsAt } from "./quota-refusal-scope.js";
-import { compareWeeklyResets, ordersByWeeklyReset, weeklyResetAt } from "./weekly-reset-order.js";
+import { ordersByWeeklyReset, weeklyResetAt } from "./weekly-reset-order.js";
 
 /**
  * Quota-aware ACCOUNT POOL of the unified account model (INV-135 rewrite,
@@ -60,6 +59,15 @@ import { compareWeeklyResets, ordersByWeeklyReset, weeklyResetAt } from "./weekl
  * places, so the choice of a spent account for native credits does not depend
  * on the setting.
  *
+ * The owner's rules for single accounts come from `AccountRules`: a `manual` row
+ * and one skipped for paid extra usage are not ranked at all; a row at its weekly
+ * reserve, or whose week no current reading shows, counts as exhausted; a `reserve`
+ * row follows every ordinary one; and under `prioritize_expiring_bonus` the expiry
+ * of a bonus reset is a date like the week's end. Rows on one proven allowance are one
+ * capacity: one rule and their common readings judge them, so a limit met on one
+ * exhausts them all. They stay separate rows because a login's readiness and its
+ * credit consent are its own: when one cannot serve, a ready one still can.
+ *
  * The pool contains SUBSCRIPTION-kind rows only: an api_key row is a paid
  * route and is never silently selected (INV-061); it remains an explicit pin
  * target. Pool exhaustion is the typed `credential_pool_exhausted` terminal
@@ -76,6 +84,8 @@ export type PoolQuotaVerdict =
       basis: QuotaRefusalBasis;
       /** A usage refusal with no reopening time (#558): no instant heals this row. */
       reopening?: "unknown";
+      /** Its weekly reserve cannot be checked now: only a later reading reopens it. */
+      weeklyUsage?: "unknown";
     };
 
 export interface PoolCandidate {
@@ -84,6 +94,9 @@ export interface PoolCandidate {
   /** When a selectable row's week ends (epoch ms, null without a known end).
    * Present only under `order: weekly_reset_first`. */
   weeklyReset?: number | null;
+  /** When its bonus reset expires, null without one. Present on a selectable row
+   * only under `prioritize_expiring_bonus`. */
+  bonusExpiresAt?: string | null;
 }
 
 /** Durable last-served facts, read once per ranking (higher = more recent). */
@@ -95,15 +108,22 @@ export interface LastServiceReader {
   ): ReadonlyMap<string, number>;
 }
 
+/** Disabled subscriptions retain their saved weekly reserve until removed. */
+export function registeredSubscriptions(
+  registry: readonly CredentialProfile[],
+  harnessId: string,
+): CredentialProfile[] {
+  return registry.filter(
+    (profile) => profile.harness_id === harnessId && profile.credential_kind !== "api_key",
+  );
+}
+
 /** The subscription-kind enabled rows of one harness (the static pool). */
 export function accountPoolRows(
   registry: readonly CredentialProfile[],
   harnessId: string,
 ): CredentialProfile[] {
-  return registry.filter(
-    (profile) =>
-      profile.harness_id === harnessId && profile.enabled && profile.credential_kind !== "api_key",
-  );
+  return registeredSubscriptions(registry, harnessId).filter((profile) => profile.enabled);
 }
 
 /** Worst-window FRESH model-applicable headroom for one subject, or null when
@@ -160,9 +180,12 @@ export function rankAccountPool(args: {
   lastService?: LastServiceReader | null;
   /** The harness's opt-in account order; absent keeps the default ranking. */
   order?: ProfileOrder;
+  /** The owner's rules for these accounts; absent = none saved and no facts. */
+  rules?: AccountRules;
   noteQuotaBlock?: (cause: "quota" | "unavailable") => void;
 }): PoolCandidate[] {
   const now = Date.now();
+  const rules = args.rules ?? new AccountRules(args);
   const marks = liveSoftObservationMarks({
     observations: args.observations,
     refusals: args.refusals,
@@ -177,15 +200,8 @@ export function rankAccountPool(args: {
   for (const profile of accountPoolRows(args.registry, args.harnessId)) {
     if (args.excludedProfileIds?.has(profile.profile_id)) continue;
     if (!args.readyProfileIds.has(profile.profile_id)) continue;
-    const breach = profileHeadroomBreach(
-      args.snapshots,
-      args.harnessId,
-      profile.profile_id,
-      args.headroomThreshold,
-      args.model,
-      args.requestKind,
-      now,
-    );
+    const rule = rules.of(profile.profile_id);
+    if (rule.excluded) continue;
     // A4 cooldown reader: a row under an OBSERVED live block (reactive
     // vendor-limit cooldown or spent window, stale-but-live included) ranks
     // exhausted with its earliest known release instant — selecting it would
@@ -193,19 +209,13 @@ export function rankAccountPool(args: {
     // block is read route-scoped (the row's own credential kind), so an
     // api-key sibling's window can never cool a subscription row. Its basis
     // separates the owner's reserve from provider exhaustion (#318).
-    const block = profileQuotaBlock(
-      args.snapshots,
-      args.harnessId,
-      profile.profile_id,
-      limitSubjectRoute(profile),
-      args.model,
-      new Date(now),
-      args.requestKind,
-    );
+    const { breach, block, readings } = rules.limits({ ...args, profile, now });
     const refusal = quotaRefusalBasis(breach, block);
     if (refusal) {
-      // Unknown reopening means no reset instant, not no observed block.
-      args.noteQuotaBlock?.(block?.reopening === "unknown" ? "unavailable" : "quota");
+      // Unknown reopening means no reset instant, not no observed block. A week
+      // that no reading shows is no observed block either.
+      const unread = breach?.used_ratio === null;
+      args.noteQuotaBlock?.(block?.reopening === "unknown" || unread ? "unavailable" : "quota");
       candidates.push({
         profile,
         verdict: {
@@ -213,12 +223,13 @@ export function rankAccountPool(args: {
           resets_at: quotaRefusalResetsAt(breach, block),
           basis: refusal.basis,
           ...(block?.reopening ? { reopening: block.reopening } : {}),
+          ...(unread ? { weeklyUsage: "unknown" as const } : {}),
         },
       });
       continue;
     }
     const headroom = freshModelHeadroom(
-      args.snapshots,
+      readings,
       args.harnessId,
       profile.profile_id,
       args.model,
@@ -228,7 +239,10 @@ export function rankAccountPool(args: {
     candidates.push({
       profile,
       verdict: headroom === null ? { kind: "unknown" } : { kind: "fresh_headroom", headroom },
-      ...(byWeek ? { weeklyReset: weeklyResetAt({ ...args, profile, now }) } : {}),
+      ...(byWeek
+        ? { weeklyReset: weeklyResetAt({ ...args, snapshots: readings, profile, now }) }
+        : {}),
+      ...(rules.bonusFirst ? { bonusExpiresAt: rule.bonusExpiresAt } : {}),
     });
   }
   const unknown = candidates.filter((candidate) => candidate.verdict.kind === "unknown");
@@ -242,22 +256,27 @@ export function rankAccountPool(args: {
       : new Map<string, number>();
   const rankOf = (verdict: PoolQuotaVerdict): number =>
     verdict.kind === "fresh_headroom" ? 0 : verdict.kind === "unknown" ? 1 : 2;
-  // Exhausted rows keep their place at the end whatever their mark says.
-  const orderOf = (candidate: PoolCandidate): number =>
-    candidate.verdict.kind === "exhausted"
-      ? 2
-      : marks.isMarked(candidate.profile.profile_id)
-        ? 1
-        : 0;
+  // Exhausted rows keep their place at the end whatever their mark says, and marked
+  // rows take turns by age instead of by date.
+  const orderOf = ({ profile, verdict, weeklyReset }: PoolCandidate): AccountOrderKey => {
+    const id = profile.profile_id;
+    const last = verdict.kind === "exhausted";
+    const marked = !last && marks.isMarked(id);
+    return {
+      last,
+      reserve: rules.of(id).role === "reserve",
+      marked,
+      deadline: last || marked ? null : rules.deadline(id, weeklyReset, now),
+    };
+  };
+  const orders = new Map(candidates.map((candidate) => [candidate, orderOf(candidate)]));
   return candidates.sort((a, b) => {
-    const byOrder = orderOf(a) - orderOf(b);
+    const order = orders.get(a)!;
+    const byOrder = compareAccountOrder(order, orders.get(b)!);
     if (byOrder !== 0) return byOrder;
-    if (orderOf(a) === 1) {
+    if (order.marked) {
       const byAge = marks.markedAt(a.profile.profile_id)! - marks.markedAt(b.profile.profile_id)!;
       if (byAge !== 0) return byAge;
-    } else {
-      const byWeeklyReset = compareWeeklyResets(a.weeklyReset ?? null, b.weeklyReset ?? null);
-      if (byWeeklyReset !== 0) return byWeeklyReset;
     }
     const byRank = rankOf(a.verdict) - rankOf(b.verdict);
     if (byRank !== 0) return byRank;
@@ -310,10 +329,12 @@ export function selectFromAccountPool(
   let resetsAt: string | null = null;
   let reserveOnly = true;
   let reopeningUnknown = false;
+  let weekUnknown = false;
   for (const candidate of ranked) {
     if (candidate.verdict.kind !== "exhausted") continue;
     if (candidate.verdict.basis !== "owner_reserve") reserveOnly = false;
     if (candidate.verdict.reopening === "unknown") reopeningUnknown = true;
+    if (candidate.verdict.weeklyUsage === "unknown") weekUnknown = true;
     if (candidate.verdict.resets_at === null) continue;
     if (resetsAt === null || candidate.verdict.resets_at < resetsAt) {
       resetsAt = candidate.verdict.resets_at;
@@ -322,5 +343,5 @@ export function selectFromAccountPool(
   // As in the pool terminal's fold: one member with no known reopening dates nothing.
   return reopeningUnknown
     ? { outcome: "exhausted", resets_at: null, reserveOnly, reopening: "unknown" }
-    : { outcome: "exhausted", resets_at: resetsAt, reserveOnly };
+    : { outcome: "exhausted", resets_at: weekUnknown ? null : resetsAt, reserveOnly };
 }

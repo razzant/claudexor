@@ -1,6 +1,7 @@
 import {
   CLAUDE_TURN_REPLIES_HEADER,
   CONTROL_ACCOUNT_ORDER_HEADER,
+  CONTROL_ACCOUNT_POLICY_HEADER,
   CONTROL_STORE_IDENTITY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
@@ -131,7 +132,14 @@ export const ACCOUNT_ORDER_HEADER = headerParam({
   name: CONTROL_ACCOUNT_ORDER_HEADER,
   enum: ["1"],
   description:
-    "Send `1` to receive `order` on every account pool: the account order its `next_up` was picked by. Without it a pool keeps its earlier shape, `harness_id` and `next_up`.",
+    "Send `1` to receive `order` on every account pool, the account order used to pick `next_up`. Omit it to leave `order` out.",
+});
+
+export const ACCOUNT_POLICY_HEADER = headerParam({
+  name: CONTROL_ACCOUNT_POLICY_HEADER,
+  enum: ["1"],
+  description:
+    "Send `1` to receive account policy controls in Settings responses and effective `policy` on account pools, including confirmed shared allowances.",
 });
 
 export const FAILURE_CODES_HEADER = headerParam({

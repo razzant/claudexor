@@ -28,6 +28,7 @@ import type {
   CredentialRoute,
 } from "@claudexor/schema";
 import { isUnsupportedLocationStatus } from "@claudexor/schema";
+import { AccountRules } from "./account-policy.js";
 import { staticRotationCandidates, type ProfilePolicy } from "./credential-profile-rotation.js";
 import {
   probeCredentialProfileStatus,
@@ -284,6 +285,7 @@ export async function readyProfilesForRotation(args: {
     policy: args.policy,
     current: args.current,
     excluded: args.excluded ?? new Set(),
+    rules: new AccountRules({ ...args, facts: args.quota.accountFacts }),
   });
   const statuses = await Promise.all(
     profiles.map((profile) => probeCredentialProfileStatus(profile, args.probe)),

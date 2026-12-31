@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { ModelCallRequestFingerprintCondition } from "../src/model-operation.js";
 import {
+  AccountPolicies,
   CreditApproval,
   CreditAdmission,
   ControlAccountCreditsResponse,
@@ -554,13 +555,7 @@ const schemas = {
   ControlDirectoryListing,
 } as const;
 
-/**
- * zod-to-json-schema silently renders an EMPTY definition (no error) when the
- * input is not a zod/v3 schema instance (e.g. a schema built from bare zod@4).
- * Guard: every registered schema must render SOMETHING. A bare `{}` definition
- * is the exact signature of that silent failure, and no schema in this registry
- * legitimately renders empty — unions and effects included.
- */
+/** A non-v3 schema silently renders as {}. No registered schema is empty. */
 function assertRenderedNotSilentlyEmpty(name: string, json: Record<string, unknown>): void {
   const definitions = json.definitions as Record<string, unknown> | undefined;
   const rendered = (definitions?.[name] ?? json) as Record<string, unknown>;
@@ -571,12 +566,22 @@ function assertRenderedNotSilentlyEmpty(name: string, json: Record<string, unkno
   );
 }
 
+// Only the stored map and its entries carry nonempty refinements.
+const nonempty = new Set<object>([
+  AccountPolicies._def,
+  AccountPolicies.innerType().valueSchema._def,
+]);
 for (const [name, schema] of Object.entries(schemas)) {
   // Draft-07 is the newest dialect zod-to-json-schema 3.x actually supports;
   // the previously requested "jsonSchema2020-12" was silently ignored and
   // produced an invalid draft-4/7 hybrid (boolean exclusiveMinimum).
   // CI compiles every generated file with ajv (validate-generated-schemas.mjs).
-  const json = zodToJsonSchema(schema, { name, target: "jsonSchema7" }) as Record<string, unknown>;
+  const json = zodToJsonSchema(schema, {
+    name,
+    target: "jsonSchema7",
+    postProcess: (value, def) =>
+      value && nonempty.has(def) ? Object.assign(value, { minProperties: 1 }) : value,
+  }) as Record<string, unknown>;
   assertRenderedNotSilentlyEmpty(name, json);
   if (schema === ModelCallRequest) {
     const definitions = json.definitions as Record<string, object>;

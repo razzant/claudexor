@@ -17,10 +17,13 @@
  */
 
 /** `harnessId` undefined asks whether ANY harness's window is open; `profileId`
- * narrows the check to logins that can mutate that profile's store. */
+ * narrows the check to logins that can mutate that profile's store.
+ * Only account rules may use proof of a separate store during an unnamed
+ * login. Credentials and payment keep the full harness window. */
 export type CredentialMutationWindowSource = (
   harnessId?: string,
   profileId?: string | null,
+  purpose?: "account_policy",
 ) => boolean;
 
 let source: CredentialMutationWindowSource | null = null;
@@ -35,10 +38,11 @@ export function bindCredentialMutationWindow(next: CredentialMutationWindowSourc
 export function credentialMutationWindowOpen(
   harnessId?: string,
   profileId?: string | null,
+  purpose?: "account_policy",
 ): boolean {
   if (!source) return false;
   try {
-    return source(harnessId, profileId);
+    return purpose ? source(harnessId, profileId, purpose) : source(harnessId, profileId);
   } catch {
     return true;
   }

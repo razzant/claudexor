@@ -994,6 +994,22 @@ describe("live formatter typed-final dedup", () => {
   });
 });
 
+it("opts into both the account order and account policy pool fields", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("{}"));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    await controlApiFetch(
+      { baseUrl: "http://fixture.invalid", token: "fixture" },
+      "/account-pools",
+    );
+    const headers = new Headers(fetch.mock.calls[0]?.[1]?.headers);
+    expect(headers.get("x-claudexor-account-order")).toBe("1");
+    expect(headers.get("x-claudexor-account-policy")).toBe("1");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 describe("controlApiFetch create idempotency", () => {
   it.each(["/v2/threads", "/v2/setup/jobs"])("injects a key for %s", async (path) => {
     const server = createServer((req, res) => {
