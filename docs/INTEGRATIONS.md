@@ -1831,27 +1831,41 @@ details, locally or remotely. Clients reading only a terminal result (including 
 On Windows the daemon checks pending Job tickets before folder reuse, before
 auto-initializing an uninitialized repository root (`git init` on a fresh envelope
 or new isolated thread; healthy Git repositories are unaffected), and during
-startup Continue custody recovery using one shared folder-identity rule. A ticket
-outside its live scopes that matches the folder (including symlink/junction/case
-aliases), cannot be placed, points at a disappeared user folder, or fails
-comparison refuses reuse with a retryable 409 `workspace_still_in_use`. A provably
-different project — including creating a first isolated thread worktree before its
-directory exists, working in another project, or continuing another project's
-edited copy — is not blocked by an unrelated placed ticket on the same boot, while
-global orphan deletion and thread purge remain deferred. The context names the
-`folder` with `processes: []` and `omitted: 0`: no PID is known. Retry after
-cleanup. If Windows workspace recovery is incomplete or an unfinished copy could
-not be retained before restart, Continue returns the same 409 with `predecessor`
-instead of `folder` and never silently switches to a fresh copy. Restart the
+startup Continue custody recovery using one shared folder-identity rule. Before a
+run is bound (folder reuse and isolated-thread auto-init), a matching, unplaced,
+renamed or unreadable ticket refuses the start with a retryable HTTP 409
+`workspace_still_in_use` (`context: { folder, processes: [], omitted: 0 }`). After
+a non-thread run is bound (`run.created`), a blocked uninitialized root during
+fresh-envelope auto-init skips `git init` and fails that bound run with
+`reason: workspace_unavailable` (`phase: workspace`), forwarding the ticket's
+typed `requiredActions` in `final/failure.yaml`. A provably different project
+(creating a first isolated thread worktree before its directory exists, working in
+another project, or continuing another project's edited copy) is not blocked by an
+unrelated placed ticket on the same boot, while global orphan deletion and thread
+purge remain deferred. If Windows workspace recovery is incomplete or an
+unfinished copy cannot be checked or retained before restart, Continue returns
+409 `workspace_still_in_use` with `predecessor` instead of `folder` and never
+switches to a fresh copy (when no tickets are pending, an unconfirmed/recycled
+PID on an already-retained envelope whose existing `final/retained-envelope.json`
+pointer strictly verifies does not block Continue, while `live` unretained copies,
+confirmed live owners and corrupt or missing pointers remain held). Restart the
 daemon after resolving pending Jobs, possible live owners or inventory errors in
-the startup log, so it can recover the copy. A full Windows restart can let
-startup archive a previous boot's tickets automatically. When a run's Windows Job
-has to force-stop descendants that kept running after root exit, the run emits a
-warning (`harness.event`, `type: status`, `source: claudexor`,
-`phase: process_scope.descendants_stopped`) before terminal commit: timelines mark
-it `warning`, CLI text runs, `follow`, compact terminal summaries and `inspect`
-display it, and `--json-stream` carries the event while keeping
-`ControlProcessScope` unchanged. For a lost helper, see
+the startup log so recovery can finish; a full Windows restart can let startup
+archive proven previous-boot tickets automatically. When a run's or thread
+preparation's Windows Job has to force-stop descendants after root exit,
+`final/process_scope.yaml` records that work may be partial and the run emits one
+best-effort engine-owned status warning (`harness.event`, `type: status`,
+`source: claudexor`, `phase: process_scope.descendants_stopped`, with null
+`harnessId`/`attemptId`) right before deferred terminal commit. `claudexor
+inspect <id>` (text mode, reading `final/process_scope.yaml` directly),
+`GET /v2/runs/:id` `timeline` (bounded to the last 500 eligible rows, with
+end-of-run emission at the tail), live streams, `--json-stream`, CLI text runs,
+`follow` and compact terminal summaries surface it (ignoring same-title harness
+events). `claudexor inspect --json`, CLI `--json` terminal output, MCP
+(`claudexor_run_status`, `claudexor_run_result`, `claudexor_inspect`) and ACP do
+not project this warning while `ControlProcessScope` stays unchanged; inspect
+`final/process_scope.yaml` or read `events.jsonl` when those clients need it. For
+a lost helper, see
 [Job limits and recovery](ARCHITECTURE.md#run-process-scope).
 
 On all three platforms a request that names no access goes by the project's default.

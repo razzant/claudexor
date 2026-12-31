@@ -10,22 +10,34 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { mintRunScopeMarker } from "./process-scope.js";
 import { withinRunScope, withinTerminalJobs } from "./run-spawn.js";
 import {
+  afterWindowsJob,
   cancelWindowsJob,
+  helperPath,
   openWindowsJobs,
   pendingWindowsJobs,
   settleWindowsJobs,
   spawnWindowsJob,
   WINDOWS_JOB_UNCONFIRMED,
+  WindowsJobHelperError,
   windowsJobScope,
 } from "./windows-run-job.js";
 
 // Exercise the parent protocol on every platform, without a built helper.
+let helperStat: "file" | "missing" | "dir" = "file";
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
     ...fs,
-    lstatSync: (path: string) =>
-      path.endsWith("claudexor-conpty-helper.exe") ? { isFile: () => true } : fs.lstatSync(path),
+    lstatSync: (path: string) => {
+      if (!path.endsWith("claudexor-conpty-helper.exe")) return fs.lstatSync(path);
+      if (helperStat === "missing") {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${path}'`), {
+          code: "ENOENT",
+          path,
+        });
+      }
+      return { isFile: () => helperStat === "file" };
+    },
   };
 });
 
@@ -254,4 +266,157 @@ it("registers and retires placed terminal Jobs before launch and after settlemen
   expect(calls[1]).toEqual({ op: "finish", marker: calls[0]!.marker, settled: true });
   expect(active.size).toBe(0);
   expect(WINDOWS_JOB_UNCONFIRMED).toContain("not confirmed");
+});
+
+it("confirms afterWindowsJob, retires on timeout, and catches callback errors", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // 1) Positive: pre-settlement confirmation runs before settle resolves (and catches sync/async callback errors).
+    const ok = await fixture();
+    const childOk = ok.spawn();
+    await ok.frame("ready");
+    await ok.frame("started 301");
+    await ok.frame("exit 0");
+    const order: string[] = [];
+    afterWindowsJob(childOk, () => {
+      order.push("confirmed");
+    });
+    afterWindowsJob(childOk, () => {
+      order.push("sync-throw");
+      throw new Error("terminal log already committed");
+    });
+    afterWindowsJob(childOk, (() => {
+      order.push("async-reject");
+      return Promise.reject(new Error("async confirmation failure"));
+    }) as unknown as () => void);
+    const settlingOk = settleWindowsJobs(ok.marker, 5_000).then((settled) => {
+      order.push(`settled:${settled}`);
+      return settled;
+    });
+    await ok.frame("empty");
+    expect(await settlingOk).toBe(true);
+    // Late registration after settlement must not fire.
+    const lateAfterSettled = vi.fn();
+    afterWindowsJob(childOk, lateAfterSettled);
+    await setImmediate();
+    expect(order).toEqual(["confirmed", "sync-throw", "async-reject", "settled:true"]);
+    expect(lateAfterSettled).not.toHaveBeenCalled();
+
+    // 2) Already-empty confirmation while scope is still open fires immediately.
+    const alreadyEmpty = await fixture();
+    const childDone = alreadyEmpty.spawn();
+    await alreadyEmpty.frame("ready");
+    await alreadyEmpty.frame("started 302");
+    await alreadyEmpty.frame("exit 0");
+    await alreadyEmpty.frame("empty");
+    const immediateConfirm = vi.fn();
+    afterWindowsJob(childDone, immediateConfirm);
+    expect(immediateConfirm).toHaveBeenCalledTimes(1);
+    expect(await settleWindowsJobs(alreadyEmpty.marker, 5_000)).toBe(true);
+
+    // 3) Timeout retirement: callback registered before timeout must NOT fire when empty arrives later.
+    const timedOut = await fixture();
+    const childLate = timedOut.spawn();
+    await timedOut.frame("ready");
+    await timedOut.frame("started 303");
+    await timedOut.frame("exit 0");
+    const lateCallback = vi.fn(() => {
+      throw new Error("must not fire after settlement timeout");
+    });
+    afterWindowsJob(childLate, lateCallback);
+    expect(await settleWindowsJobs(timedOut.marker, 10)).toBe(false);
+    await timedOut.frame("empty");
+    await setImmediate();
+    expect(lateCallback).not.toHaveBeenCalled();
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+it("distinguishes missing or failing helper binary from missing target binary", async () => {
+  onTestFinished(() => {
+    helperStat = "file";
+  });
+
+  // Missing helper on disk must throw WindowsJobHelperError (never raw ENOENT).
+  helperStat = "missing";
+  let missingErr: unknown;
+  try {
+    helperPath();
+  } catch (error) {
+    missingErr = error;
+  }
+  expect(missingErr).toBeInstanceOf(WindowsJobHelperError);
+  expect(missingErr).toMatchObject({ code: "windows_job_helper_unavailable" });
+
+  // Non-file helper path must throw WindowsJobHelperError.
+  helperStat = "dir";
+  expect(() => helperPath()).toThrow(WindowsJobHelperError);
+
+  // Asynchronous helper spawn error wraps as WindowsJobHelperError when cwd exists.
+  helperStat = "file";
+  const marker = mintRunScopeMarker();
+  await openWindowsJobs(marker, tmpdir());
+  onTestFinished(async () => {
+    await settleWindowsJobs(marker, 0);
+  });
+  const scope = windowsJobScope(marker)!;
+  const failingHelper = Object.assign(new EventEmitter(), {
+    pid: undefined,
+    stdin: null,
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    stdio: [null, null, null, null],
+  });
+  const child = spawnWindowsJob(
+    scope,
+    marker,
+    process.execPath,
+    [],
+    { stdio: ["ignore", "pipe", "pipe"], cwd: tmpdir() },
+    () => failingHelper as unknown as ChildProcess,
+  );
+  const errors: Error[] = [];
+  child.on("error", (err) => errors.push(err));
+  failingHelper.emit("error", Object.assign(new Error("spawn helper ENOENT"), { code: "ENOENT" }));
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toBeInstanceOf(WindowsJobHelperError);
+  expect(errors[0]).toMatchObject({ code: "windows_job_helper_unavailable" });
+
+  // Missing explicit cwd keeps its ENOENT rather than blaming the helper.
+  const cwdHelper = Object.assign(new EventEmitter(), {
+    pid: undefined,
+    stdin: null,
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    stdio: [null, null, null, null],
+  });
+  const cwdChild = spawnWindowsJob(
+    scope,
+    marker,
+    process.execPath,
+    [],
+    { stdio: ["ignore", "pipe", "pipe"], cwd: join(tmpdir(), "definitely-missing-cwd-cx") },
+    () => cwdHelper as unknown as ChildProcess,
+  );
+  const cwdErrors: Error[] = [];
+  cwdChild.on("error", (err) => cwdErrors.push(err));
+  cwdHelper.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }));
+  expect(cwdErrors).toHaveLength(1);
+  expect(cwdErrors[0]).not.toBeInstanceOf(WindowsJobHelperError);
+  expect(cwdErrors[0]).toMatchObject({ code: "ENOENT" });
+
+  // Negative control: target binary missing reported by helper stays ENOENT on target.
+  const f = await fixture();
+  const missingTarget = f.spawn();
+  const targetErrors: Error[] = [];
+  missingTarget.on("error", (err) => targetErrors.push(err));
+  await f.frame("ready");
+  await f.frame("error 2");
+  expect(targetErrors).toHaveLength(1);
+  expect(targetErrors[0]).not.toBeInstanceOf(WindowsJobHelperError);
+  expect(targetErrors[0]).toMatchObject({ code: "ENOENT", path: process.execPath });
 });

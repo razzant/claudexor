@@ -943,7 +943,7 @@ export class Orchestrator {
     // recorded BEFORE the first launch, rides every spec env (`scopedSpecEnv`),
     // and every announced run HOLDS its terminal until the barrier has ended
     // what still carries it. The reap never changes the verdict.
-    const custody = await openRunScopeCustody(this.deps.runScopes, runId, input.onRunScopeOpened);
+    const custody = await openRunScopeCustody(this.deps.runScopes, runId, resolved);
     resolved = custody.scope(resolved);
     try {
       // The whole run is inside its launch scope (shared probes: `sharedLaunch`).
@@ -2896,7 +2896,7 @@ export class Orchestrator {
     // git boundary both resolve against it; config/artifacts/contract stay anchored to repoRoot.
     const execRoot = this.execRootOf(input);
     const projectRoot = input.repoRoot;
-    const wsm = runWorkspaceManager(execRoot, input, paths.root);
+    const wsm = runWorkspaceManager(execRoot, input, paths.root, this.deps.runScopes);
     const anchors = secretDiff.revertAnchors(execRoot, projectRoot);
 
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);
@@ -4500,7 +4500,7 @@ export class Orchestrator {
     // As in runRace, the WorkspaceManager AND the git boundary resolve against the ONE mutated
     // tree: input.executionRoot (the worktree for an isolated thread) or, by default, repoRoot.
     const execRoot = this.execRootOf(input);
-    const wsm = runWorkspaceManager(execRoot, input, paths.root);
+    const wsm = runWorkspaceManager(execRoot, input, paths.root, this.deps.runScopes);
     const anchors = secretDiff.revertAnchors(execRoot, input.repoRoot);
     const readiness = new ReadinessLedger();
     await store.writeYamlAsync(join(paths.contextDir, "task.yaml"), contract);

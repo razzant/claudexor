@@ -63,6 +63,10 @@ function terminalProcessScopeWarningLines(detail: Record<string, unknown> | null
     const row = entry as Record<string, unknown>;
     return (
       row["type"] === "harness.event" &&
+      row["harnessId"] === null &&
+      row["attemptId"] === null &&
+      (row["textKind"] ?? null) === null &&
+      (row["toolName"] ?? null) === null &&
       row["severity"] === "warning" &&
       row["title"] === PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE
     );

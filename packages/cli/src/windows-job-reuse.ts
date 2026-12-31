@@ -34,6 +34,7 @@ export interface WindowsTicketScopeContext {
 
 export interface WindowsTicketScanCache {
   pending?: Set<string> | null;
+  pendingRefreshed?: boolean;
   folders: Map<string, Promise<InspectedWindowsFolder | null>>;
   runtimeRoot?: Promise<string | undefined>;
 }
@@ -202,6 +203,15 @@ export async function windowsTicketsBlockFolder(
 ): Promise<boolean> {
   if (signal?.aborted) throw signal.reason;
   const readPending = () => pendingWindowsJobs(context.directory).catch(() => null);
+  const refreshPending = async (): Promise<Set<string> | null> => {
+    if (cache) {
+      if (cache.pendingRefreshed) return cache.pending ?? null;
+      cache.pendingRefreshed = true;
+      cache.pending = await readPending();
+      return cache.pending;
+    }
+    return readPending();
+  };
   const pending = cache && cache.pending !== undefined ? cache.pending : await readPending();
   if (cache && cache.pending === undefined) cache.pending = pending;
   if (!pending) return true;
@@ -220,8 +230,9 @@ export async function windowsTicketsBlockFolder(
     const previous = entries.find((e) => e.marker === marker);
     if (!previous?.folders?.length) {
       // Directory reads are asynchronous. A live scope may have removed its
-      // ticket AND left active while our listing was in flight.
-      const refreshed = await readPending();
+      // ticket AND left active while our listing was in flight. Bound refresh
+      // to once per startup sweep cache; live reuse (no cache) always refreshes.
+      const refreshed = await refreshPending();
       if (!refreshed || refreshed.has(marker)) return true;
       continue;
     }
@@ -358,9 +369,12 @@ export class WindowsJobScopeBridge {
   }
 
   async sweepCheck(): Promise<WindowsJobSweepCheck> {
-    const pending = await this.pendingOutsideActive();
-    if (!pending) return { pending: false };
+    const initial = await pendingWindowsJobs(this.directory).catch(() => null);
+    if (initial && ![...initial].some((marker) => !this.active.has(marker))) {
+      return { pending: false };
+    }
     const cache = createWindowsTicketScanCache();
+    cache.pending = initial;
     const context: WindowsTicketScopeContext = {
       directory: this.directory,
       entries: () => this.deps.load(),

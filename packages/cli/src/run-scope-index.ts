@@ -500,6 +500,11 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return entry ? nameFolder(entry, folder, this.persistQuietly) : undefined;
   }
 
+  /** Windows only: record every execution root and envelope folder before commands run. */
+  recordWindowsFolder(marker: string, folder: string): Promise<void> | undefined {
+    return this.winJobs ? this.recordFolder(marker, folder) : undefined;
+  }
+
   /** Windows only: recheck and record an uninitialized root before auto-init mutates it. */
   async beforeAutoInit(marker: string, folder: string, signal?: AbortSignal): Promise<void> {
     if (!this.winJobs) return;

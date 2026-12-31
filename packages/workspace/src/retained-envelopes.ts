@@ -116,6 +116,19 @@ export function retainedEnvelopeOfRun(runDir: string, runId: string): EnvelopeCu
     : null;
 }
 
+/** True only when `base` already holds valid `retained` continuation custody at
+ * its own canonical location AND its holder run's pointer already exists, parses
+ * strictly, and addresses this exact base. Throws if custody or an existing
+ * pointer is unreadable or corrupt; never mutates anything. */
+export function hasVerifiedRetainedPointer(base: string): boolean {
+  const custody = readEnvelopeCustodyStrict(base);
+  if (!custody || custody.state !== "retained" || custody.continuation_eligible === false)
+    return false;
+  if (!samePlace(envelopeBaseOf(custody.envelope), base)) return false;
+  const pointed = pointerBaseStrict(custody.holder_run_dir);
+  return pointed !== null && samePlace(pointed, base);
+}
+
 /** Keep `env` for continuation under `holder` (custody first, then the
  * pointer: a crash in between leaves a retained envelope the sweeper keeps). */
 export function retainForContinuation(

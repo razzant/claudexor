@@ -10,7 +10,7 @@
  * session capsule); otherwise it is disposed as before. Race candidates,
  * synthesis, review and in-place envelopes are untouched.
  */
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { waitForRead, withinTerminalJobs } from "@claudexor/core";
 import { emitBestEffort, type EventLog } from "@claudexor/event-log";
@@ -23,10 +23,11 @@ import {
   type WorkspaceEnvelope,
 } from "@claudexor/schema";
 import {
+  absentPath,
   adoptRetainedEnvelope,
   envelopeBaseOf,
   envelopeTreeChanged,
-  readEnvelopeCustody,
+  readEnvelopeCustodyStrict,
   retainForContinuationAsync,
   retainedEnvelopeOfRun,
   throwIfCancelled,
@@ -115,14 +116,28 @@ export function forRun(
     envelope: async (wsm: WorkspaceManager, opts: CreateEnvelopeOptions) => {
       const adopt = holder ? (input.continuation?.adopt ?? null) : null;
       const env = await candidateEnvelope(wsm, holder, adopt, opts);
-      if (adopt && env.id === adopt.envelope.id) adopted.add(env.id);
-      if (holder && readEnvelopeCustody(envelopeBaseOf(env))?.holder_run_id === holder.runId) {
-        pending.set(env.id, { wsm, env, runs: [] });
-        const recorded = onKeepable?.(env.worktree_path);
-        // A stop does not wait for the record: the copy is settled with the run as usual.
-        if (recorded && opts.signal)
-          await waitForRead(recorded, opts.signal).finally(() => throwIfCancelled(opts.signal));
-        else await recorded;
+      const adoptedEnv = Boolean(adopt && env.id === adopt.envelope.id);
+      if (adoptedEnv) adopted.add(env.id);
+      if (holder) {
+        let custody: EnvelopeCustody | null;
+        try {
+          custody = readEnvelopeCustodyStrict(envelopeBaseOf(env));
+        } catch (error) {
+          if (adoptedEnv || (!opts.inPlace && opts.workspaceKind !== "directory")) {
+            pending.set(env.id, { wsm, env, runs: [] });
+          }
+          input.continuation?.onRetentionUnconfirmed?.(runId);
+          settlementFailed(log, env, "custody", error);
+          throw error;
+        }
+        if (custody?.holder_run_id === holder.runId) {
+          pending.set(env.id, { wsm, env, runs: [] });
+          const recorded = onKeepable?.(env.worktree_path);
+          // A stop does not wait for the record: the copy is settled with the run as usual.
+          if (recorded && opts.signal)
+            await waitForRead(recorded, opts.signal).finally(() => throwIfCancelled(opts.signal));
+          else await recorded;
+        }
       }
       return env;
     },
@@ -175,6 +190,16 @@ function unfinishedCause(
   return state === "incomplete" ? null : undefined;
 }
 
+function treePresent(path: string): boolean {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    if (absentPath(error)) return false;
+    throw error;
+  }
+}
+
 async function worthKeeping(
   env: WorkspaceEnvelope,
   run: CandidateRun | undefined,
@@ -189,7 +214,12 @@ async function worthKeeping(
   if ([...attempts].some((id) => existsSync(sessionCapsuleFile(join(attemptsDir, id))))) {
     return true;
   }
-  return (await withinTerminalJobs(() => envelopeTreeChanged(env), [env.worktree_path])) === true;
+  const changed = await withinTerminalJobs(() => envelopeTreeChanged(env), [env.worktree_path]);
+  if (changed === null) {
+    if (!treePresent(env.worktree_path)) return false;
+    throw new Error("Git cannot compare the envelope tree with its base");
+  }
+  return changed;
 }
 
 /**
@@ -313,7 +343,7 @@ async function settleCandidateEnvelope(
   let stage: SettlementStage = "custody";
   let kept: Record<string, unknown>;
   try {
-    const custody = readEnvelopeCustody(envelopeBaseOf(env));
+    const custody = readEnvelopeCustodyStrict(envelopeBaseOf(env));
     const open = custody?.state === "live" || custody?.continuation_eligible === false;
     if (!custody || !open || custody.envelope.id !== env.id) {
       stage = "dispose";

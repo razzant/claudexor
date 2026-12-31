@@ -2,15 +2,9 @@
  * Preparation custody (#694): worktree, registration, new branch, envelope
  * base and staging directory carry their owner's record before mutation.
  * Unconfirmed stops hold them until `preparationQuiet` proves the end or the
- * operator confirms it (`claudexor gc release-preparation`). A measured process
- * always holds; a new generation never inherits a confirmation.
- *
- * `threads/<id>/preparation.json` precedes the first Git step. Its `early`
- * phase owns nothing of the thread during initialization, snapshot and lookups;
- * the record names ownership before thread mutation and is deleted last.
- * While it exists, every reader considers the tree unready. Ordinary cleanup
- * and successful handover retain their particular decision across removal
- * failure; without such a basis, an unproven end after a crash stays held.
+ * operator confirms it (`claudexor gc release-preparation`). `preparation.json`
+ * precedes the first Git step, names ownership before mutation, and is deleted
+ * last after cleanup settles.
  */
 import {
   existsSync,
@@ -24,6 +18,8 @@ import {
 import { dirname, join } from "node:path";
 import {
   preparationQuiet,
+  WINDOWS_JOB_UNCONFIRMED,
+  withinTerminalJobs,
   WorkspaceError,
   type PreparationHoldFacts,
   type PreparationQuietVerdict,
@@ -42,6 +38,7 @@ import {
   type ConfirmationInput,
   type ConfirmationOutcome,
   type OperatorReleaseBasis,
+  type PreparationCleanupRunner,
   type PurgeRepositoryRecord,
   type ReleaseDecision,
 } from "./preparation-release.js";
@@ -384,18 +381,20 @@ export async function releaseThreadPreparation(
     platformLimit?: boolean;
     repository?: PurgeRepositoryRecord | null;
     recordRepository?: (repository: PurgeRepositoryRecord) => Promise<void>;
+    runCleanup?: PreparationCleanupRunner;
   } = {},
 ): Promise<"none" | "released" | "completed"> {
   const recordPath = threadPreparationRecordPath(tree);
   if (!existsSync(recordPath)) return "none";
-  let record = readThreadPreparation(tree);
-  if (!record) {
+  const initial = readThreadPreparation(tree);
+  if (!initial) {
     throw new PreparationHeld(
       `the thread worktree ${tree} is held: its preparation record ${recordPath} cannot be read`,
       heldFacts(tree, null),
       holdCause(null),
     );
   }
+  let record: ThreadPreparationRecord = initial;
   const verdict: PreparationQuietVerdict = hasPreparationChild(tree)
     ? { status: "held", reasons: ["this preparation's current child has not exited"] }
     : await quiet(holdFactsOf(record.scope?.marker, record.held));
@@ -423,44 +422,56 @@ export async function releaseThreadPreparation(
       removeEmptyDir(dirname(tree));
       return "released";
     }
-    const repository = await resolveThreadRepository(
-      projectRoot,
-      tree,
-      record.thread_id,
-      record.repository ?? options.repository ?? null,
-      record.own_registration === true || !!record.own_branch,
-    );
-    if (repository !== null) {
-      if (
-        record.repository?.gitDir !== repository.gitDir ||
-        record.repository.identity !== repository.identity
-      ) {
-        record = { ...record, repository };
+    const cleanup = async (cleanupMarker?: string) => {
+      if (cleanupMarker && record.scope?.marker !== cleanupMarker) {
+        record = { ...record, scope: { marker: cleanupMarker } };
         writeThreadPreparation(record);
       }
-      await options.recordRepository?.(repository);
-    }
-    if (record.own_registration === true) {
-      const removed = await git(repository!.gitDir, ["worktree", "remove", "-f", "-f", tree]);
-      if (removed.code !== 0 && (await worktreeRegistered(repository!.gitDir, tree)))
-        throw new WorkspaceError(`git worktree remove -f -f failed: ${removed.stderr.trim()}`);
-    }
-    // A half checkout can be large: removed off the main thread (#704), and before
-    // the record, so a removal cut short or refused leaves the record's facts.
-    await removeTree(tree);
-    if (record.own_branch) await removeOwnBranch(repository!.gitDir, record.own_branch);
+      const repository = await resolveThreadRepository(
+        projectRoot,
+        tree,
+        record.thread_id,
+        record.repository ?? options.repository ?? null,
+        record.own_registration === true || !!record.own_branch,
+      );
+      if (repository !== null) {
+        if (
+          record.repository?.gitDir !== repository.gitDir ||
+          record.repository.identity !== repository.identity
+        ) {
+          record = { ...record, repository };
+          writeThreadPreparation(record);
+        }
+        await options.recordRepository?.(repository);
+      }
+      if (record.own_registration === true) {
+        const removed = await git(repository!.gitDir, ["worktree", "remove", "-f", "-f", tree]);
+        if (removed.code !== 0 && (await worktreeRegistered(repository!.gitDir, tree)))
+          throw new WorkspaceError(`git worktree remove -f -f failed: ${removed.stderr.trim()}`);
+      }
+      await removeTree(tree);
+      if (record.own_branch) await removeOwnBranch(repository!.gitDir, record.own_branch);
+    };
+    await (options.runCleanup ?? withinTerminalJobs)(cleanup, [projectRoot, tree]);
     unlinkSync(recordPath);
     rmSync(dirname(tree), { recursive: true, force: true });
     return "released";
   } catch (fault) {
+    const unconfirmedJob = fault instanceof Error && fault.message === WINDOWS_JOB_UNCONFIRMED;
+    if (unconfirmedJob) {
+      record = { ...record, held: heldFrom({ reason: "scope_unsettled", groups: [] }) };
+      try {
+        writeThreadPreparation(record);
+      } catch {
+        /* keep last durable record */
+      }
+    }
     if (
+      !unconfirmedJob &&
       decision.basis !== "platform_limit" &&
       !(decision.basis === "saved_cleanup" && continued === "platform_limit")
     )
       throw cleanupFailed(tree, record, fault);
-    // No read proved an end here (the platform has none), so this is not a
-    // cleanup fault after a proven end: the step may have failed on what still
-    // runs. The saved basis allows retry; a new hold or measured child still wins.
     const text = fault instanceof Error ? fault.message : String(fault);
     const held = withoutCleanupError(record);
     throw new PreparationHeld(
@@ -486,16 +497,7 @@ function heldRefusal(
   );
 }
 
-/**
- * The record's current facts for a release whose read does not prove the end: a
- * cleanup fault an earlier release saved after a proven end is not supported by
- * this read and is taken off. The caller always gets the facts without it. The
- * record is rewritten when it can be (from its latest bytes); when that write is
- * refused the record keeps the old text, so the readers that only read the
- * record (Apply, a read-only turn, file reads) go on reporting the last cleanup
- * fault a release SAVED — still a refusal, not a fresh read — until a release of
- * the next changing turn or of a purge can write.
- */
+/** Clear a stale `cleanup_error` when the current read cannot prove the end. */
 function withoutCleanupError(record: ThreadPreparationRecord): ThreadPreparationRecord {
   if (record.cleanup_error === undefined) return record;
   const { cleanup_error: _stale, ...current } = record;

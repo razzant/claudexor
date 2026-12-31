@@ -31,8 +31,10 @@ import { jobTicketName } from "../packages/core/dist/windows-job-ticket.js";
 import {
   mintRunScopeMarker,
   openWindowsJobs,
+  pendingWindowsJobs,
   runCaptureRaw,
   settleWindowsJobs,
+  spawnRunOwned,
   withinRunScope,
 } from "../packages/core/dist/index.js";
 
@@ -198,6 +200,9 @@ function prepare(root) {
   return { repo, repoB, config, env };
 }
 
+// Server waitForRunStart observes for up to 30s before answering 202 queued; allow margin.
+const HTTP_TIMEOUT_MS = 45_000;
+
 function connect(config) {
   const dir = join(config, "daemon");
   const { host, port, tokenPath } = JSON.parse(read(join(dir, "control-api.json")));
@@ -210,7 +215,7 @@ function connect(config) {
     const response = await fetch(`http://${host}:${port}/v2${path}`, {
       method: body ? "POST" : "GET",
       redirect: "error",
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       headers: {
         authorization: `Bearer ${token}`,
         "x-claudexor-protocol-major": "3",
@@ -230,6 +235,32 @@ function connect(config) {
   };
   api.raw = raw;
   return api;
+}
+
+/** Accept either an immediately bound 200 handle or a valid queued 202 handle,
+ * resolving jobId to runId via GET /v2/runs/:jobId when queued. */
+async function startRun(api, path, body, label) {
+  const result = await api.raw(path, body);
+  assert(
+    result.status === 200 || result.status === 202,
+    `${label}: ${path} ${result.status}: ${result.text}`,
+  );
+  const accepted = result.body;
+  assert(accepted && typeof accepted === "object", `${label}: empty start response`);
+  if (accepted.runId) return accepted;
+  assert(accepted.jobId, `${label}: missing jobId on ${result.status} response: ${result.text}`);
+  return until(`${label}: bind runId for ${accepted.jobId}`, async () => {
+    const detail = await api(`/runs/${encodeURIComponent(accepted.jobId)}`);
+    const summary = detail?.summary;
+    if (summary?.runId && summary.runId !== accepted.jobId)
+      return { ...accepted, runId: summary.runId, runDir: summary.runDir };
+    if (["succeeded", "failed", "cancelled", "interrupted"].includes(summary?.state)) {
+      throw new Error(
+        `${label}: job ${accepted.jobId} ended (${summary.state}) before binding a runId: ${JSON.stringify(summary)}`,
+      );
+    }
+    return null;
+  });
 }
 
 async function exercise(root) {
@@ -306,19 +337,24 @@ async function exercise(root) {
       const target = join(repo, evidence(dir));
       // Make fake-implement produce a fresh, observable edit on every turn.
       rmSync(join(repo, change), { force: true });
-      const turn = await api(`/threads/${thread.id}/turns`, {
-        prompt: `Create the deterministic fixture change (${scenario})`,
-        mode: "agent",
-        review: false,
-        attempts: 1,
-        tests: [
-          {
-            program: process.execPath,
-            args: [import.meta.filename, "gate", dir],
-            envAllowlist: [],
-          },
-        ],
-      });
+      const turn = await startRun(
+        api,
+        `/threads/${thread.id}/turns`,
+        {
+          prompt: `Create the deterministic fixture change (${scenario})`,
+          mode: "agent",
+          review: false,
+          attempts: 1,
+          tests: [
+            {
+              program: process.execPath,
+              args: [import.meta.filename, "gate", dir],
+              envAllowlist: [],
+            },
+          ],
+        },
+        `${scenario} turn`,
+      );
       assert.equal(turn.threadId, thread.id);
       assert(turn.runId, `No run bound to ${turn.jobId}`);
       const path = `/runs/${turn.runId}`;
@@ -435,6 +471,8 @@ async function exercise(root) {
             result.timeline.some(
               (row) =>
                 row.type === "harness.event" &&
+                row.harnessId === null &&
+                row.attemptId === null &&
                 row.severity === "warning" &&
                 row.title === "Background processes force-stopped at run end" &&
                 /may be partial/i.test(row.detail ?? ""),
@@ -470,35 +508,45 @@ async function exercise(root) {
       dirs.push(d);
     }
     rmSync(join(repo, change), { force: true });
-    const runB = await api("/runs", {
-      prompt: "Create interrupted edited copy in project B",
-      scope: { kind: "project", root: repoB },
-      mode: "agent",
-      review: false,
-      harnesses: ["fake-implement"],
-      primaryHarness: "fake-implement",
-      tests: [
-        {
-          program: process.execPath,
-          args: [import.meta.filename, "edit-b", bDir],
-          envAllowlist: [],
-        },
-      ],
-    });
+    const runB = await startRun(
+      api,
+      "/runs",
+      {
+        prompt: "Create interrupted edited copy in project B",
+        scope: { kind: "project", root: repoB },
+        mode: "agent",
+        review: false,
+        harnesses: ["fake-implement"],
+        primaryHarness: "fake-implement",
+        tests: [
+          {
+            program: process.execPath,
+            args: [import.meta.filename, "edit-b", bDir],
+            envAllowlist: [],
+          },
+        ],
+      },
+      "neighbor-b isolated run",
+    );
     assert(runB.runId, "project B isolated run did not start");
-    const turnA = await api(`/threads/${thread.id}/turns`, {
-      prompt: "Hold project A on same boot",
-      mode: "agent",
-      review: false,
-      attempts: 1,
-      tests: [
-        {
-          program: process.execPath,
-          args: [import.meta.filename, "gate", aDir],
-          envAllowlist: [],
-        },
-      ],
-    });
+    const turnA = await startRun(
+      api,
+      `/threads/${thread.id}/turns`,
+      {
+        prompt: "Hold project A on same boot",
+        mode: "agent",
+        review: false,
+        attempts: 1,
+        tests: [
+          {
+            program: process.execPath,
+            args: [import.meta.filename, "gate", aDir],
+            envAllowlist: [],
+          },
+        ],
+      },
+      "neighbor-a turn",
+    );
     assert(turnA.runId, "project A turn did not start");
     await until("neighbor-a and neighbor-b ready", async () => {
       if (existsSync(join(aDir, "writer.json")) && existsSync(join(bDir, "ready.json")))
@@ -568,45 +616,60 @@ async function exercise(root) {
       primaryHarness: "fake-implement",
       eligibleHarnesses: ["fake-implement"],
     });
-    const turnB = await api(`/threads/${threadB.id}/turns`, {
-      prompt: "First isolated thread turn in project B",
-      mode: "agent",
-      review: false,
-      attempts: 1,
-    });
+    const turnB = await startRun(
+      api,
+      `/threads/${threadB.id}/turns`,
+      {
+        prompt: "First isolated thread turn in project B",
+        mode: "agent",
+        review: false,
+        attempts: 1,
+      },
+      "project B first isolated thread",
+    );
     assert(turnB.runId, "first isolated thread turn in B did not start");
     const turnBResult = await waitTerminal(turnB.runId, "project B first isolated thread");
     assert.equal(turnBResult.summary.state, "succeeded");
 
     // Direct work in project B succeeds while A's ticket is pending.
-    const liveB = await api("/runs", {
-      prompt: "Live work in project B",
-      scope: { kind: "project", root: repoB },
-      execution: { isolation: "live" },
-      mode: "agent",
-      review: false,
-      attempts: 1,
-      harnesses: ["fake-implement"],
-      primaryHarness: "fake-implement",
-    });
+    const liveB = await startRun(
+      api,
+      "/runs",
+      {
+        prompt: "Live work in project B",
+        scope: { kind: "project", root: repoB },
+        execution: { isolation: "live" },
+        mode: "agent",
+        review: false,
+        attempts: 1,
+        harnesses: ["fake-implement"],
+        primaryHarness: "fake-implement",
+      },
+      "project B live work",
+    );
     assert(liveB.runId, "live run in B did not start");
     const liveBResult = await waitTerminal(liveB.runId, "project B live work");
     assert.equal(liveBResult.summary.state, "succeeded");
 
     // Continue on project B adopts B's previously edited copy over HTTP on the same boot.
     assert.equal((await api(`/runs/${runB.runId}`)).summary.state, "interrupted");
-    const continuedB = await api("/runs", {
-      prompt: "Continue project B edited copy",
-      continueFrom: runB.runId,
-      review: false,
-      tests: [
-        {
-          program: process.execPath,
-          args: [import.meta.filename, "verify-b", verifyDir],
-          envAllowlist: [],
-        },
-      ],
-    });
+    const continuedB = await startRun(
+      api,
+      "/runs",
+      {
+        prompt: "Continue project B edited copy",
+        continueFrom: runB.runId,
+        review: false,
+        tests: [
+          {
+            program: process.execPath,
+            args: [import.meta.filename, "verify-b", verifyDir],
+            envAllowlist: [],
+          },
+        ],
+      },
+      "project B Continue",
+    );
     assert(continuedB.runId, "Continue on project B did not start");
     const continuedBResult = await waitTerminal(continuedB.runId, "project B Continue");
     assert.equal(continuedBResult.summary.state, "succeeded");
@@ -629,18 +692,73 @@ async function exercise(root) {
     // Clean up A's simulated ticket and prove A unblocks.
     rmSync(join(tickets, liveTicketA), { force: true });
     rmSync(join(repo, change), { force: true });
-    const unblockedA = await api("/runs", {
-      prompt: "Project A after ticket cleared",
-      scope: { kind: "project", root: repo },
-      execution: { isolation: "live" },
-      mode: "agent",
-      review: false,
-      attempts: 1,
-      harnesses: ["fake-implement"],
-      primaryHarness: "fake-implement",
-    });
+    const unblockedA = await startRun(
+      api,
+      "/runs",
+      {
+        prompt: "Project A after ticket cleared",
+        scope: { kind: "project", root: repo },
+        execution: { isolation: "live" },
+        mode: "agent",
+        review: false,
+        attempts: 1,
+        harnesses: ["fake-implement"],
+        primaryHarness: "fake-implement",
+      },
+      "project A unblocked",
+    );
     const unblockedResult = await waitTerminal(unblockedA.runId, "project A unblocked");
     assert.equal(unblockedResult.summary.state, "succeeded");
+
+    // Helper releases its own cwd immediately after creating the child so temp
+    // trees can be removed even while detached descendants keep the helper alive.
+    const cwdJobs = join(root, "cwd-jobs");
+    const tempCwd = join(root, "cwd-release-tree");
+    const otherCwd = join(root, "cwd-release-other");
+    for (const d of [cwdJobs, tempCwd, otherCwd]) mkdirSync(d);
+    const cwdMarker = mintRunScopeMarker();
+    await openWindowsJobs(cwdMarker, cwdJobs);
+    try {
+      const script = [
+        `const { spawn } = require("node:child_process");`,
+        `const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], {`,
+        `  cwd: ${JSON.stringify(otherCwd)}, stdio: "ignore", detached: true, windowsHide: true`,
+        `});`,
+        `child.unref();`,
+        `process.stdout.write(JSON.stringify({ cwd: process.cwd(), childPid: child.pid }));`,
+      ].join("\n");
+      const child = withinRunScope(
+        cwdMarker,
+        () =>
+          spawnRunOwned(process.execPath, ["-e", script], {
+            cwd: tempCwd,
+            env,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          }).child,
+      );
+      let out = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk) => {
+        out += chunk;
+      });
+      await new Promise((res, rej) => {
+        child.once("error", rej);
+        child.once("close", (code) =>
+          code === 0 ? res() : rej(new Error(`cwd release fixture exited ${code}`)),
+        );
+      });
+      const observed = JSON.parse(out);
+      assert.equal(realpathSync.native(observed.cwd), realpathSync.native(tempCwd));
+      assert.equal(process.kill(observed.childPid, 0), true);
+      assert((await pendingWindowsJobs(cwdJobs)).has(cwdMarker), "helper must still be alive");
+      rmSync(tempCwd, { recursive: true });
+      assert.equal(existsSync(tempCwd), false, "tempCwd must be removable while helper lives");
+      assert.equal(await settleWindowsJobs(cwdMarker, 5000), true);
+      assert.throws(() => process.kill(observed.childPid, 0));
+      console.log("cwd-release: temp directory removed while live helper supervised descendant");
+    } finally {
+      await settleWindowsJobs(cwdMarker, 5000);
+    }
 
     // Refusal before launch without uncontained fallback when Job ticket creation fails.
     const blockedJobs = join(root, "blocked-jobs");

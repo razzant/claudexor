@@ -10,7 +10,7 @@ import type {
 } from "@claudexor/schema";
 import { captureObjectFacts as objectFacts } from "./git-transient-capture.js";
 import { WorkspaceEnvelope as WorkspaceEnvelopeSchema } from "@claudexor/schema";
-import { WorkspaceError } from "@claudexor/core";
+import { waitForRead, WorkspaceError } from "@claudexor/core";
 import { newId, nowIso, projectRuntimeDir, removeTree, withPoolWriteSlot } from "@claudexor/util";
 import { ensureLaneHomeEnv, type LaneHomeEnv, type UnnamedCredential } from "./lanes.js";
 import { ensureHarnessHome, harnessHomeEnv } from "./harness-home.js";
@@ -35,7 +35,13 @@ import {
 } from "./claude-bridge.js";
 import { prepareEnvelope, type CreateEnvelopeOptions } from "./prepare-envelope.js";
 import { RunContentIndex } from "./content-index.js";
-import { branchDelete, captureWorkingTreeTransient, worktreePrune, worktreeRemove } from "./git.js";
+import {
+  branchDelete,
+  captureWorkingTreeTransient,
+  throwIfCancelled,
+  worktreePrune,
+  worktreeRemove,
+} from "./git.js";
 
 /** One candidate capture. `diff` is the exact patch every consumer (apply,
  * synthesis, review, digests, saved copies) reads (INV-146). */
@@ -71,6 +77,8 @@ export class WorkspaceManager {
   /** The directory of the run this manager serves: while it exists, that object store
    * keeps the run's snapshots. */
   private readonly runDir: string | undefined;
+  /** Optional placement hook called with each envelope's execution folder before commands run. */
+  private readonly onEnvelopeFolder: ((folder: string) => Promise<void> | undefined) | undefined;
   private readonly artifactOwnership: ArtifactOwnership;
 
   /** Current-prep bridge ownership, also persisted beside owner.json for recovery.
@@ -86,11 +94,17 @@ export class WorkspaceManager {
 
   constructor(
     private readonly repoRoot: string,
-    options: { runtimeRoot?: string; projectRoot?: string; runDir?: string } = {},
+    options: {
+      runtimeRoot?: string;
+      projectRoot?: string;
+      runDir?: string;
+      onEnvelopeFolder?: (folder: string) => Promise<void> | undefined;
+    } = {},
   ) {
     this.runtimeRoot = options.runtimeRoot ?? projectRuntimeDir(repoRoot);
     this.projectRoot = options.projectRoot;
     this.runDir = options.runDir;
+    this.onEnvelopeFolder = options.onEnvelopeFolder;
     this.artifactOwnership = new ArtifactOwnership((env) =>
       join(this.baseOf(env), "artifact-created.json"),
     );
@@ -154,11 +168,20 @@ export class WorkspaceManager {
     // and never land in a diff. Credentials are never copied into this
     // envelope; adapters may add only capability-declared, vendor-specific
     // child context (Claude/Cursor macOS Keychain bridge, INV-067).
+    const base = this.envelopeBase(opts.taskId, opts.attemptId);
+    throwIfCancelled(opts.signal);
+    if (this.onEnvelopeFolder) {
+      const target = opts.inPlace ? this.repoRoot : join(base, "tree");
+      const recording = this.onEnvelopeFolder(target);
+      if (recording && opts.signal)
+        await waitForRead(recording, opts.signal).finally(() => throwIfCancelled(opts.signal));
+      else await recording;
+    }
     const { envelope, bridgeCreated } = await prepareEnvelope({
       repoRoot: this.repoRoot,
       projectRoot: this.projectRoot,
       runDir: this.runDir,
-      base: this.envelopeBase(opts.taskId, opts.attemptId),
+      base,
       opts: { ...opts, contentIndex: this.contentIndex },
     });
     // Record the created-this-run fact keyed by envelope id, so diff() gates the

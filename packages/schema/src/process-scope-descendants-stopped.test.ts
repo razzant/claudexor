@@ -20,6 +20,10 @@ it("builds and recognizes the force-stopped descendants status payload by typed 
     { ...status, type: "message" },
     { ...status, source: "codex" },
     { ...status, phase: "workspace.previous_run_unconfirmed" },
+    { ...status, harness_id: "codex" },
+    { ...status, harness: "claude" },
+    { ...status, attempt_id: "a01" },
+    { ...status, attemptId: "a01" },
     { type: "status", text: status.text },
   ])
     expect(isProcessScopeDescendantsStopped(other)).toBe(false);

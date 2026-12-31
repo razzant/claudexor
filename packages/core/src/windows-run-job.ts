@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { jobTicketName } from "./windows-job-ticket.js";
-import { lstatSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { isAbsolute, join, toNamespacedPath } from "node:path";
 import type { Duplex } from "node:stream";
@@ -18,6 +18,8 @@ export interface TerminalJobRegistrar {
 interface Job {
   stop(): void;
   empty: Promise<boolean>;
+  onConfirmed(cb: () => void): void;
+  retire(): void;
 }
 interface Scope {
   directory: string;
@@ -29,6 +31,7 @@ interface Scope {
   pruned?: boolean;
   lost: boolean;
   closed: boolean;
+  settled: boolean;
 }
 const scopes = new Map<string, Scope>();
 const controls = new WeakMap<ChildProcess, Job>();
@@ -58,6 +61,7 @@ export async function openWindowsJobs(
     live: new Set(),
     lost: false,
     closed: false,
+    settled: false,
   });
 }
 
@@ -107,6 +111,8 @@ export async function settleWindowsJobs(
     const jobs = [...scope.live];
     for (const job of jobs) job.stop();
     scope.settling = boundedEmpty(jobs, ms).then((empty) => {
+      scope.settled = true;
+      for (const job of jobs) job.retire();
       scopes.delete(marker);
       return empty && !scope.lost;
     });
@@ -121,6 +127,16 @@ export class WindowsJobLost extends Error {
   readonly code = "windows_job_unconfirmed";
   constructor(cause: Error) {
     super("Windows Job supervision lost; command termination unconfirmed", { cause });
+    this.name = "WindowsJobLost";
+  }
+}
+
+/** The native Windows Job helper binary itself is missing, invalid, or failed to start. */
+export class WindowsJobHelperError extends Error {
+  readonly code = "windows_job_helper_unavailable";
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "WindowsJobHelperError";
   }
 }
 
@@ -130,14 +146,19 @@ export function stopWindowsJob(child: ChildProcess): boolean {
   return !!job;
 }
 
+function invokeConfirmed(confirmed: () => void): void {
+  try {
+    void Promise.resolve(confirmed()).catch(() => {});
+  } catch {
+    // Best-effort post-exit confirmation must never become an unhandled rejection.
+  }
+}
+
 /** A direct close alone cannot release a session writer that belongs to a Job. */
 export function afterWindowsJob(child: ChildProcess, confirmed: () => void): void {
   const job = controls.get(child);
   if (!job) confirmed();
-  else
-    void job.empty.then((empty) => {
-      if (empty) confirmed();
-    });
+  else job.onConfirmed(confirmed);
 }
 
 export function cancelWindowsJob(
@@ -162,7 +183,15 @@ export function helperPath(): string {
   const adjacent = fileURLToPath(new URL("./native/claudexor-conpty-helper.exe", import.meta.url));
   const dev = fileURLToPath(new URL("../dist/native/claudexor-conpty-helper.exe", import.meta.url));
   const candidate = import.meta.url.endsWith("/src/windows-run-job.ts") ? dev : adjacent;
-  if (!lstatSync(candidate).isFile()) throw new Error("Invalid Windows Job helper");
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(candidate);
+  } catch (cause) {
+    throw new WindowsJobHelperError(`Windows Job helper is unavailable at ${candidate}`, { cause });
+  }
+  if (!stat.isFile()) {
+    throw new WindowsJobHelperError(`Invalid Windows Job helper at ${candidate}`);
+  }
   return candidate;
 }
 
@@ -207,8 +236,9 @@ export function spawnWindowsJob(
   )
     throw new Error("Unsupported Windows Job launch shape");
   const ticket = toNamespacedPath(join(scope.directory, jobTicketName(marker, scope.boot)));
+  const helperExe = helperPath();
   const helper = launch(
-    helperPath(),
+    helperExe,
     [
       "--run-job",
       String(process.pid),
@@ -229,7 +259,10 @@ export function spawnWindowsJob(
   let stopped = false,
     ended = false,
     failed = false,
-    permitted = false;
+    permitted = false,
+    retired = false,
+    confirmedEmpty = false;
+  let confirmedCallbacks: Array<() => void> | null = [];
   const job: Job = {
     empty: new Promise<boolean>((done) => {
       resolve = done;
@@ -238,6 +271,18 @@ export function spawnWindowsJob(
       if (stopped || ended) return;
       stopped = true;
       control?.write("S");
+    },
+    onConfirmed(cb) {
+      if (retired || scope.settled) return;
+      if (confirmedEmpty) {
+        invokeConfirmed(cb);
+        return;
+      }
+      confirmedCallbacks?.push(cb);
+    },
+    retire() {
+      retired = true;
+      confirmedCallbacks = null;
     },
   };
   scope.live.add(job);
@@ -263,6 +308,12 @@ export function spawnWindowsJob(
     clearTimeout(watchdog);
     scope.live.delete(job);
     if (!empty) scope.lost = true;
+    const callbacks = confirmedCallbacks;
+    confirmedCallbacks = null;
+    if (empty && !retired && !scope.settled) {
+      confirmedEmpty = true;
+      if (callbacks) for (const cb of callbacks) invokeConfirmed(cb);
+    }
     resolve(empty);
   };
   const fail = (err: Error) => {
@@ -278,7 +329,20 @@ export function spawnWindowsJob(
     target.stderr?.destroy();
     target.emit("error", permitted ? new WindowsJobLost(err) : err);
   };
-  helper.once("error", fail);
+  const helperStartError = (err: Error): Error => {
+    if (err instanceof WindowsJobHelperError) return err;
+    if (
+      (err as NodeJS.ErrnoException).code === "ENOENT" &&
+      options.cwd !== undefined &&
+      !existsSync(options.cwd)
+    ) {
+      return err;
+    }
+    return new WindowsJobHelperError(`Windows Job helper failed to start: ${err.message}`, {
+      cause: err,
+    });
+  };
+  helper.once("error", (err) => fail(helperStartError(err)));
   if (!control) {
     if (helper.pid) queueMicrotask(() => fail(new Error("Missing Windows Job control pipe")));
     return child;

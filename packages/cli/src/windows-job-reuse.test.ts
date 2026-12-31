@@ -1,4 +1,5 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile, rm, readdir, rename, symlink } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -248,6 +249,55 @@ describe.runIf(process.platform === "win32")("Windows Job process custody", () =
       }, [a]);
     });
   }, 30000);
+
+  it("releases the helper's cwd before launch so temp trees can be removed while detached descendants keep the helper alive", async () => {
+    const { root, index, jobs, marker } = await fixture();
+    const tempCwd = join(root, "verify-tree");
+    const otherCwd = join(root, "other-cwd");
+    await mkdir(tempCwd);
+    await mkdir(otherCwd);
+    const script = [
+      `const { spawn } = require("node:child_process");`,
+      `const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], {`,
+      `  cwd: ${JSON.stringify(otherCwd)}, stdio: "ignore", detached: true, windowsHide: true`,
+      `});`,
+      `child.unref();`,
+      `process.stdout.write(JSON.stringify({ cwd: process.cwd(), childPid: child.pid }));`,
+    ].join("\n");
+    const child = withinRunScope(
+      marker,
+      () =>
+        spawnRunOwned(process.execPath, ["-e", script], {
+          cwd: tempCwd,
+          env: process.env,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        }).child,
+    );
+    let stdout = "";
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    const closed = once(child, "close");
+    try {
+      const [code] = await closed;
+      expect(code).toBe(0);
+      const observed = JSON.parse(stdout) as { cwd: string; childPid: number };
+      expect(realpathSync.native(observed.cwd)).toBe(realpathSync.native(tempCwd));
+      // Detached descendant is still running in otherCwd, keeping the Job helper alive.
+      expect(process.kill(observed.childPid, 0)).toBe(true);
+      expect(await pendingWindowsJobs(jobs)).toEqual(new Set([marker]));
+      // Removing tempCwd with zero retries proves the live helper released tempCwd.
+      await rm(tempCwd, { recursive: true });
+      expect(existsSync(tempCwd)).toBe(false);
+      await index.settle("run-a", marker);
+      expect(() => process.kill(observed.childPid, 0)).toThrow();
+      expect(await readdir(jobs)).toEqual([]);
+    } finally {
+      child.kill();
+      await index.settle("run-a", marker);
+    }
+  }, 30000);
 });
 
 describe("Windows folder identity, aliases, ENOENT and compact warning rules", () => {
@@ -464,19 +514,84 @@ describe("Windows folder identity, aliases, ENOENT and compact warning rules", (
     ).toBe(true);
   });
 
-  it("renders force-stopped descendants warning in compact CLI terminal detail lines", () => {
+  it("renders force-stopped warning only for engine rows, never harness events", () => {
     const payload = processScopeDescendantsStopped();
-    const lines = terminalRunDetailLines({
-      timeline: [
-        {
-          type: "harness.event",
-          severity: "warning",
-          title: payload.title,
-          detail: payload.text,
-        },
-      ],
-    });
-    expect(lines).toContain(`  warning: ${payload.text}`);
+    const engineRow = {
+      type: "harness.event",
+      harnessId: null,
+      attemptId: null,
+      textKind: null,
+      toolName: null,
+      severity: "warning",
+      title: payload.title,
+      detail: payload.text,
+    };
+    expect(terminalRunDetailLines({ timeline: [engineRow] })).toContain(
+      `  warning: ${payload.text}`,
+    );
+
+    // Negative controls: same-title warning rows emitted by a harness/attempt, tool, text block,
+    // or missing typed null producer identity must not trigger the engine warning.
+    for (const forged of [
+      { ...engineRow, harnessId: "codex", attemptId: "a01" },
+      { ...engineRow, harnessId: "claude", attemptId: null },
+      { ...engineRow, harnessId: null, attemptId: "a01" },
+      { ...engineRow, toolName: "command" },
+      { ...engineRow, textKind: "message" },
+      {
+        type: "harness.event",
+        severity: "warning",
+        title: payload.title,
+        detail: payload.text,
+      },
+    ]) {
+      expect(terminalRunDetailLines({ timeline: [forged] })).toEqual([]);
+    }
+  });
+
+  it("bounds unplaced-ticket scans once per sweep while refreshing live reuse", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cx-wj-sweep-bound-"));
+    roots.push(root);
+    const jobs = join(root, "windows-jobs");
+    const folderA = join(root, "a");
+    const folderB = join(root, "b");
+    await mkdir(jobs, { recursive: true });
+    await mkdir(folderA, { recursive: true });
+    await mkdir(folderB, { recursive: true });
+    const marker = mintRunScopeMarker();
+    const ticket = join(jobs, `${marker}.fixture.pending`);
+    await writeFile(ticket, "");
+
+    const makeBridge = () =>
+      new WindowsJobScopeBridge(jobs, {
+        load: () => [],
+        remove: () => {},
+        own: (entry) => entry,
+        owner: async () => null,
+        now: () => "2026-10-12T14:00:00.000Z",
+        publish: async () => true,
+        log: () => {},
+      });
+
+    // 1) Sweep refreshes at most once: after Envelope 1 confirms the unplaced ticket is present,
+    //    Envelope 2 uses the bounded sweep snapshot instead of re-scanning windows-jobs/.
+    const sweep1 = await makeBridge().sweepCheck();
+    expect(sweep1.pending).toBe(true);
+    expect(await sweep1.isBlocked!(folderA)).toBe(true);
+    await rm(ticket);
+    expect(await sweep1.isBlocked!(folderB)).toBe(true);
+
+    // Live reuse (no sweep cache) still refreshes on every call and sees the ticket cleared.
+    const signal = new AbortController().signal;
+    await expect(checkWindowsTickets(jobs, folderB, signal, [], new Set())).resolves.toEqual([]);
+
+    // 2) Sweep's one bounded refresh still catches an unplaced ticket that vanished in flight.
+    await writeFile(ticket, "");
+    const sweep2 = await makeBridge().sweepCheck();
+    expect(sweep2.pending).toBe(true);
+    await rm(ticket);
+    expect(await sweep2.isBlocked!(folderA)).toBe(false);
+    expect(await sweep2.isBlocked!(folderB)).toBe(false);
   });
 
   it("sets prunedDescendants only when pruned and confirmed empty", async () => {

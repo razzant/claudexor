@@ -41,6 +41,7 @@ import {
   WorkspaceManager,
   absentPath,
   envelopePreparationVerdict,
+  hasVerifiedRetainedPointer,
   isReleasedEnvelope,
   processStartTime,
   readEnvelopeCustody,
@@ -317,7 +318,21 @@ async function sweepEnvelope(
   // daemon-tracked jobs; owner.json (pid + start time)
   // covers everyone else. Fail-safe: a live-looking owner means KEEP.
   const owner = liveOwnerReason(base);
-  if (owner) return kept(owner);
+  if (owner) {
+    // On Windows without pending tickets, an unconfirmed (e.g. recycled) PID
+    // still protects the envelope from disposal, but does not block Continue
+    // when valid retained custody and its matching run pointer are ALREADY
+    // proven on disk and neither a linked root nor pending preparation exists.
+    const link = execRoot && linkedStoreRoot(execRoot);
+    const alreadyRecovered =
+      !inventory.only &&
+      !owner.confirmed &&
+      !owner.preparationPending &&
+      !link &&
+      verifiedRetainedPointer(base);
+    if (!alreadyRecovered) hold();
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${owner.reason}`;
+  }
   // A tree behind a link may be another store's: nothing of it is recovered or removed.
   const link = execRoot && linkedStoreRoot(execRoot);
   if (link) return kept(link);
@@ -361,9 +376,19 @@ async function sweepEnvelope(
   return `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`;
 }
 
+function verifiedRetainedPointer(base: string): boolean {
+  try {
+    return hasVerifiedRetainedPointer(base);
+  } catch {
+    return false;
+  }
+}
+
 /** A clock jump can age even the newest edit. Missing or different `ps` text
  * (locale, time zone) cannot establish that a live pid was recycled either. */
-function liveOwnerReason(base: string): string | null {
+function liveOwnerReason(
+  base: string,
+): { reason: string; confirmed: boolean; preparationPending: boolean } | null {
   const owner = readEnvelopeOwner(base);
   const pid = owner?.pid;
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
@@ -373,9 +398,16 @@ function liveOwnerReason(base: string): string | null {
     // EPERM also means the process exists.
     if ((error as NodeJS.ErrnoException)?.code !== "EPERM") return null;
   }
-  return typeof owner?.started === "string" && processStartTime(pid) === owner.started
-    ? `live owner pid ${pid}`
-    : `possible live owner pid ${pid} (start time unconfirmed)`;
+  const confirmed = typeof owner?.started === "string" && processStartTime(pid) === owner.started;
+  const preparationPending =
+    owner?.preparation?.preparing === true || owner?.preparation?.held !== undefined;
+  return {
+    confirmed,
+    preparationPending,
+    reason: confirmed
+      ? `live owner pid ${pid}`
+      : `possible live owner pid ${pid} (start time unconfirmed)`,
+  };
 }
 
 /** Read-only scoped homes and verify worktree dirs leak on crash; ro homes can hold injected API-route material. */

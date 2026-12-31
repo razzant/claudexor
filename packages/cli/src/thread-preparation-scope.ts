@@ -25,6 +25,7 @@ import {
   noteCleanupFault,
   PreparationHeld,
   probeGitCapability,
+  type PreparationCleanupRunner,
   type PreparationQuietRead,
 } from "@claudexor/workspace";
 import {
@@ -79,6 +80,10 @@ export interface ThreadPreparationScope {
   quiet: PreparationQuietRead;
   /** Record a folder this preparation touches (before or after scope opening). */
   noteFolder?: (folder: string) => Promise<void>;
+  /** Windows only: run failed-checkout cleanup inside a placed Job and confirm settlement. */
+  runCleanup?: PreparationCleanupRunner;
+  /** True when a settled preparation or cleanup Job had to force-stop descendants. */
+  prunedDescendants: () => boolean;
   /** After the turn failed before its run: the scope is settled (if it was not
    * yet), then the same error is returned to throw. */
   closeAfter(error: unknown): Promise<unknown>;
@@ -101,23 +106,62 @@ export function threadPreparationScope(
   let marker: string | null = null;
   let opened: Promise<{ marker: string }> | null = null;
   let settlement: Promise<ScopeReapOutcome | null> | null = null;
+  let pruned = false;
+  let cleanupSeq = 0;
   const record = async (m: string, folder: string): Promise<void> => {
     const writing = index.recordFolder?.(m, folder);
     if (writing) await writing;
   };
   const settle = (): Promise<ScopeReapOutcome | null> => {
     if (marker === null) return Promise.resolve(null);
-    settlement ??= index.settle(scopeId, marker);
+    settlement ??= index.settle(scopeId, marker).then((outcome) => {
+      if (outcome.prunedDescendants) pruned = true;
+      return outcome;
+    });
     return settlement;
   };
   return {
     quiet,
     settleScope: settle,
+    prunedDescendants: () => pruned,
     noteFolder: tracksFolders
       ? async (folder: string) => {
           if (!folder || noted.has(folder)) return;
           noted.add(folder);
           if (marker) await record(marker, folder);
+        }
+      : undefined,
+    runCleanup: tracksFolders
+      ? async (work, folders) => {
+          const cleanupId = `${scopeId}:cleanup:${++cleanupSeq}`;
+          const { marker: cleanupMarker } = await index.open(cleanupId, { requireDurable: true });
+          const allFolders = new Set([...noted, ...folders.filter(Boolean)]);
+          try {
+            for (const folder of allFolders) await record(cleanupMarker, folder);
+            await onOpened?.(cleanupMarker);
+          } catch (error) {
+            await index.settle(cleanupId, cleanupMarker).catch(() => {});
+            throw error;
+          }
+          let failed = false;
+          let workError: unknown;
+          try {
+            await withinRunScope(cleanupMarker, () => work(cleanupMarker));
+          } catch (error) {
+            failed = true;
+            workError = error;
+          }
+          const outcome = await index.settle(cleanupId, cleanupMarker);
+          if (outcome.prunedDescendants) pruned = true;
+          if (outcome.completenessReason === WINDOWS_JOB_UNCONFIRMED) {
+            const held = new Error(WINDOWS_JOB_UNCONFIRMED);
+            if (failed) {
+              noteCleanupFault(workError, held);
+              throw workError;
+            }
+            throw held;
+          }
+          if (failed) throw workError;
         }
       : undefined,
     // Once: the turn's Git preflight may open it before the worktree preparation.

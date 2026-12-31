@@ -331,6 +331,7 @@ export function createDaemonAgentRunner(deps: {
             : continuation,
         retryOf: p.retryOf ?? null,
         projectGitInitialization,
+        ...(preparation.prunedDescendants() ? { preparationPrunedDescendants: true } : {}),
         unconfirmedPreviousRuns: workFolder?.unconfirmed,
         onAccessResolved: workFolder?.assertAccess,
         ...threadRunResumeInputs(threads, threadId, requestedProfileId),

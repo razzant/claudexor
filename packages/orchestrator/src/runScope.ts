@@ -24,6 +24,7 @@ import { emitBestEffort } from "@claudexor/event-log";
 import {
   processScopeDescendantsStopped,
   RunProcessScopeOutcome,
+  WINDOWS_JOB_DESCENDANTS_STOPPED_REASON,
   type RunProcessScopeOutcome as RunProcessScopeOutcomeType,
 } from "@claudexor/schema";
 import { withScopeMarker } from "@claudexor/workspace";
@@ -49,6 +50,12 @@ export interface RunScopeCustodian {
    * this run after a crash, and there is nothing to wait for.
    */
   recordFolder?(marker: string, folder: string): Promise<void> | undefined;
+  /**
+   * Windows Job path only: durably record every workspace folder touched by this run
+   * (execution root and each created envelope, including non-singleton paths) before
+   * commands execute in it. No-op on POSIX.
+   */
+  recordWindowsFolder?(marker: string, folder: string): Promise<void> | undefined;
   /**
    * Windows Job path only: recheck and record an uninitialized repository root before
    * auto-init mutates it (`git init`/baseline commit). No-op on POSIX and never called
@@ -242,18 +249,26 @@ export interface RunScopeOpenedHook {
    * settles the never-announced scope and refuses the run.
    */
   onRunScopeOpened?: (scope: { marker: string }) => Promise<void>;
+  /** True when successful thread preparation pruned surviving Windows Job descendants. */
+  preparationPrunedDescendants?: boolean;
 }
 
 export async function openRunScopeCustody(
   custodian: RunScopeCustodian | undefined,
   runId: string,
-  onOpened?: RunScopeOpenedHook["onRunScopeOpened"],
+  onOpened?:
+    | RunScopeOpenedHook["onRunScopeOpened"]
+    | (RunScopeOpenedHook & { executionRoot?: string; repoRoot?: string }),
 ): Promise<RunScopeCustody> {
+  const hook = typeof onOpened === "function" ? { onRunScopeOpened: onOpened } : onOpened;
+  const preparationPruned = hook?.preparationPrunedDescendants === true;
+  const initialFolder = hook?.executionRoot ?? hook?.repoRoot;
   const custody = custodian ?? inProcessRunScopeCustodian;
   const { marker } = await custody.open(runId);
-  if (onOpened) {
+  if (hook?.onRunScopeOpened || initialFolder) {
     try {
-      await onOpened({ marker });
+      if (initialFolder) await custody.recordWindowsFolder?.(marker, initialFolder);
+      await hook?.onRunScopeOpened?.({ marker });
     } catch (error) {
       await custody.settle(runId, marker).catch(() => {});
       throw error;
@@ -284,8 +299,15 @@ export async function openRunScopeCustody(
     await releaseHeld(outcome);
     if (!announcedContext || recorded) return;
     recorded = true;
-    await writeRunScopeFacts(announcedContext, marker, outcome);
-    if (outcome.prunedDescendants && !announcedContext.log.terminalCommitted()) {
+    const factsOutcome =
+      preparationPruned && !outcome.incomplete && !outcome.prunedDescendants
+        ? { ...outcome, completenessReason: WINDOWS_JOB_DESCENDANTS_STOPPED_REASON }
+        : outcome;
+    await writeRunScopeFacts(announcedContext, marker, factsOutcome);
+    if (
+      (outcome.prunedDescendants || preparationPruned) &&
+      !announcedContext.log.terminalCommitted()
+    ) {
       try {
         emitBestEffort(announcedContext.log, "harness.event", processScopeDescendantsStopped());
       } catch {

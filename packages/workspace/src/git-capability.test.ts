@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { composeBaseEnv } from "@claudexor/core";
+import { composeBaseEnv, WindowsJobHelperError, WindowsJobLost } from "@claudexor/core";
 import { describe, expect, it } from "vitest";
 import {
   GitCapabilityError,
@@ -193,5 +193,44 @@ describe("Git capability", () => {
       else process.env.PATH = originalPath;
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("reports Windows Job helper failure separately from missing Git installation", async () => {
+    for (const err of [
+      new WindowsJobHelperError("Windows Job helper is unavailable at C:\\helper.exe"),
+      new WindowsJobLost(new Error("control lost")),
+    ]) {
+      const capability = await probeGitCapability({
+        resolveGit: () => "C:\\Program Files\\Git\\cmd\\git.exe",
+        runVersion: async () => {
+          throw err;
+        },
+      });
+      expect(capability.status).toBe("failed");
+      expect(capability.remediation).toContain("Windows Job helper");
+      expect(capability.remediation).not.toMatch(/Install Git/i);
+
+      for (const repairOnly of [false, true]) {
+        const problem = gitCapabilityProblem(capability, repairOnly);
+        expect(problem).toMatchObject({
+          code: "git_failed",
+          reason: expect.stringContaining("Windows Job helper"),
+          remediation: expect.stringContaining("Windows Job helper"),
+        });
+        expect(problem?.remediation).not.toMatch(/Install Git/i);
+        expect(problem?.reason).not.toContain("C:\\helper.exe");
+      }
+    }
+
+    // Negative control: genuine ENOENT on git binary still reports missing Git.
+    const missing = await probeGitCapability({
+      resolveGit: () => "C:\\Program Files\\Git\\cmd\\git.exe",
+      runVersion: async () => {
+        throw Object.assign(new Error("spawn git.exe ENOENT"), { code: "ENOENT" });
+      },
+    });
+    expect(missing.status).toBe("missing");
+    expect(missing.remediation).toContain("Install Git");
+    expect(gitCapabilityProblem(missing)?.code).toBe("git_missing");
   });
 });

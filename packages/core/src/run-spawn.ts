@@ -43,6 +43,8 @@ import {
 import { scopeReapDeadlineMs } from "./process-scope-census.js";
 export {
   WINDOWS_JOB_UNCONFIRMED,
+  WindowsJobHelperError,
+  WindowsJobLost,
   openWindowsJobs,
   pendingWindowsJobs,
   settleWindowsJobs,
@@ -115,7 +117,7 @@ export function recoverWindowsJobs(directory: string, log: (message: string) => 
  * When known `folders` are supplied, record placement before launch so a lost
  * ticket holds only those folders; without placement a lost ticket holds all. */
 export async function withinTerminalJobs<T>(
-  work: () => Promise<T>,
+  work: (marker?: string) => Promise<T>,
   folders: readonly string[] = [],
 ): Promise<T> {
   const prior = bounded.getStore()?.jobs;
@@ -138,7 +140,7 @@ export async function withinTerminalJobs<T>(
   prior.active?.add(marker);
   let settled = false;
   try {
-    return await withinRunScope(marker, work);
+    return await withinRunScope(marker, () => work(marker));
   } finally {
     try {
       settled = await settleWindowsJobs(marker, scopeReapDeadlineMs());

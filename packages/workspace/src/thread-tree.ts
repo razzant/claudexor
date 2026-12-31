@@ -1,6 +1,11 @@
 import { existsSync, lstatSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { WINDOWS_JOB_UNCONFIRMED, WorkspaceError, type ScopeReapOutcome } from "@claudexor/core";
+import {
+  WINDOWS_JOB_UNCONFIRMED,
+  withinRunScope,
+  WorkspaceError,
+  type ScopeReapOutcome,
+} from "@claudexor/core";
 import { ensureDir, ownedProjectRuntimeDir, projectRuntimeDir } from "@claudexor/util";
 import {
   branchDeleteIfPresent,
@@ -38,6 +43,7 @@ import {
 import {
   repositoryRecord,
   resolveThreadRepository,
+  type PreparationCleanupRunner,
   type PurgeRepositoryRecord,
 } from "./preparation-release.js";
 import type { EnsureGitRepositoryResult } from "./git.js";
@@ -109,6 +115,8 @@ export async function ensureThreadWorktree(
     beforeUse?: (tree: string) => Promise<void>;
     /** Called before auto-initializing an uninitialized project root (not on healthy Git). */
     beforeProjectMutation?: () => Promise<void>;
+    /** Run failed-checkout cleanup inside a scoped, placed Job and confirm settlement first. */
+    runCleanup?: PreparationCleanupRunner;
     /** Test seam: the platform whose step-boundary rule applies (`userLockStep`). */
     platform?: NodeJS.Platform;
   } = {},
@@ -126,10 +134,13 @@ export async function ensureThreadWorktree(
   // A complete checkout whose scope's end is now proven is handed over as made.
   const handover =
     threadTreeState(path) === "held" &&
-    (await releaseThreadPreparation(projectRoot, path, options.quiet)) === "completed";
+    (await releaseThreadPreparation(projectRoot, path, options.quiet, {
+      runCleanup: options.runCleanup,
+    })) === "completed";
   let scope: { marker: string } | null = null;
   let record: ThreadPreparationRecord | null = null;
   let stepSignal = signal;
+  const activeMarker = (): string | undefined => scope?.marker;
   const begin = async (): Promise<AbortSignal | undefined> => {
     if (record) return stepSignal;
     throwIfCancelled(signal);
@@ -152,14 +163,14 @@ export async function ensureThreadWorktree(
       throw error;
     }
     record = early;
-    if (scope) stepSignal = withScopeMarker(signal, scope.marker);
+    const marker = activeMarker();
+    if (marker) stepSignal = withScopeMarker(signal, marker);
     return stepSignal;
   };
   const ready = threadTreeState(path) === "ready";
   let made: ThreadWorktreeResult | null = null;
   let projectGitInitialization: EnsureGitRepositoryResult | null = null;
-  try {
-    if (!ready) await begin();
+  const runPreparation = async (): Promise<void> => {
     // Explicitly choosing an isolated thread authorizes this one idempotent
     // project mutation — on a plausible root: the canonical initializer refuses
     // the user home directory and filesystem roots with a typed error
@@ -175,16 +186,27 @@ export async function ensureThreadWorktree(
     if (gitInitialization.initialized || gitInitialization.baselineCommitted)
       projectGitInitialization = gitInitialization;
     if (!ready) made = await makeTree();
+  };
+  try {
+    if (!ready) await begin();
+    const marker = activeMarker();
+    if (marker) await withinRunScope(marker, runPreparation);
+    else await runPreparation();
   } catch (error) {
     // A scope that opened without its record (the record's write failed) is
     // settled too: nothing was spawned in it and no entry of it is left behind.
     if (!record) await options.settleScope?.().catch(() => null);
-    throw record ? await afterFailedPreparation(projectRoot, path, error, options) : error;
+    const marker = activeMarker();
+    throw record
+      ? await (marker
+          ? withinRunScope(marker, () => afterFailedPreparation(projectRoot, path, error, options))
+          : afterFailedPreparation(projectRoot, path, error, options))
+      : error;
   }
   if (record) {
     // A hook or filter the preparation started may still write in the tree: one
     // its scope's settlement saw alive (or could not read) keeps it held.
-    if (scope) await settledScope(options.settleScope, path);
+    if (activeMarker()) await settledScope(options.settleScope, path);
     // The tree is handed over only once its record is gone: a record that stays
     // over a used tree would have it released as unfinished later.
     removeThreadPreparationRecord(path);
@@ -220,12 +242,13 @@ export async function ensureThreadWorktree(
     // Only a registration this call creates is its own to remove after a killed add.
     // The recovery add drops the lost directory's stale registration first, so it
     // reads this only then (beforeAdd); until that read, nothing registered is ours.
-    const registeredBefore = branchExisted || (await worktreeRegistered(projectRoot, path));
+    const registeredBefore =
+      branchExisted || (await worktreeRegistered(projectRoot, path, stepSignal));
     throwIfCancelled(signal);
     // From here the thread changes: the record names what this preparation owns.
     const owning: ThreadPreparationRecord = {
       ...record!,
-      repository: repositoryRecord(await gitCommonDir(projectRoot)),
+      repository: repositoryRecord(await gitCommonDir(projectRoot, stepSignal)),
       own_registration: branchExisted ? null : !registeredBefore,
       own_branch: branchExisted ? null : { name: branch, tip: baseSha },
     };
@@ -238,7 +261,7 @@ export async function ensureThreadWorktree(
         branch,
         stepSignal,
         async () => {
-          const before = await worktreeRegistered(projectRoot, path);
+          const before = await worktreeRegistered(projectRoot, path, stepSignal);
           writeThreadPreparation({ ...owning, own_registration: !before });
         },
         platform,
@@ -246,7 +269,7 @@ export async function ensureThreadWorktree(
     } else {
       await worktreeAdd(projectRoot, path, branch, baseSha, stepSignal, platform);
     }
-    const created = branchExisted ? await revParse(path, "HEAD") : baseSha;
+    const created = branchExisted ? await revParse(path, "HEAD", stepSignal) : baseSha;
     // The checkout is complete (durably, before its scope settles): a later release
     // after a proven end then frees only the record and keeps this tree.
     writeThreadPreparation({ ...(readThreadPreparation(path) ?? owning), complete: true });
@@ -340,6 +363,7 @@ async function afterFailedPreparation(
   options: {
     settleScope?: () => Promise<ScopeReapOutcome | null>;
     quiet?: PreparationQuietRead;
+    runCleanup?: PreparationCleanupRunner;
   },
 ): Promise<unknown> {
   const unconfirmed = unconfirmedTerminationOf(error);
@@ -369,7 +393,11 @@ async function afterFailedPreparation(
       ? async () => ({ status: "held", reasons: [WINDOWS_JOB_UNCONFIRMED] })
       : options.quiet;
     // An unconfirmed stop is on the record by now: only a proven end releases it.
-    if (recorded) await releaseThreadPreparation(projectRoot, path, quiet, { platformLimit: true });
+    if (recorded)
+      await releaseThreadPreparation(projectRoot, path, quiet, {
+        platformLimit: true,
+        runCleanup: options.runCleanup,
+      });
     else assertThreadTreeReady(path);
   } catch (fault) {
     left = fault;
@@ -384,7 +412,7 @@ async function afterFailedPreparation(
   noteCleanupFault(error, left);
   const stopped = unconfirmed !== undefined || error instanceof PreparationStopped;
   if (
-    (unconfirmed && left instanceof PreparationHeld) ||
+    (stopped && left instanceof PreparationHeld) ||
     (stopped && left instanceof PreparationCleanupFailed)
   ) {
     // The stop's own facts, when the record could not take them (no read was made).

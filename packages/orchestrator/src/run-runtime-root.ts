@@ -1,5 +1,6 @@
 import { oneShotRuntimeDir, projectRuntimeDir } from "@claudexor/util";
 import { WorkspaceManager } from "@claudexor/workspace";
+import type { RunScopeCustodian } from "./runScope.js";
 
 /**
  * The engine-owned namespace a run's state lives in (#503), never derived from
@@ -20,12 +21,17 @@ export function runRuntimeRoot(input: { repoRoot: string; ephemeral?: boolean })
  * store keeps the run's Git objects, and its snapshots for as long as `runDir` stands. */
 export function runWorkspaceManager(
   execRoot: string,
-  input: { repoRoot: string; ephemeral?: boolean },
+  input: { repoRoot: string; ephemeral?: boolean; runScopeMarker?: string },
   runDir: string,
+  runScopes?: Pick<RunScopeCustodian, "recordWindowsFolder">,
 ): WorkspaceManager {
+  const marker = input.runScopeMarker;
   return new WorkspaceManager(execRoot, {
     projectRoot: input.repoRoot,
     runtimeRoot: runRuntimeRoot(input),
     runDir,
+    ...(marker && runScopes?.recordWindowsFolder
+      ? { onEnvelopeFolder: (folder) => runScopes.recordWindowsFolder!(marker, folder) }
+      : {}),
   });
 }

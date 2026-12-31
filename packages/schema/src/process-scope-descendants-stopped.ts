@@ -32,6 +32,12 @@ export function processScopeDescendantsStopped() {
 /** Whether a `harness.event` payload is that warning: typed fields decide, never prose. */
 export function isProcessScopeDescendantsStopped(payload: Record<string, unknown>): boolean {
   return (
-    payload["type"] === "status" && payload["source"] === "claudexor" && payload["phase"] === PHASE
+    payload["type"] === "status" &&
+    payload["source"] === "claudexor" &&
+    payload["phase"] === PHASE &&
+    payload["harness_id"] == null &&
+    payload["harness"] == null &&
+    payload["attempt_id"] == null &&
+    payload["attemptId"] == null
   );
 }

@@ -8,6 +8,7 @@
  * the same question after a crash of this daemon.
  */
 import { waitForRead } from "@claudexor/core";
+import { noProjectRepoRoot } from "@claudexor/util";
 import type { CommandQueries, ProjectThreadPort } from "@claudexor/daemon";
 import type { RunInput } from "@claudexor/orchestrator";
 import {
@@ -196,12 +197,23 @@ export function reusedFolder(start: {
     beforeProjectMutation:
       index.windowsJobsDir?.() && projectRoot ? () => look(projectRoot) : undefined,
     /** Asked once the workspace is resolved, before an agent is launched in it. The copy a
-     * run may leave to a successor is recorded where it is made or adopted. */
+     * run may leave to a successor is recorded where it is made or adopted. On Windows, fresh
+     * isolated and no-project runs also record their known root (and adopted copy) before
+     * commands run so a pending Job ticket is never left unplaced. */
     async record(marker: string, resolved: string | undefined): Promise<void> {
       const planned = own();
-      const folder = planned === null ? null : (resolved ?? planned);
-      const recorded = folder ? index.recordFolder(marker, folder) : undefined;
-      if (recorded) await untilStopped(recorded);
+      const folders: string[] = [];
+      if (planned !== null) {
+        const folder = resolved ?? planned;
+        if (folder) folders.push(folder);
+      } else if (index.windowsJobsDir?.()) {
+        folders.push(resolved ?? projectRoot ?? noProjectRepoRoot());
+        if (kept) folders.push(kept);
+      }
+      for (const folder of new Set(folders)) {
+        const recorded = index.recordFolder(marker, folder);
+        if (recorded) await untilStopped(recorded);
+      }
     },
     /** Told the access the run gets, before it is announced. Reading and writing work can get
      * different folders, so a default changed meanwhile could skip the check above. */
