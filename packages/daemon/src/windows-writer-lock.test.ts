@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -18,9 +19,14 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { executeWin32ProcessTimes, ProcessIdentityService } from "@claudexor/core";
+import {
+  executeWin32ProcessTimes,
+  ProcessIdentityService,
+  type KnownProcessIdentity,
+  type ProcessIdentityReader,
+} from "@claudexor/core";
 import { acquireRootAuthority, readRootAuthority, ROOT_AUTHORITY_EPOCH } from "./root-authority.js";
-import { daemonDir } from "./token.js";
+import { canonicalDefaultSocketPath, daemonDir } from "./token.js";
 import { recoverableWindowsWriterLease } from "./windows-writer-recovery.js";
 import {
   acquireDaemonWriterLease,
@@ -40,9 +46,14 @@ const legacyV6Provenance = join(legacyV6Root, "provenance.json");
 const roots: string[] = [];
 const children: ChildProcess[] = [];
 
-function profile(version = "6.12.0") {
-  const dir = mkdtempSync(join(tmpdir(), "writer-test-"));
+function tempDir(prefix: string): string {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   roots.push(dir);
+  return dir;
+}
+
+function profile(version = "6.12.0") {
+  const dir = tempDir("writer-test-");
   const root = join(dir, "canonical");
   const custom = join(dir, "custom");
   const take = (socketPath = root, candidateVersion = version) =>
@@ -265,8 +276,7 @@ describe.runIf(process.platform === "win32")("Windows daemon directory lock", ()
     expect(existsSync(writerLeaseTombstonePath(customSlot, customGrant.lease.owner))).toBe(false);
 
     // 3. Direct custom Windows pipe damaged tagged slot without lock file stays refused on retry.
-    const pipeConfig = mkdtempSync(join(tmpdir(), "writer-missing-lock-pipe-"));
-    roots.push(pipeConfig);
+    const pipeConfig = tempDir("writer-missing-lock-pipe-");
     const saved = process.env.CLAUDEXOR_CONFIG_DIR;
     process.env.CLAUDEXOR_CONFIG_DIR = pipeConfig;
     try {
@@ -518,8 +528,7 @@ describe.runIf(process.platform === "win32")("Windows daemon directory lock", ()
     expect(lstatSync(nestedSlot).isSymbolicLink()).toBe(true);
 
     // 4. NTFS junction at the daemon lock parent directory.
-    const outer = mkdtempSync(join(tmpdir(), "writer-jdir-"));
-    roots.push(outer);
+    const outer = tempDir("writer-jdir-");
     const realDir = join(outer, "real-daemon");
     mkdirSync(realDir);
     const junctionDir = join(outer, "junction-daemon");
@@ -766,16 +775,37 @@ describe.runIf(process.platform === "win32")("Windows daemon directory lock", ()
     expect(existsSync(writerLeaseTombstonePath(path, damaged.lease.owner))).toBe(true);
   });
 
-  it("treats a case alias as one claim and fences a direct nested claimant both ways", () => {
-    const { root, take } = profile();
+  it("treats a case alias as one claim and fences concurrent claimants", () => {
+    const { root, custom, take } = profile();
     const grant = take(root.toUpperCase());
     try {
+      expect(() => take(root)).toThrow(busy);
+      expect(() => take(root.toUpperCase())).toThrow(busy);
+      expect(() => take(custom)).toThrow(busy);
+      expect(() => acquireDaemonWriterLease(root)).toThrow(busy);
+      expect(() => acquireDaemonWriterLease(root.toUpperCase())).toThrow(busy);
       expect(grant.advanceFloor().floor).toBe("6.12.0");
     } finally {
       grant.release();
     }
-    const direct = acquireDaemonWriterLease(root);
+
+    const customGrant = take(custom.toUpperCase());
     try {
+      expect(() => take(custom)).toThrow(busy);
+      expect(() => take(custom.toUpperCase())).toThrow(busy);
+      expect(() => take(root)).toThrow(busy);
+      expect(() => acquireDaemonWriterLease(custom)).toThrow(busy);
+      expect(() => acquireDaemonWriterLease(root)).toThrow(busy);
+    } finally {
+      customGrant.release();
+    }
+
+    const direct = acquireDaemonWriterLease(root.toUpperCase());
+    try {
+      expect(() => acquireDaemonWriterLease(root)).toThrow(busy);
+      expect(() => acquireDaemonWriterLease(root.toUpperCase())).toThrow(busy);
+      expect(() => take(root)).toThrow(busy);
+      expect(() => take(root.toUpperCase())).toThrow(busy);
       renameSync(direct.path, `${direct.path}.away`);
       expect(take).toThrow(busy);
     } finally {
@@ -798,19 +828,69 @@ describe.runIf(process.platform === "win32")("Windows daemon directory lock", ()
     expect(inspectDaemonWriterLease(nonEmpty.root).status).toBe("unknown");
   });
 
-  it("uses the canonical guard for a directly claimed custom Windows pipe", () => {
-    const config = mkdtempSync(join(tmpdir(), "writer-pipe-"));
-    roots.push(config);
+  it("waits briefly for a passive SQLite lock probe without deleting the lock", async () => {
+    const { take, file } = profile();
+    take().release();
+    const holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+         const db = new DatabaseSync(process.argv[1], { readOnly: true });
+         db.exec("BEGIN; SELECT count(*) FROM sqlite_master");
+         process.send("locked");
+         setTimeout(() => { db.close(); process.exit(0); }, 40);`,
+        file,
+      ],
+      { stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true },
+    );
+    children.push(holder);
+    const holderClosed = once(holder, "close");
+    expect(await nextChildMessage(holder)).toBe("locked");
+    const grant = take();
+    try {
+      expect(() => take()).toThrow(busy);
+    } finally {
+      grant.release();
+    }
+    expect(existsSync(file)).toBe(true);
+    await holderClosed;
+  });
+
+  it("guards and checks the canonical barrier for direct custom pipes", () => {
+    const config = tempDir("writer-pipe-");
     const saved = process.env.CLAUDEXOR_CONFIG_DIR;
     process.env.CLAUDEXOR_CONFIG_DIR = config;
     try {
       mkdirSync(daemonDir());
+      // 1. Fresh standalone direct pipe (before any root-authority barrier exists) works cleanly,
+      // blocks concurrent case-aliased and canonical contenders, and refuses unbarriered tag recovery.
+      const standalonePipe = String.raw`\\.\pipe\StandaloneCustom`;
+      const standaloneAlias = String.raw`\\.\pipe\standalonecustom`;
+      const standalone = acquireDaemonWriterLease(standalonePipe);
+      try {
+        expect(() => acquireDaemonWriterLease(standaloneAlias)).toThrow(busy);
+        expect(() =>
+          acquireRootAuthority({ version: "6.12.0", socketPath: standalonePipe }),
+        ).toThrow(busy);
+      } finally {
+        standalone.release();
+      }
+      const crashedStandalone = acquireDaemonWriterLease(standalonePipe);
+      rmSync(join(crashedStandalone.path, "owner.json"));
+      crashedStandalone.release();
+      expect(() => acquireDaemonWriterLease(standalonePipe)).toThrow(busy);
+      rmSync(crashedStandalone.path, { recursive: true, force: true });
+
+      // 2. Under a valid canonical barrier, conflicting keys block, damaged canonical barriers
+      // refuse tag-based recovery under the taken lock, and a valid canonical barrier allows recovery.
       const socketPath = String.raw`\\.\pipe\custom`;
       const grant = acquireRootAuthority({ version: "6.12.0", socketPath });
       const path = grant.lease.path;
       const file = join(path, "owner.json");
       const wrong = JSON.stringify({ pid: 2147483646, token: "wrong" });
       try {
+        expect(() => acquireDaemonWriterLease(String.raw`\\.\pipe\CUSTOM`)).toThrow(busy);
         writeFileSync(file, wrong);
       } finally {
         grant.release();
@@ -818,6 +898,30 @@ describe.runIf(process.platform === "win32")("Windows daemon directory lock", ()
       expect(() => acquireDaemonWriterLease(socketPath)).toThrow(busy);
       expect(readFileSync(file, "utf8")).toBe(wrong);
       rmSync(file);
+
+      const canonicalAnchor = writerLeaseAnchorPath(canonicalDefaultSocketPath());
+      const canonicalMarker = join(canonicalAnchor, ROOT_AUTHORITY_MARKER_FILE);
+      const validMarkerBytes = readFileSync(canonicalMarker, "utf8");
+      const badServed = { schemaVersion: 2, epoch: ROOT_AUTHORITY_EPOCH, state: "served" };
+      const badVacant = {
+        schemaVersion: 2,
+        epoch: ROOT_AUTHORITY_EPOCH,
+        state: "vacant",
+        floor: "6.12.0",
+      };
+      const badEpoch = { schemaVersion: 2, epoch: 99, state: "vacant" };
+      for (const badBarrier of [
+        "{corrupt\n",
+        `${JSON.stringify(badServed)}\n`,
+        `${JSON.stringify(badVacant)}\n`,
+        `${JSON.stringify(badEpoch)}\n`,
+      ]) {
+        writeFileSync(canonicalMarker, badBarrier);
+        expect(() => acquireDaemonWriterLease(socketPath)).toThrow(busy);
+        expect(existsSync(writerLeaseTombstonePath(path, grant.lease.owner))).toBe(false);
+      }
+      writeFileSync(canonicalMarker, validMarkerBytes);
+
       const fresh = acquireDaemonWriterLease(socketPath);
       try {
         expect(existsSync(writerLeaseTombstonePath(path, grant.lease.owner))).toBe(true);
@@ -831,3 +935,351 @@ describe.runIf(process.platform === "win32")("Windows daemon directory lock", ()
     }
   });
 });
+
+describe("Windows writer-lock edge invariants (cross-platform)", () => {
+  const winBirth: KnownProcessIdentity = {
+    status: "known",
+    pid: process.pid,
+    platform: "win32",
+    source: "win32_process_times",
+    startToken: "win32:133000000000000777",
+    processGroupId: process.pid,
+  };
+  const knownReader: ProcessIdentityReader = {
+    self: () => winBirth,
+    read: (pid) => ({ ...winBirth, pid, processGroupId: pid }),
+  };
+  const unknownWin32 = (pid: number) => ({
+    status: "unknown" as const,
+    pid,
+    platform: "win32",
+    reason: "permission_denied" as const,
+  });
+
+  function withWin32Platform(fn: () => void): void {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    if (process.platform !== "win32") {
+      Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
+    }
+    try {
+      fn();
+    } finally {
+      Object.defineProperty(process, "platform", descriptor);
+    }
+  }
+
+  it("refuses non-file owner.json, bad tags, and missing locks over tagged slots", () => {
+    withWin32Platform(() => {
+      // 1. Junction or directory at owner.json inside a tagged slot is invalid_lease_path, never owner_malformed.
+      for (const nonFile of ["junction", "directory"] as const) {
+        const p = profile();
+        const grant = acquireRootAuthority({
+          version: "6.12.0",
+          canonicalSocketPath: p.root,
+          socketPath: p.root,
+          identity: knownReader,
+        });
+        const slot = grant.lease.path;
+        const ownerRecord = grant.lease.owner;
+        const ownerPath = join(slot, "owner.json");
+        rmSync(ownerPath);
+        if (nonFile === "junction") {
+          const target = join(p.dir, "owner-junction-target");
+          mkdirSync(target);
+          symlinkSync(target, ownerPath, "junction");
+        } else {
+          mkdirSync(ownerPath);
+        }
+        grant.release();
+
+        expect(inspectDaemonWriterLease(p.root, { identity: knownReader })).toMatchObject({
+          status: "unknown",
+          reason: "invalid_lease_path",
+        });
+        expect(recoverableWindowsWriterLease(p.root, p.root)).toBe(false);
+        expect(() =>
+          acquireRootAuthority({
+            version: "6.12.0",
+            canonicalSocketPath: p.root,
+            socketPath: p.root,
+            identity: knownReader,
+          }),
+        ).toThrow(busy);
+        expect(() => acquireDaemonWriterLease(p.root, { identity: knownReader })).toThrow(busy);
+        expect(existsSync(writerLeaseTombstonePath(slot, ownerRecord))).toBe(false);
+        expect(existsSync(p.file)).toBe(true);
+
+        rmSync(p.file);
+        expect(() =>
+          acquireRootAuthority({
+            version: "6.12.0",
+            canonicalSocketPath: p.root,
+            socketPath: p.root,
+            identity: knownReader,
+          }),
+        ).toThrow(busy);
+        expect(existsSync(p.file)).toBe(false);
+      }
+
+      // 2. Non-canonical case tags, mixed-case duplicates, and intact tagged slots refuse
+      // before creating root-writer-lock.sqlite when the lock file is missing.
+      for (const tagCase of [
+        "upper_prefix",
+        "mixed_prefix",
+        "upper_uuid",
+        "mixed_case_duplicate",
+        "intact_tagged_owner",
+      ] as const) {
+        const p = profile();
+        const grant = acquireRootAuthority({
+          version: "6.12.0",
+          canonicalSocketPath: p.root,
+          socketPath: p.root,
+          identity: knownReader,
+        });
+        const slot = grant.lease.path;
+        const ownerRecord = grant.lease.owner;
+        const tagName = readdirSync(slot).find((n) => n.startsWith("win32-lock-v1."))!;
+        if (tagCase === "intact_tagged_owner") {
+          grant.release();
+          mkdirSync(slot);
+          writeFileSync(join(slot, "owner.json"), `${JSON.stringify(ownerRecord)}\n`);
+          writeFileSync(join(slot, tagName), "");
+        } else {
+          rmSync(join(slot, "owner.json"));
+          if (tagCase === "mixed_case_duplicate") {
+            writeFileSync(
+              join(slot, `WIN32-LOCK-V1.${ownerRecord.pid}.00000000-0000-4000-8000-000000000000`),
+              "",
+            );
+          } else {
+            rmSync(join(slot, tagName));
+            const badName =
+              tagCase === "upper_prefix"
+                ? `WIN32-LOCK-V1.${ownerRecord.pid}.${ownerRecord.token}`
+                : tagCase === "mixed_prefix"
+                  ? `Win32-Lock-v1.${ownerRecord.pid}.${ownerRecord.token}`
+                  : `win32-lock-v1.${ownerRecord.pid}.${ownerRecord.token.toUpperCase()}`;
+            writeFileSync(join(slot, badName), "");
+          }
+          grant.release();
+
+          expect(inspectDaemonWriterLease(p.root, { identity: knownReader })).toMatchObject({
+            status: "unknown",
+            reason: "lease_unstable",
+          });
+          expect(recoverableWindowsWriterLease(p.root, p.root)).toBe(false);
+          expect(() =>
+            acquireRootAuthority({
+              version: "6.12.0",
+              canonicalSocketPath: p.root,
+              socketPath: p.root,
+              identity: knownReader,
+            }),
+          ).toThrow(busy);
+        }
+
+        rmSync(p.file);
+        const reader: ProcessIdentityReader =
+          tagCase === "intact_tagged_owner"
+            ? { self: () => winBirth, read: unknownWin32 }
+            : knownReader;
+        for (let retry = 0; retry < 2; retry += 1) {
+          expect(() =>
+            acquireRootAuthority({
+              version: "6.12.0",
+              canonicalSocketPath: p.root,
+              socketPath: p.root,
+              identity: reader,
+            }),
+          ).toThrow(busy);
+          expect(existsSync(p.file), tagCase).toBe(false);
+        }
+      }
+    });
+  });
+
+  it("rechecks owner and tag after slow classification and checks pipe barriers", () => {
+    withWin32Platform(() => {
+      for (const pathKind of [
+        "identity_unavailable",
+        "presence_unknown",
+        "legacy_process_present",
+      ] as const) {
+        const okCase = profile();
+        const initial = acquireRootAuthority({
+          version: "6.12.0",
+          canonicalSocketPath: okCase.root,
+          socketPath: okCase.root,
+          identity: knownReader,
+        });
+        const okSlot = initial.lease.path;
+        const okOwner = initial.lease.owner;
+        initial.release();
+        mkdirSync(okSlot);
+        const seeded =
+          pathKind === "legacy_process_present"
+            ? { pid: okOwner.pid, token: okOwner.token }
+            : okOwner;
+        writeFileSync(join(okSlot, "owner.json"), `${JSON.stringify(seeded)}\n`);
+        writeFileSync(join(okSlot, `win32-lock-v1.${okOwner.pid}.${okOwner.token}`), "");
+
+        const recovered = acquireRootAuthority({
+          version: "6.12.0",
+          canonicalSocketPath: okCase.root,
+          socketPath: okCase.root,
+          identity: { self: () => winBirth, read: unknownWin32 },
+          deps:
+            pathKind === "presence_unknown"
+              ? {
+                  probeProcess: () => {
+                    throw Object.assign(new Error("einval"), { code: "EINVAL" });
+                  },
+                }
+              : { probeProcess: () => undefined },
+        });
+        expect(existsSync(writerLeaseTombstonePath(okSlot, okOwner))).toBe(true);
+        recovered.release();
+
+        for (const mutation of [
+          "became_tagged",
+          "untagged_replacement",
+          "different_tagged_owner",
+          "changed_identity",
+          "conflicting_key",
+          "junction_owner",
+        ] as const) {
+          if (pathKind === "legacy_process_present" && mutation === "changed_identity") continue;
+          const raceCase = profile();
+          const base = acquireRootAuthority({
+            version: "6.12.0",
+            canonicalSocketPath: raceCase.root,
+            socketPath: raceCase.root,
+            identity: knownReader,
+          });
+          const slot = base.lease.path;
+          const baseOwner = base.lease.owner;
+          const tagFile = join(slot, `win32-lock-v1.${baseOwner.pid}.${baseOwner.token}`);
+          const ownerFile = join(slot, "owner.json");
+          base.release();
+
+          mkdirSync(slot);
+          writeFileSync(ownerFile, `${JSON.stringify(initialOwnerFor(pathKind, baseOwner))}\n`);
+          if (mutation !== "became_tagged") writeFileSync(tagFile, "");
+
+          let mutated = false;
+          const applyMutation = () => {
+            if (mutated) return;
+            mutated = true;
+            if (mutation === "became_tagged") {
+              writeFileSync(tagFile, "");
+            } else if (mutation === "untagged_replacement") {
+              rmSync(tagFile);
+              writeFileSync(
+                ownerFile,
+                `${JSON.stringify({ pid: baseOwner.pid, token: "legacy-6x-live" })}\n`,
+              );
+            } else if (mutation === "different_tagged_owner") {
+              const replacementToken = randomUUID();
+              rmSync(tagFile);
+              writeFileSync(
+                ownerFile,
+                `${JSON.stringify({ pid: baseOwner.pid + 1, token: replacementToken })}\n`,
+              );
+              writeFileSync(
+                join(slot, `win32-lock-v1.${baseOwner.pid + 1}.${replacementToken}`),
+                "",
+              );
+            } else if (mutation === "changed_identity") {
+              writeFileSync(
+                ownerFile,
+                `${JSON.stringify({
+                  ...baseOwner,
+                  identity: { ...winBirth, startToken: "win32:133000000000009999" },
+                })}\n`,
+              );
+            } else if (mutation === "conflicting_key") {
+              writeFileSync(ownerFile, JSON.stringify({ pid: baseOwner.pid + 1 }));
+            } else {
+              rmSync(ownerFile);
+              const target = join(raceCase.dir, "race-junction-target");
+              mkdirSync(target);
+              symlinkSync(target, ownerFile, "junction");
+            }
+          };
+
+          expect(() =>
+            acquireRootAuthority({
+              version: "6.12.0",
+              canonicalSocketPath: raceCase.root,
+              socketPath: raceCase.root,
+              identity: {
+                self: () => winBirth,
+                read: (pid) => {
+                  applyMutation();
+                  return unknownWin32(pid);
+                },
+              },
+              deps: {
+                probeProcess: () => {
+                  applyMutation();
+                  if (pathKind === "presence_unknown") {
+                    throw Object.assign(new Error("einval"), { code: "EINVAL" });
+                  }
+                },
+              },
+            }),
+          ).toThrow(busy);
+          expect(mutated).toBe(true);
+          expect(existsSync(writerLeaseTombstonePath(slot, baseOwner))).toBe(false);
+        }
+      }
+
+      const config = tempDir("writer-pipe-sim-");
+      const saved = process.env.CLAUDEXOR_CONFIG_DIR;
+      process.env.CLAUDEXOR_CONFIG_DIR = config;
+      try {
+        mkdirSync(daemonDir());
+        const pipe = String.raw`\\.\pipe\sim-direct`;
+        const standalone = acquireDaemonWriterLease(pipe, { identity: knownReader });
+        expect(() => acquireDaemonWriterLease(pipe, { identity: knownReader })).toThrow(busy);
+        standalone.release();
+
+        const grant = acquireRootAuthority({
+          version: "6.12.0",
+          socketPath: pipe,
+          identity: knownReader,
+        });
+        const slot = grant.lease.path;
+        const ownerRecord = grant.lease.owner;
+        rmSync(join(slot, "owner.json"));
+        grant.release();
+
+        const canonicalAnchor = writerLeaseAnchorPath(canonicalDefaultSocketPath());
+        const markerPath = join(canonicalAnchor, ROOT_AUTHORITY_MARKER_FILE);
+        const goodBytes = readFileSync(markerPath, "utf8");
+
+        writeFileSync(markerPath, "{damaged\n");
+        expect(() => acquireDaemonWriterLease(pipe, { identity: knownReader })).toThrow(busy);
+        expect(existsSync(writerLeaseTombstonePath(slot, ownerRecord))).toBe(false);
+
+        writeFileSync(markerPath, goodBytes);
+        const recovered = acquireDaemonWriterLease(pipe, { identity: knownReader });
+        expect(existsSync(writerLeaseTombstonePath(slot, ownerRecord))).toBe(true);
+        recovered.release();
+      } finally {
+        if (saved === undefined) delete process.env.CLAUDEXOR_CONFIG_DIR;
+        else process.env.CLAUDEXOR_CONFIG_DIR = saved;
+      }
+    });
+  });
+});
+
+function initialOwnerFor(
+  pathKind: "identity_unavailable" | "presence_unknown" | "legacy_process_present",
+  baseOwner: DaemonLeaseOwner,
+): DaemonLeaseOwner {
+  return pathKind === "legacy_process_present"
+    ? { pid: baseOwner.pid, token: baseOwner.token }
+    : baseOwner;
+}

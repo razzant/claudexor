@@ -1,42 +1,85 @@
-import { lstatSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
-import { isUsableRootAuthorityRecord, readRootAuthority } from "./root-authority-reader.js";
+import { dirname, relative } from "node:path";
+import { hasUsableRootAuthorityBarrier } from "./root-authority-reader.js";
 import { canonicalDefaultSocketPath } from "./token.js";
-import { windowsWriterLockFree, windowsWriterTag } from "./windows-writer-lock.js";
+import { withFreeExistingWindowsWriterLock, windowsWriterTag } from "./windows-writer-lock.js";
+export { windowsWriterLockHeld, windowsWriterTag } from "./windows-writer-lock.js";
 import {
   inspectRawDaemonWriterLease,
+  sameDaemonLeaseOwnerRecord,
   writerLeaseAnchorPath,
   writerLeasePath,
+  type DaemonLeaseOwner,
+  type DaemonWriterLeaseStatus,
 } from "./writer-lease.js";
 
-/** Read-only proof that a damaged Windows writer slot can be re-evaluated under
- * `acquireRootAuthority` (or confirmed stopped after an accepted shutdown RPC):
- * the existing SQLite root lock is free, the barrier is intact, and the slot
- * carries one unambiguous tag with no conflicting readable owner key. Uses raw
- * filesystem inspection so an owner-change race never invokes PowerShell. */
+/** Read-only proof under an EXCLUSIVE free existing SQLite root lock that a
+ * Windows writer slot can be re-evaluated under `acquireRootAuthority` (or
+ * confirmed stopped after an accepted shutdown RPC): the existing SQLite root
+ * lock is exclusively free, the canonical barrier is intact, and the slot
+ * carries one unambiguous canonical tag matching the observed generation with
+ * either damaged non-conflicting regular owner bytes or an already-classified
+ * matching owner whose birth is unavailable (never a live `identity_match`).
+ * Never invokes PowerShell. */
 export function recoverableWindowsWriterLease(
   socketPath: string,
   canonicalSocketPath = canonicalDefaultSocketPath(),
+  observedLease?: DaemonWriterLeaseStatus,
+  expectedOwner?: DaemonLeaseOwner,
 ): boolean {
   if (process.platform !== "win32") return false;
+  if (observedLease) {
+    if (observedLease.status === "absent") return false;
+    if (observedLease.status === "unknown") {
+      if (observedLease.reason !== "owner_missing" && observedLease.reason !== "owner_malformed") {
+        return false;
+      }
+    } else {
+      if (
+        observedLease.capability.status === "proven_stale" ||
+        (observedLease.capability.status === "capable" &&
+          observedLease.capability.reason === "identity_match")
+      ) {
+        return false;
+      }
+      if (
+        expectedOwner &&
+        (observedLease.owner.pid !== expectedOwner.pid ||
+          observedLease.owner.token !== expectedOwner.token)
+      ) {
+        return false;
+      }
+    }
+  }
   const canonicalAnchor = writerLeaseAnchorPath(canonicalSocketPath);
   const anchor = writerLeaseAnchorPath(socketPath);
   if (relative(dirname(canonicalAnchor), dirname(anchor)) !== "") return false;
-  if (!windowsWriterLockFree(canonicalAnchor)) return false;
-  const barrier = readRootAuthority(canonicalAnchor);
-  if (barrier.status === "invalid") return false;
-  if (barrier.status === "valid") {
-    if (!isUsableRootAuthorityRecord(barrier.record)) return false;
-  } else if (lstatSync(join(canonicalAnchor, "active.writer"), { throwIfNoEntry: false })) {
-    return false;
-  }
-  const slotPath = writerLeasePath(socketPath);
-  if (relative(canonicalAnchor, slotPath) === "") return false;
-  if (relative(canonicalAnchor, anchor) === "" && barrier.status !== "valid") return false;
-  if (!windowsWriterTag(slotPath)) return false;
-  const lease = inspectRawDaemonWriterLease(socketPath);
+  const initialTag = windowsWriterTag(writerLeasePath(socketPath));
+  if (!initialTag) return false;
+  const pinned =
+    expectedOwner ?? (observedLease?.status === "owned" ? observedLease.owner : initialTag);
+  if (initialTag.pid !== pinned.pid || initialTag.token !== pinned.token) return false;
   return (
-    lease.status === "unknown" &&
-    (lease.reason === "owner_missing" || lease.reason === "owner_malformed")
+    withFreeExistingWindowsWriterLock(canonicalAnchor, () => {
+      if (!hasUsableRootAuthorityBarrier(canonicalAnchor)) return false;
+      const slotPath = writerLeasePath(socketPath);
+      if (relative(canonicalAnchor, slotPath) === "") return false;
+      if (observedLease && observedLease.path !== slotPath) return false;
+      const tag = windowsWriterTag(slotPath);
+      if (!tag || tag.pid !== pinned.pid || tag.token !== pinned.token) return false;
+      const raw = inspectRawDaemonWriterLease(socketPath);
+      if (raw.path !== slotPath) return false;
+      if (!observedLease || observedLease.status === "unknown") {
+        return (
+          raw.status === "unknown" &&
+          (raw.reason === "owner_missing" || raw.reason === "owner_malformed")
+        );
+      }
+      return (
+        raw.status === "owned" &&
+        raw.owner.pid === tag.pid &&
+        raw.owner.token === tag.token &&
+        sameDaemonLeaseOwnerRecord(raw.owner, observedLease.owner)
+      );
+    }) === true
   );
 }

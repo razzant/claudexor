@@ -1,11 +1,27 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  defaultProcessObservationReader,
+  ProcessIdentityService,
+  type KnownProcessIdentity,
+  type ProcessIdentityReader,
+} from "@claudexor/core";
 import { describe, expect, it, vi } from "vitest";
 import {
   acquireRootAuthority,
   awaitDaemonTermination,
   inspectDaemonWriterLease,
+  recoverableWindowsWriterLease,
   writerLeaseTombstonePath,
   type DaemonWriterLeaseStatus,
 } from "@claudexor/daemon";
@@ -35,11 +51,15 @@ const CAPABLE_LEASE = {
   },
 } satisfies DaemonWriterLeaseStatus;
 
+function tempStopDir(prefix: string): string {
+  return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+}
+
 describe("ordinary daemon stop writer-owner pin", () => {
   it.runIf(process.platform === "win32")(
     "never signals a live identity copied over a different tagged generation",
     async () => {
-      const dir = mkdtempSync(join(tmpdir(), "writer-stop-"));
+      const dir = tempStopDir("writer-stop-");
       const socket = join(dir, "daemon");
       const grant = acquireRootAuthority({
         socketPath: socket,
@@ -83,7 +103,7 @@ describe("ordinary daemon stop writer-owner pin", () => {
     "waits for lock release after an accepted Stop when owner.json is zeroed or missing, without signal authority",
     async () => {
       for (const damage of ["zeroed", "missing"] as const) {
-        const dir = mkdtempSync(join(tmpdir(), "writer-stop-corrupt-"));
+        const dir = tempStopDir("writer-stop-corrupt-");
         const socket = join(dir, "daemon");
         const grant = acquireRootAuthority({
           socketPath: socket,
@@ -96,8 +116,6 @@ describe("ordinary daemon stop writer-owner pin", () => {
           if (damage === "zeroed") writeFileSync(ownerFile, Buffer.alloc(149));
           else rmSync(ownerFile);
 
-          // While the daemon still holds root-writer-lock.sqlite past the deadline,
-          // Stop stays still_alive and never derives a signal target from the tag.
           let heldClock = 0;
           const held = await stopDaemonForOperator(socket, {
             inspectLease: (path) => inspectDaemonWriterLease(path),
@@ -118,8 +136,6 @@ describe("ordinary daemon stop writer-owner pin", () => {
           expect(held.outcome).toBe("still_alive");
           expect(kill).not.toHaveBeenCalled();
 
-          // Once the daemon finishes shutdown and closes the root lock on tick 2,
-          // passive confirmation observes the released lock and reports exited.
           let releaseClock = 0;
           const exited = await stopDaemonForOperator(socket, {
             inspectLease: (path) => inspectDaemonWriterLease(path),
@@ -153,15 +169,18 @@ describe("ordinary daemon stop writer-owner pin", () => {
   );
 
   it.runIf(process.platform === "win32")(
-    "refuses passive Stop completion on conflicting keys, ambiguous tags, or tombstone coincidence under a held lock",
+    "refuses passive Stop completion on conflicting keys, ambiguous/non-canonical tags, non-regular owner.json, or tombstone coincidence under a held lock",
     async () => {
       for (const variant of [
         "single_pid",
         "single_token",
         "ambiguous_tag",
+        "mixed_case_ambiguous_tag",
+        "wrong_case_tag",
+        "junction_owner",
         "occupied_tombstone_held_lock",
       ] as const) {
-        const dir = mkdtempSync(join(tmpdir(), "writer-stop-conflict-"));
+        const dir = tempStopDir("writer-stop-conflict-");
         const socket = join(dir, "daemon");
         const grant = acquireRootAuthority({
           socketPath: socket,
@@ -176,15 +195,33 @@ describe("ordinary daemon stop writer-owner pin", () => {
             writeFileSync(ownerFile, JSON.stringify({ pid: grant.lease.owner.pid + 1 }));
           } else if (variant === "single_token") {
             writeFileSync(ownerFile, JSON.stringify({ token: "conflicting-token" }));
-          } else {
+          } else if (variant === "occupied_tombstone_held_lock") {
             rmSync(ownerFile);
-            if (variant === "occupied_tombstone_held_lock") {
-              mkdirSync(writerLeaseTombstonePath(grant.lease.path, grant.lease.owner));
-            }
+            mkdirSync(writerLeaseTombstonePath(grant.lease.path, grant.lease.owner));
+          } else if (variant === "junction_owner") {
+            rmSync(ownerFile);
+            const target = join(dir, "owner-junction-target");
+            mkdirSync(target);
+            symlinkSync(target, ownerFile, "junction");
+          } else if (variant === "wrong_case_tag") {
+            rmSync(ownerFile);
+            const tag = readdirSync(grant.lease.path).find((n) => n.startsWith("win32-lock-v1."))!;
+            rmSync(join(grant.lease.path, tag));
             writeFileSync(
               join(
                 grant.lease.path,
-                `win32-lock-v1.${grant.lease.owner.pid}.00000000-0000-4000-8000-000000000000`,
+                `WIN32-LOCK-V1.${grant.lease.owner.pid}.${grant.lease.owner.token}`,
+              ),
+              "",
+            );
+          } else {
+            rmSync(ownerFile);
+            const prefix =
+              variant === "mixed_case_ambiguous_tag" ? "WIN32-LOCK-V1" : "win32-lock-v1";
+            writeFileSync(
+              join(
+                grant.lease.path,
+                `${prefix}.${grant.lease.owner.pid}.00000000-0000-4000-8000-000000000000`,
               ),
               "",
             );
@@ -209,7 +246,7 @@ describe("ordinary daemon stop writer-owner pin", () => {
                 },
               ),
           });
-          expect(result.outcome).toBe("still_alive");
+          expect(result.outcome, variant).toBe("still_alive");
           expect(kill).not.toHaveBeenCalled();
         } finally {
           grant.release();
@@ -218,6 +255,224 @@ describe("ordinary daemon stop writer-owner pin", () => {
       }
     },
   );
+
+  it("confirms Stop via lock release for unavailable-birth tags only", async () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    if (process.platform !== "win32") {
+      Object.defineProperty(process, "platform", { ...originalDescriptor, value: "win32" });
+    }
+    const winIdentity: KnownProcessIdentity = {
+      status: "known",
+      pid: process.pid,
+      platform: "win32",
+      source: "win32_process_times",
+      startToken: "win32:133000000000000099",
+      processGroupId: process.pid,
+    };
+    const unknownWin32 = (pid: number) => ({
+      status: "unknown" as const,
+      pid,
+      platform: "win32",
+      reason: "permission_denied" as const,
+    });
+    const unknownIdentity: ProcessIdentityReader = { self: () => winIdentity, read: unknownWin32 };
+    const matchingIdentity: ProcessIdentityReader = {
+      self: () => winIdentity,
+      read: () => winIdentity,
+    };
+    let activeReader: ProcessIdentityReader = unknownIdentity;
+    const protoRead = vi
+      .spyOn(ProcessIdentityService.prototype, "read")
+      .mockImplementation((pid) => activeReader.read(pid));
+    const observeSpy = vi
+      .spyOn(defaultProcessObservationReader, "observe")
+      .mockImplementation((pid) => ({ identity: activeReader.read(pid), linuxState: null }));
+
+    const runStop = (
+      socket: string,
+      reader: ProcessIdentityReader,
+      probeDeps: Parameters<typeof inspectDaemonWriterLease>[1],
+      deadlineMs: number,
+      onSleep: (tick: number) => void = () => undefined,
+    ) => {
+      const kill = vi.fn();
+      let clock = 0;
+      activeReader = reader;
+      return stopDaemonForOperator(socket, {
+        inspectLease: (path) => inspectDaemonWriterLease(path, probeDeps),
+        shutdown: async () => undefined,
+        awaitTermination: (path, options) =>
+          awaitDaemonTermination(
+            path,
+            { ...options, deadlineMs, killAfterMs: 10, pollMs: 1 },
+            {
+              identity: reader,
+              isAlive: () => true,
+              kill,
+              now: () => clock,
+              sleep: async () => {
+                clock += 1;
+                onSleep(clock);
+              },
+            },
+          ),
+      }).then((outcome) => ({ outcome, kill }));
+    };
+
+    try {
+      for (const mode of [
+        "identity_unavailable",
+        "presence_unknown",
+        "tagged_legacy_process_present",
+      ] as const) {
+        const dir = tempStopDir("writer-stop-unavail-");
+        const socket = join(dir, "daemon");
+        const grant = acquireRootAuthority({
+          socketPath: socket,
+          canonicalSocketPath: socket,
+          version: "6.12.1",
+          identity:
+            mode === "tagged_legacy_process_present"
+              ? { self: () => unknownWin32(process.pid), read: unknownWin32 }
+              : unknownIdentity,
+        });
+        const slot = grant.lease.path;
+        const ownerBytes = readFileSync(join(slot, "owner.json"));
+        const tagName = readdirSync(slot).find((n) => n.startsWith("win32-lock-v1."))!;
+        const probeDeps =
+          mode === "presence_unknown"
+            ? {
+                identity: unknownIdentity,
+                probeProcess: () => {
+                  throw Object.assign(new Error("einval"), { code: "EINVAL" });
+                },
+              }
+            : { identity: unknownIdentity, probeProcess: () => undefined };
+        try {
+          const held = await runStop(socket, unknownIdentity, probeDeps, 2);
+          expect(held.outcome.outcome, mode).toBe("still_alive");
+          expect(held.kill).not.toHaveBeenCalled();
+
+          // Simulate unclean exit after accepting Stop: lock closes while tagged slot remains.
+          const exited = await runStop(socket, unknownIdentity, probeDeps, 5, (tick) => {
+            if (tick === 2) {
+              grant.release();
+              mkdirSync(slot);
+              writeFileSync(join(slot, "owner.json"), ownerBytes);
+              writeFileSync(join(slot, tagName), "");
+            }
+          });
+          expect(exited.outcome, mode).toEqual({
+            outcome: "exited",
+            detail: "daemon released its Windows writer lock",
+          });
+          expect(exited.kill).not.toHaveBeenCalled();
+        } finally {
+          grant.release();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // A held grant that releases into a damaged slot with a different canonical tag
+      // must be treated as a replacement generation rather than confirmed exited.
+      {
+        const dir = tempStopDir("writer-stop-replaced-");
+        const socket = join(dir, "daemon");
+        activeReader = unknownIdentity;
+        const grant = acquireRootAuthority({
+          socketPath: socket,
+          canonicalSocketPath: socket,
+          version: "6.12.1",
+          identity: unknownIdentity,
+        });
+        const slot = grant.lease.path;
+        const owner = grant.lease.owner;
+        const nextTag = `win32-lock-v1.${owner.pid + 1}.00000000-0000-4000-8000-000000000000`;
+        const deps = { identity: unknownIdentity };
+        let replaced = false;
+        try {
+          const held = await runStop(socket, unknownIdentity, deps, 3, (tick) => {
+            if (tick === 1) {
+              grant.release();
+              mkdirSync(slot);
+              writeFileSync(join(slot, nextTag), "");
+              replaced = true;
+            }
+          });
+          expect(replaced).toBe(true);
+          expect(held.outcome.outcome).toBe("still_alive");
+          expect(held.kill).not.toHaveBeenCalled();
+          const damaged = inspectDaemonWriterLease(socket, deps);
+          expect(damaged).toMatchObject({ status: "unknown", reason: "owner_missing" });
+          expect(recoverableWindowsWriterLease(socket, socket, damaged)).toBe(true);
+          expect(recoverableWindowsWriterLease(socket, socket, damaged, owner)).toBe(false);
+        } finally {
+          grant.release();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // Negative controls after lock release: live identity_match (even if owner.json is damaged
+      // between reads), untagged, missing lock, junction owner.json, and wrong-case tag.
+      for (const negative of [
+        "live_identity_match",
+        "untagged_slot",
+        "missing_lock",
+        "junction_owner",
+        "wrong_case_tag",
+      ] as const) {
+        const dir = tempStopDir("writer-stop-neg-");
+        const socket = join(dir, "daemon");
+        const reader = negative === "live_identity_match" ? matchingIdentity : unknownIdentity;
+        activeReader = reader;
+        const grant = acquireRootAuthority({
+          socketPath: socket,
+          canonicalSocketPath: socket,
+          version: "6.12.1",
+          identity: { self: () => winIdentity, read: reader.read },
+        });
+        const slot = grant.lease.path;
+        const ownerRecord = grant.lease.owner;
+        const ownerFile = join(slot, "owner.json");
+        const tagName = readdirSync(slot).find((n) => n.startsWith("win32-lock-v1."))!;
+        grant.release();
+        mkdirSync(slot);
+        writeFileSync(ownerFile, `${JSON.stringify(ownerRecord)}\n`);
+        if (negative === "wrong_case_tag") {
+          writeFileSync(join(slot, `WIN32-LOCK-V1.${ownerRecord.pid}.${ownerRecord.token}`), "");
+        } else if (negative !== "untagged_slot") {
+          writeFileSync(join(slot, tagName), "");
+        }
+        if (negative === "missing_lock") rmSync(join(dir, "root-writer-lock.sqlite"));
+        if (negative === "junction_owner") {
+          rmSync(ownerFile);
+          const target = join(dir, "junction-target");
+          mkdirSync(target);
+          symlinkSync(target, ownerFile, "junction");
+        }
+        try {
+          if (negative === "live_identity_match") {
+            const liveObserved = inspectDaemonWriterLease(socket, { identity: matchingIdentity });
+            writeFileSync(ownerFile, Buffer.alloc(32));
+            expect(recoverableWindowsWriterLease(socket, socket, liveObserved, ownerRecord)).toBe(
+              false,
+            );
+            writeFileSync(ownerFile, `${JSON.stringify(ownerRecord)}\n`);
+          }
+          const { outcome, kill } = await runStop(socket, reader, { identity: reader }, 2);
+          expect(outcome.outcome, negative).toBe("still_alive");
+          expect(kill).not.toHaveBeenCalled();
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      observeSpy.mockRestore();
+      protoRead.mockRestore();
+      Object.defineProperty(process, "platform", originalDescriptor);
+    }
+  });
+
   it("captures one strict capable owner before shutdown and passes that exact owner to the waiter", async () => {
     const events: string[] = [];
     await expect(

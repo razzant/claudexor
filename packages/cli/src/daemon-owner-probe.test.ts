@@ -398,7 +398,7 @@ it("rejects saved Windows recovery if the child exits as the budget expires", as
   try {
     const budget = new AbortController();
     vi.spyOn(AbortSignal, "timeout").mockReturnValue(budget.signal);
-    const owner = vi.spyOn(daemon, "daemonLeaseOwner");
+    const owner = vi.spyOn(daemon, "inspectRawDaemonWriterLease");
     mockHealth();
     publish(1);
     const fetch = stubControl("recovery_only");

@@ -6,12 +6,13 @@ import {
   type ProcessIdentityReader,
   type ProcessObservation,
 } from "@claudexor/core";
-import { recoverableWindowsWriterLease } from "./windows-writer-recovery.js";
+import { recoverableWindowsWriterLease, windowsWriterTag } from "./windows-writer-recovery.js";
 import { canonicalDefaultSocketPath } from "./token.js";
 import {
   classifyDaemonLeaseOwner,
   inspectDaemonWriterLease,
   processIsAlive,
+  sameDaemonLeaseOwnerRecord,
   writerLeaseAnchorPath,
   type DaemonLeaseOwner,
   type DaemonLeaseOwnerCapability,
@@ -162,6 +163,16 @@ function sameOwner(left: DaemonLeaseOwner, right: DaemonLeaseOwner): boolean {
   return left.pid === right.pid && left.token === right.token;
 }
 
+function canonicalSocketForStop(socketPath: string): string {
+  const defaultCanonical = canonicalDefaultSocketPath();
+  return relative(
+    dirname(writerLeaseAnchorPath(defaultCanonical)),
+    dirname(writerLeaseAnchorPath(socketPath)),
+  ) === ""
+    ? defaultCanonical
+    : socketPath;
+}
+
 function staleOwnerDetail(owner: DaemonLeaseOwner, capability: DaemonLeaseOwnerCapability): string {
   if (capability.status !== "proven_stale") return `daemon pid ${owner.pid} exited`;
   switch (capability.reason) {
@@ -275,23 +286,17 @@ export async function awaitDaemonTermination(
       return { outcome: "exited", detail: "no daemon owns the writer lease" };
     }
     if (current.status === "unknown") {
-      if (options.requireNoSuccessor !== false) {
+      if (process.platform !== "win32" || options.requireNoSuccessor !== false) {
         return {
           outcome: "still_alive",
           detail: `daemon activity is unknown (${current.reason})`,
         };
       }
-      // Accepted operator Stop with damaged/missing owner: never derive signal
-      // authority from a tag; passively wait for affirmative proof of release
-      // or absence within the confirmation budget.
-      const defaultCanonical = canonicalDefaultSocketPath();
-      const canonical =
-        relative(
-          dirname(writerLeaseAnchorPath(defaultCanonical)),
-          dirname(writerLeaseAnchorPath(socketPath)),
-        ) === ""
-          ? defaultCanonical
-          : socketPath;
+      // Accepted Windows operator Stop with damaged/missing owner: never derive
+      // signal authority from a tag; passively wait for affirmative proof of
+      // release or absence within the confirmation budget.
+      const canonical = canonicalSocketForStop(socketPath);
+      const initialTag = !leaseAuthority ? windowsWriterTag(current.path) : undefined;
       for (;;) {
         if (current.status === "absent") {
           return { outcome: "exited", detail: "daemon released its lease" };
@@ -303,9 +308,9 @@ export async function awaitDaemonTermination(
           };
         }
         if (
-          !leaseAuthority &&
+          initialTag &&
           current.status === "unknown" &&
-          recoverableWindowsWriterLease(socketPath, canonical)
+          recoverableWindowsWriterLease(socketPath, canonical, current, initialTag)
         ) {
           return { outcome: "exited", detail: "daemon released its Windows writer lock" };
         }
@@ -351,6 +356,20 @@ export async function awaitDaemonTermination(
         options.requireNoSuccessor,
         killed,
       );
+    }
+    if (
+      !leaseAuthority &&
+      options.requireNoSuccessor === false &&
+      !(targetCapability.status === "capable" && targetCapability.reason === "identity_match") &&
+      (current.status === "unknown" || sameDaemonLeaseOwnerRecord(current.owner, owner)) &&
+      recoverableWindowsWriterLease(
+        socketPath,
+        canonicalSocketForStop(socketPath),
+        current.status === "owned" ? { ...current, capability: targetCapability } : current,
+        owner,
+      )
+    ) {
+      return { outcome: "exited", detail: "daemon released its Windows writer lock" };
     }
 
     const elapsed = now() - start;

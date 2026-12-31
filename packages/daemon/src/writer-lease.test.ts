@@ -196,7 +196,7 @@ describe("strict writer-lease inspection", () => {
     symlinkSync(join(root, "owner-target"), join(leasePath, "owner.json"));
     expect(inspectDaemonWriterLease(socketPath)).toMatchObject({
       status: "unknown",
-      reason: "owner_malformed",
+      reason: process.platform === "win32" ? "invalid_lease_path" : "owner_malformed",
     });
 
     rmSync(leasePath, { recursive: true });
@@ -322,7 +322,7 @@ describe("strict writer-lease inspection", () => {
     expect(daemonLeaseOwner(socketPath)).toEqual({ pid: 7, token: "symlink" });
     expect(inspectDaemonWriterLease(socketPath)).toMatchObject({
       status: "unknown",
-      reason: "owner_malformed",
+      reason: process.platform === "win32" ? "invalid_lease_path" : "owner_malformed",
     });
   });
 });

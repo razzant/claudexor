@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { KnownProcessIdentity } from "@claudexor/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   acquireRootAuthority,
@@ -279,6 +280,81 @@ describe("root authority validation hardening (C9, sol SCOPE-07)", () => {
     );
     expect(readFileSync(marker, "utf8")).toBe("not json\n");
     grant.release();
+  });
+
+  it("refuses to overwrite damaged, foreign, or raced markers at floor advancement", () => {
+    const { socketPath, marker } = tempSocket();
+    const grant = grantFor(socketPath, "3.4.0");
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [
+        { schemaVersion: 2, epoch: ROOT_AUTHORITY_EPOCH, state: "served" },
+        "root_authority_unreadable",
+      ],
+      [
+        { schemaVersion: 2, epoch: ROOT_AUTHORITY_EPOCH, state: "vacant", floor: "3.4.0" },
+        "root_authority_unreadable",
+      ],
+      [{ schemaVersion: 2, epoch: 1, state: "vacant" }, "root_authority_epoch_unsupported"],
+      [
+        { schemaVersion: 2, epoch: ROOT_AUTHORITY_EPOCH + 1, state: "served", floor: "9.0.0" },
+        "root_authority_epoch_unsupported",
+      ],
+      [
+        { schemaVersion: 2, epoch: ROOT_AUTHORITY_EPOCH, state: "served", floor: "9.0.0" },
+        "root_authority_floor_regression",
+      ],
+    ];
+    for (const [badRecord, code] of cases) {
+      const raw = `${JSON.stringify(badRecord)}\n`;
+      writeFileSync(marker, raw, { mode: 0o600 });
+      expect(() => grant.advanceFloor()).toThrow(expect.objectContaining({ code }));
+      expect(readFileSync(marker, "utf8")).toBe(raw);
+    }
+    grant.release();
+
+    // A barrier corrupted or moved to a foreign epoch/floor during lease inspection refuses too.
+    const raced = tempSocket();
+    const selfIdentity: KnownProcessIdentity = {
+      status: "known",
+      pid: process.pid,
+      platform: "linux",
+      source: "procfs_stat",
+      startToken: "linux:424242",
+      processGroupId: process.pid,
+    };
+    let mutateMarker: string | null = null;
+    const racedGrant = acquireRootAuthority({
+      socketPath: raced.socketPath,
+      canonicalSocketPath: raced.socketPath,
+      version: "3.4.0",
+      identity: {
+        self: () => selfIdentity,
+        read: () => {
+          if (mutateMarker !== null) writeFileSync(raced.marker, mutateMarker, { mode: 0o600 });
+          return selfIdentity;
+        },
+      },
+    });
+    const validMarker = readFileSync(raced.marker, "utf8");
+    try {
+      for (const [raw, code] of [
+        [
+          `${JSON.stringify({ schemaVersion: 2, epoch: 99, state: "served", floor: "9.0.0" })}\n`,
+          "root_authority_epoch_unsupported",
+        ],
+        ["{corrupt-during-lease-read\n", "root_authority_unreadable"],
+      ] as const) {
+        writeFileSync(raced.marker, validMarker, { mode: 0o600 });
+        mutateMarker = raw;
+        expect(() => racedGrant.advanceFloor()).toThrow(expect.objectContaining({ code }));
+        expect(readFileSync(raced.marker, "utf8")).toBe(raw);
+      }
+      writeFileSync(raced.marker, validMarker, { mode: 0o600 });
+      mutateMarker = null;
+      expect(racedGrant.advanceFloor().floor).toBe("3.4.0");
+    } finally {
+      racedGrant.release();
+    }
   });
 
   it("refuses a malformed candidate semantic version even on a fresh floor", () => {

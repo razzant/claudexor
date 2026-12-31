@@ -2,19 +2,27 @@ import { interruptibleRead } from "./interruptible-read.js";
 import {
   DAEMON_RPC_TIMEOUT_MS,
   readToken,
-  daemonLeaseOwner,
   canonicalDefaultSocketPath,
   defaultSocketPath,
   inspectDaemonWriterLease,
+  inspectRawDaemonWriterLease,
   interruptedRootMigration,
   recoverableWindowsWriterLease,
   rotateToken,
+  sameDaemonLeaseOwnerRecord,
+  windowsWriterLockHeld,
+  windowsWriterTag,
   writerLeaseAnchorPath,
+  type DaemonLeaseOwner,
   type DaemonWriterLeaseStatus,
   DaemonTransportError,
   DaemonClient,
 } from "@claudexor/daemon";
-import { createAsyncProcessIdentityReader, executeWin32ProcessTimesAsync } from "@claudexor/core";
+import {
+  createAsyncProcessIdentityReader,
+  executeWin32ProcessTimesAsync,
+  type ProcessIdentity,
+} from "@claudexor/core";
 import { daemonOwner, EXTERNAL_DAEMON_REMEDY } from "./daemon-owner.js";
 import type { DetachedDaemonLaunch } from "./daemon-launch.js";
 import { CliError, NoDaemonReply } from "./cli-error.js";
@@ -85,40 +93,66 @@ function unavailable(message: string, retryable = true, Type = CliError) {
   });
 }
 
-// Windows needs a process birth time. Keep PowerShell off the discovery thread
-// and validate the lease again after that asynchronous observation.
-async function discoveryLease(path: string, signal: AbortSignal) {
-  if (process.platform !== "win32") return inspectDaemonWriterLease(path);
-  const owner = daemonLeaseOwner(path);
-  const reader = createAsyncProcessIdentityReader({
-    runWin32Reader: executeWin32ProcessTimesAsync,
-  });
-  const observed =
-    owner &&
-    (await interruptibleRead(signal, () => reader.read(owner.pid)).catch((error) => {
-      // Direct operator commands have no outer probe to classify this deadline.
-      if (signal.aborted && readFailure(error)) throw daemonBusy(NoDaemonReply);
-      throw error;
-    }));
-  if (signal.aborted) throw daemonBusy(NoDaemonReply);
-  const lease = inspectDaemonWriterLease(path, {
+function sameDiscoveryTag(
+  left: DaemonLeaseOwner | null | undefined,
+  right: DaemonLeaseOwner | null | undefined,
+): boolean {
+  if (!left || !right) return left === right;
+  return left.pid === right.pid && left.token === right.token;
+}
+
+function inspectWithoutSyncIdentity(path: string, observed?: ProcessIdentity) {
+  return inspectDaemonWriterLease(path, {
     observation: {
       observe(pid) {
-        // A successor needs its own asynchronous observation on the next probe.
+        // Every Windows identity check must use its own async observation off the discovery thread.
         if (!observed || observed.pid !== pid) throw daemonBusy(NoDaemonReply);
         return { identity: observed, linuxState: null };
       },
     },
   });
+}
+
+// Windows needs a process birth time. Validate the raw record strictly before
+// spawning PowerShell off the discovery thread, then recheck the generation.
+async function discoveryLease(path: string, signal: AbortSignal) {
+  if (process.platform !== "win32") return inspectDaemonWriterLease(path);
+  const raw = inspectRawDaemonWriterLease(path);
+  if (raw.status !== "owned") return inspectWithoutSyncIdentity(path);
+  const { owner } = raw;
+  const beforeTag = windowsWriterTag(raw.path);
+  const reader = createAsyncProcessIdentityReader({
+    runWin32Reader: executeWin32ProcessTimesAsync,
+  });
+  const observed = await interruptibleRead(signal, () => reader.read(owner.pid)).catch((error) => {
+    // Direct operator commands have no outer probe to classify this deadline.
+    if (signal.aborted && readFailure(error)) throw daemonBusy(NoDaemonReply);
+    throw error;
+  });
+  if (signal.aborted) throw daemonBusy(NoDaemonReply);
+  const afterRaw = inspectRawDaemonWriterLease(path);
+  if (afterRaw.status === "absent") return inspectWithoutSyncIdentity(path);
   if (
-    lease.status === "owned" &&
-    (lease.owner.pid !== owner?.pid || lease.owner.token !== owner.token)
-  )
+    afterRaw.status !== "owned" ||
+    afterRaw.path !== raw.path ||
+    !sameDaemonLeaseOwnerRecord(afterRaw.owner, owner) ||
+    !sameDiscoveryTag(beforeTag, windowsWriterTag(afterRaw.path))
+  ) {
     throw daemonBusy(NoDaemonReply);
+  }
+  const lease = inspectWithoutSyncIdentity(path, observed);
+  if (
+    lease.status !== "owned" ||
+    lease.path !== raw.path ||
+    !sameDaemonLeaseOwnerRecord(lease.owner, owner) ||
+    !sameDiscoveryTag(beforeTag, windowsWriterTag(lease.path))
+  ) {
+    throw daemonBusy(NoDaemonReply);
+  }
   return lease;
 }
 
-type LeaseObserver = (lease: DaemonWriterLeaseStatus) => void;
+type LeaseObserver = (lease: DaemonWriterLeaseStatus, socketPath: string) => void;
 
 export async function assertAbsent(
   signal = AbortSignal.timeout(DAEMON_RPC_TIMEOUT_MS),
@@ -127,29 +161,32 @@ export async function assertAbsent(
   launching = false,
 ) {
   const mayRecover =
-    daemonOwner() !== "external" && (purpose === "start" || purpose === "ensure" || launching);
+    !launching && daemonOwner() !== "external" && (purpose === "start" || purpose === "ensure");
   const canonical = canonicalDefaultSocketPath();
   const paths = new Set([canonical]);
   if (daemonOwner() !== "external") paths.add(defaultSocketPath());
   for (const path of paths) {
     const lease = await discoveryLease(path, signal);
-    onLease?.(lease);
     if (
       lease.status === "absent" ||
       (lease.status === "owned" && lease.capability.status === "proven_stale")
-    )
+    ) {
+      onLease?.(lease, path);
       continue;
-    // Only startup or autostart may finish a flat migration or attempt lock-proven
-    // Windows slot recovery; actual takeover re-verifies under the root lock.
+    }
+    // Only active pre-launch startup or autostart may finish a flat migration or
+    // attempt lock-proven Windows slot recovery; actual takeover re-verifies under
+    // acquireRootAuthority's exclusive root lock.
     if (
       mayRecover &&
-      lease.status === "unknown" &&
-      ((lease.path === writerLeaseAnchorPath(canonical) &&
+      ((lease.status === "unknown" &&
+        lease.path === writerLeaseAnchorPath(canonical) &&
         interruptedRootMigration(lease.path, lease.reason)) ||
-        ((lease.reason === "owner_missing" || lease.reason === "owner_malformed") &&
-          recoverableWindowsWriterLease(path, canonical)))
-    )
+        recoverableWindowsWriterLease(path, canonical, lease))
+    ) {
       continue;
+    }
+    onLease?.(lease, path);
     throw daemonBusy(NoDaemonReply);
   }
 }
@@ -326,17 +363,32 @@ export async function probeDaemon(
     if (launch) otherWriter = pid !== launch.pid;
     if (last?.connection.pid !== undefined && last.connection.pid !== pid) problem ??= daemonBusy();
   };
-  const onLease: LeaseObserver = (lease) => {
-    if (lease.status === "owned" && lease.capability.status === "capable")
-      observeWriter(lease.owner.pid);
+  const onLease: LeaseObserver = (lease, leaseSocketPath) => {
+    if (lease.status !== "owned" || lease.capability.status !== "capable") return;
+    if (
+      launch &&
+      daemonOwner() !== "external" &&
+      lease.capability.reason === "legacy_process_present" &&
+      windowsWriterTag(lease.path)
+    ) {
+      if (!launch.failure() && !expired()) return;
+      if (recoverableWindowsWriterLease(leaseSocketPath, canonicalDefaultSocketPath(), lease)) {
+        return;
+      }
+    }
+    observeWriter(lease.owner.pid);
   };
   const probeSocket = (token?: string) => socketProbe(end(), opts, signal, onLease, token);
-  const checkLaunch = async (replyPid?: number) => {
+  const checkLaunch = async (handshook?: { pid?: number }) => {
     const failure = launch?.failure();
     if (!launch || !failure || otherWriter) return;
     if (failure.kind === "preclaim_exit" && !expired()) {
-      onLease(await discoveryLease(canonicalDefaultSocketPath(), signal));
-      if (otherWriter && replyPid === launch.pid) throw daemonBusy();
+      const canonical = canonicalDefaultSocketPath();
+      onLease(await discoveryLease(canonical, signal), canonical);
+      if (otherWriter && handshook?.pid === launch.pid) throw daemonBusy();
+      if (!otherWriter && !handshook && windowsWriterLockHeld(writerLeaseAnchorPath(canonical))) {
+        return;
+      }
     }
     if (!otherWriter) throw launch.callerError(stage(), timeoutMs);
   };
@@ -423,7 +475,7 @@ export async function probeDaemon(
         if (expired()) break;
         const result = await controlProbe(socket, addr, readSignal, budgetEnd(), mode, onLease);
         if (!purpose || result.engine.servingMode === "normal") {
-          await checkLaunch(result.pid);
+          await checkLaunch({ pid: result.pid });
           opts.signal?.throwIfAborted();
           return result;
         }

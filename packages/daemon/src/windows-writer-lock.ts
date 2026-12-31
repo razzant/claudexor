@@ -1,7 +1,12 @@
-import { lstatSync, readFileSync, readdirSync, writeFileSync, type BigIntStats } from "node:fs";
+import { lstatSync, readdirSync, writeFileSync, type BigIntStats } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { isKnownProcessIdentity } from "@claudexor/core";
+import {
+  hasUsableRootAuthorityBarrier,
+  isUsableRootAuthorityRecord,
+  readRootAuthority,
+} from "./root-authority-reader.js";
+import { isWindowsPipePath } from "./token.js";
 import type {
   DaemonLeaseOwner,
   DaemonWriterLease,
@@ -11,6 +16,11 @@ import type {
 // Keep the handle even if a failed shutdown drops its grant while workers drain.
 const held = new Set<DatabaseSync>();
 const filename = "root-writer-lock.sqlite";
+const ACQUIRE_BUSY_TIMEOUT_MS = 200;
+
+function isSqliteBusyError(error: unknown): boolean {
+  return ((error as { errcode?: number })?.errcode ?? 0) % 256 === 5;
+}
 
 function validPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -39,72 +49,83 @@ function checkTagFile(path: string): boolean {
   return !!stat && !stat.isSymbolicLink() && stat.isFile() && stat.nlink === 1 && stat.size === 0;
 }
 
-function probeWindowsWriterLock(anchor: string): "inactive" | "free" | "busy" {
+function probeWindowsWriterLock(anchor: string): "inactive" | "free" | "held" | "uncertain" {
   if (process.platform !== "win32") return "inactive";
   const directory = dirname(anchor);
   const path = join(directory, filename);
   try {
     if (!checkLockDirectory(directory) || !statLockFile(path)) return "inactive";
-    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
-    const probe = new DatabaseSync(path, { readOnly: true });
-    try {
-      probe.exec("PRAGMA schema_version");
-      return "free";
-    } finally {
-      probe.close();
-    }
   } catch {
-    return "busy";
+    return "uncertain";
+  }
+  let probe: DatabaseSync | undefined;
+  try {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    probe = new DatabaseSync(path, { readOnly: true });
+    probe.exec("PRAGMA schema_version");
+    return "free";
+  } catch (error) {
+    return isSqliteBusyError(error) ? "held" : "uncertain";
+  } finally {
+    try {
+      probe?.close();
+    } catch {
+      /* read-only lock probe */
+    }
   }
 }
 
 // A read-only probe never creates a root or a lock file. An exclusive owner
 // prevents even the schema read. Neither a busy nor a broken lock is proof of exit.
 export function windowsWriterMayBeActive(anchor: string): boolean {
-  return probeWindowsWriterLock(anchor) === "busy";
+  const state = probeWindowsWriterLock(anchor);
+  return state === "held" || state === "uncertain";
 }
 
-/** Affirmative proof that an ALREADY EXISTING Windows root writer lock is free. */
-export function windowsWriterLockFree(anchor: string): boolean {
-  return probeWindowsWriterLock(anchor) === "free";
+/** Affirmative proof that a valid Windows root writer lock is currently held exclusively. */
+export function windowsWriterLockHeld(anchor: string): boolean {
+  return probeWindowsWriterLock(anchor) === "held";
 }
 
-function hasIntactTaggedOwner(slotPath: string, tag: DaemonLeaseOwner): boolean {
+/** Run `fn` only while holding an EXCLUSIVE lock on an ALREADY EXISTING, safe
+ * 0-byte `root-writer-lock.sqlite`, rolling back and closing immediately after. */
+export function withFreeExistingWindowsWriterLock<T>(anchor: string, fn: () => T): T | undefined {
+  if (process.platform !== "win32") return undefined;
+  const directory = dirname(anchor);
+  const path = join(directory, filename);
+  let probe: DatabaseSync | undefined;
   try {
-    const ownerPath = join(slotPath, "owner.json");
-    const stat = lstatSync(ownerPath, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isFile()) return false;
-    const parsed: unknown = JSON.parse(readFileSync(ownerPath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const record = parsed as Record<string, unknown>;
-    if (hasConflictingWindowsTagKey(record, tag)) return false;
-    if (record.pid !== tag.pid || record.token !== tag.token) return false;
-    if (!Object.hasOwn(record, "identity")) return true;
-    return isKnownProcessIdentity(record.identity) && record.identity.pid === tag.pid;
+    if (!checkLockDirectory(directory)) return undefined;
+    const before = statLockFile(path);
+    if (!before) return undefined;
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    probe = new DatabaseSync(path);
+    probe.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+    const after = statLockFile(path);
+    if (!after || after.dev !== before.dev || after.ino !== before.ino) return undefined;
+    return fn();
   } catch {
-    return false;
+    return undefined;
+  } finally {
+    try {
+      probe?.close();
+    } catch {
+      /* read-only exclusive probe rollback */
+    }
   }
 }
 
-function isDamagedTaggedDirectory(slotPath: string): boolean {
-  const tag = windowsWriterTag(slotPath);
-  return tag !== undefined && (tag === null || !hasIntactTaggedOwner(slotPath, tag));
-}
-
-// When the lock file is missing, never create one over a damaged tagged slot
+// When the lock file is missing, never create one over an existing tagged slot
 // (canonical, custom, or direct): leaving a fresh lock behind would let a retry
-// treat it as pre-existing. Untagged 6.x layouts stay unaffected.
-function hasDamagedTaggedSlot(directory: string): boolean {
+// treat it as pre-existing. Untagged 6.x layouts have no tags and upgrade normally.
+function hasTaggedSlot(directory: string): boolean {
   for (const name of readdirSync(directory)) {
     if (!name.toLowerCase().endsWith(".writer")) continue;
     const entry = join(directory, name);
     const entryStat = lstatSync(entry, { throwIfNoEntry: false });
     if (!entryStat || entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
-    if (isDamagedTaggedDirectory(entry)) return true;
-    const nested = join(entry, "active.writer");
-    const nestedStat = lstatSync(nested, { throwIfNoEntry: false });
-    if (!nestedStat || nestedStat.isSymbolicLink() || !nestedStat.isDirectory()) continue;
-    if (isDamagedTaggedDirectory(nested)) return true;
+    if (windowsWriterTag(entry) !== undefined) return true;
+    if (windowsWriterTag(join(entry, "active.writer")) !== undefined) return true;
   }
   return false;
 }
@@ -126,13 +147,16 @@ export class WindowsWriterLock {
     const exists = checkLockDirectory(directory);
     const path = join(directory, filename);
     const before = exists ? statLockFile(path) : undefined;
-    if (exists && !before && hasDamagedTaggedSlot(directory)) throw busy();
+    if (exists && !before && hasTaggedSlot(directory)) throw busy();
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(path);
       // Even an empty exclusive transaction can otherwise create a disk journal.
-      db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+      // A short busy_timeout rides out brief passive probes without retrying OS errors.
+      db.exec(
+        `PRAGMA busy_timeout=${ACQUIRE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE`,
+      );
       const after = statLockFile(path);
       if (!after) throw new Error(`daemon lock disappeared: ${path}`);
       if (before && (after.dev !== before.dev || after.ino !== before.ino)) {
@@ -146,9 +170,52 @@ export class WindowsWriterLock {
       } catch {
         /* preserve the original lock failure */
       }
-      if (((error as { errcode?: number }).errcode ?? 0) % 256 === 5) throw busy();
+      if (isSqliteBusyError(error)) throw busy();
       throw error;
     }
+  }
+
+  static acquireDirect(
+    socketPath: string,
+    anchor: string,
+    canonicalAnchor: string,
+    resolvePath: (socketPath: string) => string,
+    busy: (path: string) => Error,
+    claim: (
+      path: string,
+      guard: WindowsWriterLock | undefined,
+      allowTagRecovery: boolean,
+    ) => DaemonWriterLease,
+  ): DaemonWriterLease {
+    const initialPath = resolvePath(socketPath);
+    const pipe = isWindowsPipePath(socketPath);
+    if (!pipe && initialPath === anchor) {
+      if (
+        process.platform === "win32" &&
+        lstatSync(join(anchor, "active.writer"), { throwIfNoEntry: false }) &&
+        !hasUsableRootAuthorityBarrier(anchor)
+      ) {
+        throw busy(initialPath);
+      }
+      if (windowsWriterMayBeActive(anchor)) throw busy(initialPath);
+      return claim(initialPath, undefined, false);
+    }
+    const own = WindowsWriterLock.take(canonicalAnchor, () => busy(initialPath));
+    if (!own) return claim(initialPath, undefined, false);
+    return own.bind(() => {
+      const path = resolvePath(socketPath);
+      if (path !== anchor && !hasUsableRootAuthorityBarrier(anchor)) throw busy(path);
+      const barrier = readRootAuthority(canonicalAnchor);
+      if (
+        barrier.status === "invalid" ||
+        (barrier.status === "valid" && !isUsableRootAuthorityRecord(barrier.record)) ||
+        (barrier.status === "absent" &&
+          Boolean(lstatSync(join(canonicalAnchor, "active.writer"), { throwIfNoEntry: false })))
+      ) {
+        throw busy(path);
+      }
+      return claim(path, own, barrier.status === "valid");
+    });
   }
 
   release(): void {
@@ -227,6 +294,13 @@ export class WindowsWriterLock {
     if (!this.preexisting) return undefined;
     return tag ?? undefined;
   }
+
+  // Never strand a partially deleted claim at the live address.
+  retire(path: string, token: string, fs: DaemonWriterLeaseFilesystem): void {
+    const retired = join(dirname(path), `.released-${token}`);
+    fs.rename(path, retired);
+    fs.remove(retired);
+  }
 }
 
 // undefined: missing path or no tag (legacy); null: invalid path or ambiguous tag.
@@ -236,7 +310,7 @@ export function windowsWriterTag(path: string): DaemonLeaseOwner | null | undefi
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return undefined;
     if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
-    const tags = readdirSync(path).filter((name) => name.startsWith("win32-lock-v1."));
+    const tags = readdirSync(path).filter((name) => /^win32-lock-/i.test(name));
     if (!tags.length) return undefined;
     if (tags.length !== 1) return null;
     const name = tags[0]!;
@@ -266,4 +340,14 @@ export function hasConflictingWindowsTagKey(
     if (validPositiveInteger(identityPid) && identityPid !== tag.pid) return true;
   }
   return false;
+}
+
+export function isMatchingDamagedWindowsTombstone(
+  tombstonePath: string,
+  owner: DaemonLeaseOwner,
+  reason: string,
+): boolean {
+  if (reason !== "owner_missing" && reason !== "owner_malformed") return false;
+  const tag = windowsWriterTag(tombstonePath);
+  return !!tag && tag.pid === owner.pid && tag.token === owner.token;
 }

@@ -417,6 +417,19 @@ function claimRoot(
   }
   const lease = socketLease ?? rootClaim;
   let released = false;
+  const readAdmittedBarrier = (): RootAuthorityRecord => {
+    const current = readRootAuthority(anchorPath);
+    if (current.status !== "valid") {
+      throw rootAuthorityRefusal(
+        "root_authority_unreadable",
+        current.status === "absent"
+          ? `root authority marker at ${current.markerPath} disappeared; refusing to recreate it during floor advancement`
+          : `root authority marker at ${current.markerPath} is unusable (${current.reason}); refusing to overwrite it during floor advancement`,
+      );
+    }
+    assertRootAuthorityAdmits(current.record, input.version);
+    return current.record;
+  };
   return {
     lease,
     record,
@@ -425,26 +438,18 @@ function claimRoot(
       // C9a generation fence: only the LIVE writer of the root address may
       // promote the floor. A released grant, or one superseded by a newer
       // generation, refuses instead of clobbering the successor's authority.
-      if (released) {
+      if (released || (guard && !guard.covers(anchorPath))) {
         throw rootAuthorityRefusal(
           "root_authority_grant_stale",
           "root authority grant was released; refusing to advance the serving floor",
         );
       }
-      // C9a: missing/corrupt current state is a typed refusal, never a
-      // silent rewrite — the barrier record is authority evidence. Checked
-      // BEFORE the lease fence: a vanished marker also breaks the nested
-      // address resolution, and the honest cause is the marker itself.
-      const current = readRootAuthority(anchorPath);
-      if (current.status !== "valid") {
-        throw rootAuthorityRefusal(
-          "root_authority_unreadable",
-          current.status === "absent"
-            ? `root authority marker at ${current.markerPath} disappeared; refusing to recreate it during floor advancement`
-            : `root authority marker at ${current.markerPath} is unusable (${current.reason}); refusing to overwrite it during floor advancement`,
-        );
-      }
-      const claim = inspectDaemonWriterLease(canonical, effectiveDeps);
+      // C9a: missing/corrupt/inconsistent/foreign state is a typed refusal,
+      // never a silent rewrite — checked BEFORE the lease fence and AGAIN after
+      // classification so a slow Windows birth read never overwrites a barrier
+      // that became damaged or foreign meanwhile.
+      readAdmittedBarrier();
+      const claim = inspectDaemonWriterLease(canonical, effectiveDeps, guard);
       if (
         claim.status !== "owned" ||
         claim.path !== rootClaim.path ||
@@ -456,11 +461,12 @@ function claimRoot(
           `root authority grant is no longer the live writer of ${rootClaim.path}; refusing to advance the serving floor`,
         );
       }
+      const currentRecord = readAdmittedBarrier();
       // Monotonic floor: input.version is a proven semver (C9b admission).
       const floor =
-        current.record.floor !== undefined &&
-        compareRuntimeSemver(current.record.floor, input.version) >= 0
-          ? current.record.floor
+        currentRecord.floor !== undefined &&
+        compareRuntimeSemver(currentRecord.floor, input.version) >= 0
+          ? currentRecord.floor
           : input.version;
       const next: RootAuthorityRecord = {
         schemaVersion: ROOT_AUTHORITY_SCHEMA_VERSION,

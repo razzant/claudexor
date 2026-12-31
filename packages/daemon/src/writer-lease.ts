@@ -22,14 +22,12 @@ import {
   type ProcessObservation,
   type ProcessObservationReader,
 } from "@claudexor/core";
-import {
-  hasUsableRootAuthorityBarrier,
-  ROOT_AUTHORITY_MARKER_FILE,
-} from "./root-authority-reader.js";
+import { ROOT_AUTHORITY_MARKER_FILE } from "./root-authority-reader.js";
 export { ROOT_AUTHORITY_MARKER_FILE } from "./root-authority-reader.js";
 import { canonicalDefaultSocketPath, daemonDir, isWindowsPipePath } from "./token.js";
 import {
   hasConflictingWindowsTagKey,
+  isMatchingDamagedWindowsTombstone,
   windowsWriterMayBeActive,
   windowsWriterTag,
   WindowsWriterLock,
@@ -148,11 +146,7 @@ const DEFAULT_FILESYSTEM: DaemonWriterLeaseFilesystem = {
   lstat: (path) => lstatSync(path),
   readText: (path) => readFileSync(path, "utf8"),
   createLeaseDirectory: (path) => mkdirSync(path, { mode: 0o700 }),
-  writeOwner: (path, data) =>
-    writeFileSync(path, data, {
-      mode: 0o600,
-      flag: "wx",
-    }),
+  writeOwner: (path, data) => writeFileSync(path, data, { mode: 0o600, flag: "wx" }),
   rename: (from, to) => renameSync(from, to),
   remove: (path) => rmSync(path, { recursive: true, force: true }),
 };
@@ -179,6 +173,15 @@ function validPositiveInteger(value: unknown): value is number {
 
 function sameOwner(left: DaemonLeaseOwner, right: DaemonLeaseOwner): boolean {
   return left.pid === right.pid && left.token === right.token;
+}
+
+export function sameDaemonLeaseOwnerRecord(
+  left: DaemonLeaseOwner,
+  right: DaemonLeaseOwner,
+): boolean {
+  if (!sameOwner(left, right)) return false;
+  if (!left.identity || !right.identity) return !left.identity && !right.identity;
+  return compareProcessIdentity(left.identity, right.identity) === "same";
 }
 
 function isLinuxZombieObservation(observation: ProcessObservation, pid: number): boolean {
@@ -263,7 +266,11 @@ function inspectWriterLeasePath(
     return { status: "unknown", path, reason: "owner_unreadable" };
   }
   if (ownerStat.isSymbolicLink() || !ownerStat.isFile()) {
-    return { status: "unknown", path, reason: "owner_malformed" };
+    return {
+      status: "unknown",
+      path,
+      reason: process.platform === "win32" ? "invalid_lease_path" : "owner_malformed",
+    };
   }
 
   let raw: string;
@@ -395,8 +402,11 @@ export function writerLeaseTombstonePath(leasePath: string, owner: DaemonLeaseOw
     : legacy;
 }
 
-type DaemonWriterLeaseQuarantineResult =
-  { status: "quarantined"; path: string } | { status: "contended"; path: string };
+type DaemonWriterLeaseQuarantineResult = { status: "quarantined" | "contended"; path: string };
+
+function isRecoverableOwnerDamage(reason: DaemonWriterLeaseUnknownReason): boolean {
+  return reason === "owner_malformed" || reason === "owner_missing";
+}
 
 /** Move exactly one observed generation; the nonempty tombstone is preserved. */
 function quarantineDaemonWriterLeaseGeneration(
@@ -415,13 +425,10 @@ function quarantineDaemonWriterLeaseGeneration(
     }
     if (code === "EPERM" || (process.platform === "win32" && code === "EACCES")) {
       const occupied = inspectWriterLeasePath(tombstone, fs);
-      const tag = windowsWriterTag(tombstone);
       if (
         (occupied.status === "owned" && sameOwner(occupied.owner, lease.owner)) ||
-        (!!tag &&
-          sameOwner(tag, lease.owner) &&
-          occupied.status === "unknown" &&
-          (occupied.reason === "owner_missing" || occupied.reason === "owner_malformed"))
+        (occupied.status === "unknown" &&
+          isMatchingDamagedWindowsTombstone(tombstone, lease.owner, occupied.reason))
       ) {
         return { status: "contended", path: tombstone };
       }
@@ -449,25 +456,21 @@ export function acquireDaemonWriterLease(
   guard?: WindowsWriterLock,
 ): DaemonWriterLease {
   const anchor = writerLeaseAnchorPath(socketPath);
-  const path = writerLeasePath(socketPath);
-  const win32Direct = process.platform === "win32" && !guard;
-  if (win32Direct && path !== anchor && !hasUsableRootAuthorityBarrier(anchor)) {
-    throw writerBusy(path);
+  if (guard) {
+    return claimGeneration(writerLeasePath(socketPath), deps, acquisitionDeps, guard, anchor, true);
   }
-  // Flat Unix-style standalone test/legacy endpoints do not share a root.
-  // A direct caller on a real pipe or a root slot also participates.
-  const own =
-    !guard && (isWindowsPipePath(socketPath) || path !== anchor)
-      ? WindowsWriterLock.take(
-          isWindowsPipePath(socketPath)
-            ? writerLeaseAnchorPath(canonicalDefaultSocketPath())
-            : anchor,
-          () => writerBusy(path),
-        )
-      : undefined;
-  if (!guard && !own && windowsWriterMayBeActive(anchor)) throw writerBusy(path);
-  const claim = () => claimGeneration(path, deps, acquisitionDeps, guard ?? own, anchor);
-  return own ? own.bind(claim) : claim();
+  const canonicalAnchor = isWindowsPipePath(socketPath)
+    ? writerLeaseAnchorPath(canonicalDefaultSocketPath())
+    : anchor;
+  return WindowsWriterLock.acquireDirect(
+    socketPath,
+    anchor,
+    canonicalAnchor,
+    writerLeasePath,
+    writerBusy,
+    (path, own, allowTagRecovery) =>
+      claimGeneration(path, deps, acquisitionDeps, own, anchor, allowTagRecovery),
+  );
 }
 
 function claimGeneration(
@@ -476,17 +479,14 @@ function claimGeneration(
   acquisitionDeps: Omit<DaemonWriterLeaseDependencies, "identity">,
   guard: WindowsWriterLock | undefined,
   anchor: string,
+  allowTagRecovery: boolean,
 ): DaemonWriterLease {
   // The second argument is a published compatibility boundary: read only `identity`.
-  const identity = deps.identity;
-  const effectiveDeps: DaemonWriterLeaseDependencies = {
-    identity,
-    observation: acquisitionDeps.observation,
-    probeProcess: acquisitionDeps.probeProcess,
-    filesystem: acquisitionDeps.filesystem,
-  };
+  const { identity } = deps;
+  const effectiveDeps: DaemonWriterLeaseDependencies = { ...acquisitionDeps, identity };
   const token = randomUUID();
   const locked = guard?.coversSlot(anchor, path) ? guard : undefined;
+  const previousTag = () => (allowTagRecovery ? locked?.previous(path) : undefined);
   const ownerPath = join(path, "owner.json");
   const fs = filesystem(effectiveDeps);
   const self = (identity ?? daemonIdentity).self();
@@ -496,14 +496,6 @@ function claimGeneration(
     ...(self.status === "known" ? { identity: self } : {}),
   };
   let acquired = false;
-  const quarantineTagged = (previous: DaemonLeaseOwner, attempt: number): void => {
-    if (attempt === 1) throw staleReplacementFailed(path);
-    const q = quarantineDaemonWriterLeaseGeneration({ path, owner: previous }, effectiveDeps);
-    if (q.status !== "quarantined") {
-      const still = locked?.previous(path);
-      if (still && sameOwner(still, previous)) throw staleReplacementFailed(path);
-    }
-  };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -518,15 +510,18 @@ function claimGeneration(
       if (errorCode(error) !== "EEXIST") throw error;
       const existing = inspectWriterLeasePath(path, fs);
       if (existing.status === "absent") continue;
-      const previous = locked?.previous(path);
+      const previous = previousTag();
       if (existing.status === "unknown") {
-        if (
-          !previous ||
-          (existing.reason !== "owner_malformed" && existing.reason !== "owner_missing")
-        ) {
+        if (!previous || !isRecoverableOwnerDamage(existing.reason)) throw writerBusy(path);
+        if (attempt === 1) throw staleReplacementFailed(path);
+        const q = quarantineDaemonWriterLeaseGeneration({ path, owner: previous }, effectiveDeps);
+        if (q.status === "quarantined") continue;
+        const current = inspectWriterLeasePath(path, fs);
+        if (current.status === "unknown" && !isRecoverableOwnerDamage(current.reason)) {
           throw writerBusy(path);
         }
-        quarantineTagged(previous, attempt);
+        const still = previousTag();
+        if (still && sameOwner(still, previous)) throw staleReplacementFailed(path);
         continue;
       }
 
@@ -534,19 +529,19 @@ function claimGeneration(
       if (capability.status === "capable" && capability.reason === "identity_match") {
         throw writerBusy(path);
       }
-      if (capability.status !== "proven_stale") {
-        if (!previous || !sameOwner(previous, existing.owner)) throw writerBusy(path);
-        quarantineTagged(previous, attempt);
-        continue;
-      }
+      const taggedRecovery = capability.status !== "proven_stale";
+      const matchesTag = (tag: DaemonLeaseOwner | undefined) =>
+        !!tag && sameOwner(tag, existing.owner);
+      if (taggedRecovery && !matchesTag(previous)) throw writerBusy(path);
 
-      // Recheck before mutation in case classification spanned an orderly release;
-      // a concurrent stale takeover leaves the occupied tombstone below as the fence.
+      // Recheck owner and tag after classification before quarantining so a slow
+      // identity probe never moves a concurrent replacement, conflict, or unsafe slot.
       const confirmed = inspectWriterLeasePath(path, fs);
       if (confirmed.status === "absent") continue;
       if (confirmed.status === "unknown") throw writerBusy(path);
-      if (!sameOwner(confirmed.owner, existing.owner)) {
-        if (attempt === 1) throw writerBusy(path);
+      if (taggedRecovery && !matchesTag(previousTag())) throw writerBusy(path);
+      if (!sameDaemonLeaseOwnerRecord(confirmed.owner, existing.owner)) {
+        if (taggedRecovery || attempt === 1) throw writerBusy(path);
         continue;
       }
       if (attempt === 1) throw staleReplacementFailed(path);
@@ -574,10 +569,7 @@ function claimGeneration(
       const current = inspectWriterLeasePath(path, fs);
       if (current.status !== "owned" || !sameOwner(current.owner, owner)) return;
       if (!locked) return fs.remove(path);
-      // Never strand a partially deleted claim at the live address.
-      const retired = join(dirname(path), `.released-${owner.token}`);
-      fs.rename(path, retired);
-      fs.remove(retired);
+      locked.retire(path, owner.token, fs);
     },
   };
 }
