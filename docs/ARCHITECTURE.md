@@ -8102,9 +8102,16 @@ and copy before launching there, including concurrent starts and retries.
 Direct admission probes get their own short scope. A thread's Git preflight,
 checkout and final HEAD read share one scope even on a reused tree.
 Failed checkout cleanup (turn, explicit release or purge retry) and startup
-comparison of a crashed copy each get a short placed Job. Completion-only
-release and capsule-backed recovery need no Git. The cleanup marker invalidates
-the previous release basis before Git; clearing a ticket cannot restore it.
+comparison of a crashed copy each get a short placed Job. For a legacy linked
+worktree, comparison also checks and records the project root and the shared Git
+directory. If the repository or a settled comparison cannot be established,
+the copy stays and its unrecovered holder cannot Continue. Startup logs and
+keeps legacy linked orphans on Windows: `git worktree remove` would delete the
+tree before the Job's termination could be confirmed. Verify that the old
+processes have stopped before inspecting and removing these copies manually.
+Completion-only release and capsule-backed recovery need no Git. The cleanup
+marker invalidates the previous release basis before Git; clearing a ticket cannot
+restore it.
 Both isolated-thread auto-init (`beforeProjectMutation`, pre-binding 409
 `workspace_still_in_use`) and fresh-envelope auto-init (`beforeAutoInit`,
 post-binding `workspace_unavailable` forwarding typed `requiredActions`) recheck
@@ -12813,8 +12820,10 @@ code touching one of these areas must honor it or change it explicitly here.
   it came from, and nothing there is read as this tree's or repaired. Such an envelope
   is neither repaired nor removed by any later start. None stops the sweep of the
   others. Admission waits for these verdicts, for the custody repairs and for what an
-  orphan left in the project (an in-place run's marked artifact folder; an old engine's
-  worktree and branch, removed with the whole envelope), not for the orphan's own files.
+  orphan left in the project (an in-place run's marked artifact folder; on POSIX,
+  a legacy linked worktree and its branch, removed with the whole envelope; see the
+  [Windows exception](#run-process-scope)). For other orphans admission does not wait
+  for deletion of their own files.
   Those, its scoped home among them, are deleted after normal admission, one envelope at
   a time: nothing adopts an envelope without retained custody. The verdict is durable
   first, by renaming the envelope's `owner.json` to `released.json`, which the deletion

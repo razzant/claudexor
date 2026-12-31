@@ -51,6 +51,8 @@ import {
   readEnvelopeRecoveryRecord,
   recoverOrphanCustody,
   removeReleasedEnvelope,
+  withScopeMarker,
+  worktreeRepository,
   type PreparationQuietRead,
   type PreparationCleanupRunner,
 } from "@claudexor/workspace";
@@ -347,17 +349,15 @@ async function sweepEnvelope(
     return kept(
       `its stopped preparation may still run (${preparation.reasons.join("; ")})${preparation.operatorMayConfirm ? "; 'claudexor gc preparations' shows it, and releases it once you confirm its processes ended" : ""}`,
     );
-  const compare = inventory.runComparison;
-  const held = await recoverOrphanCustody(
-    base,
-    compare &&
-      (async (envelope) => {
-        let changed: boolean | null = null;
-        await compare(async () => {
-          changed = await envelopeTreeChanged(envelope);
-        }, [envelope.worktree_path]);
-        return changed;
-      }),
+  // A private clone or directory copy left no worktree registration in the project.
+  const selfContained =
+    (recovery?.workspaceKind === "directory" && recovery.workspaceMode === "isolated") ||
+    existsSync(join(base, "private-clone-v1"));
+  // Windows supplies a Job inventory even when it has no pending tickets.
+  const legacyWindows =
+    inventory.holds !== undefined && !selfContained && recovery?.workspaceMode !== "in_place";
+  const held = await recoverOrphanCustody(base, (envelope) =>
+    compareOrphanTree(envelope, inventory, legacyWindows),
   );
   if (held) {
     // A capture-refused source is kept for inspection only, not continuation.
@@ -370,12 +370,12 @@ async function sweepEnvelope(
   if (inventory.only)
     return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: deferred while Windows Job cleanup is pending`;
   if (!execRoot) return kept("no execution root");
+  // Legacy Git removes the actual working tree before its Job could settle.
+  if (legacyWindows)
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot}: legacy linked worktree needs manual cleanup on Windows`;
   // An in-place envelope, a live directory's included, may still own a folder in a missing
   // root, which may be a disk that is away. A private clone or a directory copy left nothing
   // there, and a one-shot run's root was temporary from the start.
-  const selfContained =
-    (recovery?.workspaceKind === "directory" && recovery.workspaceMode === "isolated") ||
-    existsSync(join(base, "private-clone-v1"));
   if (!selfContained && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot))
     return kept("execution root is not there");
   const manager = new WorkspaceManager(execRoot, { runtimeRoot });
@@ -386,6 +386,43 @@ async function sweepEnvelope(
   // An engine without private clones registered a worktree and a branch in the project.
   await manager.disposeOrphan(taskId, attemptId);
   return `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`;
+}
+
+async function compareOrphanTree(
+  envelope: Parameters<typeof envelopeTreeChanged>[0],
+  { isBlocked, runComparison }: Inventory,
+  legacyWindows: boolean,
+): Promise<boolean | null> {
+  const tree = envelope.worktree_path;
+  const folders = [tree];
+  if (legacyWindows) {
+    const found = lstatSync(tree, { throwIfNoEntry: false });
+    if (!found) return null;
+    if (!found.isDirectory())
+      throw new Error("its legacy linked worktree is not a plain directory");
+    if (!runComparison)
+      throw new Error("no Windows Job scope for legacy linked worktree comparison");
+    const repository = worktreeRepository(tree);
+    if (!repository) throw new Error("cannot locate the repository of its legacy linked worktree");
+    // A linked tree shares Git state with its repository, even when the working
+    // directories are disjoint. The pending check already covered the tree above.
+    for (const folder of new Set([envelope.repo_root, repository])) {
+      if (await isBlocked?.(folder))
+        throw new Error("pending Windows Job may still write to its legacy worktree repository");
+      folders.push(folder);
+    }
+  }
+  if (!runComparison) return envelopeTreeChanged(envelope);
+  let changed: boolean | null = null;
+  await runComparison(async (marker) => {
+    if (legacyWindows && !marker)
+      throw new Error("no Windows Job scope for legacy linked worktree comparison");
+    changed = await envelopeTreeChanged(
+      envelope,
+      legacyWindows && marker ? withScopeMarker(undefined, marker) : undefined,
+    );
+  }, folders);
+  return changed;
 }
 
 function verifiedRetainedPointer(base: string): boolean {

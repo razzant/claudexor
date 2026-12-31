@@ -357,6 +357,122 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     expect(existsSync(lane)).toBe(false);
   });
 
+  it("keeps legacy linked worktree orphans and recovers edits only through a placed Windows Job", async () => {
+    for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, root);
+    initRepo(project);
+    const runDir = join(root, "legacy-run");
+    mkdirSync(runDir);
+    const runId = "legacy-run";
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: project, windowsHide: true, encoding: "utf8" });
+    const legacyTree = async (taskId: string, withCustody: boolean) => {
+      const env = await new WorkspaceManager(project).create({
+        taskId,
+        attemptId: "a01",
+        baseRef: "HEAD",
+        ...(withCustody ? { custody: { runId, runDir } } : {}),
+      });
+      const base = envelopeBaseOf(env);
+      const ownerPath = join(base, "owner.json");
+      const owner = JSON.parse(readFileSync(ownerPath, "utf8"));
+      writeFileSync(ownerPath, JSON.stringify({ ...owner, pid: 999_999_990 }));
+      rmSync(join(base, "private-clone-v1"));
+      rmSync(env.worktree_path, { recursive: true });
+      git("worktree", "add", "-b", `claudexor/${taskId}/a01`, env.worktree_path);
+      writeFileSync(join(env.worktree_path, "only-copy.txt"), taskId);
+      return env;
+    };
+    const orphan = await legacyTree("legacy-orphan", false);
+    const interrupted = await legacyTree("legacy-interrupted", true);
+    const gitDir = join(project, ".git");
+    const indexPath = join(root, "scope-index.json");
+    const openIndex = () =>
+      new DaemonRunScopeIndex({ path: indexPath, windowsJobs: jobs, roots: () => [] });
+    const prior = openIndex();
+    const { marker: priorMarker } = await prior.open("run-in-shared-git-dir");
+    await prior.recordFolder(priorMarker, gitDir);
+    const pending = join(jobs, `${priorMarker}.fixture.pending`);
+    writeFileSync(pending, "");
+
+    const launches: Array<{ args: readonly string[]; marker?: string; folders?: string[] }> = [];
+    const startup = async (
+      runScopes: NonNullable<Parameters<typeof runStartupCrashGc>[0]["runScopes"]>,
+    ) => {
+      const logPath = join(root, "sweep.log");
+      const remove = await runStartupCrashGc({ daemonDir: root, logPath, runScopes });
+      await remove(new AbortController().signal);
+      return readFileSync(logPath, "utf8");
+    };
+    const resume = (id: string) =>
+      continuationForRun(
+        ControlRunStartRequest.parse({
+          prompt: "",
+          continueFrom: id,
+          scope: { kind: "project", root: project },
+        }),
+        {
+          getByRunId: () => ({
+            runId: id,
+            runDir: id === runId ? runDir : root,
+            state: "interrupted",
+            params: {},
+          }),
+        },
+      );
+    let next = openIndex();
+    const stopObserving = observeRunOwnedLaunches(({ args, marker }) => {
+      if (args[0] !== "-C") return;
+      launches.push({
+        args,
+        marker,
+        folders: next.list().find((row) => row.marker === marker)?.folders,
+      });
+    });
+    try {
+      // A ticket at the shared Git directory is disjoint from the bare tree path.
+      expect(await startup(next)).toContain(
+        "pending Windows Job may still write to its legacy worktree repository",
+      );
+      expect(launches).toEqual([]);
+      expect(() => resume(runId)).toThrow(/restart/i);
+      expect(resume("unrelated-run").adopt).toBeNull();
+      rmSync(pending);
+      await prior.settle("run-in-shared-git-dir", priorMarker);
+
+      expect(
+        await startup({
+          settleDeadOwners: async () => [],
+          windowsJobCheck: async () => ({ pending: false }),
+        }),
+      ).toContain("no Windows Job scope for legacy linked worktree comparison");
+      expect(launches).toEqual([]);
+      expect(() => resume(runId)).toThrow(/restart/i);
+      expect(resume("unrelated-run").adopt).toBeNull();
+
+      next = openIndex();
+      expect(await startup(next)).toContain(
+        "legacy linked worktree needs manual cleanup on Windows",
+      );
+      expect(launches).toEqual([
+        expect.objectContaining({
+          args: expect.arrayContaining(["status"]),
+          marker: expect.any(String),
+          folders: expect.arrayContaining([interrupted.worktree_path, project, gitDir]),
+        }),
+      ]);
+      expect(resume(runId).adopt?.envelope.id).toBe(interrupted.id);
+      expect(resume("unrelated-run").adopt).toBeNull();
+      for (const env of [orphan, interrupted]) {
+        expect(readFileSync(join(env.worktree_path, "only-copy.txt"), "utf8")).toBe(env.task_id);
+        expect(git("branch", "--list", `claudexor/${env.task_id}/a01`)).toContain(
+          `claudexor/${env.task_id}/a01`,
+        );
+      }
+    } finally {
+      stopObserving();
+    }
+  }, 120000);
+
   it("recovers project B Continue custody on the same boot while holding project A and keeping global deletion protection", async () => {
     const init = (dir: string) => {
       mkdirSync(dir, { recursive: true });
