@@ -609,7 +609,19 @@ Tests and local smokes must never touch real user state:
   against a runner killed before its cleanup executes.
 - Native writer-birth qualification runs after `pnpm build`, and in its own
   Windows CI step:
-  `pnpm vitest run packages/daemon/src/writer-lease-pid-reuse.test.ts packages/cli/src/claudexord-writer-birth.test.ts`.
+  `pnpm vitest run packages/daemon/src/writer-lease-pid-reuse.test.ts packages/daemon/src/windows-writer-lock.test.ts packages/cli/src/windows-writer-probe.test.ts packages/cli/src/ops-commands-daemon-stop.test.ts packages/cli/src/claudexord-writer-birth.test.ts`.
+  This includes canonical-tag, non-regular `owner.json`, post-classification replacement
+  and direct-pipe barrier refusals, acquisition `busy_timeout` overlap against passive
+  probes, passive Windows lock-release confirmation at accepted Stop, `#929` probe gating
+  and concurrent-autostart lock waiting (`daemon start` and `ensureDaemon` vs fail-closed
+  passive reads and `rotate-token`), second-writer exclusion plus CLI attach over a live
+  answering endpoint with a damaged owner record, forced exit of owned child processes
+  with zeroed or missing `owner.json` followed by `daemon start` and CLI autostart on
+  the same `storeId`, and bidirectional transitions against the sealed 6.12.1 writer
+  fixture.
+  Before deleting its private root, the built-daemon fixture waits for the
+  exact detached writer to exit after Stop, since the process can still hold
+  its inherited working directory after releasing the lease.
   It drives the built daemon and CLI over the default endpoint in a private root
   and prints one timing line, which is an observation and not a gate. Its
   mismatched birth is seeded on a witness process the test owns, and it signals
