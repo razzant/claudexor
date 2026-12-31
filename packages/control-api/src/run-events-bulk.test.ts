@@ -1,9 +1,9 @@
 import { EventEmitter } from "node:events";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { readEventReplayBatch } from "./event-replay-batch.js";
+import { EVENT_REPLAY_BYTES, readEventReplayBatch } from "./event-replay-batch.js";
 import { streamRunEvents, type StreamEventsCtx } from "./run-events-stream.js";
 
 const dirs: string[] = [];
@@ -125,21 +125,133 @@ describe("event stream finite bulk handoff", () => {
     expect(f.res.ended).toBe(true);
   });
 
-  it("keeps the terminal collection obligation until publication clears it", async () => {
+  it("replays a published result even if a restart still owes file repair", async () => {
     const f = fixture('{"type":"run.started","seq":1}\n{"type":"run.completed","seq":2}\n');
+    f.record.state = "succeeded";
+    f.ctx.opts.terminalFilesPending = () => true;
+    await streamRunEvents(f.ctx, "run-x", 0, f.req as any, f.res as any);
+    expect(f.res.body.match(/event: run.completed/g)).toHaveLength(1);
+    expect(f.res.body).toContain("event: end");
+  });
+
+  it.each([0, 1])("replays progress past %i while publication holds the terminal", async (id) => {
+    const log =
+      '{"type":"run.started","seq":1}\n{"type":"output.ready","seq":2}\n{"type":"run.completed","seq":3}\n';
+    const f = fixture(log);
     let pending = true;
     f.ctx.opts.terminalFilesPending = () => pending;
-    await streamRunEvents(f.ctx, "run-x", 0, f.req as any, f.res as any);
-    expect(f.res.body).toContain("event: run.completed\n");
+    await streamRunEvents(f.ctx, "run-x", id, f.req as any, f.res as any);
+    const ids = () => [...f.res.body.matchAll(/^id: (\d+)/gm)].map((m) => Number(m[1]));
+    expect(ids()).toEqual(id ? [2] : [1, 2]);
+    expect(f.res.body).not.toContain("event: run.completed\n");
     expect(f.res.ended).toBe(false);
     expect(f.res.body).not.toContain("event: end");
     const ended = new Promise<void>((resolve) => f.res.once("close", resolve));
+    // Repair can change byte offsets. Resume from the last delivered sequence.
+    writeFileSync(f.path, log.replace("{", "{    "));
     pending = false;
     f.wake();
     await ended;
     expect(f.res.ended).toBe(true);
+    expect(ids()).toEqual(id ? [2, 3] : [1, 2, 3]);
     expect(f.res.body.match(/event: run.completed/g)).toHaveLength(1);
     expect(f.res.body.match(/^event: end$/gm)).toHaveLength(1);
+  });
+
+  const started = '{"type":"run.started","seq":1}\n';
+  const ready = '{"type":"output.ready","seq":2}\n';
+  const failed = '{"type":"run.failed","seq":3}\n';
+
+  function replaceLog(path: string, text: string) {
+    writeFileSync(path + ".tmp", text);
+    renameSync(path + ".tmp", path);
+  }
+
+  it("delivers a terminal whose seq replaces a positional ID after log repair", async () => {
+    const f = fixture(started + " ".repeat(256) + "\n");
+    f.ctx.readBatch = async (input) => {
+      const batch = readEventReplayBatch(input);
+      if (!input.cursor) replaceLog(f.path, started + '{"type":"run.failed","seq":2}\n');
+      return batch;
+    };
+    await streamRunEvents(f.ctx, "run-x", 0, f.req as never, f.res as never);
+    expect(f.res.body.match(/^(?:id|event): .+$/gm)).toEqual([
+      "id: 1",
+      "event: run.started",
+      "id: 2",
+      "event: malformed",
+      "id: 2",
+      "event: run.failed",
+      "event: end",
+    ]);
+  });
+
+  it("resumes after a log replacement between finding the terminal and reading progress", async () => {
+    const log = started + ready + failed;
+    const f = fixture("  " + log);
+    let pending = true;
+    f.ctx.opts.terminalFilesPending = () => pending;
+    f.ctx.readBatch = async (input) => {
+      const batch = readEventReplayBatch(input);
+      if (pending) {
+        expect(batch).toMatchObject({ frames: [], terminalSeen: true, cursor: { phase: "read" } });
+        replaceLog(f.path, log);
+        pending = false;
+      }
+      return batch;
+    };
+    await streamRunEvents(f.ctx, "run-x", 1, f.req as never, f.res as never);
+    expect(f.res.body.match(/^(?:id|event): .+$/gm)).toEqual([
+      "id: 2",
+      "event: output.ready",
+      "id: 3",
+      "event: run.failed",
+      "event: end",
+    ]);
+  });
+
+  it.each(["seek", "count"])("discards a %s position on same-size replacement", (phase) => {
+    const text =
+      phase === "seek"
+        ? started + " ".repeat(EVENT_REPLAY_BYTES) + ready + failed
+        : started + '{"type":"legacy"}     \n' + failed;
+    const f = fixture(" ".repeat(20) + text);
+    const input = { path: f.path, lastEventId: 1 };
+    const { cursor } = readEventReplayBatch(input);
+    expect(cursor?.phase).toBe(phase);
+    const log = started + ready + failed;
+    replaceLog(f.path, log.padStart(text.length + 20));
+    expect(readEventReplayBatch({ ...input, cursor })).toEqual(readEventReplayBatch(input));
+  });
+
+  it("resumes after the last sent frame and drops read carry on log replacement", async () => {
+    const f = fixture(started + ready.slice(0, 12));
+    f.ctx.readBatch = async (input) => {
+      const batch = readEventReplayBatch(input);
+      if (!input.cursor) {
+        expect(batch.cursor).toMatchObject({ phase: "read", carry: { length: 12 } });
+        replaceLog(f.path, "  " + started + ready + failed);
+      }
+      return batch;
+    };
+    await streamRunEvents(f.ctx, "run-x", 0, f.req as never, f.res as never);
+    expect(f.res.body.match(/^(?:id|event): .+$/gm)).toEqual([
+      "id: 1",
+      "event: run.started",
+      "id: 2",
+      "event: output.ready",
+      "id: 3",
+      "event: run.failed",
+      "event: end",
+    ]);
+  });
+
+  it("keeps read carry on append without another seek", () => {
+    const f = fixture(started + ready.slice(0, 12));
+    const { cursor } = readEventReplayBatch({ path: f.path, lastEventId: 0 });
+    appendFileSync(f.path, ready.slice(12));
+    const next = readEventReplayBatch({ path: f.path, cursor, lastEventId: 1 });
+    expect(next.frames).toMatchObject([{ seq: 2, type: "output.ready" }]);
   });
 
   it("delivers the canonical terminal appended during the status await before ending (QA-018)", async () => {

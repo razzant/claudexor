@@ -5,6 +5,7 @@ import { TaskGroupId } from "./task-group.js";
 export const RUN_WAIT_MANY_MAX_TARGETS = 1000;
 export const RUN_WAIT_MANY_REQUEST_BYTES = 1_048_576;
 export const RUN_WAIT_MANY_RESULT_BYTES = 131_072;
+export const CONTROL_OBSERVATION_RECOVERY_HEADER = "x-claudexor-observation-recovery";
 
 const token = z
   .string()
@@ -21,6 +22,7 @@ export const RunObservationRecord = z
     partition: z.string().min(1),
     epoch: z.string().min(1),
     state: ControlRunState,
+    errorCode: z.string().nullish(),
     createdAt: z.string().min(1),
     taskGroupId: TaskGroupId.optional(),
   })
@@ -85,7 +87,12 @@ const unobserved = z
     status: z.null(),
     pending: z.null(),
     token: z.null(),
-    problem: z.enum(["not_found", "snapshot_unavailable", "not_observed"]),
+    problem: z.enum([
+      "not_found",
+      "snapshot_unavailable",
+      "not_observed",
+      "terminal_recovery_required",
+    ]),
   })
   .strict();
 /** The compact row every reader gets unless it asks for `includeBlocking`; task-group members too. */
@@ -146,3 +153,11 @@ export const RunWaitManyResult = z
     "Lifecycle and pending attention only, at most 131072 UTF-8 JSON bytes; output readiness is a separate addressed read.",
   );
 export type RunWaitManyResult = z.infer<typeof RunWaitManyResult>;
+
+/** Older readers reject unknown problem codes. Project only the fresh response
+ * copy, preserving the null token and problem acknowledgement in both versions. */
+export function projectObservationProblems(rows: RunWaitManyResult["summaries"], header: unknown) {
+  if (header === "1") return;
+  for (const row of rows)
+    if (row.problem === "terminal_recovery_required") row.problem = "snapshot_unavailable";
+}

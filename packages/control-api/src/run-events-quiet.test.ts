@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventLog } from "@claudexor/event-log";
 import type { RunWaitManySummary } from "@claudexor/schema";
-import { readEventReplayBatch } from "./event-replay-batch.js";
+import { EVENT_REPLAY_BYTES, readEventReplayBatch } from "./event-replay-batch.js";
 import type { DaemonRunRecord } from "./run-record.js";
 import { streamRunEvents, type StreamEventsCtx } from "./run-events-stream.js";
 import type { RunObservationListener } from "./run-wait-many.js";
@@ -241,6 +241,181 @@ describe("quiet run event stream", () => {
     expect(f.res.ended).toBe(true);
     expect(f.counts.statuses).toBe(0);
   });
+
+  it.each(["throws", "returns no row"])(
+    "keeps the observed publication problem when the detail read %s",
+    async (failure) => {
+      manualPollTimer();
+      const f = fixture();
+      f.writer().emit("run.created");
+      await f.open();
+      f.ctx.opts.runObservations = async () => [
+        { status: null, pending: null, token: null, problem: "terminal_recovery_required" },
+      ];
+      const detail = vi.spyOn(f.ctx, "findRun").mockImplementation(async () => {
+        if (failure === "throws") throw new Error("detail unavailable");
+        return null;
+      });
+      f.notice(["job-x"]);
+      await settle();
+      expect(detail.mock.calls).toEqual([["job-x"]]);
+      expect(f.res.ended).toBe(true);
+      const data = f.res.body.split("event: error\ndata: ")[1]?.split("\n")[0];
+      expect(JSON.parse(data ?? "null")).toMatchObject({
+        code: "terminal_recovery_required",
+        retryable: false,
+        requiredActions: [],
+        context: { runId: "run-x" },
+      });
+      expect(f.res.body).not.toContain("event: end");
+    },
+  );
+
+  const recoveryStatus = (runDir?: string): DaemonRunRecord => ({
+    id: "job-x",
+    state: "interrupted",
+    runId: "run-x",
+    runDir,
+    errorCode: "terminal_recovery_required",
+    error: "Restore storage and restart.",
+    errorContext: { reason: "ENOSPC" },
+  });
+
+  function expectRecovery(res: Response, ...progress: string[]) {
+    expect(res.ended).toBe(true);
+    expect(res.body.match(/^(?:id|event): .+$/gm)).toEqual([...progress, "event: error"]);
+    const data = res.body.split("event: error\ndata: ")[1]?.split("\n")[0];
+    expect(JSON.parse(data ?? "null")).toMatchObject({
+      code: "terminal_recovery_required",
+      message: "Restore storage and restart.",
+      retryable: false,
+      requiredActions: [],
+      context: { runId: "run-x", reason: "ENOSPC" },
+    });
+  }
+
+  it.each([
+    { source: "fallback", failure: "throws" },
+    { source: "fallback", failure: "returns no row" },
+    { source: "queued", failure: "throws" },
+    { source: "queued", failure: "returns no row" },
+  ])(
+    "keeps recovery from $source status when the next lookup $failure",
+    async ({ source, failure }) => {
+      manualPollTimer();
+      const f = fixture({ runDir: source !== "queued" });
+      if (source === "queued") delete f.record.runId;
+      f.writer().emit("run.created");
+      await f.open();
+      f.ctx.opts.terminalFilesPending = () => true;
+      f.ctx.opts.runObservations = async () => {
+        throw new Error("observation unavailable");
+      };
+      const detail = vi.spyOn(f.ctx, "findRun").mockImplementation(async () => {
+        if (failure === "throws") throw new Error("lookup unavailable");
+        return null;
+      });
+      const status = vi
+        .spyOn(f.ctx.opts.daemon, "status")
+        .mockRejectedValue(new Error("status unavailable"));
+      status.mockResolvedValueOnce(recoveryStatus(f.runDir));
+      f.notice(["job-x"]);
+      await settle();
+      expectRecovery(f.res, "id: 1", "event: run.created");
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(detail).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["no directory", "missing log", "read failure"])(
+    "keeps recovery from queued status without readable progress (%s)",
+    async (failure) => {
+      const f = fixture({ runDir: false });
+      delete f.record.runId;
+      const detail = vi.spyOn(f.ctx, "findRun");
+      const read = vi.spyOn(f.ctx, "readBatch");
+      if (failure === "read failure") read.mockRejectedValue(new Error("log unavailable"));
+      f.ctx.opts.daemon.status = async () =>
+        recoveryStatus(failure === "no directory" ? undefined : f.runDir);
+      await f.open();
+      expectRecovery(f.res);
+      expect(detail).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(failure === "no directory" ? 0 : 1);
+    },
+  );
+
+  it("keeps recovery from queued status after replaying several batches up to a terminal", async () => {
+    const f = fixture({ runDir: false });
+    delete f.record.runId;
+    const log = f.writer();
+    log.emit("run.created");
+    log.emit("harness.event", { text: "x".repeat(EVENT_REPLAY_BYTES) });
+    log.emit("run.failed", { lifecycle: "failed" });
+    f.ctx.opts.daemon.status = async () => recoveryStatus(f.runDir);
+    await f.open(1);
+    expectRecovery(f.res, "id: 2", "event: harness.event");
+    expect(f.counts.replays).toBeGreaterThan(1);
+  });
+
+  it.each(["observation", "fallback status", "pending files"])(
+    "drains progress written during a bound job's %s read before reporting recovery",
+    async (source) => {
+      manualPollTimer();
+      const f = fixture({ runDir: false });
+      delete f.record.runId;
+      await f.open();
+      const log = f.writer();
+      log.emit("run.created");
+      Object.assign(f.record, { runDir: f.runDir, runId: "run-x", state: "running" });
+      f.notice(["job-x"]);
+      await settle();
+      expect(seqs(f.res.body)).toEqual([1]);
+
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const lookup = vi.fn(async () => {
+        await held;
+        return recoveryStatus(f.runDir);
+      });
+      if (source === "fallback status") {
+        delete f.ctx.opts.runObservations;
+        f.ctx.opts.daemon.status = lookup;
+      } else {
+        f.ctx.findRun = lookup;
+        f.ctx.opts.terminalFilesPending = () => source === "pending files";
+        f.ctx.opts.runObservations = async () => [
+          source === "pending files"
+            ? observed("interrupted")
+            : { status: null, pending: null, token: null, problem: "terminal_recovery_required" },
+        ];
+      }
+      f.notice(["run-x"]);
+      await settle();
+      expect(lookup).toHaveBeenCalledTimes(1);
+      log.emit("harness.event", { text: "last progress" });
+      expect(seqs(f.res.body)).toEqual([1]);
+      release();
+      await settle();
+      expectRecovery(f.res, "id: 1", "event: run.created", "id: 2", "event: harness.event");
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(f.ctx.sseClients.size).toBe(0);
+    },
+  );
+
+  it.each([0, 1])(
+    "resumes readable progress after cursor %i before reporting recovery",
+    async (id) => {
+      const f = fixture();
+      const log = f.writer();
+      log.emit("run.created");
+      log.emit("harness.event", { text: "last progress" });
+      log.emit("run.failed", { lifecycle: "failed" });
+      Object.assign(f.record, recoveryStatus(f.runDir));
+      await f.open(id);
+      const first = id === 0 ? ["id: 1", "event: run.created"] : [];
+      expectRecovery(f.res, ...first, "id: 2", "event: harness.event");
+    },
+  );
 
   it.each(["succeeded", "running"])(
     "falls back to the addressed status when the observation cannot answer (%s at open)",

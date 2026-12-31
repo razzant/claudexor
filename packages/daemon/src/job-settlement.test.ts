@@ -15,9 +15,9 @@ const update = (record: JobRecord, patch: Partial<JobRecord>): JobRecord => ({
 });
 
 describe("settleJobError", () => {
-  it("preserves typed metadata on an ordinary runner failure", () => {
+  it("preserves typed metadata on an ordinary runner failure", async () => {
     const secret = `sk-${"a".repeat(32)}`;
-    const settled = settleJobError({
+    const settled = await settleJobError({
       thrown: Object.assign(new Error("preflight refused"), {
         code: "trust_required",
         status: 409,
@@ -45,10 +45,10 @@ describe("settleJobError", () => {
 
   it.each(["missing", "failed"])(
     "keeps immediate terminal recovery provisional and redacts both errors (%s)",
-    (failure) => {
+    async (failure) => {
       const secret = `sk-${"a".repeat(32)}`;
       const diagnostic = `sk-${"b".repeat(32)}`;
-      const settled = settleJobError({
+      const settled = await settleJobError({
         thrown: Object.assign(new Error(`local finalization failed ${secret}`), {
           code: "terminal_recovery_required",
           status: 503,
@@ -84,7 +84,7 @@ describe("settleJobError", () => {
     },
   );
 
-  it("attests manual replay only for an accepted turn that failed before run binding", () => {
+  it("attests manual replay only for an accepted turn that failed before run binding", async () => {
     const settle = (record: JobRecord, thrown: Error, aborted = false) =>
       settleJobError({ thrown, record, aborted, commands: {}, update });
     const turn = { ...runningRecord, params: { turnId: "tn-1" } };
@@ -94,19 +94,19 @@ describe("settleJobError", () => {
       retryable: false,
       turnRetryable: true,
     });
-    expect(settle(turn, refusal)).toMatchObject({
+    expect(await settle(turn, refusal)).toMatchObject({
       errorRetryable: false,
       errorContext: { turnRetryable: true },
     });
-    expect(settle(runningRecord, refusal).errorContext).toEqual({});
-    expect(settle({ ...turn, runId: "run-1" }, refusal).errorContext).toEqual({});
-    expect(settle(turn, refusal, true).errorContext).toEqual({});
+    expect((await settle(runningRecord, refusal)).errorContext).toEqual({});
+    expect((await settle({ ...turn, runId: "run-1" }, refusal)).errorContext).toEqual({});
+    expect((await settle(turn, refusal, true)).errorContext).toEqual({});
     const frozen = Object.assign(new Error("plan is not ready"), {
       code: "plan_not_ready",
       retryable: false,
       context: { turnRetryable: true }, // opaque diagnostics cannot grant replay
     });
-    const frozenJob = settle(turn, frozen);
+    const frozenJob = await settle(turn, frozen);
     expect(frozenJob.errorRetryable).toBe(false);
     expect(frozenJob.errorContext).toEqual({});
   });

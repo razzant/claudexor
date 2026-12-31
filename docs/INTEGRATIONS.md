@@ -2544,20 +2544,20 @@ do not set run limits. Discovery gets 5s and HTTP, including its body read, gets
 current read and leaves runs alone. Missing or unsupported daemons fail
 without auto-start, reconnect or individual waits. No Delegate belt access.
 
-A `problems` response still contains the healthy targets. Keep their handles and
-tokens; reconcile each problematic position separately. A problem row's `token`
-is `null`: echo that `null` as the target's `seen` to acknowledge the problem,
-and the next call waits for the other targets instead of returning at once. The
-acknowledged target wakes a call again once it is observed with a pending
-question or a terminal lifecycle. Clients that predate this contract refuse
-`seen: null` locally, and an older daemon refuses a request that carries it;
-there, omit `seen` for problem rows, and an unchanged problematic target makes
-every call return immediately.
+Keep healthy handles and tokens. Echo each problem's null token as `seen` to
+wait for other targets. A new question or published terminal wakes the wait.
+If either side rejects `seen: null`, omit it. Unacknowledged problems then
+wake every call.
+
+CLI and MCP send `X-Claudexor-Observation-Recovery: 1` for wait-many and
+task groups. Without it, failed publication reads as `snapshot_unavailable`.
+The group's `interrupted` filter excludes runs awaiting publication.
 
 | Per-target problem | Controller action |
 | --- | --- |
 | `not_found` | Check the serving store identity, saved receipts and retained group view. Remove a target from the active watch only when reconciled as obsolete; retain unresolved receipt history. Absence does not authorize resubmission. |
-| `snapshot_unavailable` | Keep the target and retry the read with bounded backoff. A temporary read failure supplies no lifecycle fact. |
+| `snapshot_unavailable` | Check run detail for the cause. Retry transient reads with bounded backoff. |
+| `terminal_recovery_required` | Restore storage and restart the daemon. Keep the original handle to collect the result. |
 | `not_observed` | Keep the target: no completed read covered it yet. Read again when observation is wanted. |
 
 For example, if `[A, B, old]` returns healthy A/B summaries and `not_found` for
@@ -2723,16 +2723,27 @@ census is unsupported, so a predecessor's process custody is never proven:
 every draft holds as `settlement_unknown`, and an automatic next message is not
 available there.
 
-Stop (`claudexor_run_cancel`, HTTP `POST /v2/runs/:id/control`) holds a waiting
-draft even during dispatch validation or after the predecessor ends. It returns
-`deferredMessage` with `stop_requested`. Promotion rechecks the hold in its
-acceptance transaction. If saving fails, the daemon fences the waiting draft
-and a restart holds it. HTTP 503 `next_message_hold_failed` can follow a live
-cancel. For this or `delegation_cancel_incomplete`, read `claudexor_run_status`
-before deciding whether another Stop is needed. An accepted successor keeps
-running. A terminal predecessor returns 409 `next_message_dispatched` with
-`deferredMessage` and the successor handles. Stop that successor by its own ID.
-Without a pending draft a terminal run returns plain 409 (nothing to stop).
+When publication fails, a waiting draft stays `waiting`. Orderly shutdown
+holds tracked drafts as `shutdown`. Startup holds only drafts still
+`waiting` as `restart_requires_controller`. Stop (`claudexor_run_cancel`, HTTP
+`POST /v2/runs/:id/control`) holds a waiting draft as `stop_requested` even
+during validation after execution. It returns the held draft in
+`deferredMessage`. Acceptance rechecks the fence. HTTP 503
+`next_message_hold_failed` leaves the draft fenced and unsent even if the
+run stopped. For this or `delegation_cancel_incomplete`, read
+`claudexor_run_status` before deciding whether to stop again. If the draft
+still needs a hold, retry Stop to save it.
+
+If the parent finishes during a cascade, Stop attempts the hold before
+waiting for descendants. A successful cascade lists cancellation requests
+in `cascadeRunIds` (under `context` on hold failure). HTTP 200 can name
+an accepted successor in `deferredMessage`. Stop it separately.
+On HTTP 503 `delegation_cancel_incomplete`, a failed hold adds `holdCode`
+and `cascadeRunIds` to `context`. An unexpected error checking a child's
+publication can return HTTP 400 without either field.
+With nothing to stop or hold, HTTP 409 reports
+`next_message_dispatched` with the successor job and run in the problem's
+`deferredMessage` context field if dispatched, otherwise a plain conflict.
 
 A held draft is not rearmed. After reading the predecessor result, clear the
 draft and, if a successor is still wanted, start it deliberately with

@@ -30,6 +30,21 @@ export function isTerminalLifecycle(state: string): boolean {
   return TERMINAL_LIFECYCLES.has(state as RunLifecycle);
 }
 
+type PublicationRecord = { state: string; errorCode?: string | null };
+
+/** Older writers could leave this error on an already published result. */
+export function needsTerminalRecovery(record: PublicationRecord): boolean {
+  return record.state === "interrupted" && record.errorCode === "terminal_recovery_required";
+}
+
+/** A repair may still owe files after publication. Older stores can report "blocked". */
+export function isRunResultPublished(record: PublicationRecord): boolean {
+  return (
+    (isTerminalLifecycle(record.state) || record.state === "blocked") &&
+    !needsTerminalRecovery(record)
+  );
+}
+
 /** Process exit policy: the LIFECYCLE is the exit code. A finished run with
  * open review findings exits 0 — "Done · needs review" is done; whether the
  * result may be APPLIED is applyEligibility's answer, never the exit code.

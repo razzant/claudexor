@@ -91,6 +91,7 @@ import type { TaskGroupRunsInput, TaskGroupRunsResult } from "@claudexor/schema"
 import type { RunWaitManyHost } from "./run-wait-many.js";
 import {
   handleRunApplyRoutes,
+  requirePublishedResult,
   runIdempotentDelivery,
   type DeliveryCommandServices,
   type RunApplyRouteContext,
@@ -770,6 +771,7 @@ export class DaemonControlApiServer {
     const dataRoutes = {
       daemon: this.opts.daemon,
       services: this.opts.services,
+      terminalFilesPending: this.opts.terminalFilesPending,
       runObservations: this.opts.runObservations,
       runObservationChanges: this.opts.runObservationChanges,
       taskGroupRuns: this.opts.taskGroupRuns,
@@ -852,13 +854,7 @@ export class DaemonControlApiServer {
 
     if (
       await handleRunMessageRoute(
-        {
-          services: this.opts.services,
-          findRun: (id) => this.findRun(id),
-          readBody: (request) => this.readBody(request),
-          json: (response, status, body) => this.json(response, status, body),
-          requestError: (response, error) => this.requestError(response, error),
-        },
+        { ...dataRoutes, findRun: (id) => this.findRun(id) },
         method,
         path,
         req,
@@ -1154,14 +1150,17 @@ export class DaemonControlApiServer {
 
     const decisionMatch = /^\/runs\/([^/]+)\/decision$/.exec(path);
     if (method === "POST" && decisionMatch) {
-      const rec = await this.findRun(decodeURIComponent(decisionMatch[1] as string));
-      if (!rec?.runDir) return this.json(res, 404, { error: "no such run" });
+      let rec: DaemonRunRecord;
       let body: ControlRunDecisionRequest;
       let decisionKey: string;
       try {
         decisionKey = runStart.requiredIdempotencyKey(req);
         const raw = await this.readBody(req);
         body = ControlRunDecisionRequest.parse(raw);
+        const current = await this.findRun(decodeURIComponent(decisionMatch[1] as string));
+        if (!current?.runDir) return this.json(res, 404, { error: "no such run" });
+        rec = current;
+        if (body.action !== "taken" && body.action !== "discard") requirePublishedResult(rec);
       } catch (err) {
         return this.requestError(res, err);
       }
@@ -1273,6 +1272,7 @@ export class DaemonControlApiServer {
 
       if (body.action === "taken" || body.action === "discard") {
         return handleRunDisposition({
+          daemon: this.opts.daemon,
           services: this.opts.services,
           record: rec,
           body,
@@ -1708,13 +1708,9 @@ export class DaemonControlApiServer {
     if (
       await handleRunControlRoute(
         {
-          daemon: this.opts.daemon,
-          pollMs: this.opts.pollMs,
+          ...dataRoutes,
           findRun: (id) => this.findRun(id),
           delegatedDescendants: (runId) => this.delegatedDescendants(runId),
-          readBody: (request) => this.readBody(request),
-          json: (response, status, body) => this.json(response, status, body),
-          requestError: (response, error) => this.requestError(response, error),
         },
         method,
         path,
@@ -1730,7 +1726,7 @@ export class DaemonControlApiServer {
     const eventsMatch = /^\/runs\/([^/]+)\/events$/.exec(path);
     if (method === "GET" && eventsMatch) {
       const id = decodeURIComponent(eventsMatch[1] as string);
-      let last: number;
+      let last: number | undefined;
       try {
         last = this.lastEventId(req, url);
       } catch (err) {
@@ -2227,20 +2223,20 @@ export class DaemonControlApiServer {
    * nonnegative integer event `seq` (ControlRunDetail.lastSeq). Mirrors the
    * global/project/setup streams' typed contract instead of permissive
    * `Number()` + fallback-0:
-   *   absent                -> 0 (intentional full replay)
+   *   absent                -> initial subscription (full replay)
    *   canonical decimal 0+  -> that safe integer
    *   present but invalid   -> typed HTTP 400 (before SSE headers)
    * A present-but-invalid header is NOT silently erased in favour of the query
    * alias; the header wins when present, the query is used only when it is absent.
    */
-  private lastEventId(req: IncomingMessage, url: URL): number {
+  private lastEventId(req: IncomingMessage, url: URL): number | undefined {
     assertOnlyQueryParams(url, ["lastEventId"]);
     const rawHeader = req.headers["last-event-id"];
     if (Array.isArray(rawHeader))
       throw invalidRunCursor("Last-Event-ID may be specified only once");
     const rawQuery = singleQuery(url, "lastEventId");
     const raw = rawHeader !== undefined ? rawHeader : rawQuery;
-    if (raw === undefined) return 0;
+    if (raw === undefined) return undefined;
     if (!/^(0|[1-9][0-9]*)$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
       throw invalidRunCursor(
         "run event cursor must be a nonnegative integer event seq; refetch the run snapshot and resume from its lastSeq",
@@ -2251,13 +2247,14 @@ export class DaemonControlApiServer {
 
   private async streamEvents(
     id: string,
-    lastEventId: number,
+    lastEventId: number | undefined,
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
     return streamRunEvents(
       {
-        findRun: (runId) => this.findRun(runId),
+        findRun: async (id) =>
+          (await this.opts.daemon.list({ ids: [id] })).find((r) => r.id === id || r.runId === id),
         json: (r, code, v) => this.json(r, code, v),
         opts: this.opts as never,
         sseClients: this.sseClients,

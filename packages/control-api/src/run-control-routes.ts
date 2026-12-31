@@ -3,15 +3,18 @@ import {
   ControlRunControlRequest,
   ControlRunControlResponse,
   DeferredMessageStopReport,
+  type RunEventType,
 } from "@claudexor/schema";
 import { errorCode } from "@claudexor/util";
-import { cancelDelegationFamily } from "./delegation-control.js";
+import { cancelDelegationFamily, settledForStop } from "./delegation-control.js";
+import { currentCommand } from "./command-reads.js";
 import { appendRunAuditEvent } from "./run-audit.js";
 import type { DaemonFacadeClient, DaemonRunRecord } from "./run-record.js";
 
 export interface RunControlRouteContext {
   daemon: DaemonFacadeClient;
   pollMs?: number;
+  terminalFilesPending?: (id: string) => boolean;
   findRun(id: string): Promise<DaemonRunRecord | null>;
   delegatedDescendants(parentRunId: string): Promise<DaemonRunRecord[]>;
   readBody(req: IncomingMessage): Promise<unknown>;
@@ -28,11 +31,6 @@ export async function handleRunControlRoute(
 ): Promise<boolean> {
   const controlMatch = /^\/runs\/([^/]+)\/control$/.exec(path);
   if (!(method === "POST" && controlMatch)) return false;
-  const rec = await ctx.findRun(decodeURIComponent(controlMatch[1] as string));
-  if (!rec) {
-    ctx.json(res, 404, { error: "no such run" });
-    return true;
-  }
   let body: ControlRunControlRequest;
   try {
     const raw = await ctx.readBody(req);
@@ -41,7 +39,14 @@ export async function handleRunControlRoute(
     ctx.requestError(res, err);
     return true;
   }
-  appendRunAuditEvent(rec, "control.requested", { control: body.control });
+  const rec = await ctx.findRun(decodeURIComponent(controlMatch[1] as string));
+  if (!rec) {
+    ctx.json(res, 404, { error: "no such run" });
+    return true;
+  }
+  const audit = (type: RunEventType, reason?: string) =>
+    appendRunAuditEvent(rec, type, { control: body.control, reason }, ctx.terminalFilesPending);
+  audit("control.requested");
   const kind = body.control.kind;
   // Stop holds a next message that is not accepted yet, whatever the run's
   // lifecycle: for an ended run here, for a live run in the daemon cancel right
@@ -50,19 +55,97 @@ export async function handleRunControlRoute(
   // and never blocks the ordinary stop.
   let followUp: DeferredMessageStopReport = { held: false, draft: null };
   let unsaved: unknown = null;
-  // A terminal run has no process to stop, so claiming "applied" would invent an effect.
-  if (rec.state !== "queued" && rec.state !== "running") {
+  const holdNextMessage = async () => {
     try {
       if (ctx.daemon.deferredMessageStop)
         followUp = DeferredMessageStopReport.parse(await ctx.daemon.deferredMessageStop(rec.id));
     } catch (error) {
-      appendRunAuditEvent(rec, "control.rejected", { control: body.control, reason: text(error) });
-      ctx.json(res, 503, stopHoldProblem(error, `run is ${rec.state}`));
+      unsaved = error || new Error("Stop could not confirm the next message hold.");
+    }
+  };
+  // A terminal run has no process to stop, so claiming "applied" would invent an effect.
+  let settled = settledForStop(rec, ctx.terminalFilesPending);
+  const cascadeRunIds: string[] = [];
+  if (settled !== null) await holdNextMessage();
+  else {
+    try {
+      await cancelDelegationFamily({
+        daemon: {
+          status: (id) => ctx.daemon.status(id),
+          terminalFilesPending: ctx.terminalFilesPending,
+          fenceDelegationParent: ctx.daemon.fenceDelegationParent?.bind(ctx.daemon),
+          // The run's own daemon cancel reports its next message after the
+          // ordinary stop, a typed hold failure included: that is this Stop's
+          // outcome, not an incomplete cancel.
+          cancel: async (id, reasonCode) => {
+            try {
+              // Fencing, the family snapshot and each earlier cancel can
+              // finish a run. Recheck compact state at the signal itself.
+              const fresh = await currentCommand(ctx.daemon, id);
+              const ended = settledForStop(fresh, ctx.terminalFilesPending);
+              if (ended !== null) {
+                if (id === rec.id) {
+                  settled = ended;
+                  // Fence the draft before the family waits for children.
+                  // Publication can finish even if that wait fails.
+                  await holdNextMessage();
+                }
+                return;
+              }
+              const result = await ctx.daemon.cancel(id, reasonCode);
+              if (id === rec.id) followUp = stopReport(result);
+              else cascadeRunIds.push(fresh.runId ?? id);
+              return result;
+            } catch (error) {
+              if (id !== rec.id || errorCode(error) !== "next_message_hold_failed") throw error;
+              unsaved = error;
+            }
+          },
+        },
+        parent: rec,
+        descendantsAfterFence: () => ctx.delegatedDescendants(rec.runId ?? rec.id),
+        pollMs: ctx.pollMs,
+        // The typed class rides the abort into the terminal writers; the
+        // free-text reason stays audit-only.
+        reasonCode: body.control.reason_code,
+      });
+      // Cancellation visits the snapshot in reverse. Report only the calls
+      // actually made, in the original family order.
+      cascadeRunIds.reverse();
+    } catch (error) {
+      const code = errorCode(error);
+      if (unsaved && code === "delegation_cancel_incomplete") {
+        const hold = stopHoldProblem(unsaved, text(error), {
+          cascadeRunIds: cascadeRunIds.reverse(),
+        });
+        audit("control.rejected", hold.error);
+        ctx.json(res, 503, {
+          ...hold,
+          code,
+          retryable: false,
+          context: { holdCode: hold.code, ...hold.context },
+        });
+      } else {
+        audit("control.rejected", unsaved ? `${text(error)}; ${text(unsaved)}` : text(error));
+        ctx.requestError(res, error);
+      }
+      return true;
+    }
+  }
+  const count = cascadeRunIds.length;
+  const requested =
+    settled !== null
+      ? `run is ${settled}; ${kind} requested for ${count} delegated descendant(s)`
+      : `${kind} requested${count ? ` for parent and ${count} delegated descendant(s)` : ""}`;
+  if (settled !== null && !count) {
+    if (unsaved) {
+      audit("control.rejected", text(unsaved));
+      ctx.json(res, 503, stopHoldProblem(unsaved, `run is ${settled}`));
       return true;
     }
     const { deferredMessage, successor } = nextMessage(followUp, kind);
     if (followUp.held) {
-      appendRunAuditEvent(rec, "control.applied", { control: body.control });
+      audit("control.applied");
       ctx.json(
         res,
         200,
@@ -71,79 +154,38 @@ export async function handleRunControlRoute(
           status: "applied",
           runId: rec.runId ?? rec.id,
           // True for a waiting draft this Stop held and for a custody hold it took over.
-          message: `run is ${rec.state}; ${kind} now holds its next message`,
+          message: `run is ${settled}; ${kind} now holds its next message`,
           deferredMessage,
         }),
       );
       return true;
     }
-    appendRunAuditEvent(rec, "control.rejected", {
-      control: body.control,
-      reason: `run is terminal (${rec.state})${successor ? `; ${successor}` : ""}`,
-    });
+    audit("control.rejected", `run is terminal (${settled})${successor ? `; ${successor}` : ""}`);
     ctx.json(
       res,
       409,
       successor
         ? {
             code: "next_message_dispatched",
-            error: `run is ${rec.state}; ${kind} has nothing to stop: ${successor}`,
+            error: `run is ${settled}; ${kind} has nothing to stop: ${successor}`,
             requiredActions: [`Stop job ${deferredMessage!.successorJobId} to stop the successor.`],
             deferredMessage,
           }
         : {
-            error: `run is ${rec.state}; ${kind} has nothing to stop`,
+            error: `run is ${settled}; ${kind} has nothing to stop`,
             ...(deferredMessage ? { deferredMessage } : {}),
           },
     );
     return true;
   }
-  let activeDescendants: DaemonRunRecord[];
-  try {
-    const cancelled = await cancelDelegationFamily({
-      daemon: {
-        status: (id) => ctx.daemon.status(id),
-        fenceDelegationParent: ctx.daemon.fenceDelegationParent?.bind(ctx.daemon),
-        // The run's own daemon cancel reports its next message after the
-        // ordinary stop, a typed hold failure included: that is this Stop's
-        // outcome, not an incomplete cancel.
-        cancel: async (id, reasonCode) => {
-          try {
-            const result = await ctx.daemon.cancel(id, reasonCode);
-            if (id === rec.id) followUp = stopReport(result);
-            return result;
-          } catch (error) {
-            if (id !== rec.id || errorCode(error) !== "next_message_hold_failed") throw error;
-            unsaved = error;
-          }
-        },
-      },
-      parent: rec,
-      descendantsAfterFence: () => ctx.delegatedDescendants(rec.runId ?? rec.id),
-      pollMs: ctx.pollMs,
-      // The typed class rides the abort into the terminal writers; the
-      // free-text reason stays audit-only.
-      reasonCode: body.control.reason_code,
-    });
-    activeDescendants = cancelled.descendants;
-  } catch (error) {
-    appendRunAuditEvent(rec, "control.rejected", {
-      control: body.control,
-      reason: unsaved ? `${text(error)}; ${text(unsaved)}` : text(error),
-    });
-    ctx.requestError(res, error);
-    return true;
-  }
-  const requested = `${kind} requested${activeDescendants.length ? ` for parent and ${activeDescendants.length} delegated descendant(s)` : ""}`;
-  const cascadeRunIds = activeDescendants.map((child) => child.runId ?? child.id);
   if (unsaved) {
     // The cancel is applied; only the next message's hold is incomplete.
-    appendRunAuditEvent(rec, "control.applied", { control: body.control, reason: text(unsaved) });
+    audit("control.applied", text(unsaved));
     ctx.json(res, 503, stopHoldProblem(unsaved, requested, { cascadeRunIds }));
     return true;
   }
   const { deferredMessage, successor } = nextMessage(followUp, kind);
-  appendRunAuditEvent(rec, "control.applied", { control: body.control });
+  audit("control.applied");
   ctx.json(
     res,
     200,

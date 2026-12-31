@@ -1,10 +1,80 @@
 import { describe, expect, it } from "vitest";
+import { handleRunControlRoute } from "./run-control-routes.js";
 import { cancelDelegationFamily } from "./delegation-control.js";
 
 const parent = { id: "job-parent", runId: "run-parent", state: "running" };
 const child = { id: "job-child", runId: "run-child", state: "running" };
 
+it("reads the current run after a slow Stop body outlives publication", async () => {
+  let current = parent;
+  let publishing = true;
+  let status: number | undefined;
+  const signals: string[] = [];
+  await handleRunControlRoute(
+    {
+      daemon: {
+        enqueue: async () => parent,
+        list: async () => [current],
+        cancel: async (id) => {
+          signals.push(id);
+        },
+        status: async () => current,
+        fenceDelegationParent: async () => {
+          signals.push("fence");
+        },
+      },
+      findRun: async () => current,
+      terminalFilesPending: () => publishing,
+      readBody: async () => {
+        current = { ...parent, state: "succeeded" };
+        publishing = false;
+        return { control: { kind: "cancel" } };
+      },
+      delegatedDescendants: async () => [],
+      json: (_res, code) => {
+        status = code;
+      },
+      requestError: (_res, error) => {
+        throw error;
+      },
+    },
+    "POST",
+    "/runs/run-parent/control",
+    {} as never,
+    {} as never,
+  );
+  expect(status).toBe(409);
+  expect(signals).toEqual([]);
+});
+
 describe("cancelDelegationFamily", () => {
+  it.each(["snapshot", "drain"])(
+    "does not wait on a child publishing its files at %s",
+    async (phase) => {
+      const cancelled: string[] = [];
+      let publishing = phase === "snapshot";
+      const daemon = {
+        async fenceDelegationParent() {},
+        terminalFilesPending: (id: string) => id === child.id && publishing,
+        async cancel(id: string) {
+          cancelled.push(id);
+        },
+        async status() {
+          publishing = true;
+          return child;
+        },
+      };
+      const result = await cancelDelegationFamily({
+        daemon,
+        parent,
+        descendantsAfterFence: async () => [child],
+        timeoutMs: 0,
+      });
+      expect(cancelled).toEqual(phase === "snapshot" ? [parent.id] : [child.id, parent.id]);
+      expect(result.descendants).toEqual(phase === "snapshot" ? [] : [child]);
+    },
+  );
+
   it("fences before the child snapshot, cancels descendants, then drains them", async () => {
     const order: string[] = [];
     let polls = 0;

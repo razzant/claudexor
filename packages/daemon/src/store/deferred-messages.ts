@@ -7,7 +7,7 @@ import {
   continuationRefusal,
   continuationRefusalError,
   deferredMessageHold,
-  isTerminalLifecycle,
+  isRunResultPublished,
   type DeferredMessageReceipt,
   type ResourceAttachmentRef,
 } from "@claudexor/schema";
@@ -336,7 +336,7 @@ export class SqlDeferredMessages implements DeferredMessageOwner {
         return { draft: this.project(current), record: null, reused: false };
       const predecessor = this.requirePredecessor(current.predecessor_job_id);
       const stopped = fence();
-      if (!stopped && !isTerminalLifecycle(predecessor.state))
+      if (!stopped && !isRunResultPublished(predecessor))
         return { draft: this.project(current), record: null, reused: false };
       let hold = stopped ?? this.terminalHold(predecessor);
       if (!hold) {

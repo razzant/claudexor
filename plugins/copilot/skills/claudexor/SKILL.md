@@ -223,8 +223,11 @@ question bodies separately with `claudexor_run_result` and
 `claudexor_run_interactions`. Read abort or timeout never cancels the worker.
 A `problems` response keeps healthy summaries: retain their handles/tokens.
 Reconcile `not_found` against store/receipts/group and remove only obsolete watch
-targets. Retry `snapshot_unavailable` with bounded backoff; keep `not_observed` for
-a later read. Echo a problem row's null token as its `seen` to acknowledge that
+targets. Retry `snapshot_unavailable` with bounded backoff.
+For `terminal_recovery_required` the result is saved but its files are not:
+restore storage, restart the daemon, keep the run ID
+and never resubmit the work. Keep `not_observed` for a later read.
+Echo a problem row's null token as its `seen` to acknowledge that
 problem and keep waiting for the healthy targets; an older daemon refuses that
 null, so omit `seen` there. Never busy-loop unchanged problems or infer
 permission to relaunch.
@@ -282,12 +285,19 @@ with `claudexor_run_result`. A terminal predecessor does not resolve the draft:
 follow its waiting/held/dispatched/cleared projection and successor handle.
 Live HTTP429/willRetry progress stays waiting; actual terminal failure or another
 admission/settlement error holds the draft. Held edits do not rearm it.
-`claudexor_run_cancel` on the predecessor holds a draft that is not dispatched
-yet, also after the predecessor ended; an already accepted successor fails
-`next_message_dispatched` with its job handle and keeps running, so stop it by
-that handle. On `next_message_hold_failed` the draft stays unsent. For this
-or `delegation_cancel_incomplete`, read `claudexor_run_status` before deciding
-whether to stop again. Held drafts cannot be rearmed. After inspecting the
+`claudexor_run_cancel` holds an undispatched draft even after its
+predecessor ends. An accepted successor keeps running and needs its own
+Stop by job handle, whether the predecessor returns 409
+`next_message_dispatched` or a successful cancellation returns
+HTTP 200 with `deferredMessage` naming that successor. On
+`next_message_hold_failed` the draft stays unsent even if cancellation
+succeeded. For this or `delegation_cancel_incomplete`, read
+`claudexor_run_status` before deciding whether to stop again. If the draft
+still needs a hold, retry Stop to save it. For HTTP 503 `delegation_cancel_incomplete`,
+check `context.holdCode` for a failed hold. The combined failure has
+`retryable: false`. An unexpected error checking a child's publication
+can return HTTP 400 without `holdCode`.
+There is no held retry/rearm command: after inspecting the
 predecessor result, clear the draft and, if a successor is still wanted, start
 it deliberately with `claudexor_run_continue`; a new draft on the same
 predecessor meets the same outcome gate. Reads, replay and missing receipts

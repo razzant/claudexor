@@ -126,12 +126,12 @@ export async function existingAddress() {
   return (await existingConnection()).addr;
 }
 
-export async function followCommand(runId: string, json: boolean): Promise<number> {
+export async function followCommand(runId: string, json: boolean, onOpen?: () => void) {
   const { addr, client } = await existingConnection().catch((error: unknown) => {
     throw unsentAction("Follow request", error);
   });
   try {
-    const terminal = await followRun(runId, json, addr, client);
+    const terminal = await followRun(runId, json, addr, client, onOpen);
     if (json && terminal.streamIncomplete)
       process.stderr.write("claudexor follow: output may be incomplete.\n");
     return exitCodeForState(terminal.status, terminal.facts);

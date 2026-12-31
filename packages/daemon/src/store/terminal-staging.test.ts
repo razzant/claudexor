@@ -10,7 +10,7 @@ import {
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import {
   RunEvent,
   RunTelemetry,
@@ -19,7 +19,8 @@ import {
   requiredActionsFor,
   validateRunFactsInvariants,
 } from "@claudexor/schema";
-import { processTiming } from "@claudexor/util";
+import { readArtifact, listArtifacts } from "../../../control-api/src/artifact-read.js";
+import { orderedAppender, processTiming } from "@claudexor/util";
 import { describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { BlobFiles } from "./blob-files.js";
@@ -37,14 +38,19 @@ import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed
 /** The pool-side writes (the paths they opened, and a gate that holds their
  * data) and the whole-file reads. */
 const pool = vi.hoisted(() => ({
+  pauseRename: null as { target: string; gate: Promise<void> } | null,
+  pauseLog: null as Promise<void> | null,
   hold: null as Promise<void> | null,
   held: [] as string[],
   wholeReads: [] as string[],
+  renames: [] as [string, string][],
+  renameError: "",
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   const readFile = (async (...args: Parameters<typeof actual.readFile>) => {
     pool.wholeReads.push(String(args[0]));
+    if (String(args[0]).endsWith("events.jsonl") && pool.pauseLog) await pool.pauseLog;
     return actual.readFile(...args);
   }) as typeof actual.readFile;
   const open = async (...args: Parameters<typeof actual.open>) => {
@@ -60,8 +66,24 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       },
     });
   };
-  return { ...actual, open, readFile, default: { ...actual, open, readFile } };
+  const rename: typeof actual.rename = async (from, to) => {
+    pool.renames.push([String(from), String(to)]);
+    if (pool.pauseRename?.target === to) await pool.pauseRename.gate;
+    if (pool.renameError) {
+      const code = pool.renameError;
+      pool.renameError = "";
+      throw Object.assign(new Error(code), { code });
+    }
+    await actual.rename(from, to);
+  };
+  return { ...actual, open, readFile, rename, default: { ...actual, open, readFile, rename } };
 });
+
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((release) => (resolve = release));
+  return { promise, resolve };
+}
 
 const TIME = "2026-11-02T00:00:00.000Z";
 const dist = (file: string) => resolve(import.meta.dirname, "../../dist/store", file);
@@ -71,7 +93,15 @@ afterEachClosed(async () => {
   // This test's removals, taken before its closes: a later test never runs them.
   const ownedRemovals = removals.splice(0).reverse();
   vi.restoreAllMocks();
-  Object.assign(pool, { hold: null, held: [], wholeReads: [] });
+  Object.assign(pool, {
+    pauseRename: null,
+    pauseLog: null,
+    hold: null,
+    held: [],
+    wholeReads: [],
+    renames: [],
+    renameError: "",
+  });
   for (const fn of cleanup.splice(0).reverse()) await fn();
   return () => {
     for (const remove of ownedRemovals) remove();
@@ -180,23 +210,37 @@ async function fixture() {
       JSON.parse(String(line).slice("store.external_write ".length)),
     ) as Array<{ purpose: string; written: boolean; staged?: true; bytes: number }>;
   const temps = () => readdirSync(blobs.dir).filter((name) => name.endsWith(".tmp"));
-  return { root, runDir, daemonDir, store, generation, blobs, files, commands, writes, temps };
+  const publish = async (event = terminal()) => {
+    const saved = commands.persistTerminal("job", event, telemetry());
+    if (saved.state === "pending") throw saved.error;
+    await saved.completion;
+  };
+  return {
+    root,
+    runDir,
+    daemonDir,
+    store,
+    generation,
+    blobs,
+    files,
+    commands,
+    writes,
+    temps,
+    publish,
+  };
 }
 
-describe("terminal receipts and bodies are written off the request thread before the commit", () => {
-  it("publishes staged receipts and adopts the staged journal body inside the synchronous commit", async () => {
+describe("terminal SQL body staging and file publication", () => {
+  it("adopts the staged journal body and reads the log once during publication", async () => {
     const f = await fixture();
     await f.commands.stageTerminal("job", terminal(), telemetry());
-    expect(f.temps()).toHaveLength(1);
+    expect(f.temps()).toEqual([]);
     expect(existsSync(join(f.runDir, "final", "run_facts.yaml"))).toBe(false);
-    // Its log ends with a canonical line before the terminal: only its tail was read.
+    // File work starts only after the decision commits.
     expect(pool.wholeReads.filter((path) => path.endsWith("events.jsonl"))).toEqual([]);
 
-    expect(f.commands.persistTerminal("job", terminal(), telemetry())).toEqual({
-      state: "materialized",
-    });
-    const receipts = f.writes().filter((write) => write.purpose === "terminal_receipt");
-    expect(receipts).toEqual([expect.objectContaining({ staged: true, written: true })]);
+    await f.publish();
+    expect(pool.wholeReads.filter((path) => path.endsWith("events.jsonl"))).toHaveLength(1);
     const bodies = f.writes().filter((write) => write.purpose === "blob_body");
     expect(bodies.length).toBeGreaterThan(0);
     expect(bodies.every((write) => write.written === false)).toBe(true);
@@ -219,17 +263,14 @@ describe("terminal receipts and bodies are written off the request thread before
     let ticks = 0;
     const timer = setInterval(() => ticks++, 2);
     try {
-      // The receipt and the large journal body are written on the pool, and held there.
+      // Staging writes only the large body.
       const held = () => pool.held.map((path) => basename(path));
       await vi.waitFor(() => {
         expect(held()).toEqual(
-          expect.arrayContaining([
-            expect.stringMatching(/^\.run_facts\.yaml\./),
-            expect.stringMatching(/^\.[0-9a-f]{64}\./),
-          ]),
+          expect.arrayContaining([expect.stringMatching(/^\.[0-9a-f]{64}\./)]),
         );
       });
-      expect(held().some((name) => name.startsWith(".telemetry.yaml."))).toBe(false);
+      expect(held().every((name) => /^\.[0-9a-f]{64}\./.test(name))).toBe(true);
       const before = ticks;
       await new Promise((resolve) => setTimeout(resolve, 60));
       expect(ticks - before).toBeGreaterThan(3);
@@ -242,28 +283,97 @@ describe("terminal receipts and bodies are written off the request thread before
       release();
       await staging;
     }
-    expect(f.commands.persistTerminal("job", terminal(), telemetry())).toEqual({
-      state: "materialized",
-    });
-    expect(f.writes().filter((write) => write.purpose === "terminal_receipt")).toEqual([
-      expect.objectContaining({ staged: true }),
-    ]);
+    await f.publish();
+    expect(pool.wholeReads.filter((path) => path.endsWith("events.jsonl"))).toHaveLength(1);
   });
 
-  it("stages the rewrite of a log whose tail is torn, and the commit adopts it", async () => {
+  it("holds the receipt data write only after the SQL decision", async () => {
+    const f = await fixture();
+    await f.commands.stageTerminal("job", terminal(), null);
+    const gate = latch();
+    pool.hold = gate.promise;
+    const done = f.publish();
+    try {
+      await vi.waitFor(() =>
+        expect(pool.held.some((p) => basename(p).startsWith(".run_facts.yaml."))).toBe(true),
+      );
+      expect(storedTerminal(f.store, "run")).toEqual(terminal());
+      expect(f.files.pending("job")).toBe(true);
+      expect(f.commands.get("job")?.state).toBe("running");
+    } finally {
+      gate.resolve();
+      await done;
+    }
+  });
+
+  it("lets another appender write while two publishers read their logs", async () => {
+    vi.stubEnv("UV_THREADPOOL_SIZE", "4");
+    const gate = latch();
+    const first = await fixture(),
+      second = await fixture();
+    pool.pauseLog = gate.promise;
+    const finished = Promise.all([first.publish(), second.publish()]);
+    try {
+      await vi.waitFor(() =>
+        expect(pool.wholeReads.filter((p) => p.endsWith("events.jsonl"))).toHaveLength(2),
+      );
+      const path = join(first.root, "progress");
+      orderedAppender.append(path, "progress");
+      await vi.waitFor(() =>
+        expect(existsSync(path) && readFileSync(path, "utf8")).toBe("progress"),
+      );
+      await orderedAppender.settled(path);
+    } finally {
+      gate.resolve();
+      await finished;
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["events.jsonl", "final/run_facts.yaml"])(
+    "hides the publisher temp during rename of %s and after a crash",
+    async (file) => {
+      const f = await fixture();
+      const target = join(f.runDir, file);
+      const gate = latch();
+      pool.pauseRename = { target, gate: gate.promise };
+      if (file === "events.jsonl")
+        writeFileSync(target, JSON.stringify(terminal()).slice(0, 80), { flag: "a" });
+      const done = f.publish();
+      const temporary = () => pool.renames.find(([, to]) => to === target)?.[0];
+      const fetch = (relative: string, unpublished: boolean) =>
+        readArtifact({ kind: "fetch", root: f.runDir, runArtifact: true, relative, unpublished });
+      const hidden = (name: string, unpublished: boolean) => {
+        expect.soft(listArtifacts(f.runDir, true).map((x) => x.path)).not.toContain(name);
+        expect.soft(fetch("./" + name, unpublished).kind).toBe("error");
+      };
+      try {
+        await vi.waitFor(() => expect(temporary()).toBeDefined());
+        expect(f.files.pending("job")).toBe(true);
+        expect(readFileSync(temporary()!, "utf8")).toContain("harness_failed");
+        hidden(relative(f.runDir, temporary()!).split(sep).join("/"), true);
+      } finally {
+        gate.resolve();
+        await done;
+      }
+      expect(existsSync(temporary()!)).toBe(false);
+      writeFileSync(temporary()!, "orphan");
+      hidden(relative(f.runDir, temporary()!).split(sep).join("/"), false);
+      expect(fetch(file, false).kind).toBe("body");
+    },
+  );
+
+  it("repairs a torn terminal in one pass after the first commit", async () => {
     const f = await fixture();
     const created = readFileSync(join(f.runDir, "events.jsonl"), "utf8");
     // A crash left a prefix of the terminal line without its newline.
     const line = JSON.stringify(terminal());
     writeFileSync(join(f.runDir, "events.jsonl"), created + line.slice(0, 80));
     await f.commands.stageTerminal("job", terminal(), telemetry());
-    expect(f.temps()).toHaveLength(2);
-    expect(f.commands.persistTerminal("job", terminal(), telemetry())).toEqual({
-      state: "materialized",
-    });
-    expect(f.writes().filter((write) => write.purpose === "terminal_log")).toEqual([
-      expect.objectContaining({ staged: true, written: true }),
-    ]);
+    expect(f.temps()).toEqual([]);
+    expect(pool.wholeReads).toEqual([]);
+    await f.publish();
+    expect(pool.wholeReads.filter((path) => path.endsWith("events.jsonl"))).toHaveLength(1);
     expect(readFileSync(join(f.runDir, "events.jsonl"), "utf8")).toBe(`${created}${line}\n`);
     expect(f.temps()).toEqual([]);
   });
@@ -272,31 +382,42 @@ describe("terminal receipts and bodies are written off the request thread before
     const f = await fixture();
     await f.commands.stageTerminal("job", terminal(), telemetry());
     f.commands.update("job", { startedAt: "2026-11-02T00:00:00.500Z" });
-    expect(f.commands.persistTerminal("job", terminal(), telemetry())).toEqual({
-      state: "materialized",
-    });
+    await f.publish();
+    expect(pool.wholeReads.filter((path) => path.endsWith("events.jsonl"))).toHaveLength(1);
     expect(f.commands.get("job")).toMatchObject({
       state: "failed",
       startedAt: "2026-11-02T00:00:00.500Z",
     });
   });
 
-  it("writes on the request thread what changed after staging and drops the stale temp", async () => {
+  it.each(["EXDEV", "ENOENT"])("retries a sibling rename on the pool after %s", async (code) => {
+    const f = await fixture();
+    await f.commands.stageTerminal("job", terminal(), telemetry());
+    pool.renameError = code;
+    await f.publish();
+    const target = join(f.runDir, "final", "run_facts.yaml");
+    expect(pool.renames.map(([, to]) => to)).toEqual([target, target]);
+    expect(JSON.parse(readFileSync(target, "utf8"))).toEqual(facts());
+    expect(f.temps()).toEqual([]);
+  });
+
+  it("writes changed facts through a sibling temp on the pool", async () => {
     const f = await fixture();
     await f.commands.stageTerminal("job", terminal(), telemetry());
     const changed = terminal("2026-11-02T00:00:01.000Z");
-    expect(f.commands.persistTerminal("job", changed, telemetry())).toEqual({
-      state: "materialized",
-    });
-    const receipts = f.writes().filter((write) => write.purpose === "terminal_receipt");
-    expect(receipts).toEqual([expect.not.objectContaining({ staged: true })]);
-    expect(receipts[0]).toMatchObject({ written: true });
+    await f.publish(changed);
+    expect(pool.renames).toEqual([
+      [
+        expect.stringContaining(join(f.runDir, "final", ".run_facts.yaml.")),
+        join(f.runDir, "final", "run_facts.yaml"),
+      ],
+    ]);
     const receipt = parseYaml(readFileSync(join(f.runDir, "final", "run_facts.yaml"), "utf8"));
     expect(validateRunFactsInvariants(receipt)).toEqual(facts("2026-11-02T00:00:01.000Z"));
     expect(f.temps()).toEqual([]);
   });
 
-  it("reclaims staged temps and bodies after a crash before the terminal commit", async () => {
+  it("reclaims staged bodies after a crash before the terminal commit", async () => {
     const f = await fixture();
     const log = join(f.runDir, "events.jsonl");
     const original = readFileSync(log);
@@ -323,7 +444,7 @@ describe("terminal receipts and bodies are written off the request thread before
     if (process.platform === "win32") expect(killed.status, killed.stderr).toBe(1);
     else expect(killed.signal, killed.stderr).toBe("SIGKILL");
     const staged = f.temps();
-    expect(staged).toHaveLength(1);
+    expect(staged).toEqual([]);
     const bodies = readdirSync(f.blobs.dir).filter((name) => !name.endsWith(".tmp"));
     expect(bodies.length).toBeGreaterThan(0);
     const store = await EngineStore.open({
@@ -350,4 +471,27 @@ describe("terminal receipts and bodies are written off the request thread before
     expect(report.removedBlobs.sort()).toEqual([...bodies].sort());
     expect(readdirSync(f.blobs.dir)).toEqual([]);
   });
+});
+
+it("never reads a large request across staging and both commits", async () => {
+  const f = await fixture();
+  const input = { mode: "agent", prompt: "p".repeat(100_000) };
+  f.commands.accept({ id: "large", params: input, idempotencyKey: "large", clientId: "fixture" });
+  f.commands.update("large", {
+    state: "running",
+    runId: "large",
+    taskId: "task",
+    runDir: f.runDir,
+  });
+  const event = terminal();
+  event.run_id = "large";
+  event.payload["run_facts"] = { ...facts(), run_id: "large" };
+  writeFileSync(join(f.runDir, "events.jsonl"), "");
+  const read = vi.spyOn(f.blobs, "read");
+  await f.commands.stageTerminal("large", event, null);
+  const saved = f.commands.persistTerminal("large", event, null);
+  if (saved.state !== "publishing") throw saved.error;
+  await saved.completion;
+  expect(read).not.toHaveBeenCalled();
+  expect(f.commands.get("large")?.params).toEqual(input);
 });

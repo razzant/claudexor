@@ -36,7 +36,7 @@
  * `run-deadline-faults-claims.test.ts` and `run-deadline-faults-io.test.ts`
  * (they run side by side); the harness is `test-support/run-deadline-faults.ts`.
  */
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -682,18 +682,17 @@ describe("run-deadline/1 under faults: the SQL terminal and the deadline", () =>
           const runId = `run-${ctx.jobId}`;
           ctx.onRunStart({ runId, taskId: `task-${ctx.jobId}`, runDir: join(root, "run") });
           const owner = sql.graph.commands.findById(ctx.jobId)!;
-          const files = (
-            owner as unknown as { options: { terminalFiles: { materialize(id: string): void } } }
-          ).options.terminalFiles;
+          mkdirSync(join(root, "run", "final"), { recursive: true });
+          const files = sql.graph.terminalFiles;
           const real = files.materialize.bind(files);
-          files.materialize = (id: string) => {
+          files.materialize = async (id, commit) => {
             noticesAtWrite.push(notified);
             time.advance(1_500); // the materialization ends past the deadline
             if (materialization === "failing") throw new Error("materialization failed");
-            real(id);
+            await real(id, commit);
           };
           time.advance(1_000);
-          persisted = owner.persistTerminal(
+          const saved = owner.persistTerminal(
             ctx.jobId,
             terminalEvent(runId, ctx.jobId),
             null,
@@ -702,6 +701,11 @@ describe("run-deadline/1 under faults: the SQL terminal and the deadline", () =>
               ctx.deadlineScope?.terminalCommitted();
             },
           );
+          persisted = saved;
+          if (saved.state === "pending") throw saved.error;
+          await saved.completion.catch((error) => {
+            throw Object.assign(error, { code: "terminal_recovery_required" });
+          });
           return { lifecycle: "succeeded" };
         },
       });
@@ -719,9 +723,11 @@ describe("run-deadline/1 under faults: the SQL terminal and the deadline", () =>
         expect(notified, "told once, at the commit").toBe(1);
         expect(noticesAtWrite[0]).toBe(1);
         expect(time.clock.wallNow()).toBeGreaterThan(Date.parse(deadlineAt));
-        expect(persisted).toMatchObject({
-          state: materialization === "failing" ? "pending" : "materialized",
-        });
+        expect(persisted).toMatchObject({ state: "publishing" });
+        const { completion } = persisted as { completion: Promise<void> };
+        if (materialization === "failing")
+          await expect(completion).rejects.toThrow("materialization failed");
+        else await completion;
         expect(await client.runDeadline(job.id, { action: "read" })).toMatchObject({
           state: "closed",
           at: deadlineAt,

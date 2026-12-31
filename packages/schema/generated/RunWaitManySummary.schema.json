@@ -56,7 +56,8 @@
               "enum": [
                 "not_found",
                 "snapshot_unavailable",
-                "not_observed"
+                "not_observed",
+                "terminal_recovery_required"
               ]
             }
           },

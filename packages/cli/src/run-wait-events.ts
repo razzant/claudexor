@@ -108,18 +108,22 @@ export async function observeRunEvents(
       return true;
     }
     if (data.length === 0) return false;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(data.join("\n"));
+    } catch {
+      return omit("invalid_event");
+    }
+    if (name === "error") {
+      const error = controlProblemError(503, raw, "Run event stream failed.");
+      if (error.code === "terminal_recovery_required") throw error;
+    }
     const seq = streamId(id);
     if (!Number.isSafeInteger(seq) || seq <= 0) return omit("invalid_event");
     if (seq <= result.nextSeq) return false;
     if (!plan.live && seq > plan.fence) {
       result.stop = "ready";
       return true;
-    }
-    let raw: unknown;
-    try {
-      raw = JSON.parse(data.join("\n"));
-    } catch {
-      return omit("invalid_event");
     }
     const parsed = RunEvent.safeParse(raw);
     if (!parsed.success || (parsed.data.seq !== undefined && parsed.data.seq !== seq))

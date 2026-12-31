@@ -1,4 +1,4 @@
-import { isTerminalLifecycle } from "./status-projection.js";
+import { isTerminalLifecycle, needsTerminalRecovery } from "./status-projection.js";
 
 /**
  * The ONE admission rule of the `continueFrom` run chain (INTERFACES §1),
@@ -11,6 +11,8 @@ import { isTerminalLifecycle } from "./status-projection.js";
 export interface ContinuationRecord {
   id: string;
   state: string;
+  errorCode?: string;
+  error?: string;
   runId?: string;
   params?: unknown;
 }
@@ -18,6 +20,7 @@ export interface ContinuationRecord {
 export type ContinuationRefusalCode =
   | "continue_from_with_thread"
   | "predecessor_unknown"
+  | "terminal_recovery_required"
   | "predecessor_live"
   | "continuation_superseded"
   | "continue_from_unsupported";
@@ -126,6 +129,16 @@ export function continuationRefusal<R extends ContinuationRecord>(
     };
   }
   const predecessor = continuationPredecessor(from, records);
+  if (predecessor && needsTerminalRecovery(predecessor)) {
+    const runId = predecessor.runId ?? predecessor.id;
+    return {
+      code: "terminal_recovery_required",
+      status: 409,
+      message: predecessor.error ?? `Run ${runId} needs recovery`,
+      requiredAction: "Restore storage and restart the daemon before continuing.",
+      context: { runId },
+    };
+  }
   // A queued job has no run yet but will: it is live, not unknown.
   if (predecessor && !isTerminalLifecycle(predecessor.state)) {
     const runId = predecessor.runId ?? predecessor.id;

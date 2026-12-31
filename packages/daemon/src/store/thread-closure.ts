@@ -213,7 +213,7 @@ export function readThreadClosure(store: ClosureReader, threadId: string): Threa
     "SELECT * FROM deferred_message WHERE predecessor_job_id=?1 OR successor_job_id=?1",
   );
   const pendingFiles = store.prepare(
-    "SELECT 1 FROM effect_obligation WHERE kind='terminal_files' AND key=? AND state='pending'",
+    "SELECT 1 FROM effect_obligation WHERE kind='terminal_files' AND key=?",
   );
   const seenDrafts = new Set<string>();
   for (const row of ordered) {
@@ -287,7 +287,7 @@ export function readThreadClosure(store: ClosureReader, threadId: string): Threa
       holds.push({
         code: "closure_not_quiescent",
         subject: row.run_id,
-        message: `run ${row.run_id} is terminal but its final files are not yet written`,
+        message: `run ${row.run_id} still awaits publication or sync of its final files`,
       });
     const decision = decisions.get(row.run_id) as { body: Uint8Array } | undefined;
     if (decision) {

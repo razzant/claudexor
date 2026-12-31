@@ -295,7 +295,8 @@ describe("bulk projection leaves the HTTP control plane available", () => {
     expect(snapshot.pendingInteractions.map((row) => row.interactionId)).toEqual(["replacement"]);
     expect(snapshot.summary.state).toBe("running");
     expect(snapshot.primaryOutput?.text).toBe("Complete terminal answer.\n");
-    expect(snapshot.timeline.at(-1)?.type).toBe("run.completed");
+    expect(snapshot.timeline.at(-1)?.type).toBe("output.ready");
+    expect(snapshot.timeline.some((row) => row.type === "run.completed")).toBe(false);
     const stream = await api.get("/v2/runs/run-one/events", {
       "Last-Event-ID": String(snapshot.lastSeq),
     });

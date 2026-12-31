@@ -79,7 +79,10 @@ export interface CommandStorePort {
   ): JobRecord;
   prune(ids: readonly string[]): void;
   prunedScopeRoots(): string[];
-  recoverDurableTerminal(id: string): JobRecord | null;
+  recoverDurableTerminal(
+    id: string,
+    caller?: "runner",
+  ): JobRecord | null | Promise<JobRecord | null>;
   flushed(): Promise<void>;
   /** Off-loop staging of the bodies `accept` will own (stores with file bodies only). */
   stageAcceptance?(input: AcceptCommand): Promise<void>;

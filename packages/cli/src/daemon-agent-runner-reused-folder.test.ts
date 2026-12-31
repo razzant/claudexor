@@ -522,7 +522,7 @@ describe.skipIf(process.platform === "win32")("a start in a reused folder (#888)
     const job: JobRecord = { id: "job-next", state: "running", params: message, createdAt: "" };
     const turns: Array<Record<string, unknown>> = [];
     reportPreRunRefusal(
-      settleJobError({
+      await settleJobError({
         thrown,
         record: job,
         aborted: stop.signal.aborted,

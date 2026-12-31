@@ -14,7 +14,7 @@ import { readTextArtifact, safeReadStructuredArtifact } from "./run-artifact-rea
 import { controlRunResult } from "./run-delivery-state.js";
 import { lstatSync, readdirSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import { lastRunEventSeq } from "@claudexor/event-log";
+import { lastRunEventSeq, terminalTypeOf } from "@claudexor/event-log";
 import { executionFactsOf } from "@claudexor/workspace";
 import { isVanishedErrno, safeArtifactPath } from "./artifact-paths.js";
 
@@ -318,6 +318,7 @@ export function detailFor(
   // prefix between requests, so a repeated detail parses only appended lines.
   const facts = readRunEventFacts(rec);
   const summary = summarizeRun(rec, facts);
+  const expected = expectedRunFacts(rec);
   // applyEligibility is non-null exactly when the run has an applyable patch —
   // the authoritative "something to apply" banner signal (a convergence patch
   // may carry kind:patch with no meta.result_kind, so result.kind alone would
@@ -327,7 +328,7 @@ export function detailFor(
     summary.outcomeFacts ?? null,
     operator !== null,
     () => applyEligibilityFor(rec, operator),
-    expectedRunFacts(rec),
+    expected,
   );
   const planProjection = planProjectionFor(rec, summary.mode);
   const telemetry = safeReadStructuredArtifact(rec, "final/telemetry.yaml", RunTelemetry);
@@ -363,7 +364,7 @@ export function detailFor(
       hasApplyableChange: applyEligibility !== null,
     }),
     lastSeq,
-    artifacts: rec.runDir ? listArtifacts(rec.runDir, true) : [],
+    artifacts: rec.runDir ? listArtifacts(rec.runDir, true, expected.unpublished) : [],
     primaryOutput: retentionProblem
       ? { kind: "diagnostic", path: "events.jsonl", text: retentionProblem }
       : primaryOutput(rec, summary.mode, failure, runFacts, {
@@ -371,11 +372,13 @@ export function detailFor(
           earlierAssistantOutputFact: facts.earlierAssistantOutputFact,
         }),
     // #307: the terminal's recorded outcome; a pointer only while its document has that size.
-    ...(includeFinalMessages ? { finalMessages: readRunFinalMessages(rec, facts) } : {}),
+    ...(includeFinalMessages
+      ? { finalMessages: expected.unpublished ? null : readRunFinalMessages(rec, facts) }
+      : {}),
     ...(includeAttachmentReads ? attachmentReadFact(facts) : {}),
     timeline: timelineEvents(rec, facts.timeline, facts.integrity, {
       includeTimelineFacts: includeTimelineFacts === true,
-    }),
+    }).filter((row) => !expected.unpublished || !terminalTypeOf(row.type)),
     budget: budgetSnapshot(rec, decision, facts),
     finalSummary: boundedArtifactText(rec, "final/summary.md"),
     decision,

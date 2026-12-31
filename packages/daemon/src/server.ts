@@ -545,7 +545,7 @@ export class DaemonServer {
       await commandStoreForId(this.commands, id)?.stageUpdate?.(id, patch);
       rec = this.updateRecord(rec, patch);
     } catch (thrown) {
-      rec = settleJobError({
+      rec = await settleJobError({
         thrown: this.deadlines.unboundExpiryError(controller.signal, rec) ?? thrown,
         record: rec,
         aborted: controller.signal.aborted,

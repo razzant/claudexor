@@ -18,9 +18,14 @@ import {
   workspacePreparationSummary,
 } from "@claudexor/schema";
 import { print, printJsonLine } from "./cli-io.js";
-import { CliError, handshakeRefusalError, NoDaemonReply } from "./cli-error.js";
+import {
+  CliError,
+  controlProblemError,
+  handshakeRefusalError,
+  NoDaemonReply,
+} from "./cli-error.js";
 import { consumeHandshakeIdentity, recordEngineSkew, type EngineIdentity } from "./engine-skew.js";
-import { answerInteractionFromTty, asyncDelivery } from "./interaction-prompt.js";
+import { createInteractionQueue, asyncDelivery } from "./interaction-prompt.js";
 export { collectInteractionAnswers } from "./interaction-prompt.js";
 
 /** Lifecycle-only exit policy (D8), including successful runs that need review. */
@@ -288,6 +293,7 @@ import {
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
+  CONTROL_OBSERVATION_RECOVERY_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_PROTOCOL_MAJOR,
   CONTROL_QUOTA_SOURCES_HEADER,
@@ -324,6 +330,7 @@ export function controlApiFetch(
     headers.set(CONTROL_ROUTE_RECEIPT_HEADER, "1");
     headers.set(CONTROL_QUOTA_SOURCES_HEADER, "1");
     headers.set(CONTROL_FAILURE_CODES_HEADER, failureCodesByConnection.get(addr) ?? "2");
+    headers.set(CONTROL_OBSERVATION_RECOVERY_HEADER, "1");
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
     headers.set(CONTROL_ACCOUNT_ORDER_HEADER, "1");
     headers.set(CONTROL_ACCOUNT_POLICY_HEADER, "1");
@@ -401,23 +408,17 @@ export async function followRun(
   json: boolean,
   addr: ControlApiAddress,
   standalone?: DaemonClient,
+  onOpen?: () => void,
 ): Promise<StreamTerminal> {
   let terminal: StreamTerminal | undefined;
   let damaged = false;
   let lastSeq = 0;
   const maxReconnects = 5;
   let refused = 0;
-  const promptControllers = new Map<
-    string,
-    { controller: AbortController; ev: Record<string, unknown>; async: boolean }
-  >();
-  let promptTail = Promise.resolve();
-  const stopPrompts = () => {
-    for (const prompt of promptControllers.values()) prompt.controller.abort();
-  };
-  const finish = async (loss = "stream ended without a terminal event") => {
-    stopPrompts();
-    await promptTail;
+  const prompts = createInteractionQueue(controlApiFetch, addr, runId);
+  const finish = async (loss: string | CliError = "stream ended without a terminal event") => {
+    await prompts.stop();
+    if (loss instanceof CliError) throw loss;
     if (!terminal && damaged) loss = `damaged event frame. ${loss}`;
     if (!terminal) throw new CliError("operational", loss, { code: "run_observation_lost" });
     if (damaged) {
@@ -426,37 +427,6 @@ export async function followRun(
         process.stderr.write("claudexor: damaged event frame. Run output may be incomplete.\n");
     }
     return terminal;
-  };
-  const queueInteractionPrompt = (ev: Record<string, unknown>) => {
-    const interactionId = eventInteractionId(ev);
-    if (!interactionId || promptControllers.has(interactionId)) return;
-    const async = asyncDelivery(ev["payload"]);
-    // Set aside async prompts while a blocking question owns stdin.
-    const setAside: Record<string, unknown>[] = [];
-    if (!async)
-      for (const [id, open] of promptControllers) {
-        if (!open.async) continue;
-        promptControllers.delete(id);
-        open.controller.abort({ kind: "yield_to_blocking" });
-        setAside.push(open.ev);
-      }
-    const controller = new AbortController();
-    promptControllers.set(interactionId, { controller, ev, async });
-    const runPrompt = async () => {
-      try {
-        if (!controller.signal.aborted) {
-          await answerInteractionFromTty(controlApiFetch, addr, runId, ev, controller.signal);
-        }
-      } catch {
-        // Prompt delivery is best effort. Keep following the run.
-      } finally {
-        if (promptControllers.get(interactionId)?.controller === controller) {
-          promptControllers.delete(interactionId);
-        }
-      }
-    };
-    promptTail = promptTail.then(runPrompt, runPrompt);
-    for (const later of setAside) queueInteractionPrompt(later);
   };
   // Keep formatter deduplication across Last-Event-ID reconnects.
   const formatLine = createRunEventLineFormatter();
@@ -475,6 +445,8 @@ export async function followRun(
       damaged = true;
       return "continue";
     }
+    if (name === "error" && ev["code"] === "terminal_recovery_required")
+      throw controlProblemError(503, ev, "Restore storage and restart the daemon.");
     const type = ev["type"];
     let correction: string | undefined;
     if (type === "run.completed" || type === "run.failed" || type === "run.blocked") {
@@ -491,7 +463,7 @@ export async function followRun(
         damaged = true;
         return "continue";
       }
-      stopPrompts();
+      void prompts.stop();
       if (job) {
         const out = mergeDaemonRunOutcome(
           { jobId: runId, runId: id, runDir: "", status, outcomeFacts: facts },
@@ -509,23 +481,7 @@ export async function followRun(
     if (!json) {
       const line = correction ?? formatLine(ev);
       if (line) print(line);
-    }
-    // A discard reports a lost reply. It can arrive after the next prompt opens.
-    if (
-      type === "interaction.answered" ||
-      type === "interaction.timeout" ||
-      type === "interaction.withdrawn"
-    ) {
-      const interactionId = eventInteractionId(ev);
-      if (interactionId) {
-        promptControllers
-          .get(interactionId)
-          ?.controller.abort({ kind: "interaction_resolved", event: type });
-      }
-    }
-    if (type === "interaction.requested" && !json) {
-      // Awaiting stdin here would block the very event that closes the prompt.
-      queueInteractionPrompt(ev);
+      prompts.observe(ev);
     }
     return "continue";
   };
@@ -557,7 +513,12 @@ export async function followRun(
       continue;
     }
     if (res.status === 404) return finish(`no such run '${runId}'`);
+    if (res.status === 503) {
+      const error = controlProblemError(503, await res.json().catch(() => null), "Run unavailable");
+      if (error.code === "terminal_recovery_required") return finish(error);
+    }
     if (!res.ok || !res.body) continue;
+    onOpen?.();
     const decoder = new TextDecoder();
     let buffer = "";
     let dataLines: string[] = [];
@@ -581,7 +542,8 @@ export async function followRun(
           else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
         }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof CliError) return finish(error);
       /* mid-stream transport drop — fall through to reconnect */
     }
     if (terminal) return finish();
@@ -589,11 +551,4 @@ export async function followRun(
   if (standalone && refused === maxReconnects + 1)
     return finish(`Follow request was not sent. All ${refused} connections were refused.`);
   return finish(`stream lost after ${maxReconnects} reconnects (no terminal event observed)`);
-}
-
-function eventInteractionId(ev: Record<string, unknown>): string | null {
-  const payload = ev["payload"];
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  const interactionId = (payload as Record<string, unknown>)["interaction_id"];
-  return typeof interactionId === "string" && interactionId.length > 0 ? interactionId : null;
 }

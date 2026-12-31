@@ -73,6 +73,7 @@ export class EventLog {
   private terminalCommittedFlag = false;
   private terminalCommitInProgress = false;
   private terminalWriterPoisoned = false;
+  private publication?: Promise<RunEvent>;
   private terminalPersistence?: TerminalPersistenceHook;
   private terminalStaging?: TerminalStagingHook;
   /** A terminal is being committed through `emitTerminal`; ordinary events may append. */
@@ -122,27 +123,19 @@ export class EventLog {
     if (!this.terminalCommittedFlag) activeEventLogs.set(this.path, this);
   }
 
-  /**
-   * Unregister this log as the live writer for its path. Out-of-band
-   * appenders fall back to file-tail stamping afterwards, and this log no
-   * longer emits, so no in-memory counter competes with the file's (#704). With
-   * lines still in flight, the log stays registered until the last one lands
-   * or is lost, so nobody stamps from a file that is still short. A poisoned
-   * writer stays registered as the path's fence until recovery releases it.
-   */
+  /** Out-of-band writers can stamp from the file tail only after the last
+   * queued line lands and terminal publication or recovery releases the path. */
   dispose(): void {
     if (this.terminalWriterPoisoned && !this.terminalCommittedFlag) return;
-    if (this.unlanded?.length) {
+    if (this.terminalStaged || this.terminalCommitInProgress || this.unlanded?.length) {
       this.disposeWhenLanded = true;
       return;
     }
     if (activeEventLogs.get(this.path) === this) activeEventLogs.delete(this.path);
   }
 
-  /** Hold the one terminal event while a Delegate parent drains children.
-   * Non-terminal events (notably aggregate budget.cash) continue to append and
-   * therefore remain ordered before the eventual final event. The hold stays
-   * until a terminal commits; only `emitTerminal` commits a held terminal. */
+  /** Hold the terminal until the Delegate drain's last budget.cash lands.
+   * Only emitTerminal commits the held event. */
   deferTerminal(): void {
     this.deferTerminalEvents = true;
   }
@@ -175,6 +168,12 @@ export class EventLog {
     return this.terminalCommittedFlag;
   }
 
+  /** @internal Late message receipts wait for the committed file tail. */
+  terminalPublication(): Promise<RunEvent> | undefined {
+    return this.publication;
+  }
+
+  /** A log with a persistence hook commits only through emitTerminal. */
   setTerminalPersistence(hook: TerminalPersistenceHook): void {
     this.terminalPersistence = hook;
   }
@@ -325,23 +324,10 @@ export class EventLog {
     this.dispose();
   }
 
-  /**
-   * The terminal commit, with its durable bytes staged first when a staging
-   * hook is set. The terminal is prepared synchronously (canonical type,
-   * receipt and outcome frozen), the staging hook writes its bytes off the
-   * request thread, and the unchanged synchronous commit adopts them. While
-   * this runs another terminal is refused as in progress, and an ordinary
-   * event (an audit, a live-message receipt) appends before the terminal,
-   * which then takes the next seq and keeps the time its verdict was prepared.
-   * A staging failure leaves the writes to the commit. This commits a held
-   * terminal too; it never holds one.
-   *
-   * A queued log first settles every ordered append under its run directory,
-   * prepares its output, settles again, and only then freezes the rollback
-   * boundary and prepares the terminal; after staging it settles until its own
-   * queue is empty. An inline log without a staging hook commits before this
-   * function first yields.
-   */
+  /** Drain queued writes before preparation and again after staging. Ordinary
+   * events during staging take earlier seqs without changing the verdict.
+   * Without staging or a queue, commit before yielding. After commit hold the
+   * writer until the sink finishes publishing the receipt and terminal. */
   async emitTerminal(
     type: TerminalRunEventType,
     payload: Record<string, unknown> = {},
@@ -351,7 +337,8 @@ export class EventLog {
     const queued = this.unlanded;
     this.assertEmittable();
     if (this.terminalStaged) throw new Error("run terminal event commit is already in progress");
-    if (!stage && !queued) return this.commitNow(type, payload, publish);
+    if (!stage && !queued && !this.terminalPersistence)
+      return this.commitNow(type, payload, publish);
     // Raised before the first await, so no callback during it commits a terminal.
     this.terminalStaged = true;
     try {
@@ -387,9 +374,11 @@ export class EventLog {
         this.rollbackTerminal(eventFileBytes(this.path), terminal.prepared, error);
       }
       this.terminalStaged = false;
-      return this.commitTerminal(terminal, publish, revised);
+      const event = this.commitTerminal(terminal, publish, revised);
+      return this.publication ?? event;
     } finally {
       this.terminalStaged = false;
+      if (this.disposeWhenLanded) this.dispose();
     }
   }
 
@@ -410,17 +399,16 @@ export class EventLog {
     return orderedAppender.settledUnder(dirname(this.path));
   }
 
-  /** The synchronous terminal commit. A queued log refuses it while a line is in
-   * flight, since the terminal line would land ahead of it (a programming-error
-   * fence: every queued run commits its terminal through `emitTerminal`). */
+  /** Only an idle writer without an external terminal sink may commit inline. */
   private commitNow(
     terminalType: TerminalRunEventType,
     payload: Record<string, unknown>,
     publish: boolean,
   ): RunEvent {
+    if (this.terminalPersistence)
+      throw new Error("a terminal persistence hook requires emitTerminal");
     assertNoPendingEventWrites(this.unlanded);
-    // Derived output may announce its file before the terminal sequence/receipt
-    // is frozen. Deferred terminals reach this only when they are flushed.
+    // Derived output may announce its file before the terminal seq is frozen.
     this.finalMessagesCurrent = true;
     this.prepareOutput?.(terminalType, payload);
     const revised = this.finalMessagesCurrent ? undefined : this.refreshFinalMessages?.();
@@ -463,13 +451,9 @@ export class EventLog {
     // Snapshot before terminal preparation: the hook may materialize sibling
     // artifacts, but the event file rollback boundary is the pre-hook state.
     const previousBytes = eventFileBytes(this.path);
-    // Fence every re-entrant emit before the preparation hook, append, and
-    // durable sink form one terminal commit. The fence is released only by
-    // a complete rollback or after the terminal fully commits.
+    // Fence re-entrant emits during preparation and again at commit.
     this.terminalCommitInProgress = true;
-    // Validate the exact event before terminal preparation can
-    // materialize a receipt for it. Keep the hook registered until the event
-    // itself is durable so an append failure can retry the entire commit.
+    // Keep the hook until commit so a rollback can retry the entire preparation.
     try {
       prepared = this.beforeTerminal?.(terminalType, event.payload);
       // Terminal preparation may canonicalize facts after consulting immutable
@@ -504,6 +488,13 @@ export class EventLog {
         this.rollbackTerminal(previousBytes, prepared, error);
       }
       if (persisted.state === "pending") this.poisonAfterDurableCommit(persisted.error);
+      if (persisted.state === "publishing") {
+        this.publication = persisted.completion.then(
+          () => this.finishTerminal(event, publish),
+          (error) => this.poisonAfterDurableCommit(error),
+        );
+        return event;
+      }
     } else {
       let durableAuthorityCommitted = false;
       try {
@@ -520,10 +511,14 @@ export class EventLog {
         this.rollbackTerminal(previousBytes, prepared, error);
       }
     }
+    return this.finishTerminal(event, publish);
+  }
+
+  private finishTerminal(event: RunEvent, publish: boolean): RunEvent {
+    this.publication = undefined;
     this.nextSeq += 1;
     this.landedSeq = event.seq ?? this.landedSeq;
-    // The durable journal, canonical prepared receipt, and per-run event are
-    // now one committed terminal unit. Only now may observers see it.
+    // Only now may observers see the terminal.
     this.terminalCommittedFlag = true;
     this.deferredTerminal = null;
     this.terminalCommitInProgress = false;
@@ -537,12 +532,10 @@ export class EventLog {
     this.terminalWriterPoisoned = true;
     this.terminalCommitInProgress = false;
     this.beforeTerminal = undefined;
-    // CommandStore repairs the per-run tail synchronously from the accepted
-    // journal terminal. Release the strong live-writer reference once that
-    // repair becomes visible; appendRunEvent also performs this check inline.
-    setImmediate(() => {
-      this.releaseRecoveredTerminalFence();
-    }).unref?.();
+    this.publication = undefined;
+    // Legacy onPersist repairs inline. SQL signals recovery explicitly below.
+    if (!this.terminalPersistence)
+      setImmediate(() => this.releaseRecoveredTerminalFence()).unref?.();
     throw Object.assign(
       new AggregateError(
         [originalError],
@@ -550,6 +543,7 @@ export class EventLog {
       ),
       {
         code: "terminal_recovery_required",
+        releaseRecoveredWriter: () => this.releaseWriter(),
         status: 503,
         retryable: false,
       },
@@ -558,16 +552,19 @@ export class EventLog {
 
   /** @internal Release a poisoned live owner once journal recovery repairs its tail. */
   releaseRecoveredTerminalFence(): boolean {
-    if (!this.terminalWriterPoisoned || !terminalEventInFile(this.path)) return false;
-    this.terminalCommittedFlag = true;
-    this.dispose();
+    // Only the SQL publisher knows that its second commit succeeded.
+    if (this.terminalPersistence || !this.terminalWriterPoisoned || !terminalEventInFile(this.path))
+      return false;
+    this.releaseWriter();
     return true;
   }
 
-  /** No queued byte lies past the cut: `emitTerminal` freezes `previousBytes`
-   * and commits only after a settle, and rolls a failed settle back at the
-   * current size; `commitNow` refuses a queued log with lines in flight.
-   * Landed bytes past the cut are truncated. */
+  private releaseWriter(): void {
+    this.terminalCommittedFlag = true;
+    this.dispose();
+  }
+
+  /** After a drain only landed bytes can lie past the rollback boundary. */
   private rollbackTerminal(
     previousBytes: number | null,
     prepared: PreparedTerminalEvent | void,
@@ -586,6 +583,7 @@ export class EventLog {
       );
     }
     this.terminalCommitInProgress = false;
+    if (this.disposeWhenLanded) this.dispose();
     throw originalError;
   }
 

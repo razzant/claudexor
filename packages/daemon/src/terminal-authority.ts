@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { TextDecoder } from "node:util";
 import { POST_TERMINAL_AUDIT_EVENT_TYPES } from "./journaled-run-events.js";
 import {
@@ -18,7 +18,7 @@ import type { JobRecord } from "./server.js";
  * check so a skipped repair never skips authority validation.
  */
 export function recoveredTerminalFacts(
-  record: JobRecord,
+  record: Pick<JobRecord, "runId" | "taskId" | "runDir">,
   terminal: RunEvent,
 ): { facts: RunFacts; terminalSeq: number } {
   if (!record.runId || !record.taskId || !record.runDir) {
@@ -64,10 +64,27 @@ export function terminalCommandResult(record: JobRecord, facts: RunFacts) {
   };
 }
 
+/** The command record a durable terminal settles, derived from its RunFacts. */
+export function terminalRecord(current: JobRecord, event: RunEvent) {
+  const { facts } = recoveredTerminalFacts(current, event);
+  return {
+    ...current,
+    error: undefined,
+    errorCode: undefined,
+    errorStatus: undefined,
+    errorRetryable: undefined,
+    errorRequiredActions: undefined,
+    errorContext: undefined,
+    state: facts.outcome.lifecycle,
+    finishedAt: event.ts,
+    result: terminalCommandResult(current, facts),
+  } satisfies JobRecord;
+}
+
 /** ENOENT-tolerant lstat: retention may have legitimately reclaimed the path. */
-export function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+export async function lstatOrNull(path: string) {
   try {
-    return lstatSync(path);
+    return await lstat(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -142,45 +159,6 @@ export function normalizedTerminalEvents(
   return normalizedEvents;
 }
 
-/**
- * Whether a per-run log ending with `tail` (all of it when `whole`) will only
- * need the terminal appended: newline-terminated, its last line a canonical
- * event of this run, before the terminal's seq and not itself a terminal. A
- * hint for staging only (the earlier lines are not checked); the commit's full
- * `normalizedTerminalEvents` pass stays the authority.
- */
-export function tailExpectsAppend(
-  tail: Buffer,
-  whole: boolean,
-  terminal: RunEvent,
-  terminalSeq: number,
-): boolean {
-  if (tail.length === 0) return whole;
-  if (tail.at(-1) !== 0x0a) return false;
-  const start = tail.lastIndexOf(0x0a, tail.length - 2) + 1;
-  if (start === 0 && !whole) return false;
-  try {
-    const line = new TextDecoder("utf-8", { fatal: true }).decode(
-      tail.subarray(start, tail.length - 1),
-    );
-    const event = RunEventSchema.parse(JSON.parse(line));
-    return (
-      JSON.stringify(event) === line &&
-      event.run_id === terminal.run_id &&
-      event.task_id === terminal.task_id &&
-      typeof event.seq === "number" &&
-      Number.isSafeInteger(event.seq) &&
-      event.seq > 0 &&
-      event.seq < terminalSeq &&
-      !TERMINAL_EVENT_TYPES.has(event.type)
-    );
-  } catch {
-    return false;
-  }
-}
-
-const TERMINAL_EVENT_TYPES = new Set(["run.completed", "run.failed", "run.blocked"]);
-
 function splitLines(bytes: Buffer): Buffer[] {
   const lines: Buffer[] = [];
   let start = 0;
@@ -227,6 +205,7 @@ export function terminalResultMatches(
     value["runId"] === expected.runId &&
     value["taskId"] === expected.taskId &&
     value["runDir"] === expected.runDir &&
+    value["facts"] !== undefined &&
     hashJson(value["facts"]) === hashJson(expected.facts)
   );
 }

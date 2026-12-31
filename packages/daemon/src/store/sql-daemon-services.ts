@@ -68,6 +68,7 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
     },
     maintenance,
   );
+  terminalFiles.registerRecovery((pid) => threads.commandStore(partitionById(store, pid)!));
   let globalEvents: SqlEventLedger | null = null;
   resources = new SqlResourceStore(store, blobs, obligations, options.log);
   const purgeFiles = new SqlPurgeFiles(store, obligations);
@@ -128,6 +129,7 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
     journalEvents: (partition: string, request?: JournalEventPageRequest) =>
       readJournalEventPage(store, partition, request, blobs),
     async recoverAfterStartup() {
+      terminalFiles.recoverMissingObligations();
       const effects = await obligations.completeOpen();
       // Only generations with unfinished work need recovery. No reconstruction
       // of every project's historical command store on restart.
@@ -140,7 +142,7 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
       for (const { pid } of rows) {
         if (!isServedPid(store, pid)) continue;
         const generation = partitionById(store, pid)!;
-        threads.commandStore(generation).recoverAfterStartup();
+        await threads.commandStore(generation).recoverAfterStartup();
         new SqlInteractionStore(store, threads.ledger(generation)).recoverAfterStartup();
       }
       threads.recoverRunlessTurns();

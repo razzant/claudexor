@@ -76,6 +76,11 @@ describe("discard decision", () => {
     retainForContinuation(env, { runId: "run-d", runDir }, "cancelled");
     const rec: DaemonRunRecord = { id: "job-d", runId: "run-d", state: "cancelled", runDir };
 
+    await expect(
+      discardRunResult({ ...rec, state: "interrupted", errorCode: "terminal_recovery_required" }),
+    ).rejects.toMatchObject({ status: 409, code: "terminal_recovery_required" });
+    expect(readEnvelopeCustody(envelopeBaseOf(env))?.state).toBe("retained");
+    expect(existsSync(env.worktree_path)).toBe(true);
     await expect(discardRunResult(rec)).resolves.toMatchObject({
       accepted: true,
       status: "discarded",
@@ -187,6 +192,10 @@ describe("discard decision", () => {
         join(arbitration, "decision.yaml"),
         stringify(DecisionRecord.parse({ winner: "a01", facts })),
       );
+      await expect(
+        takeRunResult({ ...rec, state: "interrupted", errorCode: "terminal_recovery_required" }),
+      ).rejects.toMatchObject({ status: 409, code: "terminal_recovery_required" });
+      expect(readDeliveryState(rec)).toBeNull();
       await expect(takeRunResult(rec)).rejects.toMatchObject({
         status: 409,
         code: "run_taken_needs_decision",

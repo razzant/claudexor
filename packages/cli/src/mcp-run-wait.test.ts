@@ -724,3 +724,42 @@ describe("bounded durable run observation", () => {
     expect(controlApiFetch).not.toHaveBeenCalled();
   });
 });
+
+it.each(["SSE", "initial 503", "later 503"])(
+  "keeps the terminal recovery problem through MCP %s",
+  async (site) => {
+    const problem = {
+      code: "terminal_recovery_required",
+      message: "ENOSPC. Restore storage and restart.",
+      retryable: false,
+      context: { runId: "run-1", lifecycle: "succeeded", reason: "ENOSPC" },
+      fieldErrors: {},
+      requiredActions: [],
+      evidenceRefs: [],
+    };
+    const http = () => Response.json(problem, { status: 503 });
+    vi.mocked(connectDaemonIfRunning).mockResolvedValue({
+      addr: { baseUrl: "http://local", token: "test" },
+    } as never);
+    const fetch = vi.mocked(controlApiFetch).mockReset();
+    if (site !== "initial 503") {
+      fetch.mockResolvedValueOnce(Response.json(snapshot()));
+      fetch.mockResolvedValueOnce(
+        new Response(
+          site === "SSE" ? `event: error\ndata: ${JSON.stringify(problem)}\n\n` : frame(11),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      );
+    }
+    fetch.mockResolvedValueOnce(http());
+    await expect(
+      mcpSurfaceRunner()({ mode: "__run_wait", runId: "run-1", afterSeq: 10, waitMs: 500 }),
+    ).rejects.toMatchObject({
+      code: problem.code,
+      message: problem.message,
+      context: problem.context,
+      retryable: false,
+    });
+    expect(fetch).toHaveBeenCalledTimes(site === "SSE" ? 2 : site === "initial 503" ? 1 : 3);
+  },
+);

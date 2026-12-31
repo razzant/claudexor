@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ControlRunMessageResponse } from "@claudexor/schema";
+import { safeProblemMessage } from "@claudexor/util";
 import { DaemonControlApiServer } from "@claudexor/control-api";
 import {
   createPartition,
@@ -27,7 +28,7 @@ afterEachClosed(async () => {
 const TEXT = "Please inspect the API first.";
 
 /** One accepted job behind real control HTTP and the real SQL delivery ledger. */
-async function fixture() {
+async function fixture(route: "messages" | "decision" = "messages") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sql-message-")));
   removals.push(() => rmSync(root, { recursive: true, force: true }));
   const store = await EngineStore.open({
@@ -59,8 +60,7 @@ async function fixture() {
         throw new Error("enqueue is not part of this suite");
       },
       status: async (id) => graph.commands.queries.select({ id })[0]!,
-      // The daemon's own addressing: a job id, or its run id once bound.
-      list: async (query) => ("id" in query ? graph.commands.queries.select({ id: query.id }) : []),
+      list: async (query) => graph.commands.queries.publicList(query),
       cancel: async () => ({}),
     },
     services: {
@@ -73,7 +73,7 @@ async function fixture() {
   const { host, port } = await control.start();
   cleanups.push(() => control.stop());
   const post = async (id: string, key: string, body: Record<string, unknown> = { text: TEXT }) => {
-    const response = await fetch(`http://${host}:${port}/v2/runs/${id}/messages`, {
+    const response = await fetch(`http://${host}:${port}/v2/runs/${id}/${route}`, {
       method: "POST",
       headers: {
         authorization: "Bearer fixture",
@@ -109,8 +109,38 @@ async function fixture() {
       .map((line) => JSON.parse(line) as { type: string; payload: { message_id?: string } })
       .filter((row) => row.type.startsWith("message."))
       .map((row) => [row.type, row.payload.message_id]);
-  return { post, bind, send, journaled };
+  return { post, bind, send, journaled, commands };
 }
+
+it.each([
+  ["discard", "short"],
+  ["taken", "short"],
+  ["discard", "long"],
+  ["taken", "long"],
+])("replays the full publication refusal for %s (%s reason)", async (action, length) => {
+  const f = await fixture("decision");
+  f.bind();
+  const reason = safeProblemMessage(length === "short" ? "EIO" : "disk failure ".repeat(200));
+  const context = { runId: "run-msg", lifecycle: "failed", reason };
+  // The run adds recovery instructions to an already bounded cause.
+  const message = `Restore storage and restart. ${reason}`;
+  f.commands.update("job-msg", {
+    state: "interrupted",
+    errorCode: "terminal_recovery_required",
+    error: message,
+    errorContext: context,
+  });
+  const body = action === "taken" ? { action, reason: "captured_result" } : { action };
+  const decide = () => f.post("run-msg", "same-key", body);
+  const first = await decide();
+  expect.soft(first).toMatchObject({
+    status: 409,
+    body: { code: "terminal_recovery_required", message: safeProblemMessage(message), context },
+  });
+  // A fresh decision would now get a different answer.
+  f.commands.update("job-msg", { state: "failed", errorCode: undefined });
+  expect(await decide()).toEqual(first);
+});
 
 const conflict = { status: 409, body: expect.objectContaining({ code: "idempotency_conflict" }) };
 

@@ -547,7 +547,7 @@ describe("bounded SQL thread history", () => {
       run_facts: facts,
     });
     writeFileSync(join(run.runDir, "final/telemetry.yaml"), JSON.stringify(telemetry));
-    f.graph.threads.persistTerminal(
+    const saved = f.graph.threads.persistTerminal(
       "job-0",
       RunEvent.parse({
         seq: 1,
@@ -564,6 +564,10 @@ describe("bounded SQL thread history", () => {
       }),
       telemetry,
     );
+    if (saved.state === "pending") throw saved.error;
+    const publishing = f.read();
+    expect(publishing.turns[0]?.run?.runFacts).toBeNull();
+    await saved.completion;
     const terminal = f.read();
     expect(terminal.turns[0]?.run?.state).toBe("succeeded");
     expect(terminal.turns[0]?.run).toHaveProperty("authRoute.profileId", "profile-a");
@@ -625,6 +629,11 @@ describe("bounded SQL thread history", () => {
       const path = join(run.runDir, relative);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, "x".repeat(THREAD_HISTORY_FACT_BYTES + 1));
+      if (relative === "final/run_facts.yaml") {
+        // A receipt can land before publication. Only published results read it.
+        expect(f.read().turns[0]?.run?.runFacts).toBeNull();
+        f.graph.commands.current().update(run.record.id, { state: "succeeded" });
+      }
       expect(() => f.read()).toThrow(
         expect.objectContaining({ code: "artifact_read_limit", status: 503 }),
       );

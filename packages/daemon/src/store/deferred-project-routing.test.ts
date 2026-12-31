@@ -46,7 +46,7 @@ it.each(["unchanged", "relinked", "reassigned"] as const)(
     const commands = router.forRequest(start),
       reserved = commands.generation.pid;
     commands.accept({ id: "p", params: start, clientId: "fixture", idempotencyKey: "p" });
-    settleDeferredPredecessor(commands, "p", root);
+    await settleDeferredPredecessor(commands, "p", root);
     const owner = router.deferredFor("p")!;
     const input = {
       action: "create" as const,

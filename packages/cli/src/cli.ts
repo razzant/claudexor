@@ -59,6 +59,7 @@ import {
 import { exitAfterOutputFlush } from "./cli-io.js";
 import { print, printJson, printJsonLine, printUsageError, statusGlyph } from "./cli-io.js";
 import {
+  CliError,
   controlProblemError,
   minIntError,
   renderCliFailure,
@@ -973,7 +974,24 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
       if (!runId) {
         return printUsageError(json, "usage: claudexor follow <run_id>");
       }
-      return followCommand(runId, json);
+      // Once open, even a refusal on reconnect belongs to the same event stream.
+      let opened = false;
+      try {
+        return await followCommand(runId, json, () => {
+          opened = true;
+        });
+      } catch (error) {
+        if (!opened || !(error instanceof CliError) || error.code !== "terminal_recovery_required")
+          throw error;
+        const bound = error.context?.runId;
+        const id = typeof bound === "string" ? bound : runId;
+        return renderCliFailure(json, error, {
+          stream: json,
+          textContext: error.message.startsWith(`${error.code}: run ${id} `)
+            ? undefined
+            : `${error.code}, ${id}`,
+        });
+      }
     }
 
     case "retry":

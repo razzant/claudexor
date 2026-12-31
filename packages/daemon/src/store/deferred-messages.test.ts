@@ -279,6 +279,22 @@ describe("SQL reserved deferred message", () => {
     });
     expect(strictModelViolation(promoted.record!.params as never)).toBeNull();
   });
+  it("rechecks publication inside promotion before interpreting an interruption", async () => {
+    const f = await fixture();
+    const { draftId, revision } = f.create().draft;
+    const request = f.drafts.request(draftId);
+    f.commands.update("job-1", {
+      state: "interrupted",
+      errorCode: "terminal_recovery_required",
+    });
+    const admit = vi.fn();
+    const promote = () => f.drafts.promote(draftId, revision, request, () => null, admit);
+    expect.soft(promote()).toMatchObject({ record: null, draft: { state: "waiting", hold: null } });
+    f.commands.update("job-1", { errorCode: undefined });
+    expect(promote().draft.hold?.code).toBe("predecessor_interrupted");
+    expect(admit).not.toHaveBeenCalled();
+  });
+
   it("freezes and accepts once; replay survives changed admission and revision", async () => {
     const f = await fixture();
     const draft = f.create().draft;
@@ -525,7 +541,7 @@ describe("SQL reserved deferred message", () => {
       () => null,
       () => {},
     );
-    f.commands.recoverAfterStartup();
+    await f.commands.recoverAfterStartup();
     reopened.recoverAfterStartup();
     expect(reopened.get(next.draftId)?.successorJobId).toBe(accepted.record?.id);
     expect(accepted.record && f.commands.get(accepted.record.id)?.state).toBe("interrupted");

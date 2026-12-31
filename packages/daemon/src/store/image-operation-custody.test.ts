@@ -442,7 +442,7 @@ describe("image custody through the SQL owners", () => {
 
     const second = await daemonLife(root, clock);
     expect((await second.obligations.completeOpen()).failed).toEqual([]);
-    second.commands.recoverAfterStartup();
+    await second.commands.recoverAfterStartup();
     const reopened = operations(second, clock, null);
     const reread = reopened.ops.readResult(created.id);
     expect(reread.sha256).toBe(stored.sha256);
@@ -510,7 +510,7 @@ describe("image custody through the SQL owners", () => {
 
     const second = await daemonLife(root, clock);
     expect((await second.obligations.completeOpen()).failed).toEqual([]);
-    second.commands.recoverAfterStartup();
+    await second.commands.recoverAfterStartup();
     const reopened = operations(second, clock, null);
     expect(reopened.ops.inspect(created.id)).toMatchObject({
       state: "interrupted",

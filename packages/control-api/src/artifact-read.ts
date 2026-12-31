@@ -29,18 +29,23 @@ const MAX_ARTIFACT_BINARY_FETCH_BYTES = 32 * 1024 * 1024;
  * `produced/`, so no finished file has such a path. */
 const UNFINISHED_COPY =
   /^attempts\/[^/]+\/\.produced-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
+/** Sibling replacements can survive a crash, even on a published run. */
+const TERMINAL_TEMP =
+  /^(?:\.events\.jsonl|final\/\.run_facts\.yaml)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/i;
 
 export type ArtifactReadRequest =
   | {
       kind: "list";
       root: string | null;
       owner: { kind: "run"; id: string } | { kind: "project"; id: string };
+      unpublished?: boolean;
       runArtifact?: boolean;
     }
   | {
       kind: "fetch";
       root: string;
       relative: string;
+      unpublished?: boolean;
       runArtifact?: boolean;
     };
 
@@ -59,7 +64,9 @@ export function readArtifact(request: ArtifactReadRequest): ArtifactReadResult {
     if (tombstone) return { kind: "error", status: 410, body: expiredRunBody(tombstone) };
   }
   if (request.kind === "list") {
-    const artifacts = request.root ? listArtifacts(request.root, request.runArtifact) : [];
+    const artifacts = request.root
+      ? listArtifacts(request.root, request.runArtifact, request.unpublished)
+      : [];
     const body =
       request.owner.kind === "run"
         ? ControlArtifactListResponse.parse({ runId: request.owner.id, artifacts })
@@ -71,6 +78,12 @@ export function readArtifact(request: ArtifactReadRequest): ArtifactReadResult {
     };
   }
   if (request.runArtifact) {
+    if (request.unpublished && terminalArtifact(request.root, request.relative))
+      return {
+        kind: "error",
+        status: 409,
+        body: { code: "run_busy", error: "The run has not published its result." },
+      };
     if (artifactRelativePath(request.relative) === FINAL_MESSAGES_PATH) {
       return (
         declaredFinalMessages(request.root) ??
@@ -83,6 +96,12 @@ export function readArtifact(request: ArtifactReadRequest): ArtifactReadResult {
     if (unrendered) return { kind: "error", status: 413, body: unrendered };
   }
   const target = safeArtifactPath(request.root, request.relative);
+  if (request.runArtifact && target && /\.tmp$/i.test(target)) {
+    // Check the resolved location so an in-tree directory alias cannot expose it.
+    const base = safeArtifactRoot(request.root);
+    if (!base || TERMINAL_TEMP.test(relative(base, target).split(sep).join("/")))
+      return readArtifactFile(null);
+  }
   if (request.runArtifact && target && isFinalMessagesFile(request.root, target)) {
     const read = declaredFinalMessages(request.root);
     if (read) return read;
@@ -109,6 +128,17 @@ function isBrowserOutput(root: string, target: string): boolean {
     if (parts.length <= folder.length) return false;
     return isSameEntry(join(base, ...folder), join(base, ...parts.slice(0, folder.length)));
   });
+}
+
+/** Check both the portable spelling and any in-tree directory alias.
+ * Resolve paths on the bulk worker, never on the request thread. */
+function terminalArtifact(root: string, requested: string) {
+  const terminal = (name?: string | null) => !!name && /^(final\/|events\.jsonl$)/i.test(name);
+  if (terminal(artifactRelativePath(requested))) return true;
+  const target = safeArtifactPath(root, requested);
+  if (!target) return false;
+  const base = safeArtifactRoot(root);
+  return !!base && terminal(artifactRelativePath(relative(base, target)));
 }
 
 /** A page may have written the file, so it is offered as a download, and HTML and SVG lose
@@ -204,7 +234,11 @@ export function expiredRunBody(tombstone: { run_id: string; deleted_at: string }
  * path. Symlinks are likewise skipped from the listing (pinned behavior), and so
  * is, in a run's own folder (`runArtifact`), an output file still being copied.
  */
-export function listArtifacts(root: string, runArtifact = false): ControlArtifactInfo[] {
+export function listArtifacts(
+  root: string,
+  runArtifact = false,
+  unpublished = false,
+): ControlArtifactInfo[] {
   const safeRoot = safeArtifactRoot(root);
   if (!safeRoot) return [];
   const out: ControlArtifactInfo[] = [];
@@ -228,7 +262,9 @@ export function listArtifacts(root: string, runArtifact = false): ControlArtifac
       }
       if (st.isSymbolicLink()) continue;
       const rel = relative(safeRoot, abs).split(sep).join("/");
-      if (runArtifact && st.isFile() && UNFINISHED_COPY.test(rel)) continue;
+      if (unpublished && rel === "final/run_facts.yaml") continue;
+      if (runArtifact && st.isFile() && (UNFINISHED_COPY.test(rel) || TERMINAL_TEMP.test(rel)))
+        continue;
       out.push({
         path: rel,
         kind: st.isDirectory() ? "directory" : "file",

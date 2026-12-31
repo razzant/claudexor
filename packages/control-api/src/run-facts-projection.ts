@@ -2,6 +2,7 @@ import { projectionRead } from "./projection-context.js";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  isRunResultPublished,
   isTerminalLifecycle,
   RunFactsInvalidError,
   validateRunFactsReceipt,
@@ -32,17 +33,19 @@ export interface EffectiveTerminalFacts {
 
 /** The shared pure identity contract lives in @claudexor/schema (S2: one
  * validation owner); this alias keeps the control-api surface name stable. */
-export type ExpectedRunFacts = ExpectedRunFactsIdentity;
+export type ExpectedRunFacts = ExpectedRunFactsIdentity & { unpublished?: boolean };
 
 /** Bind a canonical receipt to its daemon record without asserting a racy active lifecycle. */
 export function expectedRunFacts(record: {
   id: string;
   state: string;
+  errorCode?: string;
   runId?: string;
   taskId?: string;
 }): ExpectedRunFacts {
   return {
     runId: record.runId ?? record.id,
+    ...(!isRunResultPublished(record) ? { unpublished: true } : {}),
     ...(record.taskId ? { taskId: record.taskId } : {}),
     ...(isTerminalLifecycle(record.state)
       ? { lifecycle: record.state as RunOutcomeFacts["lifecycle"] }
@@ -62,6 +65,7 @@ export function effectiveTerminalFacts(
   expected: ExpectedRunFacts = {},
   maxBytes?: number,
 ): EffectiveTerminalFacts {
+  if (expected.unpublished) return { runFacts: null, outcomeFacts: null, decision: null };
   const runFacts = readRunFacts(runDir, expected, maxBytes);
   const outcomeFacts = runFacts?.outcome ?? legacyOutcomeFacts;
   return {
@@ -85,6 +89,8 @@ export function projectRunFactsForDetail(
   expected: ExpectedRunFacts = {},
   maxBytes?: number,
 ): RunFactsDetailProjection {
+  if (expected.unpublished)
+    return { runFacts: null, outcomeFacts: null, applyEligibility: null, requiredActions: [] };
   const { runFacts, outcomeFacts } = effectiveTerminalFacts(
     runDir,
     legacyOutcomeFacts,

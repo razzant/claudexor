@@ -63,7 +63,6 @@ async function fixture(options: { observe?: boolean } = {}) {
   });
   cleanups.push(() => runtime.stop());
   const client = runtime.client;
-  const pending = vi.fn(runtime.terminalFilesPending);
   // The daemon's composition: body-free observations and their post-commit notices.
   const reads = sqlControlReadSources(
     () => graph,
@@ -74,7 +73,7 @@ async function fixture(options: { observe?: boolean } = {}) {
     daemon: client,
     bus,
     pollMs: 5,
-    terminalFilesPending: pending,
+    terminalFilesPending: runtime.terminalFilesPending,
     ...(options.observe
       ? {
           runObservations: reads.runObservations,
@@ -94,7 +93,6 @@ async function fixture(options: { observe?: boolean } = {}) {
     graph,
     bus,
     client,
-    pending,
     executed,
     url: `http://${host}:${port}`,
     headers,
@@ -371,19 +369,23 @@ describe("SQL state through real control HTTP and SSE", () => {
     expect(status).not.toHaveBeenCalled();
   });
 
-  it("does not end a terminal file stream until the SQL obligation is materialized", async () => {
+  it("withholds the terminal frame and cursor until the SQL obligation is materialized", async () => {
     const f = await fixture();
     const runDir = join(f.root, "run");
     mkdirSync(join(runDir, "final"), { recursive: true });
     const event = {
-      seq: 1,
+      seq: 2,
       ts: new Date().toISOString(),
       run_id: "run",
       task_id: "task",
       type: "run.completed" as const,
       payload: { lifecycle: "succeeded" },
     };
-    writeFileSync(join(runDir, "events.jsonl"), JSON.stringify(event) + "\n");
+    const created = { ...event, seq: 1, type: "run.created", payload: {} };
+    writeFileSync(
+      join(runDir, "events.jsonl"),
+      `${JSON.stringify(created)}\n${JSON.stringify(event)}\n`,
+    );
     const commands = f.graph.commands.current();
     commands.accept({
       id: "job",
@@ -391,25 +393,21 @@ describe("SQL state through real control HTTP and SSE", () => {
       clientId: "fixture",
       idempotencyKey: "job",
     });
-    commands.update("job", {
-      state: "succeeded",
-      runId: "run",
-      runDir,
-      taskId: "task",
-      finishedAt: event.ts,
-    });
+    commands.update("job", { state: "running", runId: "run", taskId: "task", runDir });
     f.store.transaction(() => f.graph.obligations.create("terminal_files", "run", 1, {}));
     const s = await stream(f, "/v2/runs/run/events");
     expect(s.response.status).toBe(200);
-    await vi.waitFor(() => {
-      expect(s.state.text).toContain("run.completed");
-      expect(f.pending.mock.calls.length).toBeGreaterThan(1);
-    });
+    await vi.waitFor(() => expect(s.state.text).toContain("event: run.created"));
+    expect(s.state.text).not.toContain("id: 2\n");
+    expect(s.state.text).not.toContain("event: run.completed");
     expect(s.state.text).not.toContain("event: end");
     expect(s.state.done).toBe(false);
+    commands.update("job", { state: "succeeded", finishedAt: event.ts });
     f.graph.obligations.materialize("terminal_files", "run");
     f.bus.publish(event);
     await vi.waitFor(() => expect(s.state.text).toContain("event: end"));
     await vi.waitFor(() => expect(s.state.done).toBe(true));
+    expect(s.state.text.match(/^id: \d+$/gm)).toEqual(["id: 1", "id: 2"]);
+    expect(s.state.text.match(/^event: run.completed$/gm)).toHaveLength(1);
   });
 });

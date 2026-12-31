@@ -4,7 +4,7 @@ import {
   safeProblemContext,
   safeProblemRequiredActions,
 } from "@claudexor/util";
-import { TurnEnqueueProblem } from "@claudexor/schema";
+import { needsTerminalRecovery, TurnEnqueueProblem } from "@claudexor/schema";
 import { commandStoreForId, type CommandAuthority } from "./command-authority.js";
 import { resultReason, resultSummary, type JobRecord, type JobState } from "./job-record.js";
 
@@ -32,13 +32,13 @@ interface JobErrorSettlement {
  * Settle a runner throw without allowing local terminal-finalization failures
  * to overwrite a terminal event already accepted by durable authority.
  */
-export function settleJobError({
+export async function settleJobError({
   thrown,
   record,
   aborted,
   commands,
   update,
-}: JobErrorSettlement): JobRecord {
+}: JobErrorSettlement): Promise<JobRecord> {
   const code = thrownField(thrown, "code");
   const status = thrownField(thrown, "status");
   const retryable = thrownField(thrown, "retryable");
@@ -57,8 +57,14 @@ export function settleJobError({
 
   if (code === "terminal_recovery_required") {
     try {
-      const recovered = commandStoreForId(commands, record.id)?.recoverDurableTerminal(record.id);
+      const recovered = await commandStoreForId(commands, record.id)?.recoverDurableTerminal(
+        record.id,
+        "runner",
+      );
       if (!recovered) throw new Error("durable terminal event was not found");
+      if (needsTerminalRecovery(recovered)) return recovered;
+      const release = thrownField(thrown, "releaseRecoveredWriter");
+      if (typeof release === "function") release();
       return recovered;
     } catch (recoveryError) {
       const recoveryDetail = redactSecrets(

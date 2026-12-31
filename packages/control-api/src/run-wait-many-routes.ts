@@ -1,5 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { RUN_WAIT_MANY_REQUEST_BYTES, RunWaitManyInput } from "@claudexor/schema";
+import {
+  CONTROL_OBSERVATION_RECOVERY_HEADER,
+  RUN_WAIT_MANY_REQUEST_BYTES,
+  RunWaitManyInput,
+  projectObservationProblems,
+} from "@claudexor/schema";
 import { readLifetime, requestGone, stoppingProblem } from "./request-liveness.js";
 import { observeRunAttention, type RunWaitManyHost } from "./run-wait-many.js";
 
@@ -61,7 +66,13 @@ export async function handleRunWaitManyRoute(
         stoppingProblem("daemon is stopping; repeat the wait after reconnecting"),
         500,
       );
-    else ctx.json(res, 200, result);
+    else {
+      projectObservationProblems(
+        result.summaries,
+        req.headers[CONTROL_OBSERVATION_RECOVERY_HEADER],
+      );
+      ctx.json(res, 200, result);
+    }
   } catch (error) {
     if (!requestGone(req, res)) ctx.requestError(res, error, 500);
   } finally {

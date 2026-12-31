@@ -8,15 +8,18 @@ import {
   type LiveMessageInput,
 } from "@claudexor/schema";
 import { safeProblemMessage, sha256 } from "@claudexor/util";
-import type { DaemonRunRecord } from "./run-record.js";
+import { currentCommand } from "./command-reads.js";
+import type { DaemonFacadeClient, DaemonRunRecord } from "./run-record.js";
 import { requiredIdempotencyKey } from "./run-start.js";
 import { runIdempotentDelivery, type DeliveryCommandServices } from "./run-apply-routes.js";
-import { TERMINAL_STATES } from "./sse-shared.js";
+import { settledForStop } from "./delegation-control.js";
 
 export interface RunMessageRouteContext {
   services?: DeliveryCommandServices & {
     sendRunMessage?: (input: LiveMessageInput) => Promise<LiveMessageDelivery>;
   };
+  daemon: Pick<DaemonFacadeClient, "list">;
+  terminalFilesPending?: (id: string) => boolean;
   findRun(id: string): Promise<DaemonRunRecord | null>;
   readBody(req: IncomingMessage): Promise<unknown>;
   json(res: ServerResponse, status: number, body: unknown): void;
@@ -64,7 +67,19 @@ export async function handleRunMessageRoute(
         key,
         operation: "run.message",
         request: { runId: target, body },
-        work: () => deliverLiveMessage(record, runId, key, body, send),
+        work: async () => {
+          // The body and delivery ledger can both outlive execution. A replay
+          // above still answers its original receipt.
+          const current = await currentCommand(ctx.daemon, record.id);
+          return deliverLiveMessage(
+            current,
+            current.runId ?? runId,
+            key,
+            body,
+            send,
+            ctx.terminalFilesPending,
+          );
+        },
       });
     let receipt: ControlRunMessageResponse;
     try {
@@ -103,14 +118,16 @@ async function deliverLiveMessage(
   messageId: string,
   body: ControlRunMessageRequest,
   send: (input: LiveMessageInput) => Promise<LiveMessageDelivery>,
+  pending?: (id: string) => boolean,
 ): Promise<ControlRunMessageResponse> {
   const textBytes = Buffer.byteLength(body.text, "utf8");
   const digest = { message_id: messageId, text_sha256: sha256(body.text), text_bytes: textBytes };
-  if (TERMINAL_STATES.has(record.state)) {
+  const settled = settledForStop(record, pending);
+  if (settled !== null) {
     return receiptFor(runId, messageId, {
       outcome: "not_active",
       reason: "run_terminal",
-      message: `run ${runId} is ${record.state}; no live attempt can receive a message`,
+      message: `run ${runId} is ${settled}; no live attempt can receive a message`,
     });
   }
   // An accepted job that has not bound its run yet exists, but nothing can

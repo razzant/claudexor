@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CONTROL_THREAD_ATTACHMENTS_HEADER,
   directDelegatedChildrenFromRecords,
+  needsTerminalRecovery,
   type DeferredMessageProjection,
 } from "@claudexor/schema";
 import type { DaemonRunRecord } from "./run-record.js";
@@ -100,6 +101,13 @@ export async function serveRunDetail(
     // store that accepted the run. Even a match is no proof that the run never started.
     if (!rec)
       return ctx.json(res, 404, { error: "no such run", context: servingStore(ctx.storeId) });
+    if (needsTerminalRecovery(rec))
+      return ctx.json(res, 503, {
+        code: rec.errorCode,
+        error: rec.error,
+        retryable: false,
+        context: rec.errorContext,
+      });
     // Fence FIRST, before pending interactions or projection bytes. The worker
     // also owns legacy/oversized-line fallback scans. Later bytes may replay;
     // a later cursor must never be stamped onto earlier pending state.

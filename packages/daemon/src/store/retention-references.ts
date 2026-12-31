@@ -160,6 +160,11 @@ export async function diskRetentionReferences(
     const roots = new Set([...registeredProjectRoots, ...protectedProjectRoots]);
     const retained = generations.blocked ? () => false : generations.retained;
     const reader = new RetentionReferenceReader(store, ignoreThreadIds, retained);
+    // Keep pending and materialized files until the flusher clears their owner.
+    for (const row of store
+      .prepare("SELECT key FROM effect_obligation WHERE kind='terminal_files'")
+      .all() as { key: string }[])
+      reader.add(row.key);
     const commands = createCommandReferenceAccumulator(
       store,
       retained,
@@ -282,6 +287,12 @@ export async function diskRetentionReferences(
     }: Parameters<Parameters<typeof changesObserved.current>[0]>[0]) =>
       measureInventory(() => {
         if (table === "command") {
+          const owned = store
+            .prepare(
+              "SELECT key FROM effect_obligation WHERE kind='terminal_files' AND key=(SELECT run_id FROM command WHERE id=?)",
+            )
+            .get(id) as { key: string } | undefined;
+          if (owned) reader.add(owned.key);
           const hold = commands.refresh(id);
           if (hold) recordDeliveryHold(hold, true);
         } else if (table === "deferred_message") refreshDraft(id);

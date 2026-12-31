@@ -11,6 +11,14 @@ export async function readCommandIds(
   return out;
 }
 
+/** After a request body, delivery reservation or family fence, refresh the
+ * addressed state without loading the original prompt or result. */
+export async function currentCommand(daemon: Pick<DaemonFacadeClient, "list">, id: string) {
+  const row = (await daemon.list({ ids: [id] })).find((entry) => entry.id === id);
+  if (!row) throw Object.assign(new Error("no such run"), { status: 404 });
+  return row;
+}
+
 /** Thread bodies carry head ids, not command lifecycle; resolve heads only. */
 export async function readThreadHeads(
   daemon: Pick<DaemonFacadeClient, "list">,

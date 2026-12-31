@@ -9,6 +9,7 @@ import type { ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ArtifactReadRequest, ArtifactReadResult } from "./artifact-read.js";
+import { isRunResultPublished } from "@claudexor/schema";
 import { contentDisposition } from "./binary-response.js";
 export { expiredRunBody, listArtifacts } from "./artifact-read.js";
 import type { DaemonRunRecord } from "./daemon-server.js";
@@ -85,6 +86,7 @@ export async function handleArtifactServeRoute(
       kind: "list",
       root: rec.runDir,
       owner: { kind: "run", id: rec.runId ?? rec.id },
+      unpublished: !isRunResultPublished(rec),
       runArtifact: true,
     });
     return true;
@@ -98,6 +100,7 @@ export async function handleArtifactServeRoute(
       kind: "fetch",
       root: rec.runDir,
       relative: decodeURIComponent(artifactFetchMatch[2] as string),
+      unpublished: !isRunResultPublished(rec),
       runArtifact: true,
     });
     return true;

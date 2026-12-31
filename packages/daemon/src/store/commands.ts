@@ -1,4 +1,11 @@
-import { RunEvent, type RunTelemetry, type TurnEnqueueProblem } from "@claudexor/schema";
+import { safeProblemMessage } from "@claudexor/util";
+import {
+  isRunResultPublished,
+  needsTerminalRecovery,
+  RunEvent,
+  type RunTelemetry,
+  type TurnEnqueueProblem,
+} from "@claudexor/schema";
 import {
   commandDigests,
   validateCommandKey,
@@ -11,13 +18,17 @@ import type { AcceptHooks, CommandStorePort } from "../store-contracts.js";
 import {
   recoveredTerminalFacts,
   terminalCommandResult,
+  terminalRecord,
   terminalResultMatches,
 } from "../terminal-authority.js";
 import { acceptedCopy } from "./accepted-copies.js";
 import type { BlobFiles } from "./blob-files.js";
 import {
   applyCommandInTx,
+  clearPublishedRecoveryError,
+  commandMetadata,
   commandRow,
+  commandSummary,
   hydrateCommand,
   prepareCommandRow,
   type CommandRow,
@@ -59,17 +70,6 @@ function assertThreadAdmits(tx: MutationContext, row: CommandRow): void {
       status: 409,
       retryable: false,
     });
-}
-
-/** The command record a durable terminal settles, derived from its RunFacts. */
-function terminalRecord(current: JobRecord, event: RunEvent): JobRecord {
-  const { facts } = recoveredTerminalFacts(current, event);
-  return {
-    ...current,
-    state: facts.outcome.lifecycle,
-    finishedAt: event.ts,
-    result: terminalCommandResult(current, facts),
-  };
 }
 
 /** Partition-scoped SQL command writes. Collection reads live in the separate
@@ -297,24 +297,49 @@ export class SqlCommandStore implements CommandStorePort {
   ): JobRecord {
     const row = commandRow(this.store, id, this.generation.pid);
     if (!row) throw new Error(`no such job: ${id}`);
-    return this.writeUpdate(row, this.nextRecord(row, patch), false, onCommitted, refusal);
+    return this.writeUpdate(row, this.nextRecord(row, patch), undefined, onCommitted, refusal);
   }
 
   /** The record an update writes: the patch over the row, with a durable
    * terminal's RunFacts outcome winning over the patch. */
   private nextRecord(row: CommandRow, patch: Partial<JobRecord>): JobRecord {
-    const current = hydrateCommand(row, this.blobs);
+    const terminal = row.run_id
+      ? storedTerminal(this.store, row.run_id, this.generation.pid)
+      : undefined;
+    // Even the runner's final detail update can arrive after the request file failed.
+    const current = hydrateCommand(row, this.blobs, terminal ? "result" : "all");
     let next: JobRecord = {
       ...current,
       ...structuredClone(patch),
       id: current.id,
       params: current.params,
     };
-    const terminal = current.runId
-      ? storedTerminal(this.store, current.runId, this.generation.pid)
-      : undefined;
     if (terminal && Object.hasOwn(terminal.payload, "run_facts")) {
       const { facts } = recoveredTerminalFacts(current, terminal);
+      // A Stop cannot publish a private verdict or withdraw a public one.
+      if (isRunResultPublished(current)) {
+        if (patch.errorCode === "terminal_recovery_required") return current;
+      } else if (this.options.terminalFiles.pending(current.runId!)) {
+        if (patch.errorCode !== "terminal_recovery_required") return current;
+        const lifecycle = facts.outcome.lifecycle;
+        const reason = patch.errorContext?.reason ?? current.errorContext?.reason ?? patch.error;
+        return {
+          ...current,
+          state: "interrupted",
+          finishedAt: terminal.ts,
+          result: undefined,
+          errorCode: patch.errorCode,
+          errorStatus: 503,
+          errorRetryable: false,
+          error: `terminal_recovery_required: run ${current.runId} recorded ${lifecycle}. Restore storage and restart. ${reason ?? ""}`,
+          errorContext: {
+            reason,
+            runId: current.runId,
+            lifecycle,
+            terminalReason: facts.outcome.reason,
+          },
+        };
+      }
       const extra =
         next.result && typeof next.result === "object" && !Array.isArray(next.result)
           ? next.result
@@ -341,101 +366,86 @@ export class SqlCommandStore implements CommandStorePort {
     ).map((row) => row.root);
   }
 
-  /**
-   * Off the request thread, before the synchronous `persistTerminal`: write the
-   * large bodies it will own (BlobFiles.stageBody) and the receipts its file
-   * step will publish (SqlTerminalFiles.stage). Best effort; persistTerminal
-   * still decides, commits and writes whatever was not staged or has changed.
-   */
-  async stageTerminal(id: string, raw: RunEvent, telemetry: RunTelemetry | null): Promise<void> {
-    let current: JobRecord, event: RunEvent, bodies: Uint8Array[];
-    try {
-      event = RunEvent.parse(raw);
+  /** Only SQL bodies need staging. Neither the request body nor its preview
+   * belongs to the command.updated event. */
+  stageTerminal(id: string, raw: RunEvent, _telemetry: RunTelemetry | null): Promise<void> {
+    return this.stageBodies(() => {
       const row = commandRow(this.store, id, this.generation.pid);
-      if (!row) return;
-      current = hydrateCommand(row, this.blobs);
-      const next = terminalRecord(current, event);
+      if (!row) return [];
+      const event = RunEvent.parse(raw);
+      const next = terminalRecord(commandMetadata(row), event);
       const { params: _params, ...record } = next;
-      bodies = [
+      return [
         ...this.rowBodies(next, row),
         eventBody({ record }),
         eventBody(journaledRunEventCopy(event)),
       ];
-    } catch {
-      return;
-    }
-    await Promise.all([
-      ...bodies.map((bytes) => this.blobs.stageBody(bytes)),
-      this.options.terminalFiles.stage(current, event, telemetry),
-    ]);
+    });
   }
 
-  /** The synchronous EventLog hook: one SQL terminal then immediate file repair.
-   * Returning pending means SQL committed; EventLog must never roll it back or
-   * emit another terminal. A second terminal INSERT is a constraint failure.
-   * `onCommitted` is told at the SQL commit itself, before any owner, observer
-   * or post-commit callback runs and before any file is materialized, also when
-   * a post-commit step then fails (run-deadline/1: the job's deadline closes at
-   * that instant, with that instant's facts). Never when nothing committed. */
+  /** Freeze the decision synchronously, closing the deadline at COMMIT.
+   * The command and both public stream copies stay behind the file barrier. */
   persistTerminal(
     id: string,
     raw: RunEvent,
-    telemetry: RunTelemetry | null,
+    _telemetry: RunTelemetry | null,
     onCommitted?: () => void,
-  ): { state: "materialized" } | { state: "pending"; error: unknown } {
+  ): { state: "publishing"; completion: Promise<void> } | { state: "pending"; error: unknown } {
     const event = RunEvent.parse(raw);
     const row = commandRow(this.store, id, this.generation.pid);
     if (!row) throw new Error(`no such job: ${id}`);
-    const current = hydrateCommand(row, this.blobs);
-    const next = terminalRecord(current, event);
-    const prepared = this.prepare(next, row);
-    const { params: _params, ...record } = next;
-    const updated = this.events.prepare("command.updated", { record });
-    const run = this.events.prepare("run.event", journaledRunEventCopy(event));
+    const current = commandSummary(row);
+    recoveredTerminalFacts(current, event);
+    if (isRunResultPublished(current)) throw new Error("run terminal already committed");
     try {
       runMutation(
         this.store,
         (tx) => {
-          applyCommandInTx(tx, prepared, "update");
           applyTerminalInTx(tx, this.generation.pid, event);
           this.options.obligations.create("terminal_files", event.run_id, this.generation.pid, {});
-          this.events.appendInTx(tx, updated);
-          this.events.appendInTx(tx, run);
-          tx.changes.blobChanged(
-            row.params_sha,
-            row.result_sha,
-            prepared.row.params_sha,
-            prepared.row.result_sha,
-          );
-          if (row.result_sha && row.result_sha !== prepared.row.result_sha)
-            tx.changes.afterCommit(() =>
-              collectReleasedBodies(this.store, this.blobs, [row.result_sha!]),
-            );
         },
         onCommitted,
       );
     } catch (error) {
-      // Notification failure cannot authorize EventLog's pre-COMMIT rollback.
-      // The terminal and its pending file obligation are already durable rows
-      // (`onCommitted` was told at the commit).
       if (error instanceof MutationPostCommitError) return { state: "pending", error };
       throw error;
     }
-    try {
-      this.options.terminalFiles.materialize(event.run_id);
-    } catch {
-      try {
-        this.options.terminalFiles.materialize(event.run_id);
-      } catch (error) {
-        return { state: "pending", error };
-      }
-    }
-    return { state: "materialized" };
+    return { state: "publishing", completion: this.publishTerminal(id, event.run_id) };
   }
 
-  recoverDurableTerminal(id: string): JobRecord | null {
-    const current = this.get(id);
-    if (!current?.runId) return null;
+  private async publishTerminal(id: string, runId: string): Promise<void> {
+    const files = this.options.terminalFiles;
+    const finish = (generation: number, event: RunEvent) => {
+      // Re-read after the await. Prepare bodies and commit without yielding.
+      const row = commandRow(this.store, id, this.generation.pid)!;
+      const current = commandMetadata(row);
+      if (isRunResultPublished(current)) {
+        // An older engine could restore the command without its stream copy.
+        const run = this.missingTerminalCopy(event);
+        runMutation(this.store, (tx) => {
+          if (run) this.events.appendInTx(tx, run);
+          this.options.obligations.materializeInTx(tx, "terminal_files", runId, generation);
+        });
+        return;
+      }
+      this.writeUpdate(row, terminalRecord(current, event), { event, generation });
+    };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await files.materialize(runId, finish);
+      } catch (error) {
+        // A cleanup error after readiness cannot justify another event.
+        if (!files.pending(runId)) return;
+        if (attempt === 3) throw error;
+      }
+    }
+  }
+
+  async recoverDurableTerminal(id: string, caller?: "runner"): Promise<JobRecord | null> {
+    const row = commandRow(this.store, id, this.generation.pid);
+    if (!row?.run_id) return null;
+    const current = hydrateCommand(row, this.blobs, "result");
+    if (!current.runId) return null;
     const terminal = storedTerminal(this.store, current.runId, this.generation.pid);
     if (!terminal) return null;
     if (!Object.hasOwn(terminal.payload, "run_facts")) {
@@ -450,53 +460,65 @@ export class SqlCommandStore implements CommandStorePort {
       });
     }
     const { facts } = recoveredTerminalFacts(current, terminal);
-    const active = current.state === "queued" || current.state === "running";
-    let recovered = current;
-    if (active || current.errorCode === "terminal_recovery_required") {
-      const row = commandRow(this.store, id, this.generation.pid)!;
-      recovered = this.writeUpdate(
-        row,
-        {
-          ...current,
-          state: facts.outcome.lifecycle,
-          result: terminalCommandResult(current, facts),
-          error:
-            facts.outcome.lifecycle === "failed" || facts.outcome.lifecycle === "interrupted"
-              ? `recovered durable ${facts.outcome.lifecycle} terminal after daemon restart`
-              : undefined,
-          errorCode: undefined,
-          errorStatus: undefined,
-          errorRetryable: undefined,
-          errorRequiredActions: undefined,
-          errorContext: undefined,
-          finishedAt: terminal.ts,
-        },
-        // Re-create the terminal-files obligation without a telemetry payload;
-        // no mirror is rebuilt.
-        true,
-      );
-    } else if (
-      current.state !== facts.outcome.lifecycle ||
-      !terminalResultMatches(current.result, terminalCommandResult(current, facts))
-    ) {
+    const published = isRunResultPublished(current);
+    const matches =
+      current.state === facts.outcome.lifecycle &&
+      terminalResultMatches(current.result, terminalCommandResult(current, facts));
+    if (published && !matches)
       throw new Error("terminal command result conflicts with durable terminal authority");
+    const restored = needsTerminalRecovery(current) && matches;
+    if (restored) clearPublishedRecoveryError(this.store, row);
+    const unfinished = !published && !restored;
+    const obligation = this.options.obligations.get("terminal_files", current.runId);
+    if (unfinished && obligation?.state === "materialized")
+      return this.writeUpdate(row, terminalRecord(current, terminal), {
+        event: terminal,
+        generation: obligation.materializedGeneration!,
+      });
+    if (unfinished && !obligation)
+      runMutation(this.store, () =>
+        this.options.obligations.create("terminal_files", terminal.run_id, this.generation.pid, {}),
+      );
+    if (unfinished || obligation?.state === "pending") {
+      try {
+        await this.publishTerminal(id, terminal.run_id);
+      } catch (error) {
+        // Replaying a lost flusher proof can fail after readers already
+        // collected the full runner result. Report that debt separately.
+        if (unfinished) {
+          const reason = safeProblemMessage((error as NodeJS.ErrnoException)?.code ?? error);
+          const interrupted = this.update(id, {
+            errorCode: "terminal_recovery_required",
+            error: reason,
+            errorContext: { reason },
+          });
+          // Startup reports the failed effect. The runner already has its settlement.
+          if (caller === "runner") return interrupted;
+        }
+        throw error;
+      }
     }
-    if (this.options.terminalFiles.pending(current.runId))
-      this.options.terminalFiles.materialize(current.runId);
-    return recovered;
+    return hydrateCommand(commandRow(this.store, id, this.generation.pid)!, this.blobs, "result");
   }
 
-  recoverAfterStartup(): void {
+  async recoverAfterStartup(): Promise<void> {
     const rows = this.store
       .prepare("SELECT id FROM command WHERE pid=? AND live=1 AND state IN ('queued','running')")
       .all(this.generation.pid) as Array<{ id: string }>;
-    for (const { id } of rows)
-      if (!this.recoverDurableTerminal(id))
-        this.update(id, {
-          state: "interrupted",
-          error: "daemon restarted before command completion was durably observed",
-          finishedAt: this.store.now().toISOString(),
-        });
+    for (const { id } of rows) {
+      try {
+        if (await this.recoverDurableTerminal(id)) continue;
+      } catch (error) {
+        const row = commandRow(this.store, id, this.generation.pid);
+        if (row && needsTerminalRecovery(commandSummary(row))) continue;
+        throw error;
+      }
+      this.update(id, {
+        state: "interrupted",
+        error: "daemon restarted before command completion was durably observed",
+        finishedAt: this.store.now().toISOString(),
+      });
+    }
   }
 
   private prepare(
@@ -518,28 +540,40 @@ export class SqlCommandStore implements CommandStorePort {
     );
   }
 
+  private missingTerminalCopy(event: RunEvent) {
+    return this.store
+      .prepare("SELECT 1 FROM event WHERE pid=? AND group_key=? LIMIT 1")
+      .get(this.generation.pid, `r:${event.run_id}:t`)
+      ? null
+      : this.events.prepare("run.event", journaledRunEventCopy(event));
+  }
+
   private writeUpdate(
     row: CommandRow,
     next: JobRecord,
-    recreateTerminalFiles = false,
+    terminal?: { event: RunEvent; generation: number },
     onCommitted?: (record: JobRecord) => void,
     refusal?: TurnEnqueueProblem,
   ): JobRecord {
     const prepared = this.prepare(next, row);
     const { params: _params, ...record } = next;
     const event = this.events.prepare("command.updated", { record });
+    const run = terminal && this.missingTerminalCopy(terminal.event);
     const committed = onCommitted && (() => onCommitted(next));
     runMutation(
       this.store,
       (tx) => {
         applyCommandInTx(tx, prepared, "update");
-        if (
-          recreateTerminalFiles &&
-          next.runId &&
-          !this.options.obligations.get("terminal_files", next.runId)
-        )
-          this.options.obligations.create("terminal_files", next.runId, this.generation.pid, {});
         this.events.appendInTx(tx, event);
+        if (terminal) {
+          if (run) this.events.appendInTx(tx, run);
+          this.options.obligations.materializeInTx(
+            tx,
+            "terminal_files",
+            terminal.event.run_id,
+            terminal.generation,
+          );
+        }
         if (refusal && row.turn_id)
           recordTurnRefusalInTx(
             tx,

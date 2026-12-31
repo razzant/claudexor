@@ -38,7 +38,7 @@ it.each(["before-promotion", "after-commit", "during-execution"] as const)(
     });
     const runDir = join(root, "predecessor");
     mkdirSync(join(runDir, "final"), { recursive: true });
-    settleDeferredPredecessor(commands, "job-p", runDir);
+    await settleDeferredPredecessor(commands, "job-p", runDir);
     expect(commands.get("job-p")).toMatchObject({
       state: "succeeded",
       runId: expect.any(String),

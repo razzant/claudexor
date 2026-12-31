@@ -1,17 +1,32 @@
-import type { CancelReasonCode } from "@claudexor/schema";
+import {
+  isRunResultPublished,
+  needsTerminalRecovery,
+  type CancelReasonCode,
+} from "@claudexor/schema";
 export interface DelegationControlRecord {
   id: string;
   runId?: string;
   state: string;
+  errorCode?: string;
 }
 
 export interface DelegationControlDaemon {
   status(id: string): Promise<DelegationControlRecord>;
   cancel(id: string, reasonCode?: CancelReasonCode): Promise<unknown>;
   fenceDelegationParent?(runId: string): Promise<unknown>;
+  terminalFilesPending?(id: string): boolean;
 }
 
-const terminal = (state: string): boolean => state !== "queued" && state !== "running";
+/** Stop waits for execution to end. Publishing files keeps the command active
+ * for readers, but its process and delegated budget have already settled. */
+export function settledForStop(
+  record: DelegationControlRecord,
+  terminalFilesPending?: (id: string) => boolean,
+): string | null {
+  if (isRunResultPublished(record)) return record.state;
+  if (needsTerminalRecovery(record)) return "awaiting result recovery";
+  return terminalFilesPending?.(record.id) ? "publishing its result" : null;
+}
 
 /** Fence admission, cancel the whole family, and wait for child settlement.
  * Every cancel is attempted even after another fails; the collected failure is
@@ -53,7 +68,9 @@ export async function cancelDelegationFamily(input: {
   } catch (error) {
     failures.push(`descendant snapshot: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const active = descendants.filter((record) => !terminal(record.state)).reverse();
+  const settled = (record: DelegationControlRecord) =>
+    settledForStop(record, input.daemon.terminalFilesPending) !== null;
+  const active = descendants.filter((record) => !settled(record)).reverse();
   for (const child of active) {
     try {
       await input.daemon.cancel(child.id, input.reasonCode);
@@ -80,7 +97,7 @@ export async function cancelDelegationFamily(input: {
     for (;;) {
       try {
         const current = await input.daemon.status(child.id);
-        if (terminal(current.state)) break;
+        if (settled(current)) break;
       } catch (error) {
         failures.push(
           `child ${child.runId ?? child.id} status: ${error instanceof Error ? error.message : String(error)}`,

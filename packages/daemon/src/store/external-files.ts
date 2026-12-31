@@ -10,12 +10,12 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { link, open, stat, unlink } from "node:fs/promises";
+import { link, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { mapStoreError } from "./errors.js";
 
 /** What an external write carries; a slow write names it in the daemon log. */
-export type ExternalWritePurpose = "blob_body" | "terminal_receipt" | "terminal_log" | "import";
+export type ExternalWritePurpose = "blob_body" | "terminal_receipt" | "import";
 
 /** What an external-file writer needs from the store. */
 export interface ExternalRegistry {
@@ -124,7 +124,6 @@ function recordExternalWrite(
     purpose: ExternalWritePurpose;
     bytes: number;
     written: boolean;
-    staged?: true;
   } & Record<`${string}_ms`, number>,
 ): void {
   if (!processTiming.recordSync("store.external_write", sample.total_ms)) return;
@@ -137,74 +136,47 @@ function recordExternalWrite(
   registry.logSlowWrite?.(`store.external_write ${JSON.stringify(rounded)}`);
 }
 
-/**
- * Publish a staged temp under its final name in the commit's synchronous
- * step: rename it into place and register the directory, exactly what
- * `writeExternalFile` does after its own write (and the same section for
- * attribution). Null when the rename cannot happen there (another filesystem,
- * or the temp is gone): the caller then writes the bytes itself.
- */
-export function publishStagedFile(
-  registry: ExternalRegistry,
-  input: { temp: string; dir: string; name: string; bytes: number; purpose: ExternalWritePurpose },
-): ExternalFileReceipt | null {
-  const started = performance.now();
-  const target = join(input.dir, input.name);
-  let written = false;
+/** The terminal owner registers the directory after the sibling rename. */
+export async function publishTerminalFile(
+  target: string,
+  input: { dir: string; name: string; bytes: Uint8Array },
+): Promise<void> {
+  const temp = await writeStagedTemp(input.dir, input.name, input.bytes);
   try {
-    measureWork({ operation: "store.rename", site: "staged" }, () =>
-      renameSync(input.temp, target),
-    );
-    written = true;
+    await withPoolWriteSlot(undefined, () => rename(temp, target));
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EXDEV" && code !== "ENOENT") throw mapStoreError(error, `publishing ${target}`);
-    try {
-      measureWork({ operation: "store.unlink", site: "stageFailed" }, () => unlinkSync(input.temp));
-    } catch {
-      /* best effort; the orphan sweep removes stale .tmp files */
-    }
-    return null;
-  } finally {
-    const ended = performance.now();
-    recordExternalWrite(registry, {
-      purpose: input.purpose,
-      bytes: input.bytes,
-      written,
-      staged: true,
-      metadata_publish_ms: ended - started,
-      total_ms: ended - started,
-    });
+    await withPoolWriteSlot(undefined, () => unlink(temp)).catch(() => undefined);
+    throw error;
   }
-  return { path: target, generation: registry.registerExternal(input.dir), written: true };
 }
 
 /** An `O_DSYNC` temp file in `dir` holding `bytes`, written on the libuv pool
  * rather than the request thread. The caller publishes or removes it. */
-export async function writeStagedTemp(
-  dir: string,
-  name: string,
-  bytes: Uint8Array,
-): Promise<string> {
+async function writeStagedTemp(dir: string, name: string, bytes: Uint8Array): Promise<string> {
   const temp = join(dir, `.${name}.${randomUUID()}.tmp`);
-  const handle = await open(
-    temp,
-    externalWriteFlags(constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL),
-    0o600,
+  const handle = await withPoolWriteSlot(undefined, () =>
+    open(
+      temp,
+      externalWriteFlags(constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL),
+      0o600,
+    ),
   );
   let closed = false;
   try {
     let offset = 0;
     while (offset < bytes.byteLength) {
-      const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, offset);
+      const { bytesWritten } = await withPoolWriteSlot(undefined, () =>
+        handle.write(bytes, offset, bytes.byteLength - offset, offset),
+      );
+      if (!bytesWritten) throw new Error("short write of temporary file");
       offset += bytesWritten;
     }
     closed = true;
-    await handle.close();
+    await withPoolWriteSlot(undefined, () => handle.close());
     return temp;
   } catch (error) {
-    if (!closed) await handle.close().catch(() => undefined);
-    await unlink(temp).catch(() => undefined);
+    if (!closed) await withPoolWriteSlot(undefined, () => handle.close()).catch(() => undefined);
+    await withPoolWriteSlot(undefined, () => unlink(temp)).catch(() => undefined);
     throw error;
   }
 }
