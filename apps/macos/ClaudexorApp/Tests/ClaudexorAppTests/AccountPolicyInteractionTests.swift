@@ -1,8 +1,10 @@
 import ClaudexorKit
 import Foundation
+import Observation
 import Testing
 @testable import ClaudexorApp
 
+@Suite(.timeLimit(.minutes(1)))
 @MainActor
 struct AccountPolicyInteractionTests {
     private let f = AccountPolicyFixtures.self
@@ -17,12 +19,22 @@ struct AccountPolicyInteractionTests {
             }
     }
 
+    // A POST may still have a newer edit queued behind it. Observe the reducer
+    // through the trailing save, even if the first response has already arrived.
+    private func settledPhase(_ edits: AccountPolicyEdits, for lane: AccountPolicyKey.Lane) async throws -> SettingsLanePhase {
+        let phases = Observations { edits.phase(lane) }
+        for await phase in phases where phase != .queued && phase != .saving {
+            return phase
+        }
+        throw CancellationError()
+    }
+
     private func waitForSave(_ model: AppModel, for target: AccountPolicyKey? = nil) async throws {
         let key = target ?? self.key
-        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
-        while model.accountPolicyEdits.drafts[key.keep] != nil || model.accountPolicyEdits.drafts[key.role] != nil {
-            try #require(ContinuousClock.now < deadline, "Save never settled")
-            try await Task.sleep(for: .milliseconds(10))
+        for lane in [key.keep, key.role] {
+            let phase = try await settledPhase(model.accountPolicyEdits, for: lane)
+            try #require(phase == .saved || phase == .clean)
+            try #require(model.accountPolicyEdits.drafts[lane] == nil)
         }
     }
 
@@ -192,11 +204,10 @@ struct AccountPolicyInteractionTests {
         let edits = model.accountPolicyEdits
         edits.keepText[old] = "0"
         edits.setRole("auto", for: old, model: model)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
-        while edits.phase(old.role) != .clean {
-            if case .failed = edits.phase(old.role) { break }
-            try #require(ContinuousClock.now < deadline)
-            try await Task.sleep(for: .milliseconds(10))
+        let phase = try await settledPhase(edits, for: old.role)
+        guard case .failed = phase else {
+            Issue.record("Expected the rejected role save to fail, got \(phase)")
+            return
         }
         try #require(edits.drafts[old.role] != nil)
         let renamed = try f.profiles([("work", "Renamed")])
