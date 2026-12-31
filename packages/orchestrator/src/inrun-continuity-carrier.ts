@@ -566,7 +566,8 @@ export async function rotateAttemptProfile(input: {
     registry: deps.registry,
     quotaSnapshots: deps.quotaSnapshots,
     accountRules: deps.accountRules,
-    probeReadyProfiles: () => deps.probeReadyProfiles(runSpec, accounts.triedProfiles),
+    probeReadyProfiles: (statuses) =>
+      deps.probeReadyProfiles(runSpec, accounts.triedProfiles, statuses),
     ...observed,
     softEvidence: () => ({ ...observed.softEvidence?.(), continuesOn }),
     creditAdmission:

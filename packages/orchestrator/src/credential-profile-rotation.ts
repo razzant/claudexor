@@ -1,6 +1,7 @@
 import { quotaConstraintAppliesToRequestKind, type QuotaRequestKind } from "@claudexor/schema";
 import type {
   CredentialProfile,
+  CredentialProfileStatus,
   CreditAdmission,
   CredentialUnusableObservation,
   HarnessRunSpec,
@@ -209,6 +210,7 @@ export function planReactiveRotation(args: {
   registry: readonly CredentialProfile[];
   snapshots: readonly QuotaSnapshot[];
   readyProfileIds: ReadonlySet<string>;
+  observed?: ReadonlyMap<string, CredentialProfileStatus>;
   triedProfiles: Set<string>;
   /** The tried accounts a typed limit stopped, kept across the attempt's rotations. It
    * spent their whole allowance, so no account proven to share it takes over, whatever
@@ -298,6 +300,7 @@ export function planReactiveRotation(args: {
       registry: args.registry,
       snapshots: args.snapshots,
       readyProfileIds: args.readyProfileIds,
+      observed: args.observed,
       excluded: args.triedProfiles,
       limited: limitedProfiles,
       unusable: args.unusable,
@@ -354,7 +357,9 @@ export async function rotateSpecOnTypedLimit(args: {
   quotaSnapshots: () => readonly QuotaSnapshot[];
   /** Fresh candidate-readiness probe (readyProfileIdsForRotation); called at
    * most once, and only for an eligible try under a `rotate` policy. */
-  probeReadyProfiles: () => Promise<ReadonlySet<string>>;
+  probeReadyProfiles: (
+    observed: Map<string, CredentialProfileStatus>,
+  ) => Promise<ReadonlySet<string>>;
   /** A7 SIBLING probe of the CURRENT/triggering subject (never a candidate —
    * `staticRotationCandidates` excludes the current identity structurally):
    * existing poller/stream/doctor evidence only, never a spawned mini-run.
@@ -431,7 +436,8 @@ export async function rotateSpecOnTypedLimit(args: {
   const limitedProfiles = args.limitedProfiles ?? new Set<LimitedAccount>();
   if (current && evidence.sawTypedLimit)
     (args.accountRules?.() ?? new AccountRules(args)).recordLimited(limitedProfiles, current);
-  const readyProfileIds = await args.probeReadyProfiles();
+  const observed = new Map<string, CredentialProfileStatus>();
+  const readyProfileIds = await args.probeReadyProfiles(observed);
   // A7: the differential probe of the CURRENT subject rides the same eligible
   // decision as the candidate probe — quota-spent stays A4's cooldown story,
   // while a dead credential becomes a typed, emitted, recorded observation.
@@ -454,6 +460,7 @@ export async function rotateSpecOnTypedLimit(args: {
     registry: args.registry,
     snapshots,
     readyProfileIds,
+    observed,
     triedProfiles: args.triedProfiles,
     limitedProfiles,
     evidence,
@@ -486,6 +493,7 @@ export async function rotateSpecOnTypedLimit(args: {
       registry: args.registry,
       snapshots,
       readyProfileIds,
+      observed,
       excluded: args.triedProfiles,
       limited: limitedProfiles,
       unusable: args.liveUnusable,
@@ -521,6 +529,10 @@ export async function rotateSpecOnTypedLimit(args: {
         candidates,
         subjectLimit,
         subjectUnusable,
+        // The try's registry is fixed, but the owner can disable the login
+        // or take it out of automatic use while the vendor is answering.
+        subjectLoginEligible:
+          !!current && rules.current(current) && !rules.of(current.profile_id).excluded,
       }),
     };
   }

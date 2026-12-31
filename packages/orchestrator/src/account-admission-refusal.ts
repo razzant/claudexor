@@ -3,8 +3,8 @@ import type { CredentialProfileStatus, FallbackReason, RunFailure } from "@claud
 import type { AccountResolutionContext } from "./account-resolution.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule } from "./account-policy.js";
-import type { PoolExhaustionCandidate } from "./credential-cooldown.js";
-import { vendorCredentialObservation } from "./credential-profiles.js";
+import { signInEvidence, type PoolExhaustionCandidate } from "./credential-cooldown.js";
+import { refusalOutdatesRevocation, vendorCredentialObservation } from "./credential-profiles.js";
 
 /** A decision made before dispatch, not a failed adapter process. */
 export class AskReadinessRefusal extends HarnessUnavailableError {
@@ -79,13 +79,9 @@ export function refuseUnavailableAskRows(
   const rejected = [...observed].filter(
     ([, status]) => status.availability === "unavailable" || status.verification === "failed",
   );
-  // A definitive login refusal is not exhaustion just because it excluded the
-  // last otherwise selectable row; quote each observed row's own diagnosis.
-  if (
-    rejected.length &&
-    (rejected.length === observed.size ||
-      select(new Set(rejected.map(([id]) => id))).outcome === "selected")
-  )
+  // #785: keep each diagnosis when every check refused. A ready but spent
+  // sibling needs the pool verdict so its reset survives alongside the refusal.
+  if (rejected.length && rejected.length === observed.size)
     throw new AskReadinessRefusal(`${harness} has no ready account (${describe()})`, {
       nextActions: ["Check the named accounts and their reported reasons in Accounts, then retry."],
     });
@@ -102,6 +98,7 @@ export function refuseUnavailableAskRows(
 export function poolExhaustionCandidates(
   ctx: AccountResolutionContext,
   ready: ReadonlySet<string>,
+  statuses?: ReadonlyMap<string, CredentialProfileStatus>,
 ) {
   const { harnessId, registry, policy, snapshots, model, requestKind } = ctx;
   const rules = new AccountRules({ ...ctx, facts: ctx.quota.accountFacts });
@@ -123,6 +120,7 @@ export function poolExhaustionCandidates(
       const breach = observed && rawBreach?.weekly_keep_percent ? null : rawBreach;
       const block = breach && !observed?.reopening ? null : observed;
       const vendor = vendorCredentialObservation(ctx.quota, harnessId, row.profile_id);
+      const status = statuses?.get(row.profile_id);
       const dead =
         applicableCredentialUnusable(
           { harness_id: harnessId, profile_id: row.profile_id },
@@ -132,7 +130,10 @@ export function poolExhaustionCandidates(
             model,
             route: row.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
           },
-        ) ?? (vendor?.outcome === "revoked" ? { code: "auth_revoked" } : null);
+        ) ??
+        (vendor?.outcome === "revoked" && !(status && refusalOutdatesRevocation(status, vendor))
+          ? { code: "auth_revoked" }
+          : null);
       // Label precedence mirrors PR-A's rotationExhaustionCandidates: a
       // not-ready row is not a POOL MEMBER, so its windows never join the
       // earliest-reset fold (an unready row's reset promises no reopen). A row
@@ -162,7 +163,11 @@ export function poolExhaustionCandidates(
                       : "not_selected"));
       return {
         profile_id: row.profile_id,
+        credential_kind: row.credential_kind,
         rejected,
+        ...(rejected === "not_ready" && row.credential_kind === "config_dir_login"
+          ? signInEvidence(status)
+          : {}),
         held: heldByRule(rule, breach),
         headroom: breach,
         cooldown: block,

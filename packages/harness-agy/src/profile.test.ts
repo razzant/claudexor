@@ -354,6 +354,22 @@ describe("agy profile route and vendor probe", () => {
     });
   });
 
+  it("reports a local route failure without claiming a missing login", async () => {
+    const status = await probeAgyCredentialProfile(
+      { ...profile(""), credential_kind: "api_key" },
+      {
+        runModelProbe: async () => {
+          throw new Error("unexpected vendor probe");
+        },
+      },
+    );
+    expect(status).toMatchObject({
+      availability: "unavailable",
+      verification: "failed",
+      verification_source: "local_store",
+    });
+  });
+
   it("refuses a probe when the profile keychain path is unsafe", async () => {
     const { home } = fixture("#!/bin/sh\nexit 0\n");
     let probed = false;
@@ -366,7 +382,7 @@ describe("agy profile route and vendor probe", () => {
         return { kind: "authenticated", modelId: "gemini-test" };
       },
     });
-    expect(status).toMatchObject({ availability: "unavailable", verification: "not_run" });
+    expect(status).toMatchObject({ availability: "unknown", verification: "not_run" });
     expect(probed).toBe(false);
   });
 

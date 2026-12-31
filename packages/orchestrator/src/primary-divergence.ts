@@ -1,8 +1,28 @@
 import type { EventLog } from "@claudexor/event-log";
-import { RoutePrimaryDivergedPayload as RoutePrimaryDivergedPayloadSchema } from "@claudexor/schema";
+import {
+  ControlProblem,
+  RoutePrimaryDivergedPayload as RoutePrimaryDivergedPayloadSchema,
+} from "@claudexor/schema";
 
-import type { AskReadinessRefusal } from "./account-admission-refusal.js";
+import { AskReadinessRefusal } from "./account-admission-refusal.js";
+import { poolRefusalRows } from "./credential-cooldown.js";
 import { safeErrorMessage } from "./runSupport.js";
+
+/** An Auto Ask can fail a readiness check alongside another account's refusal.
+ * Keep its concrete refusal if ranking leaves no alternative. Only a real
+ * limit warrants the usual quota disclosure when another harness survives. */
+export function askRoutingRefusal(error: unknown, autoAsk = false) {
+  if (error instanceof AskReadinessRefusal) return { error, reason: error.fallbackReason };
+  if (!autoAsk || !(error instanceof Error) || !("problem" in error)) return;
+  const problem = ControlProblem.safeParse(error.problem).data;
+  const causes = problem?.context.poolCauses;
+  if (problem?.code !== "credential_pool_exhausted" || !Array.isArray(causes)) return;
+  // A local store error or a location refusal can exclude a login without proving logout.
+  const rows = poolRefusalRows(error);
+  if (!causes.includes("auth") && !rows?.some((row) => row.rejected === "not_ready")) return;
+  if (causes.includes("quota")) return { error, reason: undefined };
+  return { error, reason: "account_readiness_unavailable" as const };
+}
 
 /** Disclose a requested or configured primary lost before dispatch. Browser
  * omissions carry their capability cause; existing pool/quota drops keep
@@ -17,7 +37,7 @@ export function emitPrimaryDivergence(
   dropped: string[],
   browserOmissions: string[] = [],
   statuses: ReadonlyMap<string, { status: string; reasons: string[] }> = new Map(),
-  askRefusal?: AskReadinessRefusal,
+  askRefusal?: ReturnType<typeof askRoutingRefusal>,
 ): void {
   if (!log || !requested || ordered.some((r) => r.adapter.id === requested)) return;
   const survivedPool = pool.some((r) => r.adapter.id === requested);
@@ -33,7 +53,7 @@ export function emitPrimaryDivergence(
       requested,
       effective: ordered[0]?.adapter.id ?? null,
       reason:
-        askRefusal?.fallbackReason ??
+        askRefusal?.reason ??
         (browserOmissions.includes(requested)
           ? "capability_incompatible"
           : survivedPool
@@ -41,8 +61,8 @@ export function emitPrimaryDivergence(
             : degraded
               ? "readiness_preferred"
               : "auth_unavailable"),
-      detail: askRefusal
-        ? safeErrorMessage(askRefusal)
+      detail: askRefusal?.reason
+        ? safeErrorMessage(askRefusal.error)
         : survivedPool
           ? `${requested} is on cooldown or over its budget/quota pace`
           : (droppedDetail ??

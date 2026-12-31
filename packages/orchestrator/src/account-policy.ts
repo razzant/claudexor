@@ -234,7 +234,7 @@ export class AccountRules {
 
   /** A missing rule is harmless. A missing recipient is not. Compare only the
    * registration coordinates used for account service, never the display name. */
-  private current(profile: CredentialProfile): boolean {
+  current(profile: CredentialProfile): boolean {
     const row = this.registered.find((p) => p.profile_id === profile.profile_id);
     return (
       !!row?.enabled &&

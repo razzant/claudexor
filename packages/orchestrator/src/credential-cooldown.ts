@@ -1,4 +1,6 @@
 import type {
+  CredentialKind,
+  CredentialProfileStatus,
   CredentialUnusableObservation,
   QuotaAdmissionSnapshot,
   QuotaConstraint,
@@ -7,6 +9,7 @@ import type {
 } from "@claudexor/schema";
 import {
   ControlProblem,
+  isUnsupportedLocationStatus,
   REACTIVE_COOLDOWN_SOURCE,
   isReopeningUnknownCooldownId,
   quotaSnapshotAvailability,
@@ -198,7 +201,11 @@ export function profileQuotaBlock(
  */
 export interface PoolExhaustionCandidate {
   profile_id: string;
+  credential_kind?: CredentialKind;
   rejected: string;
+  /** The probe's remedy for a not_ready row, independent of its quota. */
+  signIn?: SignInAccount["state"];
+  locationRefusal?: string;
   /** What a person reads about the owner's own rule that holds this account back
    * (`heldByRule`); null or absent when none does. */
   held?: string | null;
@@ -278,16 +285,60 @@ const RULE_REJECTIONS = new Set([
 ]);
 
 /** Whether one exhaustion row states a cause of the pool's refusal
- * (`poolCauses`): every other row does, a `not_ready` one too (unavailable),
+ * (`poolCauses`): a `not_ready` row can explain a missing login,
  * though only pool members' windows ever shape its reset. */
 export function poolCauseRow(candidate: PoolExhaustionCandidate): boolean {
   return !NO_CAUSE_REJECTIONS.has(candidate.rejected);
 }
 
+export type HeldAccount = { credentialProfileId: string; reason: string };
+export type SignInAccount = { credentialProfileId: string; state: "required" | "unknown" };
+
+/** #793: preserve the vendor's diagnosis for a signed-in but ineligible account. */
+export function signInEvidence(
+  status?: CredentialProfileStatus,
+): Pick<PoolExhaustionCandidate, "signIn" | "locationRefusal"> {
+  if (isUnsupportedLocationStatus(status))
+    return { locationRefusal: status?.detail ?? "unsupported location" };
+  if (status?.availability === "unavailable") {
+    if (status.verification === "not_run") return { signIn: "required" };
+    if (status.verification === "failed" && status.verification_source === "vendor")
+      return { signIn: "required" };
+  }
+  if (status?.availability === "available" && status.verification === "failed")
+    return { signIn: "required" };
+  return { signIn: "unknown" };
+}
+
+const compareId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Put actionable logins first, including when HTTP has to truncate the list. */
+export function orderedSignInAccounts(accounts: readonly SignInAccount[]): SignInAccount[] {
+  const states = new Map<string, SignInAccount["state"]>();
+  for (const { credentialProfileId, state } of accounts)
+    if (state === "required" || !states.has(credentialProfileId))
+      states.set(credentialProfileId, state);
+  return Array.from(states, ([credentialProfileId, state]) => ({
+    credentialProfileId,
+    state,
+  })).sort((a, b) => {
+    if (a.state !== b.state) return a.state === "required" ? -1 : 1;
+    return compareId(a.credentialProfileId, b.credentialProfileId);
+  });
+}
+
+export function signInAccountsText(accounts: readonly SignInAccount[]): string {
+  return accounts
+    .map(({ credentialProfileId: id, state }) =>
+      state === "required"
+        ? `; "${id}" needs sign-in`
+        : `; sign-in for "${id}" could not be checked`,
+    )
+    .join("");
+}
+
 /** The accounts a pool refusal names as held back by their own rules, in one phrase. */
-export function heldAccountsText(
-  held: readonly { credentialProfileId: string; reason: string }[],
-): string {
+export function heldAccountsText(held: readonly HeldAccount[]): string {
   return held.length > 0
     ? `; held back by account settings: ${held.map((row) => `"${row.credentialProfileId}" (${row.reason})`).join(", ")}`
     : "";
@@ -310,6 +361,16 @@ export function withPoolRefusalRows<E extends Error>(
 ): E {
   return Object.defineProperty(error, POOL_ROWS, { value: rows });
 }
+
+const memberReset = (row: PoolExhaustionCandidate) =>
+  row.cooldown?.reopening === "unknown"
+    ? null
+    : (row.headroom?.resets_at ?? row.cooldown?.resets_at ?? null);
+
+const earliestReset = (limits: Array<string | null>) =>
+  limits.length > 0 && limits.every((at): at is string => at !== null)
+    ? limits.reduce((earliest, at) => (Date.parse(at) < Date.parse(earliest) ? at : earliest))
+    : null;
 
 /**
  * The WHOLE pool refused, MACHINE-READABLY (A5).
@@ -350,22 +411,22 @@ export function credentialPoolExhausted(args: {
    * found the credential itself dead — the terminal then says so instead of
    * promising a quota reset that will never help. */
   subjectUnusable?: Pick<CredentialUnusableObservation, "code"> | null;
+  subjectLoginEligible?: boolean;
 }): Error & { resetsAt: string | null } {
   // A dead credential's quota windows promise no reopen: a row with a live
   // `credential_unusable` verdict never joins the fold, whatever its label.
-  const members = args.candidates.filter(
+  const candidates = args.candidates.toSorted((a, b) => compareId(a.profile_id, b.profile_id));
+  const subjectRow = candidates.find((c) => c.profile_id === args.profileId);
+  const members = candidates.filter(
     (c) =>
       POOL_MEMBER_REJECTIONS.has(c.rejected) &&
       !c.unusable &&
+      !(c === subjectRow && args.subjectUnusable) &&
       (c.headroom !== null || c.cooldown !== null),
   );
   // A member refused with no known reopening (#558) promises no instant, whatever
   // else it reports: one such member leaves the pool's reset unknown.
-  const limits = members.map((c) =>
-    c.cooldown?.reopening === "unknown"
-      ? null
-      : (c.headroom?.resets_at ?? c.cooldown?.resets_at ?? null),
-  );
+  const limits = members.map(memberReset);
   // Same rule for the triggering subject: its own observed limit joins the
   // fold only while its credential is not observed dead — the terminal must
   // not promise the DEAD subject's reset as the instant the pool reopens.
@@ -376,39 +437,48 @@ export function credentialPoolExhausted(args: {
   ) {
     limits.push(args.subjectLimit.resets_at);
   }
-  const resetsAt =
-    limits.length > 0 && limits.every((at): at is string => at !== null)
-      ? limits.reduce((earliest, at) => (Date.parse(at) < Date.parse(earliest) ? at : earliest))
-      : null;
+  const resetsAt = earliestReset(limits);
   const subject = args.profileId ? `profile "${args.profileId}"` : "the default credentials";
   // Compact typed causes, not a claim inferred from "pool exhausted" prose.
   // Disabled/model-incompatible rows cannot become usable by quota or login.
-  const poolCauses = [
-    ...new Set(
-      args.candidates.filter(poolCauseRow).map((candidate) =>
-        candidate.unusable?.code === "auth_revoked"
-          ? "auth"
-          : !candidate.unusable &&
-              POOL_MEMBER_REJECTIONS.has(candidate.rejected) &&
-              (candidate.headroom || candidate.cooldown) &&
-              // A refusal of unknown nature (#558) is not known to be quota, and
-              // neither is a week that no reading shows.
-              candidate.cooldown?.reopening !== "unknown" &&
-              candidate.headroom?.used_ratio !== null
-            ? "quota"
-            : "unavailable",
-      ),
-    ),
-  ];
-  if (args.subjectUnusable?.code === "auth_revoked" && !poolCauses.includes("auth"))
-    poolCauses.push("auth");
+  const signIns: SignInAccount[] = [];
+  const quotaLimits: Array<string | null> = [];
+  const causes = new Set<string>();
+  for (const candidate of candidates) {
+    if (!poolCauseRow(candidate)) continue;
+    const unusable = (candidate === subjectRow && args.subjectUnusable) || candidate.unusable;
+    const state = unusable?.code === "auth_revoked" ? "required" : candidate.signIn;
+    // Stored keys and OAuth tokens can be revoked too, but have no sign-in flow.
+    if (
+      state &&
+      (candidate !== subjectRow || args.subjectLoginEligible !== false) &&
+      (!candidate.credential_kind || candidate.credential_kind === "config_dir_login")
+    )
+      signIns.push({ credentialProfileId: candidate.profile_id, state });
+    if (state === "required") causes.add("auth");
+    else if (
+      !unusable &&
+      POOL_MEMBER_REJECTIONS.has(candidate.rejected) &&
+      (candidate.headroom || candidate.cooldown) &&
+      // Neither an undated usage refusal (#558) nor an unread week proves quota.
+      candidate.cooldown?.reopening !== "unknown" &&
+      candidate.headroom?.used_ratio !== null
+    ) {
+      causes.add("quota");
+      quotaLimits.push(memberReset(candidate));
+    } else causes.add("unavailable");
+  }
+  // Without a row the subject's refusal proves auth, but no eligible login.
+  if (!subjectRow && args.subjectUnusable?.code === "auth_revoked") causes.add("auth");
+  const poolCauses = [...causes];
+  const signInAccounts = orderedSignInAccounts(signIns);
   const cause =
     poolCauses.length === 1 && poolCauses[0] === "auth"
-      ? "the available credentials were rejected"
+      ? "no available account has usable authentication"
       : poolCauses.length === 1 && poolCauses[0] === "quota"
         ? "the available accounts have an active quota limit"
         : "the available accounts cannot serve this request";
-  const held = args.candidates.flatMap(({ profile_id, rejected, held: reason }) =>
+  const held = candidates.flatMap(({ profile_id, rejected, held: reason }) =>
     reason && RULE_REJECTIONS.has(rejected) ? [{ credentialProfileId: profile_id, reason }] : [],
   );
   const error = new Error(
@@ -417,12 +487,16 @@ export function credentialPoolExhausted(args: {
         ? `; the subject's credential itself was observed unusable (${args.subjectUnusable.code})`
         : "") +
       (resetsAt ? `; earliest pool reset ${resetsAt}` : "") +
+      candidates
+        .map((c) => (c.locationRefusal ? `; ${c.profile_id}: ${c.locationRefusal}` : ""))
+        .join("") +
+      signInAccountsText(signInAccounts) +
       heldAccountsText(held),
   );
   return Object.assign(withPoolRefusalRows(error, args.candidates), {
     code: "credential_pool_exhausted",
-    // Not `internal`: nothing malfunctioned. No account in the pool can
-    // serve this run until a window reopens (harness_unavailable).
+    // No internal failure occurred. No account can serve now, and only the causes
+    // tell whether a reset would help.
     category: "harness_unavailable",
     resetsAt,
     problem: ControlProblem.parse({
@@ -430,11 +504,14 @@ export function credentialPoolExhausted(args: {
       message: error.message,
       retryable: false,
       context: {
-        poolCauses,
         resetsAt,
         model: args.model ?? null,
         requestKind: args.requestKind ?? "text",
         subject: { harness: args.harnessId, profile_id: args.profileId },
+        poolCauses,
+        // An unread protected week can undate the pool without hiding a proven limit.
+        ...(quotaLimits.length ? { quotaResetsAt: earliestReset(quotaLimits) } : {}),
+        ...(signInAccounts.length > 0 ? { signInAccounts } : {}),
         ...(held.length > 0 ? { heldAccounts: held } : {}),
       },
     }),

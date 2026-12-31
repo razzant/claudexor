@@ -137,10 +137,12 @@ async function probeCredentialProfile(
   try {
     env = grokRouteEnv(profile);
   } catch (error) {
+    // A broken local route fails before any vendor check and says nothing about sign-in.
     return CredentialProfileStatus.parse({
       ...base,
       availability: "unavailable",
-      verification: "not_run",
+      verification: "failed",
+      verification_source: "local_store",
       detail: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300),
     });
   }

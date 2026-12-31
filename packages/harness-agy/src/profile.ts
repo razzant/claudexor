@@ -236,7 +236,8 @@ export async function probeAgyCredentialProfile(
     return CredentialProfileStatusSchema.parse({
       ...base,
       availability: "unavailable",
-      verification: "not_run",
+      verification: "failed",
+      verification_source: "local_store",
       detail: route.refusal,
     });
   let keychainSetupWarning: string | null = null;
@@ -246,7 +247,7 @@ export async function probeAgyCredentialProfile(
     if (isAgyProfileKeychainUnsafe(error)) {
       return CredentialProfileStatusSchema.parse({
         ...base,
-        availability: "unavailable",
+        availability: "unknown",
         verification: "not_run",
         detail: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300),
       });
@@ -282,13 +283,15 @@ export async function probeAgyCredentialProfile(
           : ""),
       last_verified_at: nowIso(),
     });
-  if (probe.kind === "unauthenticated" || probe.kind === "unsupported_location")
+  if (probe.kind === "unsupported_location" || probe.kind === "unauthenticated")
     return agyVendorRefusalStatus(profile.profile_id, probe, askedAt);
   if (probe.kind === "local_timeout" && !keychainSetupWarning) deps.onLocalTimeout?.();
   return CredentialProfileStatusSchema.parse({
     ...base,
     availability: "unknown",
     verification: "not_run",
-    detail: probe.detail,
+    detail: keychainSetupWarning
+      ? `Private profile keychain setup failed: ${keychainSetupWarning}`
+      : probe.detail,
   });
 }

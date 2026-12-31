@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { credentialProfileUnpinned } from "@claudexor/core";
 import type { CredentialProfile } from "@claudexor/schema";
+import { pollerCredentialRejections, readyProfilesForRotation } from "./credential-differential.js";
 import {
   effectiveAuthPreference,
   effectiveLimitAction,
@@ -1207,6 +1208,102 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     });
   });
 
+  it("uses the rotation probe once to name the signed-out replacement without losing the subject reset", async () => {
+    const reset = new Date(Date.now() + 60_000).toISOString();
+    const probe = vi.fn(async (profile: CredentialProfile) => ({
+      profile_id: profile.profile_id,
+      harness_id: profile.harness_id,
+      last_verified_at: null,
+      availability: "unavailable" as const,
+      verification: "not_run" as const,
+      verification_source: "local_store" as const,
+    }));
+    const events: Array<Record<string, unknown>> = [];
+    const out = await rotateSpecOnTypedLimit({
+      ...base,
+      lastLimit: { resetsAt: reset, retryDelayMs: null },
+      probeReadyProfiles: (observed) =>
+        readyProfilesForRotation({
+          ...base,
+          current: a,
+          probe,
+          observed,
+          quota: { snapshots: [], absences: [] },
+        }),
+      triedProfiles: new Set(),
+      emit: (type, payload) => {
+        if (type === "route.profile.rotation_exhausted") events.push(payload);
+      },
+    });
+    expect(probe).toHaveBeenCalledExactlyOnceWith(b);
+    expect(out).toMatchObject({
+      poolExhausted: {
+        resetsAt: reset,
+        message: expect.stringContaining('"b" needs sign-in'),
+        problem: { context: { signInAccounts: [{ credentialProfileId: "b", state: "required" }] } },
+      },
+    });
+    expect(events[0]?.candidates).toMatchObject([
+      {},
+      { profile_id: "b", rejected: "not_ready", signIn: "required" },
+    ]);
+  });
+
+  it("keeps a newer location refusal ahead of a rotation poller's logout (#793)", async () => {
+    const probe = vi.fn(async () => ({
+      profile_id: "b",
+      harness_id: "claude",
+      availability: "available" as const,
+      verification: "failed" as const,
+      verification_reason: "unsupported_location" as const,
+      verification_source: "vendor" as const,
+      last_verified_at: "2026-08-02T00:00:00Z",
+    }));
+    const rotate = async (observed_at: string, stream = false) => {
+      const quota = {
+        snapshots: [],
+        absences: [
+          {
+            subject: snap("b", 0).subject,
+            reason: "auth_revoked" as const,
+            observed_at,
+            detail: "revoked",
+          },
+        ],
+      };
+      const unusable = stream ? [{ ...unusableA, profile_id: "b" }] : [];
+      const result = await rotateSpecOnTypedLimit({
+        ...base,
+        triedProfiles: new Set(),
+        liveUnusable: [...unusable, ...pollerCredentialRejections(quota)],
+        probeReadyProfiles: (observed) =>
+          readyProfilesForRotation({ ...base, current: a, probe, observed, quota, unusable }),
+      });
+      expect(result).toHaveProperty("poolExhausted.code", "credential_pool_exhausted");
+      expect(probe).toHaveBeenCalledExactlyOnceWith(b);
+      probe.mockClear();
+      return result;
+    };
+    const old = "2026-08-01T00:00:00Z";
+    const path = "poolExhausted.problem.context.signInAccounts";
+    const required = [{ credentialProfileId: "b", state: "required" }];
+    expect(await rotate(old, true)).toHaveProperty(path, required);
+    expect(await rotate("2026-08-03T00:00:00Z")).toHaveProperty(path, required);
+    expect(await rotate(old)).not.toHaveProperty(path);
+  });
+
+  it("keeps the auth cause without a sign-in remedy for a missing subject row", async () => {
+    const result = await rotateSpecOnTypedLimit({
+      ...base,
+      registry: [],
+      triedProfiles: new Set(),
+      probeReadyProfiles: async () => ready(),
+      probeCurrentSubject: async () => unusableA,
+    });
+    expect(result).toHaveProperty("poolExhausted.problem.context.poolCauses", ["auth"]);
+    expect(result).not.toHaveProperty("poolExhausted.problem.context.signInAccounts");
+  });
+
   it("pool terminal carries the dead-credential provenance, and a condemned candidate is refused TYPED", async () => {
     const unusableB = { ...unusableA, profile_id: "b" };
     const events: Array<[string, Record<string, unknown>]> = [];
@@ -1223,6 +1320,10 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     expect(out && "poolExhausted" in out).toBe(true);
     const failure = out && "poolExhausted" in out ? out.poolExhausted : null;
     expect(failure?.message).toContain("observed unusable (auth_revoked)");
+    expect(failure).toHaveProperty("problem.context.signInAccounts", [
+      { credentialProfileId: "a", state: "required" },
+      { credentialProfileId: "b", state: "required" },
+    ]);
     expect(failure).toMatchObject({ code: "credential_pool_exhausted" });
     const exhausted = events.find(([t]) => t === "route.profile.rotation_exhausted");
     const rows = (exhausted?.[1]?.candidates ?? []) as Array<Record<string, unknown>>;

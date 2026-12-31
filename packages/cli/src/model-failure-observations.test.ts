@@ -737,7 +737,10 @@ describe("Model failure observations, SSE retry-after, QuotaRegistry gating & du
       retry_after_ms: 120_000,
     });
     const exhausted = await restricted.run();
-    expect(exhausted.problem?.code).toBe("credential_pool_exhausted");
+    expect(exhausted.problem).toMatchObject({
+      code: "auth_required",
+      context: { signInAccounts: [{ credentialProfileId: "b", state: "required" }] },
+    });
     expect(restricted.dispatchedProfiles).toEqual([]);
     const fallback = await restricted.run({ mode: "auto", preferredProfileId: "a" });
     expect(fallback.state).toBe("succeeded");

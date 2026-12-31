@@ -134,6 +134,40 @@ it("hands work over by the rules saved at that moment, not by those the run bega
   expect(await worked({ a: { role: "manual" } })).toEqual(["a", "b"]);
 });
 
+it.each(["manual", "disabled"])(
+  "offers no sign-in for a login made %s during its try",
+  async (change) => {
+    const { result, events } = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a"],
+      script: function* ({ emit }) {
+        if (change === "manual") saveAccountRules("claude", { a: { role: "manual" } });
+        else {
+          const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+          const cfg = JSON.parse(readFileSync(file, "utf8"));
+          cfg.credential_profiles[0].enabled = false;
+          writeFileSync(file, JSON.stringify(cfg));
+        }
+        yield emit({
+          type: "status",
+          status: { kind: "api_retry", error_category: "authentication_failed" },
+        });
+        yield emit({ type: "error", error: "HTTP 401" });
+        yield emit({ type: "completed", payload: { exit_code: 1, harness_reported_error: true } });
+      },
+    });
+    expect(
+      events.find((e) => e.type === "route.profile.credential_unusable")?.payload,
+    ).toMatchObject({
+      profile_id: "a",
+      code: "auth_revoked",
+    });
+    expect(result.summary).toContain("credential pool exhausted");
+    expect(result.summary).not.toContain('"a" needs sign-in');
+  },
+);
+
 it("reads both live rotation priorities from one rules snapshot when saved mid-run", async () => {
   const inHours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
   const weekSnapshot = (profileId: string, hours: number, used = 0.2): QuotaSnapshot => ({

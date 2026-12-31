@@ -228,12 +228,10 @@ export async function resolveAccountForRun(
   const rulesOver = ({ accountFacts }: VendorQuotaObservations) =>
     new AccountRules({ registry, harnessId, policy, facts: accountFacts });
   if (ctx.pinnedProfile) {
-    // D-U6: strict pin. A fresh exhausted window refuses with its reset time;
-    // unknown/stale quota never refuses (D3 freshness) — but an OBSERVED live
-    // block (A4: reactive cooldown / spent window, stale-but-live included)
-    // refuses too, since a cooldown instant is absolute clock truth. Of the
-    // owner's rules only the weekly reserve holds for a pin, and there an
-    // unknown week refuses as well.
+    // D-U6: a strict pin refuses a fresh spent window with its reset if known.
+    // Unknown or stale usage alone cannot refuse (D3). A live block still can
+    // because its deadline is absolute (A4). Of the per-account rules only a
+    // weekly reserve binds a pin, even when the week cannot be read.
     const pinned = selectLogin(ctx.pinnedProfile, ctx.bindingGeneration);
     // A7: a prior typed auth/credential failure is stronger than the adapter's
     // bounded stale LKG. Check the ledger before quota or stale admission so a
@@ -413,6 +411,7 @@ export async function resolveAccountForRun(
   let poolEvidence = { quota, unusable: ctx.unusable };
   const readEvidence = readPoolEvidence && (() => (poolEvidence = readPoolEvidence()));
   let boundStatus: CredentialProfileStatus | undefined;
+  let boundObserved: CredentialProfileStatus | undefined;
   let outsideBinding: CredentialProfile | undefined;
   let boundSwitchReason: string | null = null;
   if (boundId) {
@@ -440,6 +439,7 @@ export async function resolveAccountForRun(
         ...evidence,
         ...current,
       });
+      boundObserved = status;
       const boundQuota = current?.quota ?? { ...quota, snapshots };
       const rules = rulesOver(boundQuota);
       // A4: an observed live block on the bound row (reactive cooldown /
@@ -556,6 +556,11 @@ export async function resolveAccountForRun(
     poolExhaustionCandidates(
       { ...ctx, ...poolEvidence, quota: poolQuota, snapshots: poolQuota.snapshots },
       outsideBinding ? new Set([...readyProfileIds, outsideBinding.profile_id]) : readyProfileIds,
+      // A binding outside the rotation list was probed separately. It is evidence
+      // for this refusal only, never for the pool's entitlement ranking.
+      boundObserved && !observed.has(boundObserved.profile_id)
+        ? new Map(observed).set(boundObserved.profile_id, boundObserved)
+        : observed,
     );
   if (recentAsk) {
     try {
@@ -573,9 +578,8 @@ export async function resolveAccountForRun(
     harnessId,
     model,
     requestKind: ctx.requestKind,
-    // The triggering subject of a preflight pool refusal is the thread's
-    // bound row when one exists (its exhaustion is what forced the pool
-    // decision); a fresh unbound run has no subject of its own.
+    // The bound account's refusal forced this pool choice. An unbound run
+    // has no triggering account before dispatch.
     profileId: boundId,
     reason: "profile_headroom_preflight",
     candidates: candidates(),

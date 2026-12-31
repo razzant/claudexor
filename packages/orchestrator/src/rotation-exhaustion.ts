@@ -1,12 +1,14 @@
 import type {
   CredentialProfile,
+  CredentialProfileStatus,
   CredentialUnusableObservation,
   QuotaSnapshot,
 } from "@claudexor/schema";
 import { applicableCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule, type LimitedAccount } from "./account-policy.js";
-import type { PoolExhaustionCandidate } from "./credential-cooldown.js";
+import { signInEvidence, type PoolExhaustionCandidate } from "./credential-cooldown.js";
 import type { EmitFn, ProfilePolicy } from "./credential-profile-rotation.js";
+import { refusalOutdatesRevocation } from "./credential-profiles.js";
 
 interface RotationExhaustion {
   current: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null;
@@ -15,6 +17,7 @@ interface RotationExhaustion {
   registry: readonly CredentialProfile[];
   snapshots: readonly QuotaSnapshot[];
   readyProfileIds: ReadonlySet<string>;
+  observed?: ReadonlyMap<string, CredentialProfileStatus>;
   excluded?: ReadonlySet<string>;
   /** Accounts a typed limit stopped in this attempt. */
   limited?: ReadonlySet<LimitedAccount>;
@@ -35,6 +38,16 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
   const excluded = args.excluded ?? new Set<string>();
   const rules = args.rules ?? new AccountRules(args);
   const spent = rules.sharersOf(args.limited ?? []);
+  // #793: the candidate probe can supersede an older poller refusal. The
+  // attempt stream remains independent, even when both rejected this login.
+  const unusable = args.unusable?.filter((item) => {
+    if (item.source !== "vendor_poller" || item.code !== "auth_revoked") return true;
+    const status = item.profile_id && args.observed?.get(item.profile_id);
+    return (
+      !status ||
+      !refusalOutdatesRevocation(status, { outcome: "revoked", observed_at: item.observed_at })
+    );
+  });
   return args.registry
     .filter((profile) => profile.harness_id === args.harnessId && profile.enabled)
     .map((profile) => {
@@ -56,7 +69,7 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
       const dead = applicableCredentialUnusable(
         { harness_id: args.harnessId, profile_id: profile.profile_id },
         {
-          unusable: args.unusable,
+          unusable,
           quota: { snapshots: args.snapshots, absences: [] },
           model: args.model,
           route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
@@ -93,6 +106,9 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
         profile_id: profile.profile_id,
         credential_kind: profile.credential_kind,
         rejected,
+        ...(rejected === "not_ready" && profile.credential_kind === "config_dir_login"
+          ? signInEvidence(args.observed?.get(profile.profile_id))
+          : {}),
         held: heldByRule(rule, breach),
         headroom: breach,
         cooldown: block,

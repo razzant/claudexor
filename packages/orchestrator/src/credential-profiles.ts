@@ -194,7 +194,7 @@ export function vendorCredentialObservation(
  * equal, older or undated one is not, nor is any other status. */
 export function refusalOutdatesRevocation(
   status: CredentialProfileStatus,
-  observation: VendorCredentialObservation | null,
+  observation: Pick<VendorCredentialObservation, "outcome" | "observed_at"> | null,
 ): boolean {
   return (
     observation?.outcome === "revoked" &&

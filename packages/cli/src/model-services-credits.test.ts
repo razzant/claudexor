@@ -676,6 +676,31 @@ it.each([401, 503])(
   },
 );
 
+it("reaches Codex credits after an ordinary quota refusal and an unanswered sibling probe", async () => {
+  const f = await fixture();
+  f.duringProbe.mockImplementation(async ({ profile_id }) => {
+    if (profile_id === "b") throw new Error("login check timed out");
+  });
+  const auto = { mode: "auto" } as const;
+  expect(await f.run(auto)).toMatchObject({
+    ...noSend,
+    problem: {
+      code: "credential_pool_exhausted",
+      context: {
+        poolCause: "unavailable",
+        signInAccounts: [{ credentialProfileId: "b", state: "unknown" }],
+      },
+    },
+  });
+  expect(f.fetchCatalog).not.toHaveBeenCalled();
+  expect(await f.run(auto, f.approval)).toMatchObject({
+    state: "succeeded",
+    dispatch: { creditAdmission: f.creditAdmission },
+  });
+  expect(f.fetchCatalog.mock.calls.flat()).toEqual(["a"]);
+  expect(f.posts.map(({ account }) => account)).toEqual(["a"]);
+});
+
 it("uses the ordinary advisory-miss sibling before a preferred credit account", async () => {
   const f = await fixture();
   const ordinary = await f.run(preferA, f.approval);

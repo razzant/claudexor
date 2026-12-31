@@ -273,9 +273,8 @@ pnpm test
   an API-key source is explicit.
 - A native login may pass only after fresh `native_session = available + passed`;
   prove that a present/passing API key cannot satisfy subscription verification.
-- Verify the three readiness edges: absent/logged-out =
-  `unavailable + not_run`, indeterminate probe = `unknown + not_run`, and
-  present-but-wrong/unusable = `available + failed`.
+- Verify the [sign-in states](ARCHITECTURE.md#sign-in-states), including the
+  verification source and any typed vendor reason.
 - Native login must use vendor-owned config/Keychain state without reading,
   copying, or persisting vendor session tokens/credential files. Keep stored API
   keys and the Claude setup-token as distinct routes; prove they cannot satisfy

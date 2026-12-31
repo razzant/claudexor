@@ -3209,14 +3209,11 @@ See the [feature ledger](FEATURES.md) for host validation and the
 
 Harness readiness is route/context-specific. `auth_sources` / `authSources`
 separates credential availability (`available | unavailable | unknown`) from
-verification (`passed | failed | not_run`); manifests still declare only
-possible source/transport/containment. Absence or a logged-out native session is
-`unavailable + not_run`; an indeterminate probe is `unknown + not_run`; present
-but wrong or unusable source material is `available + failed`. A key string
-alone is degraded until the adapter proves the exact CLI/auth/isolation path it
-will use. Explicit `subscription` never probes or accepts API-key readiness;
-explicit `api_key`
-never falls back to a native session; `auto` remains native-first for Codex,
+verification (`passed | failed | not_run`). See [sign-in states](ARCHITECTURE.md#sign-in-states).
+Manifests declare possible sources, transports and containment. A key alone
+is degraded until the adapter proves the exact CLI/auth/isolation path it
+will use. Explicit `subscription` never probes or accepts API-key readiness.
+Explicit `api_key` never falls back to a native session. `auto` remains native-first for Codex,
 Claude, and Cursor in host and scoped/envelope runs. It reaches a smoke-proven
 API-key route only when native readiness fails (and, for Claude, its verified
 setup-token source is also unavailable), and emits a typed `readiness_preferred`

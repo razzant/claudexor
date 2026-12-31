@@ -31,51 +31,71 @@ const CATALOGS: Record<string, string[]> = {
 const SOON = "2098-01-01T00:00:00.000Z";
 const LATER = "2098-06-01T00:00:00.000Z";
 
-type Readiness = "ready" | "signed_out" | "unknown";
+type Readiness = "ready" | "signed_out" | "unknown" | "bad_path" | "unsupported_location";
 
-function setup(disabled: readonly string[], rotation: readonly string[] = []) {
+type AccountRule = { role?: "manual"; weekly_keep_percent?: number };
+
+function setup(args: AskOptions) {
   const root = familyRepo();
-  const profiles = familyProfiles(root, ["a", "b"], disabled);
+  const { disabled, rotation = [], policyA, policyB, neverPaid, harnessId } = args;
+  // Weekly reserves require a harness that reports weekly usage.
+  const id = harnessId ?? (policyA || policyB ? "agy" : "carrier");
+  const profiles = familyProfiles(root, ["a", "b"], disabled).map((p) => ({
+    ...p,
+    harness_id: id,
+  }));
   writeFileSync(
     join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
     JSON.stringify({
       credential_profiles: profiles,
+      ...(neverPaid ? { routing: { paid_fallback: "never" } } : {}),
       harnesses: {
-        carrier: { profile_policy: { limit_action: "rotate", rotation_eligible: rotation } },
+        [id]: {
+          profile_policy: {
+            limit_action: "rotate",
+            rotation_eligible: rotation,
+            ...(policyA || policyB ? { accounts: { a: policyA, b: policyB } } : {}),
+          },
+        },
       },
     }),
   );
-  return root;
+  return { root, id };
 }
 
 function status(id: string, profile: string, readiness: Readiness): CredentialProfileStatus {
-  const now = new Date().toISOString();
-  return readiness === "ready"
-    ? ({
-        profile_id: profile,
-        harness_id: id,
+  const row = { profile_id: profile, harness_id: id, last_verified_at: new Date().toISOString() };
+  const local = { ...row, verification_source: "local_store" } as const;
+  const denied = { ...row, verification_source: "vendor", verification: "failed" } as const;
+  switch (readiness) {
+    case "ready":
+      return { ...local, availability: "available", verification: "passed" };
+    case "signed_out":
+      return { ...denied, availability: "unavailable", detail: "not signed in" };
+    case "bad_path":
+      return {
+        ...local,
+        last_verified_at: null,
+        availability: "unavailable",
+        verification: "failed",
+        detail: "invalid profile path",
+      };
+    case "unsupported_location":
+      return {
+        ...denied,
         availability: "available",
-        verification: "passed",
-        verification_source: "local_store",
-        last_verified_at: now,
-      } as CredentialProfileStatus)
-    : readiness === "signed_out"
-      ? ({
-          profile_id: profile,
-          harness_id: id,
-          availability: "unavailable",
-          verification: "failed",
-          verification_source: "local_store",
-          detail: "not signed in",
-          last_verified_at: now,
-        } as CredentialProfileStatus)
-      : ({
-          profile_id: profile,
-          harness_id: id,
-          availability: "unknown",
-          verification: "not_run",
-          detail: "the sign-in check did not answer",
-        } as CredentialProfileStatus);
+        verification_reason: "unsupported_location",
+        detail: "Service unavailable in your location",
+      };
+    case "unknown":
+      return {
+        ...local,
+        last_verified_at: null,
+        availability: "unknown",
+        verification: "not_run",
+        detail: "the sign-in check did not answer",
+      };
+  }
 }
 
 function carrier(
@@ -157,9 +177,10 @@ function carrier(
   };
 }
 
-async function ask(args: {
+interface AskOptions {
   model: string;
   snapshots: QuotaSnapshot[];
+  harnessId?: string;
   /** b's own readiness (a is always ready unless `aReadiness` says otherwise). */
   b?: Readiness;
   aReadiness?: Readiness;
@@ -167,20 +188,27 @@ async function ask(args: {
   agy?: boolean;
   /** No harness named: the Auto pool, with a healthy native `sibling` in it. */
   implicit?: boolean;
+  preferCarrier?: boolean;
+  neverPaid?: boolean;
   pin?: string;
   disabled?: string[];
   /** The carrier's `rotation_eligible` list (empty: every enabled account). */
   rotation?: string[];
-}) {
-  const root = setup(args.disabled ?? [], args.rotation);
+  policyA?: AccountRule;
+  policyB?: AccountRule;
+}
+
+async function ask(args: AskOptions) {
+  const { root, id } = setup(args);
   const sent: Array<{ profile: string | null; native: string | null }> = [];
   const siblingSent: Array<{ profile: string | null; native: string | null }> = [];
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   const result = await new Orchestrator({
     registry: new Map<string, HarnessAdapter>([
       [
-        "carrier",
+        id,
         carrier(sent, {
+          id,
           agy: args.agy,
           readiness: { a: args.aReadiness ?? "ready", b: args.b ?? "ready" },
         }),
@@ -193,8 +221,9 @@ async function ask(args: {
     repoRoot: root,
     mode: "ask",
     prompt: "fixture",
-    ...(args.implicit ? {} : { harnesses: ["carrier"] }),
-    models: { carrier: args.model },
+    ...(args.implicit ? {} : { harnesses: [id] }),
+    ...(args.preferCarrier ? { primaryHarness: id } : {}),
+    models: { [id]: args.model },
     effort: "high",
     authPreference: args.agy ? "auto" : "subscription",
     review: false,
@@ -209,10 +238,99 @@ async function ask(args: {
     );
   const poolEvents = () =>
     events.filter((event) => event.type === "route.account.pool_exhausted").map((e) => e.payload);
-  return { result, sent, siblingSent, failure, poolEvents };
+  const divergence = () => events.find((event) => event.type === "route.primary.diverged")?.payload;
+  return { result, sent, siblingSent, failure, poolEvents, divergence };
 }
 
 describe("M1: an Antigravity fresh Ask whose remaining account is not ready", () => {
+  for (const [b, detail] of [
+    ["bad_path", 'sign-in for "b" could not be checked'],
+    ["unsupported_location", "b: Service unavailable in your location"],
+  ] as const) {
+    const ordinary = { agy: true, harnessId: "agy", implicit: true, model: "grok-4.7-high", b };
+    const snapshot = cooled("a", null, SOON);
+    snapshot.subject.harness = "agy";
+    snapshot.source = "agy_rate_limit";
+    it(`keeps ${b} and the reset when paid policy removes the alternative`, async () => {
+      const run = await ask({ ...ordinary, neverPaid: true, snapshots: [snapshot] });
+      expect(run.sent).toEqual([]);
+      expect(run.siblingSent).toEqual([]);
+      expect(run.failure()).toMatchObject({
+        phase: "routing",
+        code: "credential_pool_exhausted",
+        resetsAt: SOON,
+        safeMessage: expect.stringContaining(detail),
+      });
+    });
+
+    it(`keeps quota_exhausted for a dated limit beside ${b}`, async () => {
+      const run = await ask({ ...ordinary, preferCarrier: true, snapshots: [snapshot] });
+      expect(run.sent).toEqual([]);
+      expect(run.siblingSent).toHaveLength(1);
+      expect(run.divergence()).toMatchObject({ reason: "quota_exhausted" });
+    });
+  }
+
+  const auto = { agy: true, implicit: true, model: "grok-4.7-high" };
+  const signedOut = { ...auto, b: "signed_out" as const };
+  const dated = { ...signedOut, snapshots: [cooled("a", null, SOON)] };
+  const undated = { ...signedOut, snapshots: [cooled("a", null, "unknown")] };
+  const unread = { ...signedOut, policyA: { weekly_keep_percent: 20 }, snapshots: [] };
+  const login = '"b" needs sign-in';
+  const week = '"a" (current weekly usage is unknown';
+  for (const [name, options, requested, ...details] of [
+    ["unknown weekly usage", unread, "agy", login, week],
+    ["an undated refusal", undated, "carrier", login],
+  ] as const) {
+    it(`reports readiness for sign-out beside ${name}`, async () => {
+      const run = await ask({ ...options, preferCarrier: true });
+      expect(run.sent).toEqual([]);
+      expect(run.siblingSent).toHaveLength(1);
+      expect(run.divergence()).toMatchObject({
+        requested,
+        effective: "sibling",
+        reason: "account_readiness_unavailable",
+      });
+      for (const detail of details) expect(run.divergence()?.detail).toContain(detail);
+    });
+  }
+
+  it("keeps quota_exhausted for a dated limit beside sign-out", async () => {
+    const run = await ask({ ...dated, preferCarrier: true });
+    expect(run.divergence()).toMatchObject({ reason: "quota_exhausted" });
+  });
+
+  for (const [name, options, resetsAt, ...details] of [
+    ["a dated limit", dated, SOON, login],
+    ["unknown weekly usage", unread, null, login, week],
+  ] as const) {
+    it(`keeps sign-out and ${name} when paid policy removes the alternative`, async () => {
+      const run = await ask({ ...options, neverPaid: true });
+      expect(run.sent).toEqual([]);
+      expect(run.siblingSent).toEqual([]);
+      const failure = run.failure();
+      const code = "credential_pool_exhausted";
+      expect(failure, run.result.summary).toMatchObject({ phase: "routing", code, resetsAt });
+      for (const detail of details) expect(failure?.safeMessage).toContain(detail);
+    });
+  }
+
+  it("reports the whole pool before a native Ask when a is spent and b signed out", async () => {
+    const run = await ask({
+      agy: true,
+      b: "signed_out",
+      model: "grok-4.7-high",
+      snapshots: [cooled("a", null, SOON)],
+    });
+    expect(run.sent).toEqual([]);
+    expect(run.failure()).toMatchObject({
+      code: "credential_pool_exhausted",
+      resetsAt: SOON,
+      safeMessage: expect.stringContaining('"b" needs sign-in'),
+    });
+    expect(run.poolEvents()).toMatchObject([{ harness_id: "carrier", resets_at: SOON }]);
+  });
+
   it("explicit, b signed out: the pool verdict keeps a's member reset and both accounts' causes", async () => {
     const run = await ask({
       agy: true,
@@ -226,6 +344,7 @@ describe("M1: an Antigravity fresh Ask whose remaining account is not ready", ()
     expect(run.failure()?.["credentialReadiness"]).toBeUndefined();
     // a's spent member is quota; b's sign-out is no quota evidence.
     expect(run.result.summary).toContain("the available accounts cannot serve this request");
+    expect(run.result.summary).toContain('"b" needs sign-in');
     expect(run.result.summary).not.toContain("has no ready account");
     expect(run.poolEvents()).toMatchObject([{ harness_id: "carrier", resets_at: SOON }]);
   });

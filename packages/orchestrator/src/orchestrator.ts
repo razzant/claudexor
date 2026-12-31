@@ -13,7 +13,7 @@ import {
   quotaLedgerView,
 } from "./orchestrator-route-ranking.js";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
-import { emitPrimaryDivergence } from "./primary-divergence.js";
+import { askRoutingRefusal, emitPrimaryDivergence } from "./primary-divergence.js";
 import { applyWorkEnvelope, ledBy, turnPrompt, type TurnContinuity } from "./prompt-framing.js";
 import {
   lastUnknownMediaDelivery,
@@ -1609,8 +1609,7 @@ export class Orchestrator {
     const admittedPool = quotaPrepared.flatMap((result) =>
       result.prepared ? [result.prepared] : [],
     );
-    // A family lane no account can serve for quota is refused here exactly
-    // like the ordinary preflight above: omitted from an implicit pool, else thrown.
+    // Family quota refusals follow the same implicit-pool rule as ordinary preflight.
     const familyRefusals = await prepareRoutedProcessing(
       admittedPool,
       input,
@@ -1640,15 +1639,16 @@ export class Orchestrator {
     const primaryQuotaRefusal = input.primaryHarness
       ? quotaRefusals.find(({ routed }) => routed.adapter.id === input.primaryHarness)
       : undefined;
-    if (quotaPreparedPool.length === 0 && quotaRefusals.length > 0) {
-      throw (primaryQuotaRefusal ?? quotaRefusals[0])!.error;
-    }
+    const refusal = primaryQuotaRefusal ?? quotaRefusals[0];
+    if (!quotaPreparedPool.length && refusal) throw refusal.error;
     for (const { routed, error } of quotaRefusals)
       dropLane(routed.adapter.id, "credential", safeErrorMessage(error));
     const ordered = this.orderPool(quotaPreparedPool, input, intent, statusById, ledger, runId);
+    const autoAsk =
+      refusal && this.credentials.recentTimeoutEligible(input, refusal.routed.adapter.id);
+    const askRefusal = askRoutingRefusal(refusal?.error, autoAsk);
     if (ordered.length === 0) {
-      if (primaryQuotaRefusal) throw primaryQuotaRefusal.error;
-      if (quotaRefusals[0]?.error instanceof AskReadinessRefusal) throw quotaRefusals[0].error;
+      if (refusal && (primaryQuotaRefusal || askRefusal)) throw refusal.error;
       throw new HarnessUnavailableError(
         `no harness remains eligible for '${intent}' after budget and quota routing`,
       );
@@ -1661,9 +1661,7 @@ export class Orchestrator {
       dropped,
       browserOmissions,
       statusById,
-      primaryQuotaRefusal?.error instanceof AskReadinessRefusal
-        ? primaryQuotaRefusal.error
-        : undefined,
+      primaryQuotaRefusal && askRefusal,
     );
     const out = selectCandidateSlots(ordered, input.n ?? ordered.length, allowDuplicateFill, log, {
       requestedHarnesses: ids,
@@ -2828,7 +2826,7 @@ export class Orchestrator {
       requestedProfileId: runInput?.credentialProfileId ?? null,
       rotationEnabled: runInput !== undefined,
       laneEnvFor: hopLaneEnv(runInput, adapter, lane.harnessHome, registry),
-      probeReadyProfiles: (spec, tried) =>
+      probeReadyProfiles: (spec, tried, observed) =>
         runInput
           ? this.credentials.readyProfileIdsForRotation(
               runInput,
@@ -2836,6 +2834,7 @@ export class Orchestrator {
               spec.credential_profile ?? null,
               tried,
               spec.model_hint ?? null,
+              observed,
             )
           : Promise.resolve(new Set<string>()),
       bindRefusal: (spec, producer) =>

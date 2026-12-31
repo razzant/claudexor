@@ -1529,21 +1529,26 @@ whose only proof was withheld (`not_run`), and with none left the run fails
 ledger then refuses an admitted route's send whose billing is unknown or
 metered (`finite_zero` at a $0 limit). Plan, Agent, Deep Scan, review and the
 manual `doctor` and `auth` probes stay full.
-An absent/logged-out source is `unavailable + not_run`; a probe failure that
-cannot decide source presence is `unknown + not_run`; present but wrong or
-unusable source material is `available + failed`. A vendor's exactly recognized
-reason for refusing a signed-in account adds `verification_reason`
-(`unsupported_location`, #793): no login cures it, so a reason-aware client
-shows it and offers management instead of a sign-in prompt. Engine readers
-honour it only beside `available + failed` from `vendor` on a status that is
-not stale (`isUnsupportedLocationStatus`), the macOS app only beside those
-three values. HTTP readers
-receive it only with `x-claudexor-profile-reasons: 1` (`Vary`; profile listing,
-snapshot, create and update); without it the status keeps its earlier exact
-shape, which earlier readers still decode but some present as a sign-in
-prompt. The Antigravity entry of the
-[harness stream reference](INTEGRATIONS.md#harness-stream-reference) gives the
-deployment order.
+
+### Sign-in states
+
+| Availability + verification | Meaning |
+| --- | --- |
+| `available + passed` | Passed the stated check. Only `vendor` confirms acceptance. |
+| `available + not_run` | Present, unverified |
+| `unavailable + not_run` | Missing login |
+| `unknown + not_run` | Inconclusive check |
+| `unavailable + failed` | `vendor` logout (Antigravity or Grok) or `local_store` route failure |
+| `available + failed` | Wrong or unusable credential, or location refusal |
+
+The stock Grok probe leaves unconfirmed logins unknown. On an exact
+`verification_reason: unsupported_location` (#793), offer account management.
+The account is signed in. Both macOS and the engine require `available + failed`
+from `vendor`. The engine also requires a non-stale status (`isUnsupportedLocationStatus`).
+Profile list, snapshot, create and update expose the reason only with
+`x-claudexor-profile-reasons: 1` (`Vary`). Older clients retain the old shape
+and may suggest sign-in. See [deployment order](INTEGRATIONS.md#harness-stream-reference).
+
 Claude's native `auth status` probe keeps that distinction under transient
 child-process or Keychain transport failure: concurrent reads of one exact
 store with matching launcher, program, provider selectors and working directory
@@ -4883,37 +4888,36 @@ generation, not dispatch, and a Standard follow-up is the caller's separate
 request and reservation. No engine retry is added; generic auth/quota failures,
 timeouts, unknown outcomes and in-stream failures provide no such proof.
 
-The operation catalog and generated endpoint reference below are the wire SSOT.
-Account Auto reuses the existing compatible pool, preferring the prior suitable
-profile; an explicit pin never rotates. A typed catalog refusal excludes that
-account for the rest of the selection epoch and hands selection to the next
-candidate, while a pin refuses with that same typed refusal. A failed quota
-observation feeds the pool's existing quota owner, with no second retry planner
-or account store. Cooldown evidence is written only when the vendor named a reset
-time or retry delay; a refusal carrying neither creates no cooldown rather than a
-block until an invented time. The exception is a refusing Claude Code window,
-which records the undated cooldown a native Claude session records, scoped to
-the models that window binds. Pool refusal is projected
-from typed per-account causes: an all-quota pool is
-`subscription_window_exhausted`, an all-authentication pool is `auth_required`,
-and a mixed, unknown, empty or disabled pool stays unavailable with compact
-`poolCause` evidence; `credential_pool_exhausted` alone does not prove quota
-exhaustion. A selection in which every account it tried failed to connect to the
-provider is a network outage, not an exhausted pool: retryable
-`catalog_unavailable` with `poolCause: network`, the connection `errorCode`, and the
-causes of the accounts it could not try in `poolCauses`. A DNS failure that names
-that endpoint's own host proves the outage for this source: the refusal carries
-`networkScope: "shared_endpoint"`. The selection stops catalog reads and account
-picks for that operation. An already-read fallback keeps its priority and live
-recheck; generation additionally needs a bound account and an available probe.
-The adapter still verifies the account before using that catalog. Neither a
-blocked handoff nor a later generation refusal starts another catalog sweep;
-the shared refusal preserves known causes, including model-scoped refusals and
-a local probe's confirmed missing login. It does not infer a reason for an unknown or unprobed account.
-A failure scoped to one account (its own route, proxy or credential) leaves the
-remaining accounts eligible. Legacy selected-account catalog reads obey the same current quota admission
-without starting a generation. The opt-in account view enumerates enabled
-inventories separately, as described [above](#processing-and-account-catalogs).
+The operation catalog and generated endpoint reference define the protocol.
+Auto prefers a suitable prior profile. A typed catalog refusal excludes that
+account for the rest of the selection epoch. Auto tries the next compatible one.
+Pins never rotate and return their refusal. The pool handles quota read failures
+without another retry planner or store. Cooldowns need a vendor reset or retry
+delay to avoid blocking until an invented time. Claude Code keeps its native
+undated cooldown only for the refused window's models.
+
+Pool refusal alone proves no quota limit. Model calls report
+`subscription_window_exhausted` for quota (`poolCause: quota`), `auth_required`
+for missing logins (`auth`) and `credential_pool_exhausted` for both (`mixed`),
+keeping the quota `resetsAt`. Unknown, empty or disabled pools give
+`poolCause: unavailable` and null `resetsAt`. Proven limits add `quotaResetsAt`
+to model responses only for `unavailable`, but always to the
+`credential_pool_exhausted` context of runs and rotations. It gives the earliest
+reset, null if any proven limit is undated. Only ready accounts date the pool.
+`signInAccounts` sorts eligible logins by `state` (`required` before `unknown`),
+then `credentialProfileId`. Stored keys and tokens have no sign-in flow.
+
+If all catalog connections fail, retryable `catalog_unavailable` carries
+`poolCause: network`, `errorCode` and untried accounts' known `poolCauses`.
+Endpoint DNS failure proves a shared outage (`networkScope: "shared_endpoint"`) and
+ends this operation's catalog reads and account picks. A prior fallback read keeps
+priority and live recheck. Generation needs a bound account and an available probe.
+The adapter verifies the account before catalog use. A blocked handoff or generation
+refusal never restarts discovery. Shared failures keep only known causes, including
+model-specific refusals and locally confirmed missing logins. One account's route,
+proxy or credential failure leaves others eligible. Legacy selected-account catalog
+reads check quota without generation. The opt-in view lists enabled
+[inventories separately](#processing-and-account-catalogs).
 
 A failed or interrupted operation, or one cancelled before starting, names its
 requested model as problem context `requestedModel` when known; `route.model`
