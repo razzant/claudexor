@@ -9,6 +9,7 @@ import {
   CredentialProfile,
   GlobalConfig,
   QUOTA_SOURCE_TRAITS,
+  type ControlPoolNextUp,
   type CredentialProfileStatus,
   type QuotaSnapshot,
   type QuotaSource,
@@ -172,6 +173,16 @@ it("names a live provider block before the weekly reserve", async () => {
   expect(await reason()).toMatchObject({ kind: "none", reason: expect.stringContaining("20%") });
 });
 
+function reserveRefusal(next: ControlPoolNextUp, account: string, percent: number) {
+  expect(next.kind).toBe("none");
+  const reason = next.kind === "none" ? next.reason : "";
+  expect(reason).toContain(account);
+  expect(reason).toContain(`${percent}%`);
+  expect(reason).toMatch(/weekly reserve/i);
+  expect(reason).not.toMatch(/\bpin\b|--profile/i);
+  return reason;
+}
+
 it("names a 100% weekly reserve even when spent and dates only the other account", async () => {
   const [ordinary, held] = fixtures(["claude"]);
   const policy = {
@@ -181,10 +192,7 @@ it("names a 100% weekly reserve even when spent and dates only the other account
   const week = held.quota.constraints[0];
   week.used_ratio = 1;
   const alone = (await project([held], policy)).claude;
-  expect.soft(alone.next_up).toEqual({
-    kind: "none",
-    reason: `no enabled account can be chosen automatically (ending: ${reason})`,
-  });
+  expect(reserveRefusal(alone.next_up, "ending", 100)).not.toContain(week.resets_at);
   expect
     .soft(alone.policy?.accounts)
     .toMatchObject([{ profile_id: "ending", excluded_reason: reason, weekly_resets_at: null }]);
@@ -196,16 +204,16 @@ it("names a 100% weekly reserve even when spent and dates only the other account
       },
     })
   ).claude;
-  expect(manual.next_up).toEqual(alone.next_up);
+  expect(reserveRefusal(manual.next_up, "ending", 100)).not.toContain(week.resets_at);
   expect(manual.policy?.accounts[0]).toMatchObject({ role: "manual", excluded_reason: reason });
 
   const other = ordinary.quota.constraints[0];
   other.used_ratio = 1;
   const mixed = (await project([held, ordinary], policy)).claude;
-  expect.soft(mixed.next_up).toEqual({
-    kind: "none",
-    reason: `no enabled account can be chosen automatically (ending: ${reason}; roomy: quota window exhausted (resets ${other.resets_at}))`,
-  });
+  const mixedReason = reserveRefusal(mixed.next_up, "ending", 100);
+  expect(mixedReason).toContain("roomy");
+  expect(mixedReason).toContain(other.resets_at);
+  expect(mixedReason).not.toContain(week.resets_at);
   expect.soft(mixed.policy?.accounts).toMatchObject([
     { profile_id: "ending", excluded_reason: reason },
     { profile_id: "roomy", excluded_reason: null },
@@ -215,10 +223,9 @@ it("names a 100% weekly reserve even when spent and dates only the other account
   week.used_ratio = 0.6;
   week.cooldown_until = new Date(now + 60_000).toISOString();
   const cooling = (await project([held], policy)).claude;
-  expect(cooling.next_up).toEqual({
-    kind: "none",
-    reason: `no enabled account can be chosen automatically (ending: ${reason})`,
-  });
+  const coolingReason = reserveRefusal(cooling.next_up, "ending", 100);
+  expect(coolingReason).not.toContain(week.resets_at);
+  expect(coolingReason).not.toContain(week.cooldown_until);
 });
 
 it("dates a partial weekly reserve and a spent window, but never a full reserve", async () => {
@@ -233,19 +240,12 @@ it("dates a partial weekly reserve and a spent window, but never a full reserve"
 
   week.used_ratio = 0.8;
   const full = await projectReserve(100);
-  expect(full.next_up).toEqual({
-    kind: "none",
-    reason:
-      "no enabled account can be chosen automatically (roomy: 100% weekly reserve prevents new work)",
-  });
+  expect(reserveRefusal(full.next_up, "roomy", 100)).not.toContain(week.resets_at);
   expect(full.policy?.accounts[0].excluded_reason).toBe("100% weekly reserve prevents new work");
 
   const partial = await projectReserve(20);
   const reason = `weekly reserve of 20% reached; resets ${week.resets_at}`;
-  expect(partial.next_up).toEqual({
-    kind: "none",
-    reason: `no enabled account can be chosen automatically (roomy: ${reason})`,
-  });
+  expect(reserveRefusal(partial.next_up, "roomy", 20)).toContain(week.resets_at);
   expect(partial.policy?.accounts[0].excluded_reason).toBe(reason);
 
   week.used_ratio = 1;

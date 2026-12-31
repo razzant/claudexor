@@ -2710,10 +2710,10 @@ no live login generations, marks or credit grants.
 
 A weekly reserve refusal on a pin keeps `subscription_window_exhausted` with basis
 `owner_reserve` and reports `weekly_keep_percent` on `route.profile.headroom_exceeded`.
-`credential_pool_exhausted` lists rule exclusions in `heldAccounts`. A 100% reserve
-bars new work, pins included. No reset lifts it, so it contributes no cause or
-date to that verdict, even on catalog or family rechecks. Accounts shows it on
-spent windows too. Under `prioritize_expiring_bonus`, an ordinary
+Model refusals list rule exclusions in `heldAccounts`. A 100% reserve bars new
+work, pins included. No reset lifts it, so it adds no pool cause or date,
+even on catalog or family rechecks. Accounts shows it on spent windows too.
+Under `prioritize_expiring_bonus`, an ordinary
 `route.account.pool_selected` adds `bonus_expires_at` (or null).
 
 `quota.policy.poll` stores each row's extra-usage state, bonus expiries and a
@@ -4893,31 +4893,32 @@ timeouts, unknown outcomes and in-stream failures provide no such proof.
 The operation catalog and generated endpoint reference define the protocol.
 Auto prefers a suitable prior profile. A typed catalog refusal excludes that
 account for the rest of the selection epoch. Auto tries the next compatible one.
-Pins never rotate and return their refusal. The pool handles quota read failures
-without another retry planner or store. Cooldowns need a vendor reset or retry
-delay to avoid blocking until an invented time. Claude Code keeps its native
-undated cooldown only for the refused window's models.
+Pins return their refusal without rotating. The pool handles quota read failures
+without a separate retry planner or store. Cooldowns need a vendor reset or retry
+delay to avoid an invented reopening time. Claude Code's undated cooldown applies
+only to the refused window's models.
 
 Pool refusal alone proves no quota limit. Model calls report
 `subscription_window_exhausted` for quota (`poolCause: quota`), `auth_required`
 for missing logins (`auth`) and `credential_pool_exhausted` for both (`mixed`),
-keeping the quota `resetsAt`. Unknown, empty or disabled pools give
-`poolCause: unavailable` and null `resetsAt`. Proven limits add `quotaResetsAt`
-to model responses only for `unavailable`, but always to the
-`credential_pool_exhausted` context of runs and rotations. It gives the earliest
-reset, null if any proven limit is undated. Only ready accounts date the pool.
-`signInAccounts` sorts eligible logins by `state` (`required` before `unknown`),
-then `credentialProfileId`. Stored keys and tokens have no sign-in flow.
+keeping the quota `resetsAt`. Only ready accounts date the pool. Unknown, empty
+or disabled pools give `poolCause: unavailable` and null `resetsAt`. Only then
+do proven limits add `quotaResetsAt` (earliest reset, null if any is undated).
+`signInAccounts` orders eligible logins (no keys or tokens) by `state` (`required`
+before `unknown`), then `credentialProfileId`. Run and rotation failures keep the
+message, `code`, `resetsAt`, `quotaRefusal`, `credentialReadiness` and `nextActions`.
+Only model responses expose `poolCauses`, `quotaResetsAt`, `signInAccounts` and
+`heldAccounts` as fields.
 
 If all catalog connections fail, retryable `catalog_unavailable` carries
 `poolCause: network`, `errorCode` and untried accounts' known `poolCauses`.
-Endpoint DNS failure proves a shared outage (`networkScope: "shared_endpoint"`) and
-ends this operation's catalog reads and account picks. A prior fallback read keeps
-priority and live recheck. Generation needs a bound account and an available probe.
-The adapter verifies the account before catalog use. A blocked handoff or generation
-refusal never restarts discovery. Shared failures keep only known causes, including
-model-specific refusals and locally confirmed missing logins. One account's route,
-proxy or credential failure leaves others eligible. Legacy selected-account catalog
+Endpoint DNS failure (`networkScope: "shared_endpoint"`) ends catalog reads and
+picks. Shared outages keep model refusals, with admission causes in `poolCauses`.
+Confirmed local logout counts as `unavailable` there, an unspent 100% reserve as
+`quota`. Prior fallback reads keep priority and live recheck.
+Adapters verify accounts before catalog use. Generation needs a bound account
+and an available probe. Blocked handoffs and generation refusals never restart
+discovery. Route, proxy or credential failures affect one account. Legacy selected-account
 reads check quota without generation. The opt-in view lists enabled
 [inventories separately](#processing-and-account-catalogs).
 

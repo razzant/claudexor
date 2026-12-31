@@ -73,36 +73,42 @@ function ctx(overrides: Partial<AccountResolutionContext> = {}): AccountResoluti
 }
 
 describe("pool sign-in evidence", () => {
-  it("names the revoked login but never suggests sign-in for a stored OAuth token", async () => {
-    const registry = [
-      profileRow({ profile_id: "native" }),
-      profileRow({
-        profile_id: "stored",
-        credential_kind: "oauth_token",
-        isolation_locator: null,
-        secret_ref: "claude_oauth:stored",
-      }),
-    ];
-    const error = await resolveAccountForRun(
-      ctx({
-        registry,
-        unusable: registry.map(({ profile_id, harness_id }) => ({
-          profile_id,
-          harness_id,
-          model: null,
-          code: "auth_revoked",
-          source: "attempt_stream",
-          detail: null,
-          observed_at: "2026-01-01T00:00:00Z",
-          expires_at: "2099-01-01T00:00:00Z",
-        })),
-      }),
-    ).catch((e: unknown) => e);
-    expect(error).toHaveProperty("problem.context.poolCauses", ["auth"]);
-    expect(error).toHaveProperty("problem.context.signInAccounts", [
-      { credentialProfileId: "native", state: "required" },
-    ]);
-  });
+  it.each([
+    ["auth_revoked", "attempt_stream", "auth", "required"],
+    ["verification_failed", "local_probe", "unavailable", "unknown"],
+  ] as const)(
+    "names only the login for %s, never a stored OAuth token",
+    async (code, source, cause, state) => {
+      const registry = [
+        profileRow({ profile_id: "native" }),
+        profileRow({
+          profile_id: "stored",
+          credential_kind: "oauth_token",
+          isolation_locator: null,
+          secret_ref: "claude_oauth:stored",
+        }),
+      ];
+      const error = await resolveAccountForRun(
+        ctx({
+          registry,
+          unusable: registry.map(({ profile_id, harness_id }) => ({
+            profile_id,
+            harness_id,
+            model: null,
+            code,
+            source,
+            detail: null,
+            observed_at: "2026-01-01T00:00:00Z",
+            expires_at: "2099-01-01T00:00:00Z",
+          })),
+        }),
+      ).catch((e: unknown) => e);
+      expect(error).toHaveProperty("problem.context.poolCauses", [cause]);
+      expect(error).toHaveProperty("problem.context.signInAccounts", [
+        { credentialProfileId: "native", state },
+      ]);
+    },
+  );
 
   it("keeps missing status unknown even when an old window is spent", () => {
     const row = profileRow({ profile_id: "a" });
@@ -495,6 +501,50 @@ it("AGY Auto Ask keeps the location refusal alongside the spent login's reset (#
   });
   expect(error).not.toHaveProperty("problem.context.signInAccounts");
 });
+
+it.each([
+  ["after", 1],
+  ["at the same time as", 0],
+  ["before", -1],
+] as const)(
+  "AGY Auto Ask reports the right cause for a location refusal %s a failed verification",
+  async (_, delta) => {
+    const at = Date.now() - 1000;
+    const detail = "Service unavailable in your location";
+    const { context, resetsAt } = autoAskWithSpentLogin({
+      verification: "failed",
+      verification_reason: "unsupported_location",
+      detail,
+      last_verified_at: new Date(at + delta).toISOString(),
+    });
+    context.unusable = [
+      {
+        harness_id: "agy",
+        profile_id: "b",
+        model: null,
+        source: "local_probe",
+        code: "verification_failed",
+        detail: null,
+        observed_at: new Date(at).toISOString(),
+        expires_at: new Date(at + 3_600_000).toISOString(),
+      },
+    ];
+    const error = await resolveAccountForRun(context).catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      code: "credential_pool_exhausted",
+      resetsAt,
+      problem: { context: { poolCauses: ["quota", "unavailable"] } },
+    });
+    const path = "problem.context.signInAccounts";
+    if (delta > 0) {
+      expect.soft(error).toHaveProperty("message", expect.stringContaining(detail));
+      expect(error).not.toHaveProperty(path);
+    } else {
+      expect(error).toHaveProperty(path, [{ credentialProfileId: "b", state: "unknown" }]);
+      expect(error).not.toHaveProperty("message", expect.stringContaining(detail));
+    }
+  },
+);
 
 it("AGY Auto Ask refuses an undated mixed pool: one quota reset, one unknown sign-in (#785)", async () => {
   const { context, noteRecentTimeoutSelection } = autoAskWithSpentLogin({

@@ -12,7 +12,7 @@ import {
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
 import type { EmitFn, ProfilePolicy } from "./credential-profile-rotation.js";
-import { refusalOutdatesRevocation } from "./credential-profiles.js";
+import { poolCredentialMarks } from "./credential-profiles.js";
 
 interface RotationExhaustion {
   current: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null;
@@ -42,24 +42,27 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
   const excluded = args.excluded ?? new Set<string>();
   const rules = args.rules ?? new AccountRules(args);
   const spent = rules.sharersOf(args.limited ?? []);
-  // #793: the candidate probe can supersede an older poller refusal. The
-  // attempt stream remains independent, even when both rejected this login.
-  const unusable = args.unusable?.filter((item) => {
-    if (item.source !== "vendor_poller" || item.code !== "auth_revoked") return true;
-    const status = item.profile_id && args.observed?.get(item.profile_id);
-    return (
-      !status ||
-      !refusalOutdatesRevocation(status, { outcome: "revoked", observed_at: item.observed_at })
-    );
-  });
   return args.registry
-    .filter((profile) => profile.harness_id === args.harnessId && profile.enabled)
+    .filter((profile) => {
+      if (profile.harness_id !== args.harnessId || !profile.enabled) return false;
+      // Keep the attempt's own history. Untried logins must still be registered
+      // and enabled in the rules snapshot used for this rotation.
+      return (
+        profile.profile_id === args.current?.profile_id ||
+        excluded.has(profile.profile_id) ||
+        profile.credential_kind !== "config_dir_login" ||
+        rules.current(profile)
+      );
+    })
     .map((profile) => {
       const rule = rules.of(profile.profile_id);
       const current = profile.profile_id === args.current?.profile_id;
       const outsidePolicy =
-        args.policy.rotation_eligible.length > 0 &&
-        !args.policy.rotation_eligible.includes(profile.profile_id);
+        (args.policy.rotation_eligible.length > 0 &&
+          !args.policy.rotation_eligible.includes(profile.profile_id)) ||
+        (!current &&
+          !excluded.has(profile.profile_id) &&
+          !rules.eligibleForAuto(profile.profile_id));
       const wrongKind = args.current
         ? profile.credential_kind !== args.current.credential_kind
         : profile.credential_kind === "api_key";
@@ -90,7 +93,7 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
       const dead = applicableCredentialUnusable(
         { harness_id: args.harnessId, profile_id: profile.profile_id },
         {
-          unusable,
+          unusable: poolCredentialMarks(args.unusable, args.observed?.get(profile.profile_id)),
           quota: { snapshots: args.snapshots, absences: [] },
           model: args.model,
           route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",

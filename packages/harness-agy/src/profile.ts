@@ -283,15 +283,13 @@ export async function probeAgyCredentialProfile(
           : ""),
       last_verified_at: nowIso(),
     });
-  if (probe.kind === "unsupported_location" || probe.kind === "unauthenticated")
+  if (probe.kind === "unauthenticated" || probe.kind === "unsupported_location")
     return agyVendorRefusalStatus(profile.profile_id, probe, askedAt);
   if (probe.kind === "local_timeout" && !keychainSetupWarning) deps.onLocalTimeout?.();
   return CredentialProfileStatusSchema.parse({
     ...base,
     availability: "unknown",
     verification: "not_run",
-    detail: keychainSetupWarning
-      ? `Private profile keychain setup failed: ${keychainSetupWarning}`
-      : probe.detail,
+    detail: probe.detail,
   });
 }

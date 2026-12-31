@@ -327,22 +327,29 @@ describe("model pool sign-in evidence", () => {
     expect(problem.message).toContain(`recheck ${reset}`);
   });
 
-  it("keeps the quota date when a catalog recheck finds an unread protected week", async () => {
-    const late = pool(["reserve"]);
-    late.pinnedProfile = late.registry[0]!;
-    late.policy.accounts = { reserve: { weekly_keep_percent: 20 } };
-    const hold = await resolveAccountForRun(late).catch((e: Error) => refusalProblem(e));
-    expect(hold).toMatchObject({ context: { refusal_basis: "owner_reserve", resetsAt: null } });
-    const problem = await refused(
-      pool(["a", "busy"], [spent("a")]),
-      new Map([["reserve", ControlProblem.parse(hold)]]),
-    );
-    expect(problem.context).toMatchObject({
-      poolCause: "unavailable",
-      resetsAt: null,
-      quotaResetsAt: reset,
-    });
-  });
+  it.each([
+    ["spent only", [], []],
+    ["signed out", ["out"], [required("out")]],
+    ["unanswered", ["busy"], [unknown("busy")]],
+  ] as const)(
+    "keeps the quota date when a catalog recheck finds an unread protected week (%s)",
+    async (_, siblings, signIns) => {
+      const late = pool(["reserve"]);
+      late.pinnedProfile = late.registry[0]!;
+      late.policy.accounts = { reserve: { weekly_keep_percent: 20 } };
+      const hold = await resolveAccountForRun(late).catch((e: Error) => refusalProblem(e));
+      expect(hold).toMatchObject({ context: { refusal_basis: "owner_reserve", resetsAt: null } });
+      const problem = await refused(
+        pool(["a", ...siblings], [spent("a")]),
+        new Map([["reserve", ControlProblem.parse(hold)]]),
+      );
+      expect(problem).toMatchObject({
+        code: "credential_pool_exhausted",
+        context: { poolCause: "unavailable", resetsAt: null, quotaResetsAt: reset },
+      });
+      expect(problem.context.signInAccounts ?? []).toEqual(signIns);
+    },
+  );
 
   it("withholds the quota date if another proven quota is undated", async () => {
     const ctx = pool(["a", "b", "busy"], [spent("a"), spent("b", null)]);

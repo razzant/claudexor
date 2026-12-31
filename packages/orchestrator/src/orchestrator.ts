@@ -13,7 +13,7 @@ import {
   quotaLedgerView,
 } from "./orchestrator-route-ranking.js";
 import { projectCandidateBrowserPool } from "./candidate-browser.js";
-import { askRoutingRefusal, emitPrimaryDivergence } from "./primary-divergence.js";
+import { emitPrimaryDivergence, isAskRoutingRefusal } from "./primary-divergence.js";
 import { applyWorkEnvelope, ledBy, turnPrompt, type TurnContinuity } from "./prompt-framing.js";
 import {
   lastUnknownMediaDelivery,
@@ -1644,11 +1644,16 @@ export class Orchestrator {
     for (const { routed, error } of quotaRefusals)
       dropLane(routed.adapter.id, "credential", safeErrorMessage(error));
     const ordered = this.orderPool(quotaPreparedPool, input, intent, statusById, ledger, runId);
-    const autoAsk =
-      refusal && this.credentials.recentTimeoutEligible(input, refusal.routed.adapter.id);
-    const askRefusal = askRoutingRefusal(refusal?.error, autoAsk);
     if (ordered.length === 0) {
-      if (refusal && (primaryQuotaRefusal || askRefusal)) throw refusal.error;
+      const refused =
+        primaryQuotaRefusal ??
+        quotaRefusals.find(({ routed, error }) =>
+          isAskRoutingRefusal(
+            error,
+            this.credentials.recentTimeoutEligible(input, routed.adapter.id),
+          ),
+        );
+      if (refused) throw refused.error;
       throw new HarnessUnavailableError(
         `no harness remains eligible for '${intent}' after budget and quota routing`,
       );
@@ -1661,7 +1666,7 @@ export class Orchestrator {
       dropped,
       browserOmissions,
       statusById,
-      primaryQuotaRefusal && askRefusal,
+      primaryQuotaRefusal?.error,
     );
     const out = selectCandidateSlots(ordered, input.n ?? ordered.length, allowDuplicateFill, log, {
       requestedHarnesses: ids,

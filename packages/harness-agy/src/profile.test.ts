@@ -419,6 +419,21 @@ describe("agy profile route and vendor probe", () => {
     },
   );
 
+  it("keeps the probe detail after a recoverable keychain warning", async () => {
+    const { home } = fixture("#!/bin/sh\nexit 0\n");
+    const status = await probeAgyCredentialProfile(profile(home), {
+      prepareProfileKeychain: () => {
+        throw new AgyProfileKeychainError("security tool unavailable");
+      },
+      runModelProbe: async () => ({ kind: "probe_failed", detail: "no vendor response" }),
+    });
+    expect(status).toMatchObject({
+      availability: "unknown",
+      verification: "not_run",
+      detail: "no vendor response",
+    });
+  });
+
   it("keeps a recoverable keychain-tool miss on the vendor fallback path", async () => {
     const { home } = fixture("#!/bin/sh\nexit 0\n");
     let probed = false;

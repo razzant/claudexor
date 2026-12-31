@@ -7,6 +7,7 @@ import { selectModelFamilyVariant, type HarnessAdapter } from "@claudexor/core";
 import {
   ConformanceReport,
   type CredentialProfile,
+  type CredentialUnusableObservation,
   HarnessManifest,
   isModelFamilySelector,
   type CredentialProfileStatus,
@@ -44,6 +45,8 @@ function setup(args: AskOptions) {
     ...p,
     harness_id: id,
   }));
+  if (args.codexFirst)
+    profiles.unshift({ ...familyProfiles(root, ["spent"])[0]!, harness_id: "codex" });
   writeFileSync(
     join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml"),
     JSON.stringify({
@@ -54,6 +57,7 @@ function setup(args: AskOptions) {
           profile_policy: {
             limit_action: "rotate",
             rotation_eligible: rotation,
+            ...(args.skipExtraUsage ? { skip_extra_usage: true } : {}),
             ...(policyA || policyB ? { accounts: { a: policyA, b: policyB } } : {}),
           },
         },
@@ -190,10 +194,13 @@ interface AskOptions {
   implicit?: boolean;
   preferCarrier?: boolean;
   neverPaid?: boolean;
+  codexFirst?: boolean;
+  unusable?: readonly CredentialUnusableObservation[];
   pin?: string;
   disabled?: string[];
   /** The carrier's `rotation_eligible` list (empty: every enabled account). */
   rotation?: string[];
+  skipExtraUsage?: boolean;
   policyA?: AccountRule;
   policyB?: AccountRule;
 }
@@ -205,6 +212,7 @@ async function ask(args: AskOptions) {
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   const result = await new Orchestrator({
     registry: new Map<string, HarnessAdapter>([
+      ...(args.codexFirst ? [["codex", carrier(sent, { id: "codex" })] as const] : []),
       [
         id,
         carrier(sent, {
@@ -216,6 +224,15 @@ async function ask(args: AskOptions) {
       ...(args.implicit ? [["sibling", carrier(siblingSent, { id: "sibling" })] as const] : []),
     ]),
     reviewers: [],
+    accountFacts: () =>
+      args.skipExtraUsage
+        ? ["a", "b"].map((profile_id) => ({
+            harness_id: id,
+            profile_id,
+            extra_usage_enabled: true,
+          }))
+        : [],
+    credentialUnusable: () => args.unusable ?? [],
     quotaSnapshots: () => args.snapshots,
   }).run({
     repoRoot: root,
@@ -241,6 +258,146 @@ async function ask(args: AskOptions) {
   const divergence = () => events.find((event) => event.type === "route.primary.diverged")?.payload;
   return { result, sent, siblingSent, failure, poolEvents, divergence };
 }
+
+describe("the primary account pool's refusal", () => {
+  const primary = { implicit: true, preferCarrier: true, model: "grok-4.7-high", snapshots: [] };
+  const full = { weekly_keep_percent: 100 };
+  const failed: CredentialUnusableObservation = {
+    harness_id: "claude",
+    profile_id: "b",
+    code: "verification_failed",
+    source: "local_probe",
+    model: null,
+    detail: null,
+    observed_at: new Date().toISOString(),
+    expires_at: LATER,
+  };
+
+  const manual = { role: "manual" } as const;
+  it.each([
+    ["manual only", { policyA: manual, policyB: manual }, "account_readiness_unavailable"],
+    ["extra usage", { skipExtraUsage: true }, "account_readiness_unavailable"],
+    ["100% weekly reserve", { policyA: manual, policyB: full }, "owner_reserve"],
+    [
+      "weekly usage is unknown",
+      { policyA: manual, policyB: { weekly_keep_percent: 20 } },
+      "owner_reserve",
+    ],
+  ] as const)("reports the primary hold for %s", async (detail, options, reason) => {
+    const run = await ask({ ...primary, harnessId: "claude", ...options });
+    expect(run.sent).toEqual([]);
+    expect(run.siblingSent).toHaveLength(1);
+    expect(run.divergence()).toMatchObject({
+      requested: "claude",
+      effective: "sibling",
+      reason,
+      detail: expect.stringContaining(detail),
+    });
+  });
+
+  it.each(["claude", "codex", "agy"])("reports only full reserves on %s", async (harnessId) => {
+    const run = await ask({
+      ...primary,
+      harnessId,
+      agy: harnessId === "agy",
+      policyA: full,
+      policyB: full,
+    });
+    expect(run.sent).toEqual([]);
+    expect(run.siblingSent).toHaveLength(1);
+    expect(run.divergence()).toMatchObject({
+      requested: harnessId,
+      reason: "owner_reserve",
+      detail: expect.stringContaining("100% weekly reserve"),
+    });
+  });
+
+  it.each([
+    ["sign-out beside a full reserve", { policyA: full, b: "signed_out" }],
+    ["all logins signed out", { aReadiness: "signed_out", b: "signed_out" }],
+    ["local route failure", { policyA: full, b: "bad_path" }],
+    ["stored verification failure", { policyA: full, unusable: [failed] }],
+  ] as const)("reports readiness on Claude for %s", async (_, options) => {
+    const run = await ask({ ...primary, harnessId: "claude", ...options });
+    expect(run.sent).toEqual([]);
+    expect(run.siblingSent).toHaveLength(1);
+    expect(run.divergence()).toMatchObject({
+      requested: "claude",
+      effective: "sibling",
+      reason: "account_readiness_unavailable",
+    });
+  });
+
+  it("names a failed verification beside a spent login on an Auto Ask", async () => {
+    const spent = cooled("a", null, SOON);
+    spent.subject.harness = "agy";
+    spent.source = "agy_rate_limit";
+    const run = await ask({
+      harnessId: "agy",
+      agy: true,
+      model: primary.model,
+      snapshots: [spent],
+      unusable: [{ ...failed, harness_id: "agy" }],
+    });
+    expect(run.failure()).toMatchObject({
+      code: "credential_pool_exhausted",
+      resetsAt: SOON,
+      safeMessage: expect.stringContaining('sign-in for "b" could not be checked'),
+    });
+  });
+
+  it("finds the Auto Ask readiness refusal behind a spent Codex lane after ranking", async () => {
+    const codex = cooled("spent", null, LATER);
+    codex.subject.harness = "codex";
+    codex.source = "codex_rollout";
+    const agy = cooled("a", null, SOON);
+    agy.subject.harness = "agy";
+    agy.source = "agy_rate_limit";
+    const run = await ask({
+      implicit: true,
+      codexFirst: true,
+      agy: true,
+      harnessId: "agy",
+      neverPaid: true,
+      model: primary.model,
+      b: "signed_out",
+      snapshots: [codex, agy],
+    });
+    expect(run.sent).toEqual([]);
+    expect(run.siblingSent).toEqual([]);
+    expect(
+      run
+        .poolEvents()
+        .map((event) => event.harness_id)
+        .sort(),
+    ).toEqual(["agy", "codex"]);
+    expect(run.failure()).toMatchObject({
+      phase: "routing",
+      code: "credential_pool_exhausted",
+      resetsAt: SOON,
+      safeMessage: expect.stringContaining('"b" needs sign-in'),
+    });
+  });
+
+  it("offers a pinned full reserve only remedies that can release it", async () => {
+    const run = await ask({
+      harnessId: "claude",
+      pin: "a",
+      policyA: full,
+      model: primary.model,
+      snapshots: [],
+    });
+    const failure = run.failure();
+    expect(failure).toMatchObject({
+      resetsAt: null,
+      quotaRefusal: { basis: "owner_reserve", threshold: 0 },
+    });
+    const actions = String(failure?.nextActions);
+    expect(actions).toMatch(/choose another account/i);
+    expect(actions).toMatch(/change the reserve/i);
+    expect(actions).not.toMatch(/wait|reset/i);
+  });
+});
 
 describe("M1: an Antigravity fresh Ask whose remaining account is not ready", () => {
   for (const [b, detail] of [

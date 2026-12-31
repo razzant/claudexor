@@ -8,7 +8,11 @@ import {
   signInEvidence,
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
-import { refusalOutdatesRevocation, vendorCredentialObservation } from "./credential-profiles.js";
+import {
+  poolCredentialMarks,
+  refusalOutdatesRevocation,
+  vendorCredentialObservation,
+} from "./credential-profiles.js";
 
 /** A decision made before dispatch, not a failed adapter process. */
 export class AskReadinessRefusal extends HarnessUnavailableError {
@@ -133,7 +137,7 @@ export function poolExhaustionCandidates(
         applicableCredentialUnusable(
           { harness_id: harnessId, profile_id: row.profile_id },
           {
-            unusable: ctx.unusable,
+            unusable: poolCredentialMarks(ctx.unusable, status),
             quota: ctx.quota,
             model,
             route: row.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",

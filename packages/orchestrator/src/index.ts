@@ -41,7 +41,6 @@ export {
 export * from "./credential-execution.js";
 export * from "./account-evidence.js";
 export {
-  fullWeeklyHold,
   heldAccountsText,
   orderedSignInAccounts,
   profileQuotaBlock,

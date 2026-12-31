@@ -462,7 +462,13 @@ export function credentialPoolExhausted(args: {
   for (const candidate of candidates) {
     if (!poolCauseRow(candidate)) continue;
     const unusable = (candidate === subjectRow && args.subjectUnusable) || candidate.unusable;
-    const state = unusable?.code === "auth_revoked" ? "required" : candidate.signIn;
+    const state =
+      unusable?.code === "auth_revoked"
+        ? "required"
+        : unusable?.code === "verification_failed" &&
+            candidate.credential_kind === "config_dir_login"
+          ? "unknown"
+          : candidate.signIn;
     // Stored keys and OAuth tokens can be revoked too, but have no sign-in flow.
     if (
       state &&

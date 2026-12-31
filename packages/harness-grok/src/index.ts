@@ -125,8 +125,8 @@ async function probeOrUnknown(
   }
 }
 
-/** Vendor answer -> account status. Only an explicit vendor refusal fails
- * verification; an inconclusive probe never condemns the credential. */
+/** A broken local route and a vendor denial fail verification with distinct
+ * sources. An inconclusive probe leaves sign-in unknown. */
 async function probeCredentialProfile(
   profile: CredentialProfile,
   runtime: Runtime,

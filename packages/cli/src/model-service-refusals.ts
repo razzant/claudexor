@@ -98,7 +98,6 @@ export const poolExhausted = (
   }
   const causes = new Set(poolCauses);
   const resets: Array<string | null> = [];
-  let unreadReserve = false;
   if (causes.has("quota"))
     resets.push(typeof context?.quotaResetsAt === "string" ? context.quotaResetsAt : null);
   for (const [credentialProfileId, refusal] of catalog) {
@@ -115,19 +114,19 @@ export const poolExhausted = (
       heldAccounts.push({ credentialProfileId, reason: held[0].reason });
       continue;
     }
-    const cause = accountCause(refusal);
+    // A pin's refusal code alone proves no limit when its week could not be read.
+    const cause =
+      refusal.code === "subscription_window_exhausted" &&
+      refusal.context.refusal_basis === "owner_reserve" &&
+      !refusal.context.constraint_id
+        ? "unavailable"
+        : accountCause(refusal);
     if (cause) causes.add(cause);
     if (cause === "auth") signIns.push({ credentialProfileId, state: "required" });
     if (refusal.code === "credential_probe_failed")
       signIns.push({ credentialProfileId, state: "unknown" });
-    if (cause === "quota") {
-      // A recheck uses the pin's code even when no window could be read.
-      // That still undates the pool, but says nothing about proven limits.
-      if (refusal.context.refusal_basis === "owner_reserve" && !refusal.context.constraint_id)
-        unreadReserve = true;
-      else
-        resets.push(typeof refusal.context.resetsAt === "string" ? refusal.context.resetsAt : null);
-    }
+    if (cause === "quota")
+      resets.push(typeof refusal.context.resetsAt === "string" ? refusal.context.resetsAt : null);
   }
   heldAccounts.sort((a, b) =>
     a.credentialProfileId < b.credentialProfileId
@@ -193,7 +192,7 @@ export const poolExhausted = (
     context: {
       source: sourceId,
       poolCause,
-      resetsAt: poolCause === "unavailable" || unreadReserve ? null : quotaResetsAt,
+      resetsAt: poolCause === "unavailable" ? null : quotaResetsAt,
       ...(poolCause === "unavailable" && resets.length ? { quotaResetsAt } : {}),
       ...(signInAccounts.length > 0 ? { signInAccounts } : {}),
       ...(heldAccounts.length > 0 ? { heldAccounts } : {}),
