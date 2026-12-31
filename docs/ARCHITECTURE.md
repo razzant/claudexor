@@ -3555,9 +3555,9 @@ including thread worktrees and directory scans; one waiter cannot stop shared
 store initialization. `harness.started` marks entry into the execution path.
 
 Preparation Git, snapshots and copies carry the run's stop. Hooks and filters
-(`core.fsmonitor=false`) join its scope, or `thread-preparation:<job>`, opened before
-a new tree's first Git step (first of all for a job with a run deadline); every
-successful preparation settles it. Raw-record seeding stays
+(`core.fsmonitor=false`) join its scope or `thread-preparation:<job>`. A deadline
+opens the latter first, Windows before Git preflight, ordinary POSIX turns
+before checkout or initialization. Preparation settles before handover. Raw-record seeding stays
 inside envelope preparation, before handover, for candidates and synthesis.
 A caller Stop cancels preparation and releases its lease uncharged. A failure
 without that Stop stays failed with its existing unknown-cost settlement.
@@ -7796,13 +7796,12 @@ do. MCP `claudexor_run_wait` and CLI `follow` deliver it to a waiting client
 like any other journal event, as recorded and without guaranteed delay; run
 detail (MCP `claudexor_run_result`) carries no timeline, so it does not
 appear there.
-Route-scoped auth that Claudexor
-itself seeds in that home (the Codex API-key `auth.json`, the Claude Keychain
-bridge link) is removed when it is kept; the adapters re-create it on the next
-spawn. A kept envelope ends when a successor adopts it (custody moves, the tree is
-never deleted), when the run's result is applied, or with the `discard` decision;
-disk retention keeps a run tree that holds one. Once it has been kept for
-`runs_max_age_days`, the retention pass also releases one proven to hold nothing
+When keeping a home, Claudexor removes its seeded Codex API-key `auth.json`
+and Claude Keychain bridge link. The adapters recreate them at next launch.
+Adoption transfers custody in place. A predecessor pointer that could not
+be removed becomes stale as soon as the holder changes. Apply or `discard`
+releases the copy. Retention preserves its holder's run tree. After
+`runs_max_age_days`, retention also releases a copy proven to hold nothing
 beyond its checkout: no Git object of its own, loose or packed after the clone, and a
 tree unchanged against its base by the check that decided to keep it. Where the
 project's Git objects it borrows are gone, with the folder or without it, Git cannot
@@ -8008,9 +8007,10 @@ daemon loss or control disconnect. Losing the host above a surviving daemon is
 not such a disconnect. A service that starts work outside this process lineage is
 not covered. A zero count proves neither that the intended files were finished nor
 that a capture made inside the run was quiescent. In particular a delayed second
-write can be prevented, leaving only the first. When stopping remaining descendants after root exit (during the run or its
-successful thread preparation), the helper reports this to the daemon;
-`final/process_scope.yaml` records that work may be partial, and right before
+write can be prevented, leaving only the first. The helper reports descendants
+it stopped after root exit during a run or its successful thread preparation.
+`final/process_scope.yaml` records that work may be partial, alongside any
+unconfirmed run Job in `completeness_reason`. Right before
 deferred terminal commit the run emits one best-effort engine-owned
 `harness.event` warning (`type: status`, `source: claudexor`,
 `phase: process_scope.descendants_stopped`, with null `harnessId`/`attemptId`).
@@ -8032,14 +8032,13 @@ evidence of direct exit. After the barrier, Git checks of an unfinished copy and
 its disposal each use a fresh bounded Job scope (`withinTerminalJobs`) that
 records its known folder placement before launch and retires on clean settlement.
 Late callbacks inside a settled run scope are refused without falling back outside
-Job protection. On Windows only, runs place their known execution root and every
-created envelope (including convergence, synthesis, multi-candidate races,
-directory copies and no-project Ask) before commands run; thread preparation
-(`threadPreparationScope`) records its folders, scopes every Git child of
-`ensureThreadWorktree` / `makeTree` inside `withinRunScope` once opened
-(including ordinary non-deadline runs), runs failed-checkout Git cleanup inside a
-placed cleanup Job confirming settlement before unlinking `preparation.json`, and
-carries `prunedDescendants` into the run's end-of-run scope recording.
+Job protection. Windows waits for the index write covering each execution root
+and copy before launching there, including concurrent starts and retries.
+Direct admission probes get their own short scope. A thread's Git preflight,
+checkout and final HEAD read share one scope even on a reused tree.
+Failed checkout cleanup gets a separate Job. An unconfirmed end keeps
+`preparation.json` under `scope_unsettled` even if Git failed too. A ticket
+clearing later cannot restore the previous cleanup authorization.
 Both isolated-thread auto-init (`beforeProjectMutation`, pre-binding 409
 `workspace_still_in_use`) and fresh-envelope auto-init (`beforeAutoInit`,
 post-binding `workspace_unavailable` forwarding typed `requiredActions`) recheck
@@ -8068,23 +8067,20 @@ earlier tickets remain, global deletion protection stays on: startup workspace
 sweep releases or deletes no orphans, skips read-only tmp-home deletion, and
 thread purge defers even unrelated cleanup because not all envelopes or lanes
 retain their scope marker. At such a startup, the sweep still recovers
-continuation custody pointers for dead-owner envelopes whose folder is provably
-disjoint from every pending ticket, while holding affected, unplaced, live-owner
-or unreadable envelopes. Continuation custody uses strict reads on adoption and
-settlement and treats an indeterminate `envelopeTreeChanged` result on a present
-tree as an error, preserving edits and holding the affected run in memory
-(`holdUnrecoveredRun`) while keeping clean disposal on genuine `ENOENT`. Until a
-restart runs recovery, Continue refuses held `holder_run_id` entries (all chains
-if inventory was incomplete), even if a ticket disappears belatedly, so a missing
-retention pointer never silently gives a fresh copy. Even after tickets clear, a Windows sweep that cannot recover a pointer
-(including a recycled PID over an unretained `live` envelope, a confirmed live
-owner, a missing or corrupt pointer, a moved store, a linked root or pending
-preparation) keeps the holder blocked until a successful startup sweep; only when
-no tickets are pending and an unconfirmed (e.g. recycled) PID sits on an already-
-retained envelope whose canonical custody and existing `final/retained-envelope.json`
-pointer strictly verify on disk does the sweep keep the files untouched without
-blocking Continue. Unreadable traversal or custody records still block all
-Continue requests until repaired.
+continuation pointers for dead owners in folders provably disjoint from all
+pending tickets. In such a folder an unconfirmed (possibly recycled) owner
+PID protects the files but permits Continue if canonical retained custody
+and its existing pointer agree. Confirmed live owners, pending preparation,
+linked roots and uncertain locations still hold. Windows keeps unrecovered
+holders in memory until a successful startup sweep, even after a ticket
+disappears. An unreadable inventory or custody record holds all chains.
+
+Adoption reads each predecessor pointer and its addressed custody strictly,
+newest first. A missing or stale address permits looking further. An I/O or
+parse failure refuses the start before binding. Projections remain best effort.
+Settlement also reads custody strictly. If Git cannot compare an existing
+tree with its base, the copy stays and Windows holds Continue until recovery
+(`holdUnrecoveredRun`). A genuinely absent tree permits cleanup.
 
 Under root authority, before purge replay and the sweep, the daemon measures
 one Windows boot stamp for recovery and new launches. It archives a ticket in
@@ -8268,11 +8264,11 @@ recorded individually during settlement. When two live checks of a pid disagree 
 its kernel birth, its old capture no longer counts, even if `lstart` matches. A replaced
 root loses its duplicate even if it changed groups. A measured root needs no extra
 copy under a shifted clock. Rows without a group basis precede those with one so older
-readers still find the latest group leader last. Only group ids above 1 count. Optional
-`folders` (absolute paths of the folders the run works in that a later start may be given,
-each by its canonical name, or as it was given until the disk told that; empty when a check
-found that an older engine's run had none; absent when the run has only fresh copies or
-on rows no check has placed, including older Windows rows), with `copies_unread` (`true`) while an older
+readers still find the latest group leader last. Only group ids above 1 count.
+Optional `folders` lists absolute paths, canonical when resolved. Windows records execution
+roots and fresh copies too. POSIX runs with only fresh copies and unplaced
+older rows may omit the list. An empty list means a check found none.
+An entry has `copies_unread` (`true`) while an older
 engine's run has files that could not be read for the copies it worked in; every
 birth is `ps -o lstart=` text under the C locale in local time
 (`Mon Oct 12 14:08:47 2026`, 1 s resolution) and is only ever compared with

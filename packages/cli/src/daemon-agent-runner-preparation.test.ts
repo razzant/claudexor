@@ -2,7 +2,7 @@
  * A thread turn's preparation scope through the production runner path
  * (run-deadline/1, #694 r10): a job with a deadline opens it first, hands its
  * marker to the warden before anything launches and settles it on success; an
- * ordinary turn opens none unless a tree is made. No successful turn leaves an
+ * ordinary Windows turn also scopes the Git probe. No successful turn leaves an
  * open `thread-preparation:<job>` row in the daemon's run-scope index.
  */
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -31,6 +31,7 @@ vi.mock("./run-orchestrator.js", () => ({
       return await new Orchestrator({
         registry: new Map([["fake-success", createFakeHarness("fake-success")]]),
         reviewers: [],
+        runScopes: process.platform === "win32" ? daemonRunScopeIndex() : undefined,
       }).run(input as never);
     },
   }),
@@ -65,7 +66,7 @@ function runner() {
 }
 
 async function inPlaceTurn(jobId: string, holds: boolean) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-runner-prep-project-")));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "claudexor-runner-prep-project-")));
   writeFileSync(join(dir, "task.txt"), "do the thing\n");
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }), 0);
   // The preparation index uses the fresh per-file root from vitest.setup.
@@ -118,9 +119,9 @@ describe("a thread turn's preparation scope in the runner", () => {
     expect(rows.filter((row) => row.state === "open")).toEqual([]);
   });
 
-  it("an ordinary in-place turn opens no preparation scope", async () => {
+  it("an ordinary in-place turn scopes Git preflight only on Windows", async () => {
     const { result, attached, rows, opened } = await inPlaceTurn("job-plain", false);
-    expect(opened).not.toContain("thread-preparation:job-plain");
+    expect(opened.includes("thread-preparation:job-plain")).toBe(process.platform === "win32");
     expect(result.lifecycle).toBe("succeeded");
     expect(attached).toHaveLength(1); // the run's own scope only
     expect(rows).toEqual([]);

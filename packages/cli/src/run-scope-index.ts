@@ -317,15 +317,13 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       captured: [],
     });
     this.load().push(entry);
-    // Durable BEFORE the first launch. A persistence failure degrades to
-    // in-process custody for this run (the barrier still reaps) and is
-    // disclosed in the daemon log; it never fails the run.
+    // Only ordinary POSIX runs can degrade to in-process custody.
     try {
       await this.persist();
     } catch (error) {
       // A preparation scope promises its record before its first spawn: without
       // it, nothing is spawned (the entry is withdrawn and the refusal thrown).
-      if (options.requireDurable) {
+      if (options.requireDurable || this.winJobs) {
         await this.winJobs?.abortOpen(marker);
         this.entries = this.load().filter((item) => item.marker !== marker);
         throw error;
@@ -497,7 +495,9 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Record a folder that the run works in and a later start may be given. */
   recordFolder(marker: string, folder: string): Promise<void> | undefined {
     const entry = this.checksFolders && this.load().find((item) => item.marker === marker);
-    return entry ? nameFolder(entry, folder, this.persistQuietly) : undefined;
+    if (this.winJobs && (!entry || entry.state !== "open"))
+      return Promise.reject(new Error("No open Windows Job scope for workspace placement"));
+    return entry ? nameFolder(entry, folder, this.persistQuietly, !!this.winJobs) : undefined;
   }
 
   /** Windows only: record every execution root and envelope folder before commands run. */

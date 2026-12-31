@@ -35,8 +35,7 @@ export interface RunScopeCustodian {
   /**
    * Mint and durably record the run's scope marker BEFORE its first launch.
    * Returns the marker NAME to carry in every spec env. Must not throw for a
-   * recoverable persistence failure — it degrades to in-process custody and
-   * discloses, never fails the run.
+   * recoverable POSIX persistence failure. Windows requires durable placement.
    */
   open(runId: string): Promise<{ marker: string }>;
   /**
@@ -46,8 +45,8 @@ export interface RunScopeCustodian {
   settle(runId: string, marker: string): Promise<ScopeReapOutcome>;
   /**
    * Durably record a folder the run works in that a later start may be given, before an
-   * agent works there. Never fails the run. Absent, or nothing returned: nobody looks for
-   * this run after a crash, and there is nothing to wait for.
+   * agent works there. Windows refuses launch on failure. Absent, or nothing returned:
+   * nobody looks for this run after a crash, and there is nothing to wait for.
    */
   recordFolder?(marker: string, folder: string): Promise<void> | undefined;
   /**
@@ -299,15 +298,19 @@ export async function openRunScopeCustody(
     await releaseHeld(outcome);
     if (!announcedContext || recorded) return;
     recorded = true;
-    const factsOutcome =
-      preparationPruned && !outcome.incomplete && !outcome.prunedDescendants
-        ? { ...outcome, completenessReason: WINDOWS_JOB_DESCENDANTS_STOPPED_REASON }
-        : outcome;
-    await writeRunScopeFacts(announcedContext, marker, factsOutcome);
-    if (
-      (outcome.prunedDescendants || preparationPruned) &&
-      !announcedContext.log.terminalCommitted()
-    ) {
+    const pruned = outcome.prunedDescendants || preparationPruned;
+    // The preparation may have stopped descendants even if a different
+    // Job lost supervision later. Keep both reasons in the existing receipt.
+    const completenessReason = pruned
+      ? [
+          outcome.incomplete ? outcome.completenessReason : null,
+          WINDOWS_JOB_DESCENDANTS_STOPPED_REASON,
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : outcome.completenessReason;
+    await writeRunScopeFacts(announcedContext, marker, { ...outcome, completenessReason });
+    if (pruned && !announcedContext.log.terminalCommitted()) {
       try {
         emitBestEffort(announcedContext.log, "harness.event", processScopeDescendantsStopped());
       } catch {

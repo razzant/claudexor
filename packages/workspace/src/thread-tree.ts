@@ -168,9 +168,9 @@ export async function ensureThreadWorktree(
     return stepSignal;
   };
   const ready = threadTreeState(path) === "ready";
-  let made: ThreadWorktreeResult | null = null;
+  let result: ThreadWorktreeResult;
   let projectGitInitialization: EnsureGitRepositoryResult | null = null;
-  const runPreparation = async (): Promise<void> => {
+  const runPreparation = async (): Promise<ThreadWorktreeResult> => {
     // Explicitly choosing an isolated thread authorizes this one idempotent
     // project mutation — on a plausible root: the canonical initializer refuses
     // the user home directory and filesystem roots with a typed error
@@ -185,13 +185,20 @@ export async function ensureThreadWorktree(
     });
     if (gitInitialization.initialized || gitInitialization.baselineCommitted)
       projectGitInitialization = gitInitialization;
-    if (!ready) made = await makeTree();
+    if (!ready) return makeTree();
+    // A reused tree still points at its base. Read it before settling even
+    // when reinitializing the project opened the scope during preparation.
+    return {
+      path,
+      baseSha: await revParse(path, "HEAD", stepSignal),
+      created: handover,
+      projectGitInitialization,
+    };
   };
   try {
     if (!ready) await begin();
     const marker = activeMarker();
-    if (marker) await withinRunScope(marker, runPreparation);
-    else await runPreparation();
+    result = await withinRunScope(marker, runPreparation);
   } catch (error) {
     // A scope that opened without its record (the record's write failed) is
     // settled too: nothing was spawned in it and no entry of it is left behind.
@@ -211,16 +218,7 @@ export async function ensureThreadWorktree(
     // over a used tree would have it released as unfinished later.
     removeThreadPreparationRecord(path);
   }
-  // A ready tree: turns never commit on the branch (in-place envelopes leave
-  // changes in the working tree), so HEAD still points at the original base snapshot.
-  return (
-    made ?? {
-      path,
-      baseSha: await revParse(path, "HEAD", signal),
-      created: handover,
-      projectGitInitialization,
-    }
-  );
+  return result;
 
   /** The base snapshot, the lookups and the checkout, through its durable `complete`. */
   async function makeTree(): Promise<ThreadWorktreeResult> {

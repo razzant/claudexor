@@ -4,9 +4,11 @@ import {
   acceptedReceiptMetadata,
   PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
   PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE,
+  WINDOWS_JOB_DESCENDANTS_STOPPED_REASON,
   taskGroupReceiptMetadata,
   type ModeKind,
   type RunOutcomeFacts,
+  type RunProcessScopeOutcome,
 } from "@claudexor/schema";
 import { daemonOutcomeProblemFields } from "./daemon-outcome.js";
 import type { DaemonRunOutcome } from "./daemon-run.js";
@@ -53,6 +55,21 @@ export function terminalRunDetailLines(detail: Record<string, unknown> | null): 
     ...terminalDelegationLines(projectDelegation(detail)),
     ...creditAdmissionLines(creditAttempts(detail)),
   ];
+}
+
+/** Text inspect reads the receipt even when the status event fell outside the timeline. */
+export function inspectProcessScopeWarnings(
+  scope: Pick<RunProcessScopeOutcome, "completeness_reason" | "incomplete">,
+): string[] {
+  const reasons = scope.completeness_reason?.split("\n") ?? [];
+  const lines: string[] = [];
+  if (reasons.at(-1) === WINDOWS_JOB_DESCENDANTS_STOPPED_REASON) {
+    reasons.pop();
+    lines.push(`warning: ${PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT}`);
+  }
+  if (scope.incomplete)
+    lines.push(`warning: process scope incomplete (${reasons.join("\n") || "unknown"})`);
+  return lines;
 }
 
 function terminalProcessScopeWarningLines(detail: Record<string, unknown> | null): string[] {

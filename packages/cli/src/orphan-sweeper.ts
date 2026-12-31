@@ -296,7 +296,15 @@ async function sweepEnvelope(
         : `left the rest of ${envelope} to the next start`;
   };
   if (isReleasedEnvelope(base)) return inventory.only ? null : removal(runtimeRoot);
-  let pendingCustodyPath: string | undefined;
+  const recovery = readEnvelopeRecoveryRecord(base);
+  const execRoot = recovery?.executionRoot ?? null;
+  const kept = (reason: string): string => {
+    hold();
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${reason}`;
+  };
+  // A tree behind a link may be another store's: never resolve it for ticket matching.
+  const link = execRoot && linkedStoreRoot(execRoot);
+  if (link) return kept(link);
   if (inventory.only) {
     if (!inventory.isBlocked) {
       hold();
@@ -304,14 +312,9 @@ async function sweepEnvelope(
     }
     const custody = readEnvelopeCustodyStrict(base);
     if (!custody) return null;
-    pendingCustodyPath = custody.envelope.worktree_path;
+    if (await inventory.isBlocked(custody.envelope.worktree_path))
+      return kept("pending Windows Job may still write to this workspace");
   }
-  const recovery = readEnvelopeRecoveryRecord(base);
-  const execRoot = recovery?.executionRoot ?? null;
-  const kept = (reason: string): string => {
-    hold();
-    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${reason}`;
-  };
   // LIVE-OWNER GUARD: an envelope created by a still-running process
   // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
   // The startup premise "nothing can own an envelope" only covers
@@ -319,23 +322,15 @@ async function sweepEnvelope(
   // covers everyone else. Fail-safe: a live-looking owner means KEEP.
   const owner = liveOwnerReason(base);
   if (owner) {
-    // On Windows without pending tickets, an unconfirmed (e.g. recycled) PID
+    // With no conflicting tickets, an unconfirmed (e.g. recycled) PID
     // still protects the envelope from disposal, but does not block Continue
     // when valid retained custody and its matching run pointer are ALREADY
     // proven on disk and neither a linked root nor pending preparation exists.
-    const link = execRoot && linkedStoreRoot(execRoot);
     const alreadyRecovered =
-      !inventory.only &&
-      !owner.confirmed &&
-      !owner.preparationPending &&
-      !link &&
-      verifiedRetainedPointer(base);
+      !owner.confirmed && !owner.preparationPending && verifiedRetainedPointer(base);
     if (!alreadyRecovered) hold();
     return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${owner.reason}`;
   }
-  // A tree behind a link may be another store's: nothing of it is recovered or removed.
-  const link = execRoot && linkedStoreRoot(execRoot);
-  if (link) return kept(link);
   // An unfinished preparation (owner.json `preparing`) is read before any
   // change: while what its stop left may still run, the base stays (r10 C),
   // and where no read can prove its end only an operator's confirmation frees it.
@@ -344,8 +339,6 @@ async function sweepEnvelope(
     return kept(
       `its stopped preparation may still run (${preparation.reasons.join("; ")})${preparation.operatorMayConfirm ? "; 'claudexor gc preparations' shows it, and releases it once you confirm its processes ended" : ""}`,
     );
-  if (pendingCustodyPath !== undefined && (await inventory.isBlocked!(pendingCustodyPath)))
-    return kept("pending Windows Job may still write to this workspace");
   const held = await recoverOrphanCustody(base);
   if (held) {
     // A capture-refused source is kept for inspection only, not continuation.

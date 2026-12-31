@@ -33,6 +33,7 @@ export interface WindowsTicketScopeContext {
 }
 
 export interface WindowsTicketScanCache {
+  byMarker?: Map<string, RunScopeEntry>;
   pending?: Set<string> | null;
   pendingRefreshed?: boolean;
   folders: Map<string, Promise<InspectedWindowsFolder | null>>;
@@ -224,10 +225,11 @@ export async function windowsTicketsBlockFolder(
     signal,
     cache,
   );
-  const entries = context.entries();
+  const entries = cache?.byMarker ?? new Map(context.entries().map((row) => [row.marker, row]));
+  if (cache) cache.byMarker = entries;
   for (const marker of outside) {
     if (signal?.aborted) throw signal.reason;
-    const previous = entries.find((e) => e.marker === marker);
+    const previous = entries.get(marker);
     if (!previous?.folders?.length) {
       // Directory reads are asynchronous. A live scope may have removed its
       // ticket AND left active while our listing was in flight. Bound refresh
@@ -310,7 +312,10 @@ export class WindowsJobScopeBridge {
           folders: normalized,
         });
         deps.load().push(entry);
-        await deps.publish(`terminal job ${entry.run_id}`);
+        if (!(await deps.publish(`terminal job ${entry.run_id}`))) {
+          deps.remove(marker);
+          throw new Error("Could not record Windows Job cleanup folders before launch");
+        }
       },
       finish: async (marker, settled) => {
         if (settled) {

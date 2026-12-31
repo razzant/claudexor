@@ -632,7 +632,7 @@ it("uses strict custody reads on adoption and settlement, preserving edits on co
 });
 
 it("places execution root and envelopes before commands on convergence, directory, and best-of races with synthesis (Windows)", async () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "cx-win-place-")));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-win-place-")));
   try {
     const repo = join(root, "repo");
     mkdirSync(repo, { recursive: true });
@@ -844,9 +844,16 @@ it("emits preparationPrunedDescendants once at run end (best-effort) and updates
       const scope = RunProcessScopeOutcome.parse(
         store.readYaml(join(paths.finalDir, "process_scope.yaml")),
       );
-      expect(scope.completeness_reason).toBe(
-        scenario.expectReason ? WINDOWS_JOB_DESCENDANTS_STOPPED_REASON : outcome.completenessReason,
-      );
+      if (scenario.incomplete) {
+        expect(scope.incomplete).toBe(true);
+        expect(scope.completeness_reason).toContain(outcome.completenessReason);
+        expect(scope.completeness_reason).toContain(WINDOWS_JOB_DESCENDANTS_STOPPED_REASON);
+      } else {
+        const reason = scenario.expectReason
+          ? WINDOWS_JOB_DESCENDANTS_STOPPED_REASON
+          : outcome.completenessReason;
+        expect(scope.completeness_reason).toBe(reason);
+      }
     } finally {
       rmSync(root, { force: true, recursive: true });
     }

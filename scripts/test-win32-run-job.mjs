@@ -652,7 +652,25 @@ async function exercise(root) {
     assert.equal(liveBResult.summary.state, "succeeded");
 
     // Continue on project B adopts B's previously edited copy over HTTP on the same boot.
-    assert.equal((await api(`/runs/${runB.runId}`)).summary.state, "interrupted");
+    const interrupted = (await api(`/runs/${runB.runId}`)).summary;
+    assert.equal(interrupted.state, "interrupted");
+    const retained = join(interrupted.runDir, "final", "retained-envelope.json");
+    const saved = read(retained);
+    writeFileSync(retained, "{");
+    try {
+      const refused = await api.raw("/runs", {
+        prompt: "Continue project B edited copy",
+        continueFrom: runB.runId,
+        review: false,
+      });
+      assert.equal(refused.status, 409, refused.text);
+      assert.equal(refused.body.code, "continuation_evidence_unavailable");
+      assert.equal(refused.body.retryable, true);
+      assert.equal(refused.body.context.state, "failed");
+      assert.equal(read(join(bCopyPath, "B_EDITED_MARKER.txt")), "edited-before-crash");
+    } finally {
+      writeFileSync(retained, saved);
+    }
     const continuedB = await startRun(
       api,
       "/runs",

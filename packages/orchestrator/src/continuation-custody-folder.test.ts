@@ -114,6 +114,15 @@ describe("the copy a later run may continue in (#888)", () => {
     expect(readEnvelopeCustody(base)).toMatchObject({ state: "retained", holder_run_id: "run-1" });
   });
 
+  it("keeps the adopted copy when recording its folder fails before handoff", async () => {
+    const { base, hand, finish } = copyOf({ adopts: true }, async () => {
+      throw new Error("placement failed");
+    });
+    await expect(hand()).rejects.toThrow("placement failed");
+    await finish(makeOutcomeFacts("failed"));
+    expect(readEnvelopeCustody(base)).toMatchObject({ state: "retained", holder_run_id: "run-1" });
+  });
+
   it.skipIf(process.platform === "win32")(
     "reaches the run's own scope through the engine before its agent starts",
     async () => {

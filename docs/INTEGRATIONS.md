@@ -1845,13 +1845,13 @@ unrelated placed ticket on the same boot, while global orphan deletion and threa
 purge remain deferred. If Windows workspace recovery is incomplete or an
 unfinished copy cannot be checked or retained before restart, Continue returns
 409 `workspace_still_in_use` with `predecessor` instead of `folder` and never
-switches to a fresh copy (when no tickets are pending, an unconfirmed/recycled
-PID on an already-retained envelope whose existing `final/retained-envelope.json`
-pointer strictly verifies does not block Continue, while `live` unretained copies,
-confirmed live owners and corrupt or missing pointers remain held). Restart the
-daemon after resolving pending Jobs, possible live owners or inventory errors in
-the startup log so recovery can finish; a full Windows restart can let startup
-archive proven previous-boot tickets automatically. When a run's or thread
+switches to a fresh copy. A verified retained copy outside all pending Job
+folders stays usable even with a possibly recycled PID. Resolve startup holds
+and restart the daemon to finish recovery. Startup can archive tickets from a
+proven earlier Windows boot. On any platform, if Continue cannot read or parse
+a pointer or custody record during adoption, it refuses before binding
+(409 `continuation_evidence_unavailable`). Restore the records and retry
+with a new key. When a run's or thread
 preparation's Windows Job has to force-stop descendants after root exit,
 `final/process_scope.yaml` records that work may be partial and the run emits one
 best-effort engine-owned status warning (`harness.event`, `type: status`,

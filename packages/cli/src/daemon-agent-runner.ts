@@ -168,6 +168,7 @@ export function createDaemonAgentRunner(deps: {
       }
     }
     const deadlineHeld = ctx.deadlineScope?.holds() === true;
+    const index = daemonRunScopeIndex();
     // What a crashed daemon left running in the folder this start gets ends before
     // anything is prepared there, or the start is refused with the process named (#888).
     // On Windows a native launch can leave a pending ticket without a surviving root PID.
@@ -178,43 +179,41 @@ export function createDaemonAgentRunner(deps: {
       protectedPaths: runConfig.project.constraints.protected_paths,
       threads,
       commands: deps.commands,
-      index: daemonRunScopeIndex(),
+      index,
       signal: ctx.signal,
       deadlineHeld,
     });
     await workFolder?.recheck();
-    // The preparation's own short process scope. A job with a run-deadline/1
-    // record opens it first (its warden takes the marker over before any Git
-    // child) and runs its whole preparation inside it; any other job opens it
-    // only when a tree is really made, as before. Success settles it.
+    // A deadline always opens first. On Windows even the Git probe and a
+    // ready tree's reads need a Job, including turns without a reserved id.
+    const requiresGit =
+      !!(turnId || threadId) &&
+      threadRunStartRequiresGit(
+        p,
+        threadId ? threads.getThread(threadId) : undefined,
+        runConfig.project.constraints.protected_paths,
+        runConfig.trust.access_default,
+      );
+    const openFirst = deadlineHeld || (requiresGit && !!index.windowsJobsDir?.());
     const preparation = threadPreparationScope(
-      daemonRunScopeIndex(),
+      index,
       ctx.jobId,
       deadlineHeld ? (marker) => ctx.deadlineScope!.attach(marker) : undefined,
-      p.scope.kind === "project" ? [repoRoot] : [],
+      p.scope.kind === "project" ? [p.execution.workspaceRoot ?? repoRoot] : [],
     );
     const {
       executionRoot: threadExecutionRoot,
       inPlace,
       projectGitInitialization,
-    } = await withinPreparationScope(preparation, deadlineHeld, async () => {
+    } = await withinPreparationScope(preparation, openFirst, async () => {
       // Thread turns own a durable job before this fresh Git check. A
       // missing/stub installation therefore records a replayable refusal on
       // the exact turn, and Retry re-runs this boundary without changing any
-      // request fields. No worktree or provider exists yet. Its Git child
-      // stops with the job (and joins the preparation scope of a deadline job).
+      // request fields. No worktree or provider exists yet.
       if (turnId)
         await preflightRunGitRequirement(p, {
-          requiresGit: (request) =>
-            threadRunStartRequiresGit(
-              request,
-              threadId ? threads.getThread(threadId) : undefined,
-              runConfig.project.constraints.protected_paths,
-              runConfig.trust.access_default,
-            ),
-          ...(deadlineHeld
-            ? { gitCapability: preparationGitCapability(preparation, ctx.signal) }
-            : {}),
+          requiresGit: () => requiresGit,
+          gitCapability: openFirst ? preparationGitCapability(preparation, ctx.signal) : undefined,
         });
       return resolveThreadExecutionWorkspace({
         threadId,
@@ -326,7 +325,7 @@ export function createDaemonAgentRunner(deps: {
         threadId,
         executionRoot,
         continuation:
-          continuation.retain && daemonRunScopeIndex().windowsJobsDir?.()
+          continuation.retain && index.windowsJobsDir?.()
             ? { ...continuation, onRetentionUnconfirmed: holdUnrecoveredRun }
             : continuation,
         retryOf: p.retryOf ?? null,

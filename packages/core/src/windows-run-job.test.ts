@@ -343,6 +343,9 @@ it("distinguishes missing or failing helper binary from missing target binary", 
 
   // Missing helper on disk must throw WindowsJobHelperError (never raw ENOENT).
   helperStat = "missing";
+  const missing = await fixture();
+  expect(missing.spawn).toThrow(WindowsJobHelperError);
+  expect(missing.launch).not.toHaveBeenCalled();
   let missingErr: unknown;
   try {
     helperPath();
@@ -364,6 +367,21 @@ it("distinguishes missing or failing helper binary from missing target binary", 
     await settleWindowsJobs(marker, 0);
   });
   const scope = windowsJobScope(marker)!;
+  const syncFailure = (cwd: string) =>
+    spawnWindowsJob(
+      scope,
+      marker,
+      process.execPath,
+      [],
+      { stdio: ["ignore", "pipe", "pipe"], cwd },
+      () => {
+        throw Object.assign(new Error("spawn helper ENOENT"), { code: "ENOENT" });
+      },
+    );
+  expect(() => syncFailure(tmpdir())).toThrow(WindowsJobHelperError);
+  expect(() => syncFailure(join(tmpdir(), "definitely-missing-cwd-cx"))).toThrow(
+    expect.objectContaining({ code: "ENOENT" }),
+  );
   const failingHelper = Object.assign(new EventEmitter(), {
     pid: undefined,
     stdin: null,

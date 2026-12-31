@@ -80,7 +80,7 @@ export function parseEnvelopeCustody(path: string, text: string): EnvelopeCustod
 }
 
 /** The envelope's custody record, or null when none was written (or it is
- * torn or unreadable): the observational reader for projections and adoption. */
+ * torn or unreadable): the observational reader for projections. */
 export function readEnvelopeCustody(base: string): EnvelopeCustody | null {
   try {
     return readEnvelopeCustodyStrict(base);

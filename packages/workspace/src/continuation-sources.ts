@@ -54,9 +54,12 @@ export function readContinuationSources(
   }
 }
 
-export function retainedEnvelopeInChain(sources: ContinuationSources) {
+export function retainedEnvelopeInChain(
+  sources: ContinuationSources,
+  options: { strict?: boolean } = {},
+) {
   for (const source of sources) {
-    const kept = retainedEnvelopeOfRun(source.runDir, source.runId);
+    const kept = retainedEnvelopeOfRun(source.runDir, source.runId, options);
     if (kept) return kept;
   }
   return null;

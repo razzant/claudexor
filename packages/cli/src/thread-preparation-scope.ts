@@ -2,14 +2,13 @@
  * The short process scope of a thread turn's worktree preparation, which runs
  * before any run exists (#694 r10). It is opened durably before its first
  * spawn (a failed record refuses) and settled once (memoized here):
- * - an ordinary turn opens it only when the tree is really made or recovered,
+ * - an ordinary POSIX turn opens it only when the tree is made or recovered,
  *   or a ready tree's project must be initialized; the preparation settles it
  *   on success before the tree is handed over (an unsettled scope holds the
  *   tree instead) and after a failure before what it made is released;
- * - a turn whose job holds a run-deadline/1 record opens it first, hands its
- *   marker to the warden before any Git child, and runs the whole preparation
- *   (the Git preflight, a ready tree's checks) inside it
- *   (`withinPreparationScope`);
+ * - Windows Git preparation and jobs with a deadline open it before preflight,
+ *   including a ready tree's checks. A deadline's warden takes the marker
+ *   before the first child;
  * - every successful preparation settles a scope it opened that the tree's
  *   preparation did not take over (`withinPreparationScope`), so no turn leaves
  *   an open row in the run-scope index.
@@ -84,8 +83,7 @@ export interface ThreadPreparationScope {
   runCleanup?: PreparationCleanupRunner;
   /** True when a settled preparation or cleanup Job had to force-stop descendants. */
   prunedDescendants: () => boolean;
-  /** After the turn failed before its run: the scope is settled (if it was not
-   * yet), then the same error is returned to throw. */
+  /** Settle a refused turn and report any unconfirmed Job alongside its error. */
   closeAfter(error: unknown): Promise<unknown>;
 }
 
@@ -108,10 +106,6 @@ export function threadPreparationScope(
   let settlement: Promise<ScopeReapOutcome | null> | null = null;
   let pruned = false;
   let cleanupSeq = 0;
-  const record = async (m: string, folder: string): Promise<void> => {
-    const writing = index.recordFolder?.(m, folder);
-    if (writing) await writing;
-  };
   const settle = (): Promise<ScopeReapOutcome | null> => {
     if (marker === null) return Promise.resolve(null);
     settlement ??= index.settle(scopeId, marker).then((outcome) => {
@@ -126,9 +120,9 @@ export function threadPreparationScope(
     prunedDescendants: () => pruned,
     noteFolder: tracksFolders
       ? async (folder: string) => {
-          if (!folder || noted.has(folder)) return;
+          if (!folder) return;
+          if (marker) await index.recordFolder(marker, folder);
           noted.add(folder);
-          if (marker) await record(marker, folder);
         }
       : undefined,
     runCleanup: tracksFolders
@@ -137,7 +131,7 @@ export function threadPreparationScope(
           const { marker: cleanupMarker } = await index.open(cleanupId, { requireDurable: true });
           const allFolders = new Set([...noted, ...folders.filter(Boolean)]);
           try {
-            for (const folder of allFolders) await record(cleanupMarker, folder);
+            for (const folder of allFolders) await index.recordFolder(cleanupMarker, folder);
             await onOpened?.(cleanupMarker);
           } catch (error) {
             await index.settle(cleanupId, cleanupMarker).catch(() => {});
@@ -151,16 +145,14 @@ export function threadPreparationScope(
             failed = true;
             workError = error;
           }
-          const outcome = await index.settle(cleanupId, cleanupMarker);
+          const outcome = await index.settle(cleanupId, cleanupMarker).catch((cause: unknown) => {
+            throw new Error(WINDOWS_JOB_UNCONFIRMED, { cause });
+          });
           if (outcome.prunedDescendants) pruned = true;
-          if (outcome.completenessReason === WINDOWS_JOB_UNCONFIRMED) {
-            const held = new Error(WINDOWS_JOB_UNCONFIRMED);
-            if (failed) {
-              noteCleanupFault(workError, held);
-              throw workError;
-            }
-            throw held;
-          }
+          // A concurrent Git failure cannot authorize a later platform-limit
+          // release. The record owner needs the Job verdict first.
+          if (outcome.completenessReason === WINDOWS_JOB_UNCONFIRMED)
+            throw new Error(WINDOWS_JOB_UNCONFIRMED, { cause: workError });
           if (failed) throw workError;
         }
       : undefined,
@@ -168,33 +160,51 @@ export function threadPreparationScope(
     openScope: () =>
       (opened ??= (async () => {
         ({ marker } = await index.open(scopeId, { requireDurable: true }));
-        for (const folder of noted) await record(marker, folder);
+        for (const folder of noted) await index.recordFolder(marker, folder);
         await onOpened?.(marker);
         return { marker };
       })()),
     closeAfter: async (error) => {
-      // A settlement that threw changes no verdict; its fault stays beside the error.
-      await settle().catch((fault: unknown) => noteCleanupFault(error, fault));
+      const outcome = await settle().catch((fault: unknown) => {
+        noteCleanupFault(error, fault);
+        return null;
+      });
+      if (
+        outcome?.completenessReason === WINDOWS_JOB_UNCONFIRMED &&
+        !(error instanceof PreparationHeld)
+      )
+        return jobHold(error);
       return error;
     },
   };
 }
 
+function jobHold(error?: unknown): PreparationHeld {
+  const held = new PreparationHeld(
+    `No agent started: ${WINDOWS_JOB_UNCONFIRMED} after workspace preparation`,
+    { unresolved: [WINDOWS_JOB_UNCONFIRMED] },
+    { reason: "scope_unsettled", groups: [] },
+  );
+  if (error instanceof Error) held.message = `${error.message}. ${held.message}`;
+  noteCleanupFault(held, error);
+  return held;
+}
+
 /**
  * The preparation of a thread turn, from its Git preflight to the handed-over
- * workspace. For a job with a deadline the scope is opened first and the whole
+ * workspace. With openFirst (Windows Git or a deadline) the whole
  * preparation runs inside it; any failure settles the scope before it is
  * thrown again; success settles a scope the tree's preparation did not take
  * over (its settlement is memoized, so a settled one is not reaped twice).
  */
 export async function withinPreparationScope<T>(
   preparation: Pick<ThreadPreparationScope, "openScope" | "settleScope" | "closeAfter">,
-  deadlineHeld: boolean,
+  openFirst: boolean,
   work: () => Promise<T>,
 ): Promise<T> {
   let result: T;
   try {
-    if (deadlineHeld) {
+    if (openFirst) {
       const { marker } = await preparation.openScope();
       result = await withinRunScope(marker, work);
     } else result = await work();
@@ -202,12 +212,7 @@ export async function withinPreparationScope<T>(
     throw await preparation.closeAfter(error);
   }
   const outcome = await preparation.settleScope();
-  if (outcome?.completenessReason === WINDOWS_JOB_UNCONFIRMED)
-    throw new PreparationHeld(
-      `No agent started: ${WINDOWS_JOB_UNCONFIRMED} after workspace preparation`,
-      { unresolved: [WINDOWS_JOB_UNCONFIRMED] },
-      { reason: "scope_unsettled", groups: [] },
-    );
+  if (outcome?.completenessReason === WINDOWS_JOB_UNCONFIRMED) throw jobHold();
   return result;
 }
 

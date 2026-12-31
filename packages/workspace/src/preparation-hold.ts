@@ -265,8 +265,7 @@ export function writeThreadPreparation(record: ThreadPreparationRecord): void {
   writeAtomic(threadPreparationRecordPath(record.tree), record);
 }
 
-/** Why a preparation's resources are held: an unconfirmed stop's facts, or a
- * successful preparation whose scope did not settle (`scope_unsettled`). */
+/** An unconfirmed stop, preparation or cleanup. */
 export type PreparationHoldCause =
   | (Pick<UnconfirmedTermination, "reason" | "groups" | "directExitObservedAt"> &
       Partial<Pick<UnconfirmedTermination, "rootPid" | "directExited" | "directExit">>)
@@ -459,19 +458,19 @@ export async function releaseThreadPreparation(
   } catch (fault) {
     const unconfirmedJob = fault instanceof Error && fault.message === WINDOWS_JOB_UNCONFIRMED;
     if (unconfirmedJob) {
-      record = { ...record, held: heldFrom({ reason: "scope_unsettled", groups: [] }) };
+      // A new cleanup hold supersedes even a confirmation in the same millisecond.
+      const { operator_release, cleanup_basis, cleanup_error, ...current } = record;
+      record = { ...current, held: heldFrom({ reason: "scope_unsettled", groups: [] }) };
       try {
         writeThreadPreparation(record);
       } catch {
         /* keep last durable record */
       }
     }
-    if (
-      !unconfirmedJob &&
-      decision.basis !== "platform_limit" &&
-      !(decision.basis === "saved_cleanup" && continued === "platform_limit")
-    )
-      throw cleanupFailed(tree, record, fault);
+    const limited =
+      decision.basis === "platform_limit" ||
+      (decision.basis === "saved_cleanup" && continued === "platform_limit");
+    if (!unconfirmedJob && !limited) throw cleanupFailed(tree, record, fault);
     const text = fault instanceof Error ? fault.message : String(fault);
     const held = withoutCleanupError(record);
     throw new PreparationHeld(

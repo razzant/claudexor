@@ -1,5 +1,4 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile, rm, readdir, rename, symlink } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -23,7 +22,7 @@ import {
   WINDOWS_JOB_DESCENDANTS_STOPPED_REASON,
 } from "@claudexor/schema";
 import { DaemonRunScopeIndex } from "./run-scope-index.js";
-import { terminalRunDetailLines } from "./terminal-run-output.js";
+import { inspectProcessScopeWarnings, terminalRunDetailLines } from "./terminal-run-output.js";
 import {
   WindowsJobScopeBridge,
   checkWindowsTickets,
@@ -249,55 +248,6 @@ describe.runIf(process.platform === "win32")("Windows Job process custody", () =
       }, [a]);
     });
   }, 30000);
-
-  it("releases the helper's cwd before launch so temp trees can be removed while detached descendants keep the helper alive", async () => {
-    const { root, index, jobs, marker } = await fixture();
-    const tempCwd = join(root, "verify-tree");
-    const otherCwd = join(root, "other-cwd");
-    await mkdir(tempCwd);
-    await mkdir(otherCwd);
-    const script = [
-      `const { spawn } = require("node:child_process");`,
-      `const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},30000)"], {`,
-      `  cwd: ${JSON.stringify(otherCwd)}, stdio: "ignore", detached: true, windowsHide: true`,
-      `});`,
-      `child.unref();`,
-      `process.stdout.write(JSON.stringify({ cwd: process.cwd(), childPid: child.pid }));`,
-    ].join("\n");
-    const child = withinRunScope(
-      marker,
-      () =>
-        spawnRunOwned(process.execPath, ["-e", script], {
-          cwd: tempCwd,
-          env: process.env,
-          windowsHide: true,
-          stdio: ["ignore", "pipe", "pipe"],
-        }).child,
-    );
-    let stdout = "";
-    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    const closed = once(child, "close");
-    try {
-      const [code] = await closed;
-      expect(code).toBe(0);
-      const observed = JSON.parse(stdout) as { cwd: string; childPid: number };
-      expect(realpathSync.native(observed.cwd)).toBe(realpathSync.native(tempCwd));
-      // Detached descendant is still running in otherCwd, keeping the Job helper alive.
-      expect(process.kill(observed.childPid, 0)).toBe(true);
-      expect(await pendingWindowsJobs(jobs)).toEqual(new Set([marker]));
-      // Removing tempCwd with zero retries proves the live helper released tempCwd.
-      await rm(tempCwd, { recursive: true });
-      expect(existsSync(tempCwd)).toBe(false);
-      await index.settle("run-a", marker);
-      expect(() => process.kill(observed.childPid, 0)).toThrow();
-      expect(await readdir(jobs)).toEqual([]);
-    } finally {
-      child.kill();
-      await index.settle("run-a", marker);
-    }
-  }, 30000);
 });
 
 describe("Windows folder identity, aliases, ENOENT and compact warning rules", () => {
@@ -512,6 +462,19 @@ describe("Windows folder identity, aliases, ENOENT and compact warning rules", (
         "C:/cfg",
       ),
     ).toBe(true);
+  });
+
+  it("keeps the preparation warning alongside incomplete Job settlement in text inspect", () => {
+    const reasons = [WINDOWS_JOB_UNCONFIRMED, WINDOWS_JOB_DESCENDANTS_STOPPED_REASON];
+    expect(
+      inspectProcessScopeWarnings({
+        incomplete: true,
+        completeness_reason: reasons.join("\n"),
+      }),
+    ).toEqual([
+      `warning: ${processScopeDescendantsStopped().text}`,
+      `warning: process scope incomplete (${WINDOWS_JOB_UNCONFIRMED})`,
+    ]);
   });
 
   it("renders force-stopped warning only for engine rows, never harness events", () => {

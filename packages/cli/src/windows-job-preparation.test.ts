@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,6 +8,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { createAccountEvidence } from "@claudexor/daemon";
+import { createDaemonAgentRunner } from "./daemon-agent-runner.js";
+import * as orchestrators from "./run-orchestrator.js";
+import * as scopes from "./run-scope-index.js";
 import { ControlRunStartRequest, SCHEMA_VERSION, Thread } from "@claudexor/schema";
 import { continuationForRun } from "./continue-from-run.js";
 import { tmpdir } from "node:os";
@@ -18,11 +23,14 @@ import {
   observeRunOwnedLaunches,
   settleWindowsJobs,
   WINDOWS_JOB_UNCONFIRMED,
+  withinRunScope,
+  withinTerminalJobs,
   type ScopeReapOutcome,
 } from "@claudexor/core";
 import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
 import {
   confirmThreadRelease,
+  ENVELOPE_CUSTODY_FILE,
   ensureGitRepository,
   envelopeBaseOf,
   pointerPath,
@@ -30,6 +38,7 @@ import {
   processStartTime,
   releaseThreadPreparation,
   retainForContinuation,
+  retainedEnvelopeOfRun,
   WorkspaceManager,
   ensureThreadWorktree,
   readThreadPreparation,
@@ -45,6 +54,7 @@ import {
   sweepOrphanWorkspaces,
 } from "./orphan-sweeper.js";
 import { reusedFolder } from "./reused-folder.js";
+import { preflightRunGitRequirement } from "./request-preflight.js";
 import { DaemonRunScopeIndex, daemonRunScopeIndex } from "./run-scope-index.js";
 import { resolveThreadExecutionWorkspace } from "./thread-execution-workspace.js";
 import {
@@ -84,7 +94,7 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     return git("rev-parse", "HEAD");
   };
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "cx-job-prep-"));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-job-prep-")));
     vi.stubEnv("CLAUDEXOR_CONFIG_DIR", join(root, "config"));
     project = join(root, "project");
     mkdirSync(project);
@@ -606,7 +616,7 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     expect(initC.initialized).toBe(true);
     const recordedC = next.list().find((e) => e.marker === runFresh.marker)?.folders ?? [];
     expect(recordedC).toHaveLength(1);
-    expect(realpathSync(recordedC[0]!)).toBe(realpathSync(projectC));
+    expect(realpathSync.native(recordedC[0]!)).toBe(realpathSync.native(projectC));
 
     // Healthy Git repo A with pending ticket A never invokes beforeAutoInit.
     const git = (...args: string[]) =>
@@ -701,7 +711,7 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     await convFolder?.record(runA.marker, undefined);
     const convFolders = winIndex.list().find((e) => e.marker === runA.marker)?.folders ?? [];
     expect(convFolders).toHaveLength(1);
-    expect(realpathSync(convFolders[0]!)).toBe(realpathSync(project));
+    expect(realpathSync.native(convFolders[0]!)).toBe(realpathSync.native(project));
 
     const ticketA = join(jobs, `${runA.marker}.fixture.pending`);
     writeFileSync(ticketA, "");
@@ -744,7 +754,7 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     await askFolder?.record(runAsk.marker, undefined);
     const askFolders = winIndex.list().find((e) => e.marker === runAsk.marker)?.folders ?? [];
     expect(askFolders).toHaveLength(1);
-    expect(realpathSync(askFolders[0]!)).toBe(realpathSync(noProject));
+    expect(realpathSync.native(askFolders[0]!)).toBe(realpathSync.native(noProject));
     const ticketAsk = join(jobs, `${runAsk.marker}.fixture.pending`);
     writeFileSync(ticketAsk, "");
     const afterAsk = new DaemonRunScopeIndex({
@@ -780,6 +790,35 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     await posixIndex.settle("run-posix-conv", posixRun.marker);
   });
 
+  it("waits for folder publication on immediate retry and before terminal cleanup", async () => {
+    const path = join(root, "placement.json");
+    const index = new DaemonRunScopeIndex({ path, windowsJobs: jobs, roots: () => [] });
+    const prep = threadPreparationScope(index, "placement", undefined, [project]);
+    const { marker } = await prep.openScope();
+    const folders = () => JSON.parse(readFileSync(path, "utf8")).entries[0].folders;
+    const block = `${path}.tmp`;
+    mkdirSync(block);
+    try {
+      for (let i = 0; i < 2; i++)
+        await expect(prep.noteFolder!(tree)).rejects.toThrow(/Windows Job/);
+      expect(folders()).toEqual([project]);
+      rmSync(block, { recursive: true });
+      await prep.noteFolder!(tree);
+      expect(folders()).toEqual([project, tree]);
+      await withinRunScope(marker, async () => {
+        await prep.settleScope();
+        mkdirSync(block);
+        const work = vi.fn(async () => {});
+        await expect(withinTerminalJobs(work, [tree])).rejects.toThrow(/Windows Job/);
+        expect(work).not.toHaveBeenCalled();
+        expect(index.list().some((row) => row.run_id.startsWith("terminal-job:"))).toBe(false);
+      });
+    } finally {
+      rmSync(block, { force: true, recursive: true });
+      await prep.settleScope();
+    }
+  });
+
   it("scopes failed checkout cleanup in a placed Job and confirms before unlink", async () => {
     const head = initRepo(project);
     const git = (...args: string[]) =>
@@ -812,8 +851,8 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     // 1) Positive: cleanup Git commands launch inside a fresh placed cleanup scope,
     //    and preparation.json is removed only AFTER cleanup settlement completes.
     const clean = makeHeldWorktree("th-cleanup-ok");
-    const realProject = realpathSync(project);
-    const realCleanTarget = realpathSync(clean.target);
+    const realProject = realpathSync.native(project);
+    const realCleanTarget = realpathSync.native(clean.target);
     const prepOk = threadPreparationScope(index, "job-cleanup-ok", undefined, [project]);
     const launches: Array<{ binary: string; marker: string | undefined }> = [];
     const stopObserving = observeRunOwnedLaunches((launch) =>
@@ -904,84 +943,226 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     });
     await expect(next.recheckFolder(projectB, signal)).resolves.toEqual([]);
     rmSync(join(jobs, `${cleanupMarker}.fixture.pending`), { force: true });
-  }, 120000);
 
-  it("records prunedDescendants on preparation scope and scopes all makeTree Git launches on non-deadline runs", async () => {
-    initRepo(project);
-    const index = new DaemonRunScopeIndex({
-      path: join(root, "pruned-prep-scopes.json"),
-      windowsJobs: jobs,
-      roots: () => [],
-    });
-    const runPrep = async (id: string, pruned: boolean) => {
-      const thread = Thread.parse({
-        schema_version: SCHEMA_VERSION,
-        id,
-        created_at: "2026-10-12T13:00:00.000Z",
-        updated_at: "2026-10-12T13:00:00.000Z",
-        repo: { root: project, base_ref: "HEAD" },
-        workspace: { mode: "isolated" },
+    // If cleanup itself failed too, removing the ticket cannot resurrect the
+    // saved platform-limit decision, even on an immediate retry.
+    const both = makeHeldWorktree("th-cleanup-both");
+    const quiet = async () => ({ status: "quiet" as const, unproven: "no census" });
+    const lost = vi
+      .spyOn(WindowsJobScopeBridge.prototype, "settle")
+      .mockImplementationOnce(async (m) => {
+        await settleWindowsJobs(m, 5000);
+        return { empty: false, pruned: false };
       });
-      const prep = threadPreparationScope(index, `job-${id}`, undefined, [project]);
-      const launches: Array<{
-        binary: string;
-        args: readonly string[];
-        marker: string | undefined;
-      }> = [];
-      const stopObserving = observeRunOwnedLaunches((launch) =>
-        launches.push({ binary: launch.binary, args: launch.args, marker: launch.marker }),
-      );
-      let settledMarker = "";
-      const spy = vi
-        .spyOn(WindowsJobScopeBridge.prototype, "settle")
-        .mockImplementationOnce(async (m) => {
-          settledMarker = m;
-          await settleWindowsJobs(m, 0);
-          return { empty: true, pruned };
-        });
-      try {
-        await withinPreparationScope(prep, false, () =>
-          resolveThreadExecutionWorkspace({
-            threadId: thread.id,
-            repoRoot: project,
-            mode: "agent",
-            requestedInPlace: false,
-            protectedPaths: [],
-            threads: {
-              getThread: (tid) => (tid === thread.id ? thread : undefined),
-              setThreadWorktree: (_tid, path) => {
-                thread.workspace.worktree_path = path;
-              },
-            },
-            preparation: prep,
-          }),
-        );
-        return { prepPruned: prep.prunedDescendants(), launches, settledMarker };
-      } finally {
-        stopObserving();
-        spy.mockRestore();
-      }
-    };
-
-    const prunedResult = await runPrep("th-pruned-yes", true);
-    expect(prunedResult.prepPruned).toBe(true);
-    expect(prunedResult.settledMarker).toBeTruthy();
-    expect(prunedResult.launches.length).toBeGreaterThan(0);
-    // Every Git launch during non-deadline makeTree (including gitCommonDir and worktreeRegistered)
-    // must carry the preparation scope marker rather than escaping uncontained.
-    expect(prunedResult.launches.some((l) => l.args.includes("--git-common-dir"))).toBe(true);
-    expect(
-      prunedResult.launches.some((l) => l.args.includes("worktree") && l.args.includes("list")),
-    ).toBe(true);
-    for (const launch of prunedResult.launches) {
-      expect(launch.marker, launch.args.join(" ")).toBe(prunedResult.settledMarker);
+    const stop = observeRunOwnedLaunches(({ args }) => {
+      if (args.includes("remove")) throw new Error("Git cleanup failed");
+    });
+    try {
+      await expect(
+        releaseThreadPreparation(project, both.target, quiet, {
+          platformLimit: true,
+          runCleanup: prepHeld.runCleanup,
+        }),
+      ).rejects.toThrow(PreparationHeld);
+    } finally {
+      stop();
+      lost.mockRestore();
     }
-
-    const cleanResult = await runPrep("th-pruned-no", false);
-    expect(cleanResult.prepPruned).toBe(false);
+    expect(readThreadPreparation(both.target)?.held?.reason).toBe("scope_unsettled");
+    await expect(releaseThreadPreparation(project, both.target, quiet)).rejects.toMatchObject({
+      context: { release_requires: "operator_confirmation" },
+    });
+    expect(existsSync(join(both.target, ".git"))).toBe(true);
   }, 120000);
 
-  it("allows Continue on a proven existing retained pointer with an unconfirmed live PID without pending tickets, while still holding uncertain custody", async () => {
+  it("scopes Git preflight, checkout and ready-tree reads over two ordinary turns", async () => {
+    initRepo(project);
+    const path = join(root, "prep-scopes.json");
+    const index = new DaemonRunScopeIndex({ path, windowsJobs: jobs, roots: () => [] });
+    vi.spyOn(scopes, "daemonRunScopeIndex").mockReturnValue(index);
+    const run = vi.fn(async (_input: Record<string, unknown>) => ({}));
+    vi.spyOn(orchestrators, "buildRunOrchestrator").mockReturnValue({ run } as never);
+    const thread = Thread.parse({
+      schema_version: SCHEMA_VERSION,
+      id: "th",
+      created_at: "2026-10-12T13:00:00.000Z",
+      updated_at: "2026-10-12T13:00:00.000Z",
+      repo: { root: project, base_ref: "HEAD" },
+      workspace: { mode: "isolated" },
+    });
+    const runner = createDaemonAgentRunner({
+      threads: {
+        assertKnownIds: (threadId: string, turnId: string) => ({ threadId, turnId }),
+        getThread: () => thread,
+        getTurn: () => undefined,
+        setThreadWorktree: (_id: string, folder: string) => {
+          thread.workspace.worktree_path = folder;
+        },
+        turnsFor: () => [],
+        laneCheckpointsForThread: () => [],
+        resumeMapAuto: () => ({}),
+        accountBindings: () => ({}),
+      } as never,
+      accounts: createAccountEvidence(),
+      commands: { getByRunId: () => undefined, select: () => [] },
+      interactions: {} as never,
+      liveInputs: {} as never,
+      bus: {} as never,
+      resources: () => ({}) as never,
+      quotaStore: () => ({}) as never,
+      delegationBudgetAuthority: {} as never,
+    });
+    const turn = (turnId: string, mode = "agent") =>
+      runner(
+        {
+          threadId: thread.id,
+          turnId,
+          prompt: "work",
+          mode,
+          harnesses: ["fake-success"],
+          scope: { kind: "project", root: project },
+        },
+        { jobId: turnId, signal: new AbortController().signal, onRunStart: () => {} },
+      );
+    const settle = index.settle.bind(index);
+    const settled: string[] = [];
+    vi.spyOn(index, "settle").mockImplementation(async (id, m) => {
+      settled.push(m);
+      const outcome = await settle(id, m);
+      if (settled.length === 1) outcome.prunedDescendants = true;
+      return outcome;
+    });
+    const launches: Array<{ args: readonly string[]; marker?: string; folders?: string[] }> = [];
+    const stop = observeRunOwnedLaunches(({ args, marker }) => {
+      const rows = JSON.parse(readFileSync(path, "utf8")).entries;
+      const row = rows.find((entry: { marker: string }) => entry.marker === marker);
+      launches.push({ args, marker, folders: row?.folders });
+    });
+    try {
+      for (const id of ["first", "second"]) {
+        launches.length = 0;
+        await turn(id);
+        // The turn's preflight and the repository's own capability probe.
+        const probes = launches.filter((l) => l.args.includes("--version"));
+        expect(probes.length).toBeGreaterThanOrEqual(2);
+        expect(launches[0]?.folders).toContain(project);
+        expect(settled.at(-1)).toBeTruthy();
+        for (const launch of launches) {
+          expect(launch.marker, launch.args.join(" ")).toBe(settled.at(-1));
+          if (launch.args.includes(tree)) expect(launch.folders).toContain(tree);
+        }
+        if (id === "first") {
+          expect(launches.some((l) => l.args.includes("--git-common-dir"))).toBe(true);
+          expect(launches.some((l) => l.args.includes("worktree") && l.args.includes("list"))).toBe(
+            true,
+          );
+          expect(run.mock.calls[0]![0]["preparationPrunedDescendants"]).toBe(true);
+        } else {
+          const head = expect.arrayContaining([tree, "rev-parse", "HEAD"]);
+          expect(launches.at(-1)?.args).toEqual(head);
+          expect(launches.at(-1)?.folders).toContain(tree);
+          expect(run.mock.calls[1]![0]["preparationPrunedDescendants"]).toBeUndefined();
+        }
+      }
+      expect(new Set(settled).size).toBe(2);
+      expect(run).toHaveBeenCalledTimes(2);
+      launches.length = 0;
+      await turn("read", "ask");
+      expect(launches).toEqual([]);
+      expect(settled).toHaveLength(2);
+
+      if (process.platform === "win32") {
+        const { lstatSync } = fs;
+        const helperProbe = vi.spyOn(fs, "lstatSync").mockImplementation(((
+          file: unknown,
+          ...args: unknown[]
+        ) => {
+          if (String(file).endsWith("claudexor-conpty-helper.exe"))
+            throw Object.assign(new Error("missing helper"), { code: "ENOENT" });
+          return (lstatSync as (...args: unknown[]) => unknown)(file, ...args);
+        }) as typeof lstatSync);
+        syncBuiltinESMExports();
+        try {
+          const failure = {
+            code: "git_failed",
+            message: expect.stringContaining("Windows Job helper"),
+          };
+          await expect(turn("missing")).rejects.toMatchObject(failure);
+          const direct = ControlRunStartRequest.parse({
+            prompt: "work",
+            scope: { kind: "project", root: project },
+          });
+          await expect(preflightRunGitRequirement(direct)).rejects.toMatchObject(failure);
+          expect(run).toHaveBeenCalledTimes(3);
+        } finally {
+          helperProbe.mockRestore();
+          syncBuiltinESMExports();
+        }
+      }
+    } finally {
+      stop();
+    }
+  }, 120000);
+
+  it("refuses an unreadable ancestor before adoption and retries on the edited copy", async () => {
+    initRepo(project);
+    const runDir = join(root, "prior");
+    const runId = "prior";
+    mkdirSync(runDir);
+    const env = await new WorkspaceManager(project).create({
+      taskId: "prior",
+      attemptId: "a01",
+      baseRef: "HEAD",
+      custody: { runId, runDir },
+    });
+    writeFileSync(join(env.worktree_path, "edited"), "kept");
+    const request = ControlRunStartRequest.parse({
+      prompt: "",
+      continueFrom: "head",
+      scope: { kind: "project", root: project },
+    });
+    const resume = () =>
+      continuationForRun(request, {
+        getByRunId: (id) => ({
+          runId: id,
+          runDir: id === runId ? runDir : root,
+          state: "failed",
+          params: id === runId ? {} : { continueFrom: runId },
+        }),
+      });
+    expect(resume().adopt).toBeNull();
+    retainForContinuation(env, { runId, runDir }, "cancelled");
+    const refusal = expect.objectContaining({
+      status: 409,
+      code: "continuation_evidence_unavailable",
+      retryable: true,
+    });
+    for (const path of [pointerPath(runDir), join(envelopeBaseOf(env), ENVELOPE_CUSTODY_FILE)]) {
+      const saved = readFileSync(path);
+      const { readFileSync: read } = fs;
+      fs.readFileSync = ((file: unknown, ...args: unknown[]) => {
+        if (file === path) throw Object.assign(new Error("I/O"), { code: "EIO" });
+        return (read as (...args: unknown[]) => unknown)(file, ...args);
+      }) as typeof read;
+      syncBuiltinESMExports();
+      try {
+        expect(resume).toThrow(refusal);
+        expect(retainedEnvelopeOfRun(runDir, runId)).toBeNull();
+      } finally {
+        fs.readFileSync = read;
+        syncBuiltinESMExports();
+      }
+      writeFileSync(path, "{");
+      expect(resume).toThrow(refusal);
+      expect(retainedEnvelopeOfRun(runDir, runId)).toBeNull();
+      writeFileSync(path, saved);
+    }
+    const adopted = resume().adopt!.envelope;
+    expect(adopted.id).toBe(env.id);
+    expect(readFileSync(join(adopted.worktree_path, "edited"), "utf8")).toBe("kept");
+  });
+
+  it("allows a verified copy under an uncertain PID only outside pending Jobs", async () => {
     initRepo(project);
     const runDir = join(root, "run-retained-live");
     mkdirSync(runDir, { recursive: true });
@@ -1005,11 +1186,31 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     expect(existsSync(env.worktree_path)).toBe(true);
     expect(() => assertRecoveryReady(runId)).not.toThrow();
 
-    // 2) Negative control: pending Windows Job tickets still hold even with an existing pointer.
-    await sweepOrphanWorkspaces(undefined, { pending: true, isBlocked: async () => true });
+    const other = join(root, "other");
+    mkdirSync(other);
+    const indexPath = join(root, "scope-index.json");
+    const openIndex = () =>
+      new DaemonRunScopeIndex({ path: indexPath, windowsJobs: jobs, roots: () => [] });
+    const prior = openIndex();
+    const active = await prior.open("run-other");
+    await prior.recordFolder(active.marker, other);
+    writeFileSync(join(jobs, `${active.marker}.fixture.pending`), "");
+    const sweep = async () => sweepOrphanWorkspaces(undefined, await openIndex().windowsJobCheck());
+    expect((await sweep()).orphans).toEqual([]);
+    expect(() => assertRecoveryReady(runId)).not.toThrow();
+    // Unknown placement still holds.
+    writeFileSync(ticket, "");
+    await sweep();
+    expect(() => assertRecoveryReady(runId)).toThrow(/restart/i);
+    rmSync(ticket);
+    // A matching ticket still holds even with an existing pointer.
+    await prior.recordFolder(active.marker, env.worktree_path);
+    await sweep();
     expect(() => assertRecoveryReady(runId)).toThrow(
       expect.objectContaining({ status: 409, code: "workspace_still_in_use" }),
     );
+    rmSync(join(jobs, `${active.marker}.fixture.pending`));
+    await prior.settle("run-other", active.marker);
 
     // 3) Negative control: confirmed live owner (matching start time) still holds.
     const ownStart = processStartTime(process.pid);

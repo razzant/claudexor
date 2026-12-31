@@ -237,23 +237,42 @@ export function spawnWindowsJob(
     throw new Error("Unsupported Windows Job launch shape");
   const ticket = toNamespacedPath(join(scope.directory, jobTicketName(marker, scope.boot)));
   const helperExe = helperPath();
-  const helper = launch(
-    helperExe,
-    [
-      "--run-job",
-      String(process.pid),
-      ticket,
-      options.detached ? "none" : "hidden",
-      binary,
-      ...args,
-    ],
-    {
-      ...options,
-      windowsHide: true,
-      detached: true,
-      stdio: [...options.stdio, "pipe"],
-    },
-  );
+  const helperStartError = (err: unknown): Error => {
+    if (err instanceof WindowsJobHelperError) return err;
+    if (
+      err instanceof Error &&
+      (err as NodeJS.ErrnoException).code === "ENOENT" &&
+      options.cwd !== undefined &&
+      !existsSync(options.cwd)
+    )
+      return err;
+    const detail = err instanceof Error ? err.message : String(err);
+    return new WindowsJobHelperError(`Windows Job helper failed to start: ${detail}`, {
+      cause: err,
+    });
+  };
+  let helper: ChildProcess;
+  try {
+    helper = launch(
+      helperExe,
+      [
+        "--run-job",
+        String(process.pid),
+        ticket,
+        options.detached ? "none" : "hidden",
+        binary,
+        ...args,
+      ],
+      {
+        ...options,
+        windowsHide: true,
+        detached: true,
+        stdio: [...options.stdio, "pipe"],
+      },
+    );
+  } catch (error) {
+    throw helperStartError(error);
+  }
   const control = helper.stdio[3] as Duplex | null;
   let resolve!: (empty: boolean) => void;
   let stopped = false,
@@ -328,19 +347,6 @@ export function spawnWindowsJob(
     target.stdout?.destroy();
     target.stderr?.destroy();
     target.emit("error", permitted ? new WindowsJobLost(err) : err);
-  };
-  const helperStartError = (err: Error): Error => {
-    if (err instanceof WindowsJobHelperError) return err;
-    if (
-      (err as NodeJS.ErrnoException).code === "ENOENT" &&
-      options.cwd !== undefined &&
-      !existsSync(options.cwd)
-    ) {
-      return err;
-    }
-    return new WindowsJobHelperError(`Windows Job helper failed to start: ${err.message}`, {
-      cause: err,
-    });
   };
   helper.once("error", (err) => fail(helperStartError(err)));
   if (!control) {
