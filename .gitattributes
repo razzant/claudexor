@@ -1,1 +1,2 @@
 plugins/hermes/mcp.json text eol=lf
+packages/daemon/src/test-support/fixtures/legacy-v6.12.1/*.ts text eol=lf

@@ -1,0 +1,16 @@
+{
+  "release": "6.12.1",
+  "commit": "c8abfe906bd671a663d373f8d34806b39d7b6d75",
+  "files": [
+    {
+      "sourcePath": "packages/daemon/src/writer-lease.ts",
+      "fixtureFile": "writer-lease.ts",
+      "gitBlobSha1": "1d06a51988611ee01e58f99c716011835b5cdfcc"
+    },
+    {
+      "sourcePath": "packages/daemon/src/root-authority.ts",
+      "fixtureFile": "root-authority.ts",
+      "gitBlobSha1": "6cfe6dcaf9aa83772555bdf5d274d42352f1abc6"
+    }
+  ]
+}

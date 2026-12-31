@@ -7204,23 +7204,83 @@ proof remain fail-closed. Recovery never signals the stale owner. Acquisition
 moves the exact stale generation to a deterministic, nonempty tombstone keyed
 by pid and a digest of its token, then preserves that tombstone so a delayed
 contender cannot quarantine a live successor. Acquisition is the only
-quarantine mutator and tombstones have no automatic GC.
+quarantine mutator and tombstones have no automatic GC. On Windows the
+following additional proof applies to generations published under the new lock.
+
+#### Windows root writer lock
+
+Before reading or installing the barrier, the Windows daemon takes an OS file
+lock in its private daemon directory via Node's built-in SQLite.
+`BEGIN EXCLUSIVE` on `root-writer-lock.sqlite` holds Windows byte-range locks;
+the file stays 0 bytes and singly linked with an in-memory rollback journal. It
+is not the engine store: never remove, move or replace it. Acquisition uses a
+short bounded SQLite `busy_timeout` (`200 ms`) to ride out brief read-probe
+overlap while passive probes stay non-blocking (`busy_timeout=0`); held locks
+refuse contenders without retrying OS errors, unsafe lock files or junction
+directories fail closed without a PID-only fallback, and a missing lock file is
+never created over any existing tagged slot. The handle stays open until the
+last claim releases or the process dies. A read-only probe prevents a missing or
+stale slot from establishing absence while the lock is held.
+
+For compatibility a daemon still occupies the legacy address, publishing each
+nested or same-directory custom slot with one directory rename and an empty
+canonical lowercase `win32-lock-v1.<pid>.<token>` tag (non-canonical letter case
+or duplicate tags fail closed as `lease_unstable`; tag files must be singly
+linked). A symbolic link, junction or other non-regular entry at `owner.json`
+classifies as `invalid_lease_path` on Windows; regular `owner.json` is not
+checked for hard links. Only a successor holding an already-existing
+`root-writer-lock.sqlite` under a valid canonical barrier (also verified under
+the held lock for direct custom pipes, while unbarriered standalone direct pipes
+still work without tag recovery) may recover a slot carrying one unambiguous
+canonical tag when `owner.json` is damaged regular bytes (`owner_missing` or
+`owner_malformed`) or a matching `pid`/`token` has unavailable birth
+(`identity_unavailable`, `presence_unknown` or tagged PID-only
+`legacy_process_present`): it re-reads `owner.json` and the tag after
+classification so a concurrent replacement, conflict or unsafe slot is never
+moved, then preserves the whole slot at its deterministic tombstone
+(`writerLeaseTombstonePath`, shortening only when a custom basename exceeds 255
+characters), failing with stale-replacement refusal if occupied and propagating
+foreign I/O errors. Disagreement of any surviving readable key (`pid`, `token`
+or `identity.pid`), a live `identity_match` owner, untagged slots, junctions and
+damaged or foreign barriers (which `advanceFloor` also refuses to overwrite)
+refuse takeover. While a live writer's endpoint answers, CLI callers attach to
+it and any second writer is refused. Once unanswered, `daemon start` and
+standalone `ensureDaemon` check `recoverableWindowsWriterLease` under a
+non-blocking exclusive lock on the existing `root-writer-lock.sqlite` and
+re-verify under `acquireRootAuthority` (waiting within the startup deadline if a
+concurrent autostart exits pre-claim while another writer holds that lock),
+whereas passive `connectDaemonIfRunning`, `waitForDaemonReady` without a launch,
+`rotate-token`, `status`, unaccepted `stop` and external ownership never take
+the exclusive lock and stay `daemon_busy`. After a launch, socket refusal plus
+a free existing lock and a damaged slot tagged for the previously answering
+writer invalidates its saved recovery handshake; the wait cannot start or
+recover another daemon. After an accepted `claudexor.shutdown` RPC on Windows,
+operator `Stop` passively waits for pinned-generation lock release or lease
+absence (POSIX keeps immediate refusal on initial `unknown`); a tag never grants
+signal authority, raises the floor, repairs a broken marker or proves child
+processes gone. An equal-version pre-lock 6.x runtime admitted by the serving
+floor does not inspect `root-writer-lock.sqlite`: live or damaged `owner.json`
+blocks it, whereas external deletion of the live slot or replacement with a
+readable `proven_stale` record allows it to enter until a higher release
+advances the floor. Use one local, canonical data directory.
 
 Windows daemon leases opt into the kernel birth reader and record FILETIME at
 acquisition, so a reused PID is rejected by exact identity comparison rather
 than treated as a live legacy owner. Core defaults are unchanged. A birth read
 that fails at acquisition still writes a PID-only record with the legacy limits
-below. A recorded birth that cannot be read later stays
-`identity_unavailable` while the pid is present or inaccessible, so it blocks
-instead of proving anything. Existing PID-only records cannot acquire a
-historical identity retrospectively: file timestamps are not process identity
-(a clock correction can reverse their ordering). Their recovery requires the
-independently established operator evidence described under
-[Legacy PID-only writer records](#legacy-pid-only-writer-records); neither age
-nor timestamp ordering authorizes automatic quarantine. Direct legacy inspection
-skips PowerShell. Windows discovery uses the asynchronous birth reader even for
-PID-only records and rechecks the generation. The helper retains its
-30-second bound. Canary cleanup allows two such reads plus overhead for its
+below for untagged generations. A recorded birth that cannot be read later stays
+`identity_unavailable` while the pid is present or inaccessible, so on untagged
+legacy records it blocks instead of proving anything. Existing PID-only records
+cannot acquire a historical identity retrospectively: file timestamps are not
+process identity (a clock correction can reverse their ordering). Untagged
+recovery requires the independently established operator evidence described
+under [Legacy PID-only writer records](#legacy-pid-only-writer-records); neither
+age nor timestamp ordering authorizes automatic quarantine. Direct legacy
+inspection skips PowerShell. Windows discovery validates the raw lease strictly
+(`inspectRawDaemonWriterLease`) before invoking the asynchronous birth reader
+(including for valid PID-only records), rechecks the exact owner record and tag
+afterwards, and never falls back to synchronous PowerShell. The helper retains
+its 30-second bound. Canary cleanup allows two such reads plus overhead for its
 lease probe and adds that allowance to its `daemon stop` budget, because the
 stop makes the same inspection before its shutdown request.
 
@@ -7260,8 +7320,9 @@ nonzero. The current global generation must be ready;
 a logically damaged project generation stays isolated while healthy projects
 serve. Physical corruption closes product admission for the whole store.
 `daemon start` and standalone `ensureDaemon` allow 20s to attach, 90s overall
-for launch, `pending` or recovery. External attach gets 10s. Windows identity
-checks can outlast attachment (30s helper within the overall deadline).
+for launch, `pending` or recovery. External attach gets 10s. A positive Windows
+tagged recovery check started within attachment may finish in the overall
+deadline (30s birth helper); attachment silence keeps its original bound.
 A missing address gets 10s within budget or the rest of an explicit launch.
 Caller cancellation wins, then child exit unless another socket PID or live
 lease proves a winner. Polling reserves up to 50ms to schedule the last probe.
@@ -8410,7 +8471,7 @@ the generation to its tombstone, with nothing to do by hand. There is no recover
 command and no automatic release, because no safe signal distinguishes that writer
 from whatever now holds its pid.
 
-This section covers only records without `identity`. A record that carries one
+This section covers only untagged records without `identity`. An untagged record that carries one
 and refuses is held, with no manual step: either its process is alive with that
 birth, or the birth cannot be read (`identity_unavailable`). The next start
 replaces it once that pid is free or its holder's different birth can be read.
