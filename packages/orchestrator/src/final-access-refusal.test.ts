@@ -734,15 +734,21 @@ describe("an Agent's further rounds never repeat what a refused login stopped (#
   ] as const)(
     "%s: a refused login stays out of the repairs and of their own account changes",
     async (_shape, deps) => {
+      const probes: string[] = [];
       const o = await run({
         mode: "agent",
         profiles: ["a", "b", "c"],
         storeRoot: tempStoreRoot(),
         deps: deps(),
         input: { attempts: 2, ...FAILING_GATE },
+        onProbe: (id) => {
+          probes.push(id);
+        },
         script: async function* (ctx) {
           if (ctx.profile === "a") return yield* refused(ctx, ended(401));
           if (ctx.profile === "c" || ctx.tryOfProfile === 1) return yield* served(ctx);
+          // Count only the checks after B starts its repair and hits the limit.
+          probes.length = 0;
           yield started(ctx);
           yield* limit(ctx.emit);
         },
@@ -751,6 +757,8 @@ describe("an Agent's further rounds never repeat what a refused login stopped (#
         o.spawns.map((spawn) => spawn.profile),
         o.result.summary,
       ).toEqual(["a", "b", "b", "c"]);
+      expect(probes).toContain("c");
+      expect(probes).not.toContain("a");
       expect(o.result.facts.checks).toBe("failed");
     },
   );
@@ -779,6 +787,78 @@ describe("an Agent's further rounds never repeat what a refused login stopped (#
       expect(failure.poolAttempts).toMatchObject([{ profileId: "a", category: "auth_failed" }]);
     },
   );
+});
+
+it("keeps Claude's Opus reset in rotation, failure and resume before the registry sees it", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const at = (hours: number) => new Date((now + hours * 3600) * 1000).toISOString();
+  const subject = {
+    harness: "claude",
+    credential_route: "vendor_native",
+    plan_label: null,
+  } as const;
+  let working = false;
+  const o = await run({
+    mode: "ask",
+    harnessId: "claude",
+    model: null,
+    profiles: ["a", "b"],
+    headroomThreshold: 0.9,
+    deps: {
+      quotaAbsences: () => [
+        {
+          subject: { ...subject, subject_id: "b" },
+          reason: "auth_revoked",
+          observed_at: at(0),
+          detail: "signed out",
+        },
+      ],
+      quotaSnapshots: () =>
+        working
+          ? [
+              {
+                subject: { ...subject, subject_id: "a" },
+                source: "claude_oauth_usage",
+                observed_at: at(0),
+                freshness: "fresh",
+                constraints: [
+                  {
+                    id: "five_hour",
+                    label: "5 hour",
+                    used_ratio: 0.95,
+                    window_seconds: 18000,
+                    resets_at: at(1),
+                    cooldown_until: null,
+                  },
+                ],
+              },
+            ]
+          : [],
+    },
+    script: (ctx) => {
+      working = true;
+      return refused(
+        ctx,
+        WORK,
+        {
+          type: "rate_limit_event",
+          rate_limit_info: {
+            status: "rejected",
+            resetsAt: now + 10800,
+            rateLimitType: "seven_day_opus",
+          },
+        },
+        ended(429),
+      );
+    },
+  });
+  expect(called(o), o.result.summary).toEqual([["a", null]]);
+  expect.soft(payloads(o, "route.profile.rotation_exhausted")[0]?.candidates).toMatchObject([
+    { profile_id: "a", resets_at: at(3) },
+    { profile_id: "b", unusable: { code: "auth_revoked" } },
+  ]);
+  expect.soft(failureOf(o)).toMatchObject({ code: "credential_pool_exhausted", resetsAt: at(3) });
+  expect(o.resumable).toMatchObject({ cause: "pool_exhausted", resetsAt: at(3) });
 });
 
 describe("a 401 Claude was still retrying never explains its final HTTP 500 (#318)", () => {

@@ -2262,9 +2262,9 @@ the atomic snapshot, whose admission read comes from the same refresh cycle as
 its response and cursor) and model-operation account selection use the same
 admission projection, so `next_up` never names a row run admission refuses; the
 quota display, the Accounts cards and refresh demand keep aggregate freshness.
-A refusal's window, usage and recheck time describe its controlling evidence: a
-provider block's own window and release when one decides, else the breaching
-window, which is a provider-spent (100%) window whenever one breaches. Usage
+A refusal's window, usage and recheck time describe one controlling limit: the
+applicable provider block, else the current try's typed limit, else the breaching
+window (a provider-spent one first). An undated limit gives no reset, and usage
 observed on a different window is omitted rather than attached. Within one
 snapshot a block names the window that owns its earliest release, with that
 window's kind. The release is a recheck instant, not a promise that the whole
@@ -2706,10 +2706,10 @@ On a pin, a weekly reserve alone gives `subscription_window_exhausted` with
 basis `owner_reserve`. Only then does `route.profile.headroom_exceeded` add
 `weekly_keep_percent`. Even at 100%, a provider block keeps its basis and
 a binding collective threshold (e.g. 0.8 with no weekly reading) keeps its value.
-Model pool refusals list holds in `heldAccounts`. A pin lists only a full reserve,
-which prevents new work even after a reset. Outside shared outages it adds no
-pool cause or date, even on catalog or family rechecks. Accounts shows it on
-spent windows too. With `prioritize_expiring_bonus`, ordinary
+Model pool refusals list holds in `heldAccounts`. A pin or late catalog check
+adds only a full reserve, which prevents new work even after a reset. Outside
+shared outages it adds no pool cause or date, even on catalog or family rechecks.
+Accounts shows it on spent windows too. With `prioritize_expiring_bonus`, ordinary
 `route.account.pool_selected` adds `bonus_expires_at` (or null).
 
 `quota.policy.poll` stores each row's extra-usage state, bonus expiries and a

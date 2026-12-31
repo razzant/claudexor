@@ -279,6 +279,7 @@ const NO_CAUSE_REJECTIONS = new Set([
   "disabled",
   "model_incompatible",
   "not_in_rotation_policy",
+  "previously_refused", // Inherited from another attempt, with no live diagnosis.
   "credential_kind_mismatch",
   "manual_only",
   "extra_usage_enabled",
@@ -385,8 +386,23 @@ export function quotaRefusalResetsAt(
   return block ? block.resets_at : (breach?.resets_at ?? null);
 }
 
-const memberReset = (row: PoolExhaustionCandidate) =>
-  quotaRefusalResetsAt(row.headroom, row.cooldown);
+/** A try can report a limit before the registry sees it, or on a family the
+ * default route cannot match. It controls the recheck in the absence of a
+ * registry block. A stream date alone does not prove a quota cause. */
+export function poolMemberLimit(
+  row: PoolExhaustionCandidate,
+  stream: PoolExhaustionCandidate["cooldown"] = null,
+) {
+  const block = row.cooldown ?? stream;
+  if (row.unusable || (!block && !row.headroom)) return null;
+  return {
+    resets_at: quotaRefusalResetsAt(row.headroom, block),
+    quota:
+      !!(row.headroom || row.cooldown) &&
+      block?.reopening !== "unknown" &&
+      row.headroom?.used_ratio !== null,
+  };
+}
 
 const earliestReset = (limits: Array<string | null>) =>
   limits.length > 0 && limits.every((at): at is string => at !== null)
@@ -404,8 +420,7 @@ const earliestReset = (limits: Array<string | null>) =>
  *
  * `resetsAt` folds the EARLIEST known reset WITHIN the pool — the first
  * instant any member reopens — including the current/default subject's own
- * observed limit (`subjectLimit`, consulted only when no candidate row already
- * carries the subject's evidence). Omit it for a dead credential or a 100%
+ * observed limit (see `poolMemberLimit`). Omit it for a dead credential or a 100%
  * weekly reserve because a reset cannot release either. This reverses the
  * ACROSS-CANDIDATES rule (`unanimousDeclaredFailure` keeps the LATEST reset:
  * every slot must reopen); here ONE reopened member is enough to retry. Same
@@ -423,45 +438,21 @@ export function credentialPoolExhausted(args: {
   reason:
     "profile_headroom_preflight" | "vendor_limit_rejected" | "structural_pre_progress_failure";
   candidates: readonly PoolExhaustionCandidate[];
-  /** The triggering subject's own observed limit evidence, when the candidate
-   * rows cannot carry it (the default subject has no row; a just-observed
-   * typed limit may not be ingested into the registry yet). */
-  subjectLimit: { resets_at: string | null } | null;
+  /** The try's typed limit, or the default subject's block when it has no row. */
+  subjectLimit: PoolExhaustionCandidate["cooldown"];
   /** The differential probe's verdict on the triggering subject (A7), when it
    * found the credential itself dead — the terminal then says so instead of
    * promising a quota reset that will never help. */
   subjectUnusable?: Pick<CredentialUnusableObservation, "code"> | null;
   subjectLoginEligible?: boolean;
 }): Error & { resetsAt: string | null } {
-  // A dead credential's quota windows promise no reopen: a row with a live
-  // `credential_unusable` verdict never joins the fold, whatever its label.
   const candidates = args.candidates.toSorted((a, b) => compareId(a.profile_id, b.profile_id));
   const subjectRow = candidates.find((c) => c.profile_id === args.profileId);
-  // Rules may have changed since the triggering try. Its stream cannot
-  // restore a reset or login remedy the account's rule has ruled out.
-  const subjectHeld = subjectRow?.rejected === fullWeeklyHold.rejected;
-  const members = candidates.filter(
-    (c) =>
-      POOL_MEMBER_REJECTIONS.has(c.rejected) &&
-      !c.unusable &&
-      !(c === subjectRow && args.subjectUnusable) &&
-      (c.headroom !== null || c.cooldown !== null),
-  );
-  // A member refused with no known reopening (#558) promises no instant, whatever
-  // else it reports: one such member leaves the pool's reset unknown.
-  const limits = members.map(memberReset);
-  // Same rule for the triggering subject: its own observed limit joins the
-  // fold only while its credential is not observed dead — the terminal must
-  // not promise the DEAD subject's reset as the instant the pool reopens.
-  if (
-    args.subjectLimit &&
-    !subjectHeld &&
-    !args.subjectUnusable &&
-    !members.some((c) => c.profile_id === args.profileId)
-  ) {
-    limits.push(args.subjectLimit.resets_at);
-  }
-  const resetsAt = earliestReset(limits);
+  const limits: Array<string | null> = [];
+  // Only a rowless subject contributes separately. A full reserve or a dead
+  // login must never regain a reset through the try's stream.
+  if (!subjectRow && args.subjectLimit && !args.subjectUnusable)
+    limits.push(quotaRefusalResetsAt(null, args.subjectLimit));
   const subject = args.profileId ? `profile "${args.profileId}"` : "the default credentials";
   // Compact typed causes, not a claim inferred from "pool exhausted" prose.
   // Disabled/model-incompatible rows cannot become usable by quota or login.
@@ -471,6 +462,11 @@ export function credentialPoolExhausted(args: {
   for (const candidate of candidates) {
     if (!poolCauseRow(candidate)) continue;
     const unusable = (candidate === subjectRow && args.subjectUnusable) || candidate.unusable;
+    const limit =
+      !unusable && POOL_MEMBER_REJECTIONS.has(candidate.rejected)
+        ? poolMemberLimit(candidate, candidate === subjectRow ? args.subjectLimit : null)
+        : null;
+    if (limit) limits.push(limit.resets_at);
     const state =
       unusable?.code === "auth_revoked"
         ? "required"
@@ -486,18 +482,12 @@ export function credentialPoolExhausted(args: {
     )
       signIns.push({ credentialProfileId: candidate.profile_id, state });
     if (state === "required") causes.add("auth");
-    else if (
-      !unusable &&
-      POOL_MEMBER_REJECTIONS.has(candidate.rejected) &&
-      (candidate.headroom || candidate.cooldown) &&
-      // Neither an undated usage refusal (#558) nor an unread week proves quota.
-      candidate.cooldown?.reopening !== "unknown" &&
-      candidate.headroom?.used_ratio !== null
-    ) {
+    else if (limit?.quota) {
       causes.add("quota");
-      quotaLimits.push(memberReset(candidate));
+      quotaLimits.push(limit.resets_at);
     } else causes.add("unavailable");
   }
+  const resetsAt = earliestReset(limits);
   // Without a row the subject's refusal proves auth, but no eligible login.
   if (!subjectRow && args.subjectUnusable?.code === "auth_revoked") causes.add("auth");
   const poolCauses = [...causes];

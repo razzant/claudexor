@@ -56,8 +56,11 @@ export function reserveActions(refusal?: QuotaRefusal, resetsAt?: string | null)
     return [
       "Your saved quota reserve (headroom_threshold or the account's weekly reserve) holds the account back, not a provider limit; wait for the reset, choose another account, or change the reserve in Settings",
     ];
+  // A race also drops window and usage when its candidates disagree.
   if (refusal.threshold !== 0 && refusal.usedRatio === null && refusal.constraintId === null)
-    return ["Weekly usage is unknown. Check the reserve again after a fresh poll"];
+    return [
+      "Check the saved reserves in Settings. If weekly usage is unknown, check again after a fresh poll",
+    ];
   return [
     "Your reserve leaves no quota for new work. Choose another account or change the reserve in Settings",
   ];

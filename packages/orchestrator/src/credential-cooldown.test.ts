@@ -641,7 +641,6 @@ describe("credentialPoolExhausted reset fold (dead-subject exclusion)", () => {
   it.each([
     ["provider cooldown", { resets_at: FUTURE }, {}, FUTURE],
     ["undated block", { resets_at: null }, {}, null],
-    ["unknown reopening", { resets_at: null, reopening: "unknown" }, {}, null],
     ["threshold alone", null, {}, SUBJECT_RESET],
     ["weekly reserve alone", null, { weekly_keep_percent: 20 }, SUBJECT_RESET],
   ] as const)("folds only the controlling reset (%s)", (_, cooldown, reserve, expected) => {
@@ -660,8 +659,7 @@ describe("credentialPoolExhausted reset fold (dead-subject exclusion)", () => {
     });
     expect(failure.resetsAt).toBe(expected);
     expect(failure).toHaveProperty("problem.context.resetsAt", expected);
-    if (!cooldown || !("reopening" in cooldown))
-      expect(failure).toHaveProperty("problem.context.quotaResetsAt", expected);
+    expect(failure).toHaveProperty("problem.context.quotaResetsAt", expected);
   });
 
   it.each([true, false])(

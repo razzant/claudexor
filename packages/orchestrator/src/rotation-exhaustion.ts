@@ -8,7 +8,7 @@ import { poolCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule, type LimitedAccount } from "./account-policy.js";
 import {
   fullWeeklyHold,
-  quotaRefusalResetsAt,
+  poolMemberLimit,
   signInEvidence,
   type PoolExhaustionCandidate,
 } from "./credential-cooldown.js";
@@ -24,6 +24,9 @@ interface RotationExhaustion {
   readyProfileIds: ReadonlySet<string>;
   observed?: ReadonlyMap<string, CredentialProfileStatus>;
   excluded?: ReadonlySet<string>;
+  refusedLogins?: ReadonlySet<string>;
+  subjectLimit?: PoolExhaustionCandidate["cooldown"];
+  subjectUnusable?: CredentialUnusableObservation | null;
   /** Accounts a typed limit stopped in this attempt. */
   limited?: ReadonlySet<LimitedAccount>;
   unusable?: readonly CredentialUnusableObservation[];
@@ -91,15 +94,26 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
       // so typed, instead of hiding behind "not_ready" — a dead credential is
       // not a readiness hiccup, and its quota evidence never carries a
       // reopen promise.
-      const dead = poolCredentialUnusable(
-        { harness_id: args.harnessId, profile_id: profile.profile_id },
-        {
-          unusable: poolCredentialMarks(args.unusable, args.observed?.get(profile.profile_id)),
-          quota: { snapshots: args.snapshots, absences: [] },
-          model: args.model,
-          route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
-        },
-      );
+      const dead =
+        (current && args.subjectUnusable) ||
+        poolCredentialUnusable(
+          { harness_id: args.harnessId, profile_id: profile.profile_id },
+          {
+            unusable: poolCredentialMarks(args.unusable, args.observed?.get(profile.profile_id)),
+            quota: { snapshots: args.snapshots, absences: [] },
+            model: args.model,
+            route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
+          },
+        );
+      // An inherited refusal skips the probe. Only a live mark can still
+      // diagnose the login, and only this attempt's tries count as tried.
+      const unavailable = dead
+        ? "credential_unusable"
+        : args.refusedLogins?.has(profile.profile_id)
+          ? "previously_refused"
+          : !args.readyProfileIds.has(profile.profile_id)
+            ? "not_ready"
+            : null;
       const rejected = current
         ? "current"
         : outsidePolicy
@@ -109,20 +123,17 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
             : wrongKind
               ? "credential_kind_mismatch"
               : (rule.excluded ??
-                (dead
-                  ? "credential_unusable"
-                  : !args.readyProfileIds.has(profile.profile_id)
-                    ? "not_ready"
-                    : breach
-                      ? breach.used_ratio === null
-                        ? "weekly_usage_unknown"
-                        : "headroom_exceeded"
-                      : block
-                        ? "cooldown"
-                        : spent.includes(profile.profile_id)
-                          ? "shared_limit"
-                          : "not_selected"));
-      return {
+                unavailable ??
+                (breach
+                  ? breach.used_ratio === null
+                    ? "weekly_usage_unknown"
+                    : "headroom_exceeded"
+                  : block
+                    ? "cooldown"
+                    : spent.includes(profile.profile_id)
+                      ? "shared_limit"
+                      : "not_selected"));
+      const row = {
         profile_id: profile.profile_id,
         credential_kind: profile.credential_kind,
         rejected,
@@ -133,8 +144,9 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
         headroom: breach,
         cooldown: block,
         unusable: dead ? { code: dead.code, source: dead.source } : null,
-        resets_at: quotaRefusalResetsAt(breach, block),
       };
+      const limit = poolMemberLimit(row, current ? args.subjectLimit : null);
+      return { ...row, resets_at: limit?.resets_at ?? null };
     });
 }
 

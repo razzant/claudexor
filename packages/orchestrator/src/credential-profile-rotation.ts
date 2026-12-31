@@ -40,7 +40,7 @@ import {
 } from "./rotation-predicate.js";
 
 import { nextEligibleProfile } from "./next-eligible-profile.js";
-import { emitRotationExhausted, rotationExhaustionCandidates } from "./rotation-exhaustion.js";
+import { emitRotationExhausted } from "./rotation-exhaustion.js";
 export { emitRotationExhausted, nextEligibleProfile };
 export { rotationRetryEligible, type RotationEvidence } from "./rotation-predicate.js";
 
@@ -201,7 +201,12 @@ export type EmitFn = (
  * proves the attempt's pre-spawn route was vendor_native (a metered default
  * hitting a limit is a budget fact, not a subscription to fail over from).
  */
-export function planReactiveRotation(args: {
+export function planReactiveRotation(args: ReactiveRotationArgs): CredentialProfile | null {
+  const decision = decideReactiveRotation(args);
+  return decision && "candidates" in decision ? null : decision;
+}
+
+interface ReactiveRotationArgs {
   currentProfile: CredentialProfile | null;
   defaultRouteWasVendorNative?: boolean;
   harnessId: string;
@@ -218,8 +223,14 @@ export function planReactiveRotation(args: {
    * the registry reads. */
   limitedProfiles?: Set<LimitedAccount>;
   evidence: RotationEvidence;
-  lastLimit: { retryDelayMs: number | null; resetsAt: string | null } | null;
+  lastLimit: {
+    retryDelayMs: number | null;
+    resetsAt: string | null;
+    constraintId?: string | null;
+    reopening?: "unknown" | null;
+  } | null;
   unusable?: readonly CredentialUnusableObservation[];
+  subjectUnusable?: CredentialUnusableObservation | null;
   model?: string | null;
   softEvidence?: () => PoolSoftEvidence;
   /** Absent = the policy's saved account rules, with no provider facts. */
@@ -228,7 +239,9 @@ export function planReactiveRotation(args: {
   allowsCreditRotation?: (credit: CreditAdmission) => boolean;
   onCreditSelected?: (credit: CreditAdmission) => void;
   emit: EmitFn;
-}): CredentialProfile | null {
+}
+
+function decideReactiveRotation(args: ReactiveRotationArgs) {
   if (!rotationRetryEligible(args.evidence)) return null;
   const route = limitSubjectRoute(
     args.currentProfile,
@@ -295,7 +308,21 @@ export function planReactiveRotation(args: {
       : undefined;
   const next = ordinary ?? paid?.candidate.profile;
   if (!next) {
-    emitRotationExhausted({
+    // A named account's registry block is already on its row. The rowless
+    // default reached here only through the vendor-native eligibility gate.
+    const defaultBlock =
+      args.currentProfile === null
+        ? profileQuotaBlock(args.snapshots, args.harnessId, null, "local_session", args.model)
+        : null;
+    const subjectLimit =
+      defaultBlock ??
+      (args.evidence.sawTypedLimit
+        ? {
+            resets_at: args.lastLimit?.resetsAt ?? null,
+            reopening: args.lastLimit?.reopening ?? undefined,
+          }
+        : null);
+    const candidates = emitRotationExhausted({
       current: args.currentProfile,
       harnessId: args.harnessId,
       policy: args.policy,
@@ -304,6 +331,9 @@ export function planReactiveRotation(args: {
       readyProfileIds: args.readyProfileIds,
       observed: args.observed,
       excluded: args.triedProfiles,
+      refusedLogins: args.refusedLogins,
+      subjectLimit,
+      subjectUnusable: args.subjectUnusable,
       limited: limitedProfiles,
       unusable: args.unusable,
       attemptId: args.attemptId,
@@ -312,7 +342,7 @@ export function planReactiveRotation(args: {
       rules,
       emit: args.emit,
     });
-    return null;
+    return { candidates, reason, subjectLimit };
   }
   const selected = selectLogin(next, rules.bindingGeneration, { pool: paid?.pool, binding });
   if (paid) args.onCreditSelected?.(paid.admission);
@@ -395,12 +425,7 @@ export async function rotateSpecOnTypedLimit(args: {
    * omits it — file_change markers are its only mutation truth. */
   workspaceDiffNonEmpty?: boolean;
   /** The try's last typed limit; `constraintId` when the vendor named its window. */
-  lastLimit: {
-    retryDelayMs: number | null;
-    resetsAt: string | null;
-    constraintId?: string | null;
-    reopening?: "unknown" | null;
-  } | null;
+  lastLimit: ReactiveRotationArgs["lastLimit"];
   emit: EmitFn;
   newSessionId: () => string;
   /** Pre-spawn route estimate for a profile-less spec: default-subject
@@ -454,7 +479,7 @@ export async function rotateSpecOnTypedLimit(args: {
   const snapshots = args.quotaSnapshots();
   const rules = args.accountRules?.() ?? new AccountRules(args);
   let credit: CreditAdmission | undefined;
-  const rotation = planReactiveRotation({
+  const rotation = decideReactiveRotation({
     currentProfile: current,
     defaultRouteWasVendorNative: args.defaultRouteWasVendorNative,
     harnessId: args.harnessId,
@@ -470,6 +495,7 @@ export async function rotateSpecOnTypedLimit(args: {
     evidence,
     lastLimit: args.lastLimit,
     unusable: args.liveUnusable,
+    subjectUnusable,
     model: args.spec.model_hint,
     softEvidence: args.softEvidence,
     rules,
@@ -480,41 +506,10 @@ export async function rotateSpecOnTypedLimit(args: {
     },
     emit: args.emit,
   });
-  if (!rotation) {
-    // planReactiveRotation already emitted `route.profile.rotation_exhausted`;
-    // rebuild the same rows (same pure inputs, no second event) for the typed
-    // terminal. The subject's own limit joins the fold from the freshest
-    // source available: its registry block (default subject has no row), else
-    // the typed limit just observed on the stream — the registry may not have
-    // ingested it yet, and its unknown reset then honestly nulls the fold.
-    const reason = evidence.sawTypedLimit
-      ? ("vendor_limit_rejected" as const)
-      : ("structural_pre_progress_failure" as const);
-    const candidates = rotationExhaustionCandidates({
-      current,
-      harnessId: args.harnessId,
-      policy: args.policy,
-      registry: args.registry,
-      snapshots,
-      readyProfileIds,
-      observed,
-      excluded: args.triedProfiles,
-      limited: limitedProfiles,
-      unusable: args.liveUnusable,
-      model: args.spec.model_hint,
-      reason,
-      rules,
-    });
-    // The default subject reached here only via the vendor-native eligibility
-    // gate above, so its registry row is the SUBSCRIPTION default — never the
-    // managed-api-key default that shares subject_id=null.
-    const subjectBlock =
-      current === null
-        ? profileQuotaBlock(snapshots, args.harnessId, null, "local_session", args.spec.model_hint)
-        : null;
-    const subjectLimit =
-      subjectBlock ??
-      (evidence.sawTypedLimit ? { resets_at: args.lastLimit?.resetsAt ?? null } : null);
+  if (!rotation) return null;
+  if ("candidates" in rotation) {
+    // Fold the exact rows emitted by this decision, without a second reading.
+    const { candidates, reason, subjectLimit } = rotation;
     // A pool terminal must explain the CURRENT failure. Earlier or untried
     // accounts' quota stays diagnostic; it cannot erase this subject's
     // structural failure or invent a reset that would repair its request.

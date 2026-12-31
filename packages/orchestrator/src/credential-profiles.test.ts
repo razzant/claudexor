@@ -1209,8 +1209,23 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     });
   });
 
-  it("uses the rotation probe once to name the signed-out replacement without losing the subject reset", async () => {
-    const reset = new Date(Date.now() + 60_000).toISOString();
+  it("keeps the try's Opus reset over the threshold and probes the signed-out replacement once", async () => {
+    const now = Date.now();
+    const early = new Date(now + 3_600_000).toISOString();
+    const reset = new Date(now + 3 * 3_600_000).toISOString();
+    const usage = snap("a", 0.95);
+    usage.observed_at = new Date(now).toISOString();
+    usage.constraints[0]!.resets_at = early;
+    // The bare default route has no family until Claude resolves it.
+    const opus = snap("a", null);
+    opus.source = "claude_rate_limit_event";
+    opus.observed_at = usage.observed_at;
+    Object.assign(opus.constraints[0]!, {
+      id: "seven_day_opus",
+      applies_to_models: ["opus"],
+      applies_to_model_prefixes: ["claude-opus-"],
+      cooldown_until: reset,
+    });
     const probe = vi.fn(async (profile: CredentialProfile) => ({
       profile_id: profile.profile_id,
       harness_id: profile.harness_id,
@@ -1222,7 +1237,8 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
     const events: Array<Record<string, unknown>> = [];
     const out = await rotateSpecOnTypedLimit({
       ...base,
-      lastLimit: { resetsAt: reset, retryDelayMs: null },
+      quotaSnapshots: () => [usage, opus],
+      lastLimit: { resetsAt: reset, retryDelayMs: null, constraintId: "seven_day_opus" },
       probeReadyProfiles: (observed) =>
         readyProfilesForRotation({
           ...base,
@@ -1237,17 +1253,112 @@ describe("A7 differential probe wiring in rotateSpecOnTypedLimit", () => {
       },
     });
     expect(probe).toHaveBeenCalledExactlyOnceWith(b);
-    expect(out).toMatchObject({
+    expect.soft(out).toMatchObject({
       poolExhausted: {
         resetsAt: reset,
         message: expect.stringContaining('"b" needs sign-in'),
-        problem: { context: { signInAccounts: [{ credentialProfileId: "b", state: "required" }] } },
+        problem: {
+          context: {
+            poolCauses: ["quota", "auth"],
+            resetsAt: reset,
+            quotaResetsAt: reset,
+            signInAccounts: [{ credentialProfileId: "b", state: "required" }],
+          },
+        },
       },
     });
     expect(events[0]?.candidates).toMatchObject([
-      {},
+      { profile_id: "a", rejected: "current", headroom: { resets_at: early }, resets_at: reset },
       { profile_id: "b", rejected: "not_ready", signIn: "required" },
     ]);
+  });
+
+  it.each([
+    ["stream only", 0, 3, 3, "unavailable"],
+    ["before ingestion", 0.95, 3, 3, "quota"],
+    ["undated limit", 0.95, null, null, "quota"],
+    ["unknown reopening", 0.95, null, null, "unavailable"],
+    ["applicable block", 1, 3, 1, "quota"],
+    ["dead login", 0.95, 3, null, "auth"],
+    ["full reserve", 0.95, 3, null, null],
+  ] as const)(
+    "dates the current account and pool consistently (%s)",
+    async (name, ratio, hours, expected, cause) => {
+      const now = Date.now();
+      const at = (h: number | null) =>
+        h === null ? null : new Date(now + h * 3_600_000).toISOString();
+      const usage = snap("a", ratio);
+      usage.observed_at = new Date(now).toISOString();
+      usage.constraints[0]!.resets_at = at(1);
+      const events: Array<Record<string, unknown>> = [];
+      const out = await rotateSpecOnTypedLimit({
+        ...base,
+        registry: [a],
+        policy:
+          name === "full reserve"
+            ? { ...policy, accounts: { a: { weekly_keep_percent: 100 } } }
+            : policy,
+        quotaSnapshots: () => [usage],
+        lastLimit: {
+          resetsAt: at(hours),
+          retryDelayMs: null,
+          reopening: name === "unknown reopening" ? "unknown" : null,
+        },
+        probeReadyProfiles: async () => ready(),
+        probeCurrentSubject: async () => (name === "dead login" ? unusableA : null),
+        triedProfiles: new Set(),
+        emit: (type, payload) => {
+          if (type === "route.profile.rotation_exhausted") events.push(payload);
+        },
+      });
+      expect
+        .soft(events[0]?.candidates)
+        .toMatchObject([{ profile_id: "a", resets_at: at(expected) }]);
+      expect.soft(out).toMatchObject({
+        poolExhausted: {
+          resetsAt: at(expected),
+          problem: { context: { poolCauses: cause ? [cause] : [] } },
+        },
+      });
+      const path = "poolExhausted.problem.context.quotaResetsAt";
+      if (cause === "quota") expect(out).toHaveProperty(path, at(expected));
+      else expect(out).not.toHaveProperty(path);
+    },
+  );
+
+  it.each([
+    ["inherited refusal", [], false, "previously_refused"],
+    ["live mark", [], true, "credential_unusable"],
+    ["outside policy", ["a"], true, "not_in_rotation_policy"],
+  ] as const)("reports only observed login failures (%s)", async (_, eligible, live, rejected) => {
+    const usage = snap("a", 1);
+    const reset = new Date(Date.now() + 3_600_000).toISOString();
+    usage.constraints[0]!.resets_at = reset;
+    const events: Array<Record<string, unknown>> = [];
+    const out = await rotateSpecOnTypedLimit({
+      ...base,
+      policy: { ...policy, rotation_eligible: [...eligible] },
+      refusedLogins: new Set(["b"]),
+      liveUnusable: live ? [{ ...unusableA, profile_id: "b" }] : [],
+      quotaSnapshots: () => [usage],
+      probeReadyProfiles: async () => ready(),
+      triedProfiles: new Set(),
+      emit: (_, payload) => events.push(payload),
+    });
+    expect.soft(events[0]?.candidates).toMatchObject([{}, { profile_id: "b", rejected }]);
+    const auth = rejected === "credential_unusable";
+    expect
+      .soft(out)
+      .toHaveProperty(
+        "poolExhausted.problem.context.poolCauses",
+        auth ? ["quota", "auth"] : ["quota"],
+      );
+    expect
+      .soft(out)
+      .toHaveProperty("poolExhausted.message", expect.not.stringContaining("could not be checked"));
+    const path = "poolExhausted.problem.context.signInAccounts";
+    if (auth) expect(out).toHaveProperty(path, [{ credentialProfileId: "b", state: "required" }]);
+    else expect(out).not.toHaveProperty(path);
   });
 
   it.each([
