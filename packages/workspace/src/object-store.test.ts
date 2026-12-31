@@ -20,6 +20,7 @@ import { git, gitWithin, holdsObject, objectIds } from "../test-support/git.js";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultProcessIdentityService } from "@claudexor/core";
 import type { GitObjectFormat } from "@claudexor/schema";
+import { GitOperationError } from "./git-observed.js";
 import {
   beginPendingRoots,
   endPendingRoots,
@@ -144,14 +145,16 @@ async function usedStore(objectFormat: GitObjectFormat = "sha1") {
   const files = () => readdirSync(objects, { encoding: "utf8", recursive: true }).sort();
   const hourAgo = new Date(Date.now() - 3_600_000);
   for (const path of files()) utimesSync(join(objects, path), hourAgo, hourAgo);
+  const directoryOid = id("dir");
   return {
     store,
+    directoryOid,
     /** All that the live captures keep here. */
     live,
     dead: dead.tree,
     paths: {
       root: looseObjectPath(objects, root),
-      directory: looseObjectPath(objects, id("dir")),
+      directory: looseObjectPath(objects, directoryOid),
       fanOut: dirname(looseObjectPath(objects, id("live.txt"))),
       pack: `${packed}.pack`,
       index: `${packed}.idx`,
@@ -412,14 +415,23 @@ describe("project object store (rev 12/14 D)", () => {
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "removes nothing when a part of the store cannot be read (#916)",
     async () => {
-      const { live, paths, files, objects, prune } = await usedStore();
+      const { live, paths, directoryOid, files, objects, prune } = await usedStore();
       const before = files();
-      // The last one is a tree that is there but does not open, so Git skips what is below it.
+      // rev-list can skip the unreadable tree's children or fail opening the tree itself.
       for (const path of [paths.fanOut, paths.index, paths.directory]) {
         const mode = statSync(path).mode & 0o777;
         chmodSync(path, 0o000);
-        const pass = await prune().finally(() => chmodSync(path, mode));
-        expect(pass, path).toEqual({ freedBytes: 0, yielded: true });
+        try {
+          expect(await prune(), path).toEqual({ freedBytes: 0, yielded: true });
+        } catch (error) {
+          if (path !== paths.directory || !(error instanceof GitOperationError)) throw error;
+          expect(error.code).toBe("capture_failed");
+          expect(error.message.split("\n")[0]).toBe(
+            `git rev-list reachable failed: error: unable to open loose object ${directoryOid}: Permission denied`,
+          );
+        } finally {
+          chmodSync(path, mode);
+        }
         expect(files()).toEqual(before);
       }
       expect((await prune()).yielded).toBe(false);
