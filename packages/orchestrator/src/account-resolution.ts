@@ -1,7 +1,7 @@
 import type { QuotaRequestKind } from "@claudexor/schema";
 import {
+  fullWeeklyReserveRefusal,
   pinnedWindowBlocked,
-  quotaRefusalResetsAt,
   quotaRefusalWithScope,
   subscriptionWindowExhausted,
   usageRefusalText,
@@ -251,9 +251,12 @@ export async function resolveAccountForRun(
     const rules = rulesOver(quota);
     const { breach, block } = rules.limits({ ...usageOf, snapshots, profile: pinned });
     if (!breach && !block) return pinned;
-    const refusal = block
-      ? pinnedWindowBlocked(pinned.profile_id, harnessId, block, breach)
-      : subscriptionWindowExhausted(pinned.profile_id, harnessId, breach!);
+    const refusal =
+      rules.of(pinned.profile_id).weeklyKeepPercent === 100
+        ? fullWeeklyReserveRefusal(pinned.profile_id, harnessId, breach, block)
+        : block
+          ? pinnedWindowBlocked(pinned.profile_id, harnessId, block, breach)
+          : subscriptionWindowExhausted(pinned.profile_id, harnessId, breach!);
     // Window, usage, reset and basis all describe the refusal's controlling evidence.
     const basis = refusal.quotaRefusal;
     if (
@@ -281,7 +284,7 @@ export async function resolveAccountForRun(
       constraint_id: basis?.constraintId ?? null,
       used_ratio: basis?.usedRatio ?? null,
       threshold: breach?.threshold ?? headroomThreshold,
-      resets_at: quotaRefusalResetsAt(breach, block),
+      resets_at: refusal.resetsAt,
       basis: basis?.basis ?? null,
       ...(basis?.basis === "owner_reserve" && breach?.weekly_keep_percent
         ? { weekly_keep_percent: breach.weekly_keep_percent }
@@ -421,16 +424,16 @@ export async function resolveAccountForRun(
     const bound = pool.find((row) => row.profile_id === boundId);
     const evidence = { ...poolEvidence, model, route: "vendor_native" as const };
     const dead = bound ? applicableCredentialUnusable(bound, evidence) : null;
-    const kept = heldByRule(rulesOver(quota).of(boundId), null);
+    const rule = rulesOver(quota).of(boundId);
     if (ctx.excludedProfileIds?.has(boundId)) {
       // Excluded because its list lacks the model, because the member a family resolved
       // to there is spent, or because the vendor refused its login: no cause is claimed here.
       boundSwitchReason = "this request already found the bound account unable to serve it";
     } else if (bound && dead) {
       boundSwitchReason = `the bound account's credential is unusable (${dead.code})`;
-    } else if (bound && kept) {
+    } else if (bound && rule.excluded) {
       // Leaving automatic choices ends a binding too; becoming a reserve does not.
-      boundSwitchReason = `held back by account settings: ${kept}`;
+      boundSwitchReason = `held back by account settings: ${heldByRule(rule, null)}`;
     } else if (bound) {
       boundStatus = await probeCredentialProfileStatus(bound, probe);
       // Local observations may have changed while the login probe was pending.

@@ -17,13 +17,16 @@ import type {
 import { AccountRules, selectLogin, type LimitedAccount } from "./account-policy.js";
 import { loginGeneration } from "./pre-progress-refusal.js";
 import { assertPendingAssignment } from "./native-quota-assertion.js";
-import { rankAccountPool } from "./account-pool.js";
+import { rankAccountPool, selectFromAccountPool } from "./account-pool.js";
 import { resolveAccountForRun, type AccountResolutionContext } from "./account-resolution.js";
-import { poolRefusalRows } from "./credential-cooldown.js";
+import { credentialPoolExhausted, poolRefusalRows } from "./credential-cooldown.js";
+import { rotationExhaustionCandidates } from "./rotation-exhaustion.js";
+import { catalogExhaustion } from "./reviewer-family-effort.js";
 import { planReactiveRotation, type ProfilePolicy } from "./credential-profile-rotation.js";
 import {
   admitFamilyMember,
   familyMemberBlock,
+  prepareFamilyAccount,
   withReviewerFamilyGate,
 } from "./family-account-admission.js";
 import { admitPreparedProcessing, runCliHarness } from "@claudexor/core";
@@ -335,6 +338,230 @@ describe("accounts taken out of automatic choices", () => {
   });
 });
 
+describe("a 100% weekly reserve", () => {
+  const saved = keep("a", 100);
+  const heldAccounts = [{ credentialProfileId: "a", reason: expect.stringContaining("100%") }];
+
+  it("keeps the reviewer pool refusal when the only unread account has a full reserve", async () => {
+    const excluded = new Map([["b", "family absent"]]);
+    const { run } = resolve(
+      { ids: ["a", "b"], saved },
+      { excludedProfileIds: new Set(excluded.keys()) },
+    );
+    const error = await refusal(run());
+    expect(catalogExhaustion(error, "claude", "family/sonnet", excluded)).toMatchObject({
+      code: "credential_pool_exhausted",
+      resetsAt: null,
+      problem: { context: { poolCauses: [], heldAccounts } },
+    });
+  });
+
+  it.each([{ rotation_eligible: [] }, { rotation_eligible: ["a"] }])(
+    "keeps a disabled login out of heldAccounts (rotation $rotation_eligible)",
+    async ({ rotation_eligible }) => {
+      const registry = [row("a", { enabled: false })];
+      const error = await refusal(
+        resolve({ registry, saved: { ...saved, rotation_eligible } }).run(),
+      );
+      expect(passedOver(error)).toEqual(["a: disabled"]);
+      expect(error).not.toHaveProperty("problem.context.heldAccounts");
+    },
+  );
+
+  it("keeps a late 100% weekly reserve out of a family member's quota fold", async () => {
+    const registry = [row("a"), row("b")];
+    const snapshots = [usage("a", [fiveHours(1)]), usage("b", [week(1, 12)])];
+    let policy = policyOf({});
+    const block = familyMemberBlock(
+      () => snapshots,
+      "claude",
+      "local_session",
+      undefined,
+      undefined,
+      {
+        pinned: false,
+        rules: () => new AccountRules({ registry, harnessId: "claude", policy }),
+      },
+    );
+    const first = { profile: registry[0]! };
+    await expect(
+      prepareFamilyAccount({
+        harnessId: "claude",
+        model: "family/sonnet",
+        defaultRoute: "local_session",
+        admission: () => first,
+        admit: async () => {
+          throw new Error("unexpected assignment");
+        },
+        restore: () => {},
+        prepare: async () => {
+          policy = policyOf(saved);
+          return {
+            model: "sonnet",
+            costBasis: { nativeMode: null, kind: "unknown", source: "fixture" },
+            receipt: {
+              requested: null,
+              submitted: null,
+              submittedNative: "sonnet",
+              observed: "unknown",
+              observedNative: [],
+              reason: null,
+              source: "fixture",
+            },
+          };
+        },
+        seam: {
+          memberBlock: () => block,
+          reselect: async (_h, _m, _route, excludedProfileIds) => {
+            await resolve({ registry, saved, snapshots }, { excludedProfileIds }).run();
+            throw new Error("expected an exhausted sibling");
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "credential_pool_exhausted",
+      resetsAt: at(12),
+      problem: { context: { poolCauses: ["quota"], heldAccounts } },
+    });
+  });
+
+  it.each([false, true])(
+    "preserves a rotation's stream-only reset without inferring a quota cause (full reserve sibling %s)",
+    (sibling) => {
+      const candidates = rotationExhaustionCandidates({
+        harnessId: "claude",
+        current: row("b"),
+        registry: sibling ? [row("a"), row("b")] : [row("b")],
+        policy: policyOf(saved),
+        readyProfileIds: new Set(["a"]),
+        snapshots: [usage("a", [week(0, 1)])],
+        reason: "vendor_limit_rejected",
+      });
+      expect(
+        credentialPoolExhausted({
+          harnessId: "claude",
+          profileId: "b",
+          reason: "vendor_limit_rejected",
+          candidates,
+          subjectLimit: { resets_at: at(12) },
+        }),
+      ).toMatchObject({
+        resetsAt: at(12),
+        problem: { context: { poolCauses: ["unavailable"], ...(sibling ? { heldAccounts } : {}) } },
+      });
+    },
+  );
+
+  it("reports a spent window under a full reserve without dating the pool", () => {
+    const registry = [row("a")];
+    expect(
+      selectFromAccountPool({
+        registry,
+        rules: new AccountRules({ registry, harnessId: "claude", policy: policyOf(saved) }),
+        harnessId: "claude",
+        headroomThreshold: 1,
+        snapshots: [usage("a", [fiveHours(1)])],
+        readyProfileIds: new Set(["a"]),
+      }),
+    ).toMatchObject({ outcome: "exhausted", reserveOnly: false, resets_at: null });
+  });
+
+  it("keeps the other account's date in the selection when the protected week is unknown or spent", () => {
+    const registry = [row("a"), row("b")];
+    const rules = new AccountRules({ registry, harnessId: "claude", policy: policyOf(saved) });
+    for (const windows of [[], [fiveHours(1)]]) {
+      expect(
+        selectFromAccountPool({
+          registry,
+          rules,
+          harnessId: "claude",
+          headroomThreshold: 1,
+          snapshots: [usage("a", windows), usage("b", [week(1, 12)])],
+          readyProfileIds: new Set(["a", "b"]),
+        }),
+      ).toMatchObject({ outcome: "exhausted", resets_at: at(12) });
+    }
+  });
+
+  it.each([
+    ["fresh week", [week(0)]],
+    ["missing week", []],
+    ["provider block", [week(0), cooling]],
+    ["spent five-hour window", [week(0), fiveHours(1)]],
+  ] as const)("promises no automatic reset for a pool or pin with %s", async (_, windows) => {
+    const { run, events } = resolve({ ids: ["a"], saved, snapshots: [usage("a", [...windows])] });
+    const error = await refusal(run());
+    expect(error).toMatchObject({
+      resetsAt: null,
+      problem: { context: { poolCauses: [], heldAccounts } },
+      message: expect.not.stringMatching(/resets|2026-/),
+    });
+    expect(passedOver(error)).toEqual(["a: weekly_reserve_full"]);
+    await expect(run({ pinned: "a" })).rejects.toMatchObject({
+      code: "subscription_window_exhausted",
+      resetsAt: null,
+      message: expect.stringContaining("100%"),
+      problem: { context: { resetsAt: null } },
+    });
+    expect(events.map(({ payload }) => payload.resets_at)).toEqual([null, null]);
+  });
+
+  it("leaves the cause and reset to the other account, even on rotation", async () => {
+    const snapshots = [usage("a", [week(0, 1)]), usage("b", [week(1, 12)])];
+    const expected = {
+      resetsAt: at(12),
+      problem: { context: { poolCauses: ["quota"], heldAccounts } },
+    };
+    const { run } = resolve({ ids: ["a", "b"], saved, snapshots });
+    await expect(run()).rejects.toMatchObject(expected);
+    const reason = "vendor_limit_rejected";
+    const rotate = (id: string) => {
+      const candidates = rotationExhaustionCandidates({
+        harnessId: "claude",
+        current: row(id),
+        registry: [row("a"), row("b")],
+        policy: policyOf(saved),
+        readyProfileIds: new Set(["a", "b"]),
+        snapshots,
+        reason,
+      });
+      expect(candidates[0]).toMatchObject({ rejected: "weekly_reserve_full", resets_at: null });
+      return credentialPoolExhausted({
+        harnessId: "claude",
+        profileId: id,
+        reason,
+        candidates,
+        subjectLimit: { resets_at: at(1) },
+      });
+    };
+    expect(rotate("b")).toMatchObject(expected);
+    expect(rotate("a")).toMatchObject(expected);
+  });
+
+  it("leaves sign-in as the only remedy even if the held login cannot be checked", async () => {
+    const { run } = resolve(
+      { ids: ["a", "b"], saved },
+      {
+        probe: async (p) =>
+          loginStatus(p, {
+            availability: p.profile_id === "a" ? "unknown" : "unavailable",
+            verification: "not_run",
+          }),
+      },
+    );
+    await expect(run()).rejects.toMatchObject({
+      problem: {
+        context: {
+          poolCauses: ["auth"],
+          resetsAt: null,
+          heldAccounts,
+          signInAccounts: [{ credentialProfileId: "b", state: "required" }],
+        },
+      },
+    });
+  });
+});
+
 describe("the weekly reserve", () => {
   const { limits } = {
     limits: (snapshots: QuotaAdmissionSnapshot[], saved: Saved = keep("a"), model = "sonnet") => {
@@ -360,7 +587,10 @@ describe("the weekly reserve", () => {
         weekly_keep_percent: 20,
       });
     // 100% of the week kept: the account takes no new work at all.
-    expect(limits([usage("a", [week(0)])], keep("a", 100)).breach).toMatchObject({ used_ratio: 0 });
+    expect(limits([usage("a", [week(0)])], keep("a", 100)).breach).toMatchObject({
+      used_ratio: 0,
+      resets_at: null,
+    });
     // It is the week that is kept: a nearly spent five-hour window is not its business.
     expect(limits([usage("a", [week(0.1), fiveHours(0.95)])]).breach).toBeNull();
   });
@@ -1301,6 +1531,16 @@ describe("native credits and the rules", () => {
     );
     // Both allowances are gone: a's credits serve, those of the protected account never do.
     expect(await credits(keep("a"), bothSpent)).toBe("credits of b");
+  });
+
+  it("keeps the credit decision for a 100% weekly reserve with and without a spent window", async () => {
+    expect(await credits(keep("a", 100), [spent("a", 0), spent("b")])).toBe(
+      "credential_pool_exhausted",
+    );
+    expect(await credits(keep("a", 100), bothSpent)).toBe("credits of b");
+    expect(await credits(keep("a", 100), bothSpent, { pinned: "a" })).toBe(
+      "subscription_window_exhausted",
+    );
   });
 
   it("leave a manual account alone and use a reserve last", async () => {

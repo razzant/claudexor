@@ -72,9 +72,9 @@ export const poolExhausted = (
     error && typeof error === "object" && "problem" in error ? error.problem : null,
   ).data?.context;
   const poolCauses = Array.isArray(context?.poolCauses) ? context.poolCauses : [];
-  // The resolver names them with the owner's rule: no quota or sign-in stops these accounts.
+  // The resolver names each hold by its rule, even when the account is also out of quota.
   const heldAccounts: HeldAccount[] = Array.isArray(context?.heldAccounts)
-    ? context.heldAccounts
+    ? [...context.heldAccounts]
     : [];
   const signIns: SignInAccount[] = Array.isArray(context?.signInAccounts)
     ? [...context.signInAccounts]
@@ -102,6 +102,19 @@ export const poolExhausted = (
   if (causes.has("quota"))
     resets.push(typeof context?.quotaResetsAt === "string" ? context.quotaResetsAt : null);
   for (const [credentialProfileId, refusal] of catalog) {
+    // A live recheck of an excluded account can find a new permanent reserve.
+    // Its pin code still describes admission, but no reset can release it.
+    const held = refusal.context.heldAccounts;
+    if (
+      refusal.context.refusal_basis &&
+      Array.isArray(held) &&
+      held.length === 1 &&
+      held[0]?.credentialProfileId === credentialProfileId &&
+      typeof held[0].reason === "string"
+    ) {
+      heldAccounts.push({ credentialProfileId, reason: held[0].reason });
+      continue;
+    }
     const cause = accountCause(refusal);
     if (cause) causes.add(cause);
     if (cause === "auth") signIns.push({ credentialProfileId, state: "required" });
@@ -116,6 +129,13 @@ export const poolExhausted = (
         resets.push(typeof refusal.context.resetsAt === "string" ? refusal.context.resetsAt : null);
     }
   }
+  heldAccounts.sort((a, b) =>
+    a.credentialProfileId < b.credentialProfileId
+      ? -1
+      : a.credentialProfileId > b.credentialProfileId
+        ? 1
+        : 0,
+  );
   const signInAccounts = orderedSignInAccounts(signIns);
   const unavailableAccounts = catalog
     .filter(([, refusal]) => refusal.code === "model_account_unavailable")

@@ -260,6 +260,16 @@ export function poolMemberEvidence(candidate: PoolExhaustionCandidate): boolean 
   );
 }
 
+/** A full reserve survives every reset. Only the refusal uses this label:
+ * the ready account still participates in ordinary and paid admission. */
+export const fullWeeklyHold = {
+  rejected: "weekly_reserve_full",
+  held: "100% weekly reserve prevents new work",
+  headroom: null,
+  cooldown: null,
+  unusable: null,
+} as const;
+
 /** Rejections of an account that no quota window or login could make serve
  * this request (disabled, model-incompatible, outside the rotation policy, kept
  * out by the owner's rule, the wrong credential kind), or whose cause another row
@@ -272,6 +282,7 @@ const NO_CAUSE_REJECTIONS = new Set([
   "credential_kind_mismatch",
   "manual_only",
   "extra_usage_enabled",
+  fullWeeklyHold.rejected,
   "shared_limit",
 ]);
 
@@ -280,6 +291,7 @@ const NO_CAUSE_REJECTIONS = new Set([
 const RULE_REJECTIONS = new Set([
   "manual_only",
   "extra_usage_enabled",
+  fullWeeklyHold.rejected,
   "headroom_exceeded",
   "weekly_usage_unknown",
 ]);
@@ -384,9 +396,8 @@ const earliestReset = (limits: Array<string | null>) =>
  * `resetsAt` folds the EARLIEST known reset WITHIN the pool — the first
  * instant any member reopens — including the current/default subject's own
  * observed limit (`subjectLimit`, consulted only when no candidate row already
- * carries the subject's evidence, and EXCLUDED entirely when the subject's
- * credential itself was observed unusable: a dead credential's quota reset
- * will never help, so it must not shape the pool's reopen promise). This is deliberately the opposite of the
+ * carries the subject's evidence). Omit it for a dead credential or a 100%
+ * weekly reserve because a reset cannot release either. This reverses the
  * ACROSS-CANDIDATES rule (`unanimousDeclaredFailure` keeps the LATEST reset:
  * every slot must reopen); here ONE reopened member is enough to retry. Same
  * honesty rule as there: a limit-evidenced member with an UNKNOWN reset makes
@@ -417,6 +428,9 @@ export function credentialPoolExhausted(args: {
   // `credential_unusable` verdict never joins the fold, whatever its label.
   const candidates = args.candidates.toSorted((a, b) => compareId(a.profile_id, b.profile_id));
   const subjectRow = candidates.find((c) => c.profile_id === args.profileId);
+  // Rules may have changed since the triggering try. Its stream cannot
+  // restore a reset or login remedy the account's rule has ruled out.
+  const subjectHeld = subjectRow?.rejected === fullWeeklyHold.rejected;
   const members = candidates.filter(
     (c) =>
       POOL_MEMBER_REJECTIONS.has(c.rejected) &&
@@ -432,6 +446,7 @@ export function credentialPoolExhausted(args: {
   // not promise the DEAD subject's reset as the instant the pool reopens.
   if (
     args.subjectLimit &&
+    !subjectHeld &&
     !args.subjectUnusable &&
     !members.some((c) => c.profile_id === args.profileId)
   ) {

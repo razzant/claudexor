@@ -3,7 +3,11 @@ import type { CredentialProfileStatus, FallbackReason, RunFailure } from "@claud
 import type { AccountResolutionContext } from "./account-resolution.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule } from "./account-policy.js";
-import { signInEvidence, type PoolExhaustionCandidate } from "./credential-cooldown.js";
+import {
+  fullWeeklyHold,
+  signInEvidence,
+  type PoolExhaustionCandidate,
+} from "./credential-cooldown.js";
 import { refusalOutdatesRevocation, vendorCredentialObservation } from "./credential-profiles.js";
 
 /** A decision made before dispatch, not a failed adapter process. */
@@ -106,6 +110,11 @@ export function poolExhaustionCandidates(
   return registry
     .filter((row) => row.harness_id === harnessId && row.credential_kind !== "api_key")
     .map((row): PoolExhaustionCandidate => {
+      const rule = rules.of(row.profile_id);
+      const outsidePolicy = !rules.eligibleForAuto(row.profile_id, ctx.boundProfileId);
+      const incompatible = ctx.excludedProfileIds?.has(row.profile_id);
+      if (!incompatible && !outsidePolicy && !rule.excluded && rule.weeklyKeepPercent === 100)
+        return { profile_id: row.profile_id, ...fullWeeklyHold };
       const { breach: rawBreach, block: observed } = rules.limits({
         snapshots,
         profile: row,
@@ -113,7 +122,6 @@ export function poolExhaustionCandidates(
         model,
         requestKind,
       });
-      const rule = rules.of(row.profile_id);
       // An active provider block outranks a personal weekly reserve (quotaRefusalBasis).
       // A collective headroom breach still speaks for a dated block, while never hiding
       // a refusal with no reopening time (#558) from the terminal's fold.
@@ -139,11 +147,7 @@ export function poolExhaustionCandidates(
       // earliest-reset fold (an unready row's reset promises no reopen). A row
       // outside a non-empty rotation list is never probed, so it is labelled as
       // such, not as unready; the thread's bound row keeps its own verdict.
-      const outsidePolicy =
-        policy.rotation_eligible.length > 0 &&
-        !policy.rotation_eligible.includes(row.profile_id) &&
-        row.profile_id !== ctx.boundProfileId;
-      const rejected = ctx.excludedProfileIds?.has(row.profile_id)
+      const rejected = incompatible
         ? "model_incompatible"
         : !row.enabled
           ? "disabled"

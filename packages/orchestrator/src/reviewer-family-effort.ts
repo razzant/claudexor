@@ -8,6 +8,7 @@ import {
   type HarnessAdapter,
 } from "@claudexor/core";
 import { isModelContextSelector, isModelFamilySelector, type EffortHint } from "@claudexor/schema";
+import { fullWeeklyHold, poolRefusalRows } from "./credential-cooldown.js";
 
 /**
  * A `family/<key>` reviewer's level: its own effort first, then the run's
@@ -70,10 +71,9 @@ export function reviewerFamilyRefusal(
 }
 
 /**
- * When an unpinned family reviewer's own catalog reads excluded every account,
- * the pool verdict carries no cause (each excluded row is model-incompatible):
- * the typed catalog refusal of the last account read is the honest answer. A
- * pool verdict with any real cause (quota, sign-in) is returned as it is.
+ * Return the last catalog refusal only when catalog absence explains the
+ * whole choice. A full weekly reserve keeps an account out of discovery
+ * without adding a quota or sign-in cause to the pool verdict.
  */
 export function catalogExhaustion(
   error: unknown,
@@ -85,5 +85,6 @@ export function catalogExhaustion(
   const last = [...excluded].at(-1);
   if (!last || pool?.code !== "credential_pool_exhausted") return error;
   if (pool.problem?.context?.poolCauses?.length !== 0) return error;
+  if (poolRefusalRows(error)?.some((row) => row.rejected === fullWeeklyHold.rejected)) return error;
   return reviewerFamilyRefusal(harnessId, requestedModel, { profile_id: last[0] }, last[1]);
 }

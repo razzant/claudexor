@@ -14,7 +14,7 @@ import {
 import { vendorCredentialObservation } from "./credential-profiles.js";
 import { quotaRefusalBasis } from "./quota-refusal-scope.js";
 import { registeredSubscriptions } from "./account-pool.js";
-import { profileQuotaBlock, type QuotaBlock } from "./credential-cooldown.js";
+import { fullWeeklyHold, profileQuotaBlock, type QuotaBlock } from "./credential-cooldown.js";
 import {
   limitSubjectRoute,
   profileHeadroomBreach,
@@ -280,7 +280,9 @@ export class AccountRules {
     }
     if (pinned) return null;
     if (!this.eligibleForAuto(id, bound)) return "no longer eligible for automatic selection";
-    return heldByRule(this.of(id), null);
+    // Only a role exclusion ends assignment here. The quota check owns reserves.
+    const rule = this.of(id);
+    return rule.excluded ? heldByRule(rule, null) : null;
   }
 
   /** Snapshot one typed-limit stop for this run, latching its confirmed shared allowance if known. */
@@ -540,7 +542,7 @@ function weeklyKeepBreach(args: {
         constraint_id: reached.id,
         used_ratio: reached.used_ratio,
         threshold,
-        resets_at: reached.resets_at,
+        resets_at: keepPercent === 100 ? null : reached.resets_at,
         weekly_keep_percent: keepPercent,
       };
     if (reading === poll && askedAt <= now)
@@ -559,9 +561,11 @@ function weeklyKeepBreach(args: {
 
 /** What a person reads about an account its own rules hold back, or null when none does. */
 export function heldByRule(
-  rule: Pick<AccountRule, "excluded">,
+  rule: Pick<AccountRule, "excluded"> & { weeklyKeepPercent?: number },
   breach: HeadroomBreach | null,
 ): string | null {
+  if (rule.weeklyKeepPercent === 100 || breach?.weekly_keep_percent === 100)
+    return fullWeeklyHold.held;
   if (rule.excluded === "manual_only") return "manual only; pin it to use it";
   if (rule.excluded === "extra_usage_enabled") return "paid extra usage is on; pin it to use it";
   if (!breach?.weekly_keep_percent) return null;

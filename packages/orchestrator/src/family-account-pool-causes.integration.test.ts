@@ -251,6 +251,24 @@ describe("M1: an Antigravity fresh Ask whose remaining account is not ready", ()
     const snapshot = cooled("a", null, SOON);
     snapshot.subject.harness = "agy";
     snapshot.source = "agy_rate_limit";
+    it(`reports readiness for ${b} beside a full reserve`, async () => {
+      const run = await ask({
+        ...ordinary,
+        preferCarrier: true,
+        policyA: { weekly_keep_percent: 100 },
+        snapshots: [],
+      });
+      expect(run.sent).toEqual([]);
+      expect(run.siblingSent).toHaveLength(1);
+      expect(run.divergence()).toMatchObject({
+        requested: "agy",
+        effective: "sibling",
+        reason: "account_readiness_unavailable",
+        detail: expect.stringContaining(detail),
+      });
+      expect(run.divergence()?.detail).toContain("100% weekly reserve");
+    });
+
     it(`keeps ${b} and the reset when paid policy removes the alternative`, async () => {
       const run = await ask({ ...ordinary, neverPaid: true, snapshots: [snapshot] });
       expect(run.sent).toEqual([]);
@@ -276,9 +294,12 @@ describe("M1: an Antigravity fresh Ask whose remaining account is not ready", ()
   const dated = { ...signedOut, snapshots: [cooled("a", null, SOON)] };
   const undated = { ...signedOut, snapshots: [cooled("a", null, "unknown")] };
   const unread = { ...signedOut, policyA: { weekly_keep_percent: 20 }, snapshots: [] };
+  const full = { weekly_keep_percent: 100 };
+  const held: AskOptions = { ...auto, aReadiness: "signed_out", policyB: full, snapshots: [] };
   const login = '"b" needs sign-in';
   const week = '"a" (current weekly usage is unknown';
   for (const [name, options, requested, ...details] of [
+    ["a full reserve", held, "agy", '"a" needs sign-in', "100% weekly reserve"],
     ["unknown weekly usage", unread, "agy", login, week],
     ["an undated refusal", undated, "carrier", login],
   ] as const) {
@@ -453,6 +474,20 @@ describe("M1: an Antigravity fresh Ask whose remaining account is not ready", ()
 });
 
 describe("M2: an account that is not ready still states a pool cause, never a reset", () => {
+  it("tries the other harness when a lacks the family and b has a 100% weekly reserve", async () => {
+    const run = await ask({
+      agy: true,
+      implicit: true,
+      policyB: { weekly_keep_percent: 100 },
+      model: "family/grok-5",
+      snapshots: [],
+    });
+    expect(run.sent).toEqual([]);
+    expect(run.siblingSent, run.result.summary).toHaveLength(1);
+    expect(run.result.lifecycle).toBe("succeeded");
+    expect(run.poolEvents()).toMatchObject([{ harness_id: "agy", resets_at: null }]);
+  });
+
   it.each([{ rotation: undefined }, { rotation: ["a", "b"] }])(
     "counts a signed-out row even when a lacks the family (rotation=$rotation)",
     async ({ rotation }) => {
@@ -507,20 +542,21 @@ describe("M2: an account that is not ready still states a pool cause, never a re
     },
   );
 
-  it.each([{ rotation: ["a"] }, { disabled: ["b"] }])(
-    "implicit Auto also preserves the catalog refusal with %j",
-    async (options) => {
-      const run = await ask({ ...options, implicit: true, model: "family/grok-5", snapshots: [] });
-      expect(run.sent).toEqual([]);
-      expect(run.siblingSent).toEqual([]);
-      expect(run.result.lifecycle).toBe("failed");
-      expect(run.failure()).toMatchObject({
-        code: "model_selection_required",
-        category: "config_error",
-      });
-      expect(run.poolEvents()).toEqual([]);
-    },
-  );
+  it.each([
+    { rotation: ["a"] },
+    { disabled: ["b"] },
+    { policyB: { role: "manual" as const, weekly_keep_percent: 100 } },
+  ])("implicit Auto also preserves the catalog refusal with %j", async (options) => {
+    const run = await ask({ ...options, implicit: true, model: "family/grok-5", snapshots: [] });
+    expect(run.sent).toEqual([]);
+    expect(run.siblingSent).toEqual([]);
+    expect(run.result.lifecycle).toBe("failed");
+    expect(run.failure()).toMatchObject({
+      code: "model_selection_required",
+      category: "config_error",
+    });
+    expect(run.poolEvents()).toEqual([]);
+  });
 
   it("native: an account outside the rotation policy is no cause of an exhausted pool", async () => {
     const run = await ask({

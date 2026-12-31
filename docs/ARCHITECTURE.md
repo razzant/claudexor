@@ -2644,10 +2644,10 @@ poll's repeat time (`usage_at`) for up to five minutes. All applicable windows
 must still pass `headroom_threshold`. Stored times decide provider exhaustion.
 A repeat cannot unlock native credits.
 
-A missing week or 100% reserve stops new work. Allow for poll lag and ongoing
-runs. Provider blocks outrank reserves. In Auto, a ready login's `owner_reserve`
-bars credits through rotation, even for a binding outside the list. The first
-paid send rechecks holds on visited accounts, excluding rejected logins.
+A missing week stops new work. Allow for poll lag and ongoing runs. Provider
+blocks outrank reserves for admission. In Auto, a ready login's `owner_reserve`
+bars credits through rotation, even on a binding outside the list. The first
+paid send rechecks holds on visited logins except rejected ones.
 A pin checks only its login and shared allowance.
 
 **Bonus reset.** Only a granted, active, unspent reset that clears the week
@@ -2708,11 +2708,13 @@ harnesses and proven Codex sharers supply readings. An absent journal leaves
 weekly reserves closed. An unreadable required journal fails review. Review starts no daemon, refreshes no vendor quota and has
 no live login generations, marks or credit grants.
 
-A refused pin keeps `subscription_window_exhausted` with basis `owner_reserve`, and the
-`route.profile.headroom_exceeded` event adds `weekly_keep_percent`. When no account is
-left, the `credential_pool_exhausted` problem lists those held back by these rules in
-`heldAccounts`. An ordinary `route.account.pool_selected` adds `bonus_expires_at` (or
-null) under `prioritize_expiring_bonus`.
+A weekly reserve refusal on a pin keeps `subscription_window_exhausted` with basis
+`owner_reserve` and reports `weekly_keep_percent` on `route.profile.headroom_exceeded`.
+`credential_pool_exhausted` lists rule exclusions in `heldAccounts`. A 100% reserve
+bars new work, pins included. No reset lifts it, so it contributes no cause or
+date to that verdict, even on catalog or family rechecks. Accounts shows it on
+spent windows too. Under `prioritize_expiring_bonus`, an ordinary
+`route.account.pool_selected` adds `bonus_expires_at` (or null).
 
 `quota.policy.poll` stores each row's extra-usage state, bonus expiries and a
 one-way digest of the confirmed allowance. Only a fresh usage poll repeating the stored

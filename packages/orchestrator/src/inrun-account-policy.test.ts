@@ -6,7 +6,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import type { AccountPolicyFact, QuotaSnapshot } from "@claudexor/schema";
+import { CredentialProfile, type AccountPolicyFact, type QuotaSnapshot } from "@claudexor/schema";
+import { poolExhaustionCandidates } from "./account-admission-refusal.js";
+import { AccountRules, heldByRule } from "./account-policy.js";
+import { credentialPoolExhausted } from "./credential-cooldown.js";
+import { rotationExhaustionCandidates } from "./rotation-exhaustion.js";
 import {
   fileStoreContinuity,
   limit,
@@ -14,6 +18,112 @@ import {
   saveAccountRules,
   tempStoreRoot,
 } from "./inrun-continuity.test-support.js";
+
+const inHours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
+const weekSnapshot = (profileId: string, hours: number, used = 0.2): QuotaSnapshot => ({
+  subject: {
+    harness: "claude",
+    credential_route: "vendor_native",
+    plan_label: null,
+    subject_id: profileId,
+  },
+  source: "claude_oauth_usage",
+  observed_at: new Date().toISOString(),
+  freshness: "fresh",
+  constraints: [
+    {
+      id: "seven_day",
+      label: "seven_day",
+      used_ratio: used,
+      window_seconds: 604_800,
+      resets_at: inHours(hours),
+      cooldown_until: null,
+    },
+  ],
+});
+
+it.each([
+  ["manual_only", "manual only; pin it to use it"],
+  ["extra_usage_enabled", "paid extra usage is on; pin it to use it"],
+] as const)(
+  "keeps %s in admission and rotation but never suggests pinning a full reserve",
+  (rejected, pin) => {
+    const profile = CredentialProfile.parse({
+      profile_id: "a",
+      display_name: "a",
+      harness_id: "claude",
+      credential_kind: "config_dir_login",
+      isolation_locator: "/tmp/claudexor-test/claude-a",
+    });
+    const facts = [{ harness_id: "claude", profile_id: "a", extra_usage_enabled: true }];
+    const reason = "vendor_limit_rejected";
+    const spent = weekSnapshot("a", 1, 1);
+    for (const full of [false, true]) {
+      const snapshots = full ? [spent] : [];
+      const common = {
+        harnessId: "claude",
+        registry: [profile],
+        snapshots,
+        policy: {
+          rotation_eligible: [],
+          limit_action: "rotate" as const,
+          headroom_threshold: 1,
+          skip_extra_usage: true as const,
+          accounts: {
+            a: {
+              ...(rejected === "manual_only" ? { role: "manual" as const } : {}),
+              ...(full ? { weekly_keep_percent: 100 } : {}),
+            },
+          },
+        },
+      };
+      const rules = new AccountRules({ ...common, facts });
+      const readyProfileIds = new Set<string>();
+      const admission = poolExhaustionCandidates(
+        {
+          ...common,
+          quota: { snapshots, absences: [], accountFacts: facts },
+          unusable: [],
+          probe: undefined,
+          pinnedProfile: null,
+          boundProfileId: null,
+          threadId: null,
+          model: null,
+          defaultRoute: "local_session",
+          nativeCredentialsDisabled: false,
+          authPreference: "auto",
+          notePoolApiKeyRoute() {},
+          emit() {},
+        },
+        readyProfileIds,
+      );
+      const rotate = (current: CredentialProfile | null) =>
+        rotationExhaustionCandidates({ ...common, current, rules, readyProfileIds, reason });
+      const held = full ? "100% weekly reserve prevents new work" : pin;
+      expect.soft(heldByRule(rules.of("a"), null)).toBe(held);
+      for (const candidates of [admission, rotate(null)]) {
+        expect.soft(candidates).toMatchObject([{ rejected, held }]);
+      }
+      if (full) {
+        const candidates = rotate(profile);
+        expect(
+          credentialPoolExhausted({
+            harnessId: "claude",
+            profileId: "a",
+            candidates,
+            reason,
+            subjectLimit: { resets_at: inHours(2) },
+          }),
+        ).toMatchObject({
+          resetsAt: null,
+          problem: {
+            context: { poolCauses: [], heldAccounts: [{ credentialProfileId: "a", reason: held }] },
+          },
+        });
+      }
+    }
+  },
+);
 
 it.each(["b", "c"])("fallback keeps B's selected login when %s signs in", async (changed) => {
   let selected = false;
@@ -169,28 +279,6 @@ it.each(["manual", "disabled"])(
 );
 
 it("reads both live rotation priorities from one rules snapshot when saved mid-run", async () => {
-  const inHours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
-  const weekSnapshot = (profileId: string, hours: number, used = 0.2): QuotaSnapshot => ({
-    subject: {
-      harness: "claude",
-      credential_route: "vendor_native",
-      plan_label: null,
-      subject_id: profileId,
-    },
-    source: "claude_oauth_usage",
-    observed_at: new Date().toISOString(),
-    freshness: "fresh",
-    constraints: [
-      {
-        id: "seven_day",
-        label: "seven_day",
-        used_ratio: used,
-        window_seconds: 604_800,
-        resets_at: inHours(hours),
-        cooldown_until: null,
-      },
-    ],
-  });
   const facts: AccountPolicyFact[] = [
     { harness_id: "claude", profile_id: "b", bonus_expires_at: inHours(1) },
   ];

@@ -2,6 +2,7 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   ControlProblem,
   CredentialProfile,
+  GlobalConfig,
   type CredentialProfileStatus,
   type QuotaSnapshot,
 } from "@claudexor/schema";
@@ -11,6 +12,10 @@ import {
   type SignInAccount,
 } from "@claudexor/orchestrator";
 import { poolExhausted, refusalProblem } from "./model-service-refusals.js";
+import { createAccountEvidence, QuotaRegistry } from "@claudexor/daemon";
+import { createModelAccountAdmission } from "./model-account-admission.js";
+import { ModelLoginReadiness } from "./model-login-readiness.js";
+import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
 
 const reset = "2099-01-02T00:00:00.000Z";
 const spent = (id: string, resets_at: string | null = reset, used_ratio = 1): QuotaSnapshot => ({
@@ -93,6 +98,69 @@ async function refused(ctx: AccountResolutionContext, catalog = new Map<string, 
 }
 
 describe("model pool sign-in evidence", () => {
+  it("keeps a late 100% weekly reserve out of the quota fold after catalog exclusion", async () => {
+    const ctx = pool(["a", "b"]);
+    const profiles = [...ctx.registry];
+    const cfg = GlobalConfig.parse({
+      credential_profiles: profiles,
+      harnesses: { claude: { profile_policy: ctx.policy } },
+    });
+    const accounts = createAccountEvidence();
+    const readiness = new ModelLoginReadiness(accounts.credentials);
+    const quota = new QuotaRegistry(memoryEventLedger(new Date().toISOString()));
+    quota.upsert(spent("b"));
+    try {
+      const raw = createModelAccountAdmission({
+        deps: { ...accounts, quota: () => quota },
+        config: () => cfg,
+        readiness,
+        registry: new Map(),
+        capabilities: accounts.capabilities,
+      });
+      const input: Parameters<typeof raw.pickAccount>[0] = {
+        account: { mode: "auto" },
+        requestKind: "text",
+        model: "opus",
+        admitted: {
+          sourceId: "claude",
+          harnessId: "claude",
+          profiles,
+          policy: cfg.harnesses.claude!.profile_policy,
+          bound: null,
+          pinnedProfile: null,
+          probe: ctx.probe,
+          signal: new AbortController().signal,
+          creditPool: new Set(),
+        },
+        excluded: new Set(),
+        catalogRefusals: new Map(),
+      };
+      expect((await raw.pickAccount(input)).profile.profile_id).toBe("a");
+      input.excluded.add("a");
+      input.catalogRefusals.set(
+        "a",
+        ControlProblem.parse({ code: "model_unavailable", message: "absent", retryable: false }),
+      );
+      cfg.harnesses.claude!.profile_policy = {
+        ...input.admitted.policy,
+        accounts: { a: { weekly_keep_percent: 100 } },
+      };
+      await expect(raw.pickAccount(input)).rejects.toMatchObject({
+        problem: {
+          code: "subscription_window_exhausted",
+          context: {
+            poolCause: "quota",
+            resetsAt: reset,
+            heldAccounts: [{ credentialProfileId: "a", reason: expect.stringContaining("100%") }],
+          },
+        },
+      });
+    } finally {
+      readiness.close();
+      accounts.retire();
+    }
+  });
+
   it("keeps the all-quota verdict", async () => {
     const problem = await refused(pool(["a", "b"], [spent("a"), spent("b")]));
     expect(problem.code).toBe("subscription_window_exhausted");

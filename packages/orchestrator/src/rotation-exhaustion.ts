@@ -6,7 +6,11 @@ import type {
 } from "@claudexor/schema";
 import { applicableCredentialUnusable } from "./account-evidence.js";
 import { AccountRules, heldByRule, type LimitedAccount } from "./account-policy.js";
-import { signInEvidence, type PoolExhaustionCandidate } from "./credential-cooldown.js";
+import {
+  fullWeeklyHold,
+  signInEvidence,
+  type PoolExhaustionCandidate,
+} from "./credential-cooldown.js";
 import type { EmitFn, ProfilePolicy } from "./credential-profile-rotation.js";
 import { refusalOutdatesRevocation } from "./credential-profiles.js";
 
@@ -51,6 +55,23 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
   return args.registry
     .filter((profile) => profile.harness_id === args.harnessId && profile.enabled)
     .map((profile) => {
+      const rule = rules.of(profile.profile_id);
+      const current = profile.profile_id === args.current?.profile_id;
+      const outsidePolicy =
+        args.policy.rotation_eligible.length > 0 &&
+        !args.policy.rotation_eligible.includes(profile.profile_id);
+      const wrongKind = args.current
+        ? profile.credential_kind !== args.current.credential_kind
+        : profile.credential_kind === "api_key";
+      if (rule.weeklyKeepPercent === 100 && (current || (!outsidePolicy && !wrongKind)))
+        return {
+          profile_id: profile.profile_id,
+          credential_kind: profile.credential_kind,
+          ...fullWeeklyHold,
+          // The current row's hold must also suppress the triggering stream's reset.
+          rejected: current ? fullWeeklyHold.rejected : (rule.excluded ?? fullWeeklyHold.rejected),
+          resets_at: null,
+        };
       // Observed-limit evidence (A4): a candidate skipped because its own
       // windows are cooling/spent says so machine-readably, with the earliest
       // known release instant, instead of hiding behind "not_selected".
@@ -75,33 +96,28 @@ export function rotationExhaustionCandidates(args: RotationExhaustion) {
           route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
         },
       );
-      const rule = rules.of(profile.profile_id);
-      const rejected =
-        profile.profile_id === args.current?.profile_id
-          ? "current"
-          : args.policy.rotation_eligible.length > 0 &&
-              !args.policy.rotation_eligible.includes(profile.profile_id)
-            ? "not_in_rotation_policy"
-            : excluded.has(profile.profile_id)
-              ? "already_tried"
-              : args.current && profile.credential_kind !== args.current.credential_kind
-                ? "credential_kind_mismatch"
-                : args.current === null && profile.credential_kind === "api_key"
-                  ? "credential_kind_mismatch"
-                  : (rule.excluded ??
-                    (dead
-                      ? "credential_unusable"
-                      : !args.readyProfileIds.has(profile.profile_id)
-                        ? "not_ready"
-                        : breach
-                          ? breach.used_ratio === null
-                            ? "weekly_usage_unknown"
-                            : "headroom_exceeded"
-                          : block
-                            ? "cooldown"
-                            : spent.includes(profile.profile_id)
-                              ? "shared_limit"
-                              : "not_selected"));
+      const rejected = current
+        ? "current"
+        : outsidePolicy
+          ? "not_in_rotation_policy"
+          : excluded.has(profile.profile_id)
+            ? "already_tried"
+            : wrongKind
+              ? "credential_kind_mismatch"
+              : (rule.excluded ??
+                (dead
+                  ? "credential_unusable"
+                  : !args.readyProfileIds.has(profile.profile_id)
+                    ? "not_ready"
+                    : breach
+                      ? breach.used_ratio === null
+                        ? "weekly_usage_unknown"
+                        : "headroom_exceeded"
+                      : block
+                        ? "cooldown"
+                        : spent.includes(profile.profile_id)
+                          ? "shared_limit"
+                          : "not_selected"));
       return {
         profile_id: profile.profile_id,
         credential_kind: profile.credential_kind,

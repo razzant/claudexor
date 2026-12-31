@@ -1441,8 +1441,8 @@ suggest a remedy would misinterpret new codes. The record quotes it in
 For a pin refused with `subscription_window_exhausted`, check `quotaRefusal.basis`.
 `owner_reserve` covers the harness threshold and the account's weekly reserve.
 With 20% reserved, the weekly usage `threshold` is 0.8. If the reserve cannot be
-checked, `usedRatio`, `constraintId` and `resetsAt` are null. Check again after a
-fresh usage poll. A provider block takes precedence over the reserve.
+checked, `usedRatio`, `constraintId` and `resetsAt` are null. Recheck after a
+fresh poll. A provider block takes precedence for admission.
 
 When the vendor refuses a pin without a reopening time (`usage_limit_exceeded`
 can also mean a workspace out of credits), the record has `code: null`,
@@ -1451,9 +1451,10 @@ An HTTP problem or `resumable.limitCode` names `vendor_limit_rejected`. Do not s
 retry from it, even when another of the account's windows has a date, since that
 date belongs to that window. `credential_pool_exhausted` with `resetsAt: null`
 likewise promises no time, and one such member leaves the whole pool undated.
-A vendor-dated window with no such refusal beside it keeps
-`subscription_window_exhausted` and its `resetsAt`. No quota read retires the
-refusal (#318): only the engine's own bounded recheck lets a later run try the account.
+Otherwise a dated window keeps `subscription_window_exhausted` and its reset,
+except that a 100% weekly reserve keeps a pin's `resetsAt` null and contributes
+no date to the pool. Only the engine's bounded recheck can retire the undated
+vendor refusal (#318).
 
 For an ordinary unbound Antigravity Ask in Auto, `credentialReadiness: {state:
 "unknown", retryable: true}` on the failure means there was no usable current

@@ -6,7 +6,7 @@ import {
   type QuotaRefusal,
   type QuotaRequestKind,
 } from "@claudexor/schema";
-import type { QuotaBlock } from "./credential-cooldown.js";
+import { fullWeeklyHold, type QuotaBlock } from "./credential-cooldown.js";
 import {
   effectiveLimitAction,
   limitSubjectRoute,
@@ -188,7 +188,34 @@ export function endsPendingLimit(ev: HarnessEvent): boolean {
 const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
 
 /** A quota refusal carrying its typed basis (null only when none applies). */
-export type QuotaRefusalError = Error & { quotaRefusal: QuotaRefusal | null };
+export type QuotaRefusalError = Error & {
+  quotaRefusal: QuotaRefusal | null;
+  resetsAt: string | null;
+};
+
+/** Preserve the admission basis and the hold separately for later catalog and family folds. */
+export function fullWeeklyReserveRefusal(
+  profileId: string,
+  harnessId: string,
+  breach: HeadroomBreach | null,
+  block: QuotaBlock | null,
+): QuotaRefusalError {
+  return Object.assign(
+    new Error(
+      `credential profile "${profileId}" (${harnessId}): ${fullWeeklyHold.held}, even when pinned`,
+    ),
+    {
+      code:
+        block?.reopening === "unknown"
+          ? REOPENING_UNKNOWN_REFUSAL_CODE
+          : "subscription_window_exhausted",
+      category: "harness_unavailable",
+      resetsAt: null,
+      accountHold: fullWeeklyHold,
+      quotaRefusal: quotaRefusalBasis(breach, block),
+    },
+  );
+}
 
 /** A pin never rotates. Typed code, reset and basis reach final/failure.yaml;
  * consumers do not recover scope, reset times or the basis from this message. */
@@ -274,6 +301,7 @@ export function quotaRefusalWithScope(
     code?: string;
     resetsAt?: string | null;
     problem?: ControlProblem;
+    accountHold?: typeof fullWeeklyHold;
     quotaRefusal?: QuotaRefusal | null;
   };
   typed.problem = ControlProblem.parse({
@@ -288,6 +316,13 @@ export function quotaRefusalWithScope(
       requestKind: scope.requestKind ?? "text",
       ...(scope.constraintId ? { constraint_id: scope.constraintId } : {}),
       ...(typed.quotaRefusal ? { refusal_basis: typed.quotaRefusal.basis } : {}),
+      ...(typed.accountHold && scope.profileId
+        ? {
+            heldAccounts: [
+              { credentialProfileId: scope.profileId, reason: typed.accountHold.held },
+            ],
+          }
+        : {}),
     },
   });
   return typed;
