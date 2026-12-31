@@ -52,7 +52,6 @@ import {
   recoverOrphanCustody,
   removeReleasedEnvelope,
   withScopeMarker,
-  worktreeRepository,
   type PreparationQuietRead,
   type PreparationCleanupRunner,
 } from "@claudexor/workspace";
@@ -62,6 +61,7 @@ import {
   ownedRuntimeNamespaceDir,
   userConfigDir,
 } from "@claudexor/util";
+import { windowsEnvelopeFolders } from "./windows-job-reuse.js";
 
 const RO_HOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -82,6 +82,8 @@ export interface WindowsJobSweepCheck {
   pending: boolean;
   /** Shared folder-disjointness rule: true when a pending ticket may touch `folder`. */
   isBlocked?: (folder: string) => Promise<boolean>;
+  /** A comparison failed and may have left a ticket; refresh the sweep's snapshot. */
+  refreshPending?: () => Promise<boolean>;
   runComparison?: PreparationCleanupRunner;
 }
 
@@ -116,18 +118,16 @@ export async function sweepOrphanWorkspaces(
   pendingJobs?: boolean | WindowsJobSweepCheck,
 ): Promise<OrphanSweep> {
   const pending = typeof pendingJobs === "boolean" ? pendingJobs : pendingJobs?.pending;
-  const isBlocked = typeof pendingJobs === "object" ? pendingJobs.isBlocked : undefined;
   deferred = pending === undefined ? undefined : new Set();
   inventoryIncomplete = pending !== undefined;
   const sweep: OrphanSweep = { actions: [], orphans: [] };
   const { actions } = sweep;
   const gaps: string[] = [];
   const inventory: Inventory = {
+    ...(typeof pendingJobs === "object" ? pendingJobs : {}),
     gaps,
     holds: deferred,
     only: !!pending,
-    isBlocked,
-    runComparison: typeof pendingJobs === "object" ? pendingJobs.runComparison : undefined,
   };
   for (const runtime of await occupiedNamespaces(gaps)) {
     // Before anything is read through it.
@@ -143,7 +143,8 @@ export async function sweepOrphanWorkspaces(
   else await sweepEnvelopeNamespace(oneShot, sweep, inventory, quiet);
   inventoryIncomplete = pending !== undefined && gaps.length > 0;
   for (const gap of gaps) actions.push(gap);
-  if (!pending) actions.push(...sweepReadOnlyHomes());
+  if (inventory.only) sweep.orphans.length = 0;
+  else actions.push(...sweepReadOnlyHomes());
   return sweep;
 }
 
@@ -216,7 +217,7 @@ function presentButNotPlainDirectory(path: string): boolean {
   }
 }
 
-interface Inventory extends Pick<WindowsJobSweepCheck, "isBlocked" | "runComparison"> {
+interface Inventory extends Omit<WindowsJobSweepCheck, "pending"> {
   gaps: string[];
   holds: Set<string> | undefined;
   only: boolean;
@@ -390,38 +391,39 @@ async function sweepEnvelope(
 
 async function compareOrphanTree(
   envelope: Parameters<typeof envelopeTreeChanged>[0],
-  { isBlocked, runComparison }: Inventory,
+  inventory: Inventory,
   legacyWindows: boolean,
 ): Promise<boolean | null> {
+  const { isBlocked, runComparison } = inventory;
   const tree = envelope.worktree_path;
-  const folders = [tree];
+  let folders = [tree];
   if (legacyWindows) {
-    const found = lstatSync(tree, { throwIfNoEntry: false });
-    if (!found) return null;
-    if (!found.isDirectory())
-      throw new Error("its legacy linked worktree is not a plain directory");
+    if (!lstatSync(tree, { throwIfNoEntry: false })) return null;
     if (!runComparison)
       throw new Error("no Windows Job scope for legacy linked worktree comparison");
-    const repository = worktreeRepository(tree);
-    if (!repository) throw new Error("cannot locate the repository of its legacy linked worktree");
-    // A linked tree shares Git state with its repository, even when the working
-    // directories are disjoint. The pending check already covered the tree above.
-    for (const folder of new Set([envelope.repo_root, repository])) {
+    folders = windowsEnvelopeFolders(envelope);
+    // The pending check already covered the tree itself.
+    for (const folder of folders.slice(1)) {
       if (await isBlocked?.(folder))
         throw new Error("pending Windows Job may still write to its legacy worktree repository");
-      folders.push(folder);
     }
   }
   if (!runComparison) return envelopeTreeChanged(envelope);
   let changed: boolean | null = null;
-  await runComparison(async (marker) => {
-    if (legacyWindows && !marker)
-      throw new Error("no Windows Job scope for legacy linked worktree comparison");
-    changed = await envelopeTreeChanged(
-      envelope,
-      legacyWindows && marker ? withScopeMarker(undefined, marker) : undefined,
-    );
-  }, folders);
+  try {
+    await runComparison(async (marker) => {
+      if (legacyWindows && !marker)
+        throw new Error("no Windows Job scope for legacy linked worktree comparison");
+      changed = await envelopeTreeChanged(
+        envelope,
+        legacyWindows && marker ? withScopeMarker(undefined, marker) : undefined,
+      );
+    }, folders);
+  } catch (error) {
+    // A Job born during this sweep is invisible to the initial snapshot.
+    if (await inventory.refreshPending?.()) inventory.only = true;
+    throw error;
+  }
   return changed;
 }
 

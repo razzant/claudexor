@@ -554,7 +554,12 @@ describe("Windows folder identity, aliases, ENOENT and compact warning rules", (
     expect(sweep2.pending).toBe(true);
     await rm(ticket);
     expect(await sweep2.isBlocked!(folderA)).toBe(false);
+    await writeFile(ticket, "");
     expect(await sweep2.isBlocked!(folderB)).toBe(false);
+    // A failed startup comparison explicitly invalidates both the cached tickets
+    // and the previously spent refresh, even when the sweep began with a ticket.
+    expect(await sweep2.refreshPending!()).toBe(true);
+    expect(await sweep2.isBlocked!(folderB)).toBe(true);
   });
 
   it("keeps confirmed pruning while another Job leaves the scope unresolved", async () => {

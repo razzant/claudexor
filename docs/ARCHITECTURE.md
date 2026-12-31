@@ -8102,16 +8102,17 @@ and copy before launching there, including concurrent starts and retries.
 Direct admission probes get their own short scope. A thread's Git preflight,
 checkout and final HEAD read share one scope even on a reused tree.
 Failed checkout cleanup (turn, explicit release or purge retry) and startup
-comparison of a crashed copy each get a short placed Job. For a legacy linked
-worktree, comparison also checks and records the project root and the shared Git
-directory. If the repository or a settled comparison cannot be established,
-the copy stays and its unrecovered holder cannot Continue. Startup logs and
-keeps legacy linked orphans on Windows: `git worktree remove` would delete the
-tree before the Job's termination could be confirmed. Verify that the old
-processes have stopped before inspecting and removing these copies manually.
-Completion-only release and capsule-backed recovery need no Git. The cleanup
-marker invalidates the previous release basis before Git; clearing a ticket cannot
-restore it.
+comparison of a crashed copy each get a short placed Job. Both comparison and
+adoption of a legacy linked copy check and record its tree, project root and
+common Git directory, read from its registration without invoking Git. Restoring
+a retained or capsule-backed pointer needs no Git; Continue checks live tickets
+before reuse, including tickets left since startup. If the repository or a settled
+comparison cannot be established, the copy stays and its unrecovered holder
+cannot Continue. Startup keeps legacy linked orphans for manual cleanup: `git
+worktree remove` would delete the tree before the Job's end could be confirmed.
+Verify the old processes have stopped before manual inspection or removal.
+The cleanup marker invalidates the previous release basis before Git; clearing
+a ticket cannot restore it. Completion-only release needs no Git.
 Both isolated-thread auto-init (`beforeProjectMutation`, pre-binding 409
 `workspace_still_in_use`) and fresh-envelope auto-init (`beforeAutoInit`,
 post-binding `workspace_unavailable` forwarding typed `requiredActions`) recheck
@@ -8126,8 +8127,10 @@ cleanup without clearing the ticket. Both folder reuse and startup Continue
 custody recovery share one folder-comparison rule: tickets outside live scopes are
 checked against recorded folders using native realpath resolution, directory
 device/inode identity and conservative Windows case/short-name handling. Startup
-sweeps bound unplaced-ticket refreshes to once per sweep cache while live reuse
-refreshes on each check. A provably different target, including a not-yet-created
+sweeps refresh the ticket snapshot after a failed comparison Job and otherwise
+bound unplaced-ticket refreshes to once per snapshot. A newly pending ticket stops
+orphan deletion even if removals were already queued. Live reuse refreshes on each
+check. A provably different target, including a not-yet-created
 isolated thread worktree (`ENOENT`) when the pending ticket's existing directory
 is elsewhere or another project's copy, is allowed. A matching alias (symlink,
 junction, case), dangling link, unresolved parent traversal, missing placement,

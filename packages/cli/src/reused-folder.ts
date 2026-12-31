@@ -23,6 +23,7 @@ import type { PlacedRun, PlaceUnrecorded, UnclearedRun } from "./run-scope-reche
 import { stoppedBeforeRun } from "./run-start-acceptance.js";
 import { reusedExecutionFolder } from "./thread-execution-workspace.js";
 import { isPreparationId } from "./thread-preparation-scope.js";
+import { windowsEnvelopeFolders } from "./windows-job-reuse.js";
 
 /** What a recorded request tells about the folder its run worked in. */
 const RecordedStart = ControlRunStartRequest.pick({
@@ -139,8 +140,28 @@ export function reusedFolder(start: {
    * a question or live work of the same chain gets the project. */
   const kept =
     continuation.adopt && own() === null && request.execution.workspaceKind !== "directory"
-      ? continuation.adopt.envelope.worktree_path
+      ? continuation.adopt.envelope
       : undefined;
+  const keptFolders = (): string[] => {
+    if (!kept) return [];
+    if (!index.windowsJobsDir?.()) return [kept.worktree_path];
+    try {
+      return windowsEnvelopeFolders(kept);
+    } catch (cause) {
+      throw refusal(
+        Object.assign(
+          new Error("Cannot locate the retained workspace's Git directory", { cause }),
+          {
+            status: 409,
+            code: "continuation_evidence_unavailable",
+            retryable: true,
+            requiredActions: ["Restore the worktree's Git registration and retry Continue."],
+            context: { folder: kept.worktree_path },
+          },
+        ),
+      );
+    }
+  };
 
   const place: PlaceUnrecorded = (runIds, going) => {
     // A preparation has a hold of its own on the tree it was making.
@@ -188,8 +209,12 @@ export function reusedFolder(start: {
     unconfirmed,
     /** Asked before the start prepares its workspace. */
     async recheck(): Promise<void> {
-      const folder = kept ?? own();
-      if (folder) await look(folder);
+      if (kept) {
+        for (const folder of keptFolders()) await look(folder);
+      } else {
+        const folder = own();
+        if (folder) await look(folder);
+      }
     },
     /** Asked by the preparation that alone tells the folder, before it touches it. */
     beforeUse: own() === undefined ? look : undefined,
@@ -208,7 +233,13 @@ export function reusedFolder(start: {
         if (folder) folders.push(folder);
       } else if (index.windowsJobsDir?.()) {
         folders.push(resolved ?? projectRoot ?? noProjectRepoRoot());
-        if (kept) folders.push(kept);
+        const adopted = keptFolders();
+        // The new run may have waited since admission; confirm a shared Git
+        // placement again before handing over the scope and the retained copy.
+        if (adopted.length > 1) {
+          for (const folder of adopted) await look(folder);
+        }
+        folders.push(...adopted);
       }
       for (const folder of new Set(folders)) {
         const recorded = index.recordFolder(marker, folder);

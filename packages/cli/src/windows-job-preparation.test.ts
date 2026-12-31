@@ -13,7 +13,12 @@ import { createAccountEvidence } from "@claudexor/daemon";
 import { createDaemonAgentRunner } from "./daemon-agent-runner.js";
 import * as orchestrators from "./run-orchestrator.js";
 import * as scopes from "./run-scope-index.js";
-import { ControlRunStartRequest, SCHEMA_VERSION, Thread } from "@claudexor/schema";
+import {
+  ControlRunStartRequest,
+  SCHEMA_VERSION,
+  Thread,
+  type WorkspaceEnvelope,
+} from "@claudexor/schema";
 import { continuationForRun } from "./continue-from-run.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +41,7 @@ import {
   pointerPath,
   PreparationHeld,
   processStartTime,
+  RAW_ACCEPTED_REF,
   releaseThreadPreparation,
   retainForContinuation,
   retainedEnvelopeOfRun,
@@ -94,6 +100,29 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     git("add", "a.txt");
     git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
     return git("rev-parse", "HEAD");
+  };
+  const crashedCopy = async (id: string, repo: string, linked: boolean) => {
+    const runDir = join(root, id);
+    mkdirSync(runDir);
+    const env = await new WorkspaceManager(repo).create({
+      taskId: id,
+      attemptId: "a01",
+      baseRef: "HEAD",
+      custody: { runId: id, runDir },
+    });
+    const base = envelopeBaseOf(env);
+    const ownerFile = join(base, "owner.json");
+    const owner = JSON.parse(readFileSync(ownerFile, "utf8"));
+    writeFileSync(ownerFile, JSON.stringify({ ...owner, pid: 999_999_990 }));
+    if (linked) {
+      rmSync(join(base, "private-clone-v1"));
+      rmSync(env.worktree_path, { recursive: true });
+      execFileSync("git", ["worktree", "add", "-b", `claudexor/${id}/a01`, env.worktree_path], {
+        cwd: repo,
+        windowsHide: true,
+      });
+    }
+    return env;
   };
   beforeEach(() => {
     root = realpathSync.native(mkdtempSync(join(tmpdir(), "cx-job-prep-")));
@@ -471,6 +500,161 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     } finally {
       stopObserving();
     }
+  }, 120000);
+
+  it("sees tickets created by startup comparison before launching Git in a sibling linked copy", async () => {
+    for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, root);
+    initRepo(project);
+    const other = join(root, "independent");
+    mkdirSync(other);
+    writeFileSync(join(other, "a.txt"), "contents\n");
+    initRepo(other);
+    const shared = [
+      await crashedCopy("shared-1", project, true),
+      await crashedCopy("shared-2", project, true),
+    ];
+    for (const env of shared) {
+      // A clean status still probes accepted raw records, including ls-files.
+      execFileSync("git", ["update-ref", RAW_ACCEPTED_REF, "HEAD^{tree}"], {
+        cwd: env.worktree_path,
+        windowsHide: true,
+      });
+    }
+    const independent = await crashedCopy("independent-edits", other, true);
+    writeFileSync(join(independent.worktree_path, "only-copy.txt"), "saved");
+    const clean = await crashedCopy("private-clean", other, false);
+    const index = new DaemonRunScopeIndex({
+      path: join(root, "scope-index.json"),
+      windowsJobs: jobs,
+      roots: () => [],
+    });
+    const check = await index.windowsJobCheck();
+    expect(check?.pending).toBe(false);
+    let lost: string | undefined;
+    const settle = WindowsJobScopeBridge.prototype.settle;
+    vi.spyOn(WindowsJobScopeBridge.prototype, "settle").mockImplementation(async function (
+      this: WindowsJobScopeBridge,
+      marker,
+      ms,
+    ) {
+      const outcome = await settle.call(this, marker, ms);
+      // Lose the end receipt; use actual scope placement, active-marker retirement and scanning.
+      return marker === lost ? { ...outcome, empty: false } : outcome;
+    });
+    const launched: Array<{ args: readonly string[]; marker?: string }> = [];
+    const stopObserving = observeRunOwnedLaunches(({ args, marker }) => {
+      if (!shared.some((env) => args.includes(env.worktree_path))) return;
+      launched.push({ args, marker });
+      if (args.includes("status") && marker && !lost) {
+        lost = marker;
+        writeFileSync(join(jobs, `${marker}.fixture.pending`), "");
+      }
+    });
+    try {
+      const sweep = await sweepOrphanWorkspaces(undefined, check);
+      expect(sweep.actions.join("\n")).toContain(reason);
+      expect(sweep.actions.join("\n")).toContain(
+        "pending Windows Job may still write to its legacy worktree repository",
+      );
+      expect(sweep.orphans).toEqual([]);
+    } finally {
+      stopObserving();
+    }
+    expect(lost).toEqual(expect.any(String));
+    expect(launched.filter(({ args }) => args.includes("status"))).toHaveLength(1);
+    for (const command of ["show-ref", "ls-tree", "ls-files"])
+      expect(launched.find(({ args }) => args.includes(command))).toMatchObject({ marker: lost });
+    expect(launched.every(({ args }) => args.includes("core.fsmonitor=false"))).toBe(true);
+    for (const env of shared) {
+      expect(() => assertRecoveryReady(env.task_id)).toThrow(/restart/i);
+      expect(existsSync(join(env.worktree_path, "a.txt"))).toBe(true);
+    }
+    expect(existsSync(clean.worktree_path)).toBe(true);
+    expect(() => assertRecoveryReady(independent.task_id)).not.toThrow();
+    expect(
+      retainedEnvelopeOfRun(join(root, independent.task_id), independent.task_id)?.envelope.id,
+    ).toBe(independent.id);
+  }, 120000);
+
+  it("checks and places shared Git for retained and capsule-recovered Continue", async () => {
+    for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, root);
+    initRepo(project);
+    const retained = await crashedCopy("retained", project, true);
+    const capsule = await crashedCopy("capsule", project, true);
+    const privateClone = await crashedCopy("private", project, false);
+    for (const env of [retained, privateClone]) {
+      const id = env.task_id;
+      retainForContinuation(env, { runId: id, runDir: join(root, id) }, "host_restart");
+    }
+    const attempt = join(root, "capsule", "attempts", "a01");
+    mkdirSync(attempt, { recursive: true });
+    writeFileSync(
+      join(attempt, "session-capsule.json"),
+      JSON.stringify({
+        harness: "fake",
+        nativeSessionId: "native",
+        holderProfileId: null,
+        file: null,
+        mtimeMs: null,
+        cwd: capsule.worktree_path,
+        requestedModel: null,
+      }),
+    );
+    const openIndex = () =>
+      new DaemonRunScopeIndex({
+        path: join(root, "scope-index.json"),
+        windowsJobs: jobs,
+        roots: () => [],
+      });
+    const prior = openIndex();
+    const { marker } = await prior.open("job-in-common-git");
+    const gitDir = join(project, ".git");
+    await prior.recordFolder(marker, gitDir);
+    const lateTicket = join(jobs, `${marker}.fixture.pending`);
+    const next = openIndex();
+    await sweepOrphanWorkspaces(undefined, await next.windowsJobCheck());
+    const signal = new AbortController().signal;
+    const use = (env: WorkspaceEnvelope, mode: "agent" | "ask" = "agent") => {
+      const id = env.task_id;
+      const request = ControlRunStartRequest.parse({
+        prompt: "go on",
+        mode,
+        continueFrom: id,
+        scope: { kind: "project", root: project },
+      });
+      const continuation = continuationForRun(request, {
+        getByRunId: () => ({ runId: id, runDir: join(root, id), state: "interrupted", params: {} }),
+      });
+      expect(continuation.adopt?.envelope.id).toBe(env.id);
+      return reusedFolder({
+        request,
+        continuation,
+        accessDefault: "workspace_write",
+        protectedPaths: [],
+        threads: { getThread: () => undefined },
+        commands: { select: () => [] },
+        index: next,
+        signal,
+        deadlineHeld: false,
+      })!;
+    };
+    const legacy = use(retained);
+    await legacy.recheck();
+    writeFileSync(lateTicket, ""); // New since both sweep and this request's first check.
+    const held = { status: 409, code: "workspace_still_in_use" };
+    await expect(use(retained).recheck()).rejects.toMatchObject(held);
+    await expect(use(capsule).recheck()).rejects.toMatchObject(held);
+    const run = await next.open("continuing");
+    await expect(legacy.record(run.marker, undefined)).rejects.toMatchObject(held);
+    await use(privateClone).recheck();
+    await use(capsule, "ask").recheck();
+    rmSync(lateTicket);
+    await legacy.record(run.marker, undefined);
+    expect(next.list().find((row) => row.marker === run.marker)?.folders).toEqual(
+      expect.arrayContaining([retained.worktree_path, project, gitDir]),
+    );
+    await next.settle("continuing", run.marker);
+    await prior.settle("job-in-common-git", marker);
   }, 120000);
 
   it("recovers project B Continue custody on the same boot while holding project A and keeping global deletion protection", async () => {

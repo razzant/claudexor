@@ -31,7 +31,7 @@ import {
   isGeneratedClaudeBridge,
 } from "./claude-bridge.js";
 import { reachableFile } from "./fs-presence.js";
-import { git } from "./git.js";
+import { git, throwIfCancelled } from "./git.js";
 import { markedEntries } from "./git-snapshot.js";
 import { rawIgnoredAcceptedPaths } from "./raw-patch.js";
 
@@ -269,9 +269,14 @@ export async function envelopeTreeChanged(
     // here is an ignored addition. A tracked path can remain in the membership
     // record after Apply; treating every reachable accepted name as dirty keeps
     // clean old→new→old work alive forever.
-    const accepted = await rawIgnoredAcceptedPaths(env.worktree_path, env.base_sha ?? "HEAD");
+    const accepted = await rawIgnoredAcceptedPaths(
+      env.worktree_path,
+      env.base_sha ?? "HEAD",
+      signal,
+    );
     if (accepted.some((path) => reachableFile(env.worktree_path, path))) return true;
   } catch {
+    throwIfCancelled(signal);
     return true;
   }
   if (!env.base_sha) return false;

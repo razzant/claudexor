@@ -1,4 +1,4 @@
-import { realpath } from "node:fs";
+import { existsSync, lstatSync, realpath } from "node:fs";
 import { lstat, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -10,12 +10,30 @@ import {
   type TerminalJobRegistrar,
 } from "@claudexor/core";
 import { userConfigDir } from "@claudexor/util";
-import { absentPath } from "@claudexor/workspace";
+import type { WorkspaceEnvelope } from "@claudexor/schema";
+import { absentPath, envelopeBaseOf, worktreeRepository } from "@claudexor/workspace";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type { UnclearedRun } from "./run-scope-recheck.js";
 import type { WindowsJobSweepCheck } from "./orphan-sweeper.js";
 
 const realpathNative = promisify(realpath.native);
+
+/** A legacy copy also works in its project and common Git directory. Read the
+ * linked registration directly: running Git there would itself need admission. */
+export function windowsEnvelopeFolders(env: WorkspaceEnvelope): string[] {
+  const tree = env.worktree_path;
+  if (
+    tree === env.repo_root ||
+    env.workspace_kind === "directory" ||
+    existsSync(join(envelopeBaseOf(env), "private-clone-v1"))
+  )
+    return [tree];
+  if (!lstatSync(tree, { throwIfNoEntry: false })?.isDirectory())
+    throw new Error("its legacy linked worktree is not a plain directory");
+  const repository = worktreeRepository(tree);
+  if (!repository) throw new Error("cannot locate the repository of its legacy linked worktree");
+  return [...new Set([tree, env.repo_root, repository])];
+}
 
 export interface InspectedWindowsFolder {
   path: string;
@@ -376,20 +394,22 @@ export class WindowsJobScopeBridge {
   }
 
   async sweepCheck(): Promise<WindowsJobSweepCheck> {
-    const initial = await pendingWindowsJobs(this.directory).catch(() => null);
-    if (initial && ![...initial].some((marker) => !this.active.has(marker))) {
-      return { pending: false };
-    }
-    const cache = createWindowsTicketScanCache();
-    cache.pending = initial;
+    let cache = createWindowsTicketScanCache();
+    const refreshPending = async () => {
+      cache = createWindowsTicketScanCache();
+      const pending = await pendingWindowsJobs(this.directory).catch(() => null);
+      cache.pending = pending;
+      return !pending || [...pending].some((marker) => !this.active.has(marker));
+    };
     const context: WindowsTicketScopeContext = {
       directory: this.directory,
       entries: () => this.deps.load(),
       active: this.active,
     };
     return {
-      pending: true,
+      pending: await refreshPending(),
       isBlocked: (folder) => windowsTicketsBlockFolder(context, folder, undefined, cache),
+      refreshPending,
     };
   }
 
