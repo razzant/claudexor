@@ -11,7 +11,12 @@
  * terminal run of this daemon; this resolves it from the same records.
  */
 import { statSync } from "node:fs";
-import { RunScope, type ControlRunStartRequest } from "@claudexor/schema";
+import {
+  resolveRunAccess,
+  RunScope,
+  type AccessProfile,
+  type ControlRunStartRequest,
+} from "@claudexor/schema";
 import type { RunInput } from "@claudexor/orchestrator";
 import { retainedEnvelopeInChain, runFilesExpired } from "@claudexor/workspace";
 import { assertRecoveryReady } from "./orphan-sweeper.js";
@@ -51,6 +56,7 @@ function predecessorChain(records: CommandRecords, predecessor: ChainRecord): Ch
 export function continuationForRun(
   p: ControlRunStartRequest,
   commands: CommandRecords,
+  accessDefault: AccessProfile = "workspace_write",
 ): NonNullable<RunInput["continuation"]> {
   const retain = !p.delegatedFromRunId;
   if (!p.continueFrom) return { retain };
@@ -72,10 +78,11 @@ export function continuationForRun(
   }
   // An explicit live root or another project runs elsewhere: the kept envelope stays kept.
   const chain = predecessorChain(commands, predecessor);
+  const writes = resolveRunAccess(p, accessDefault).effective !== "readonly";
   const chainIds = new Set(chain.map(({ runId }) => runId));
   const unresolvedAncestors = new Set<string>();
   for (const record of chain) {
-    if (record.runId) assertRecoveryReady(record.runId);
+    if (writes && record.runId) assertRecoveryReady(record.runId);
     const parent = paramsOf(record)["continueFrom"];
     if (typeof parent === "string" && !chainIds.has(parent)) unresolvedAncestors.add(parent);
     if (record.runId && !record.runDir) unresolvedAncestors.add(record.runId);
@@ -104,7 +111,7 @@ export function continuationForRun(
   let adopt = null;
   if (root && isolation !== "live" && !workspaceRoot && workspaceKind !== "directory") {
     try {
-      const kept = retainedEnvelopeInChain(sources, { strict: true });
+      const kept = retainedEnvelopeInChain(sources, { strict: writes });
       if (kept?.envelope.repo_root === root) adopt = kept;
     } catch (cause) {
       // Before run binding a refusal leaves the predecessor free for a new key.

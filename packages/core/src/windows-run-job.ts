@@ -26,6 +26,7 @@ interface Scope {
   boot: string | undefined;
   active?: Set<string>;
   terminal?: TerminalJobRegistrar;
+  onLoss?: (reason: string) => void;
   live: Set<Job>;
   settling?: Promise<boolean>;
   pruned?: boolean;
@@ -50,6 +51,7 @@ export async function openWindowsJobs(
   active?: Set<string>,
   boot?: string,
   terminal?: TerminalJobRegistrar,
+  onLoss?: (reason: string) => void,
 ): Promise<void> {
   if (!isRunScopeMarkerName(marker) || scopes.has(marker)) throw new Error("Invalid Job scope");
   await mkdir(directory, { recursive: true });
@@ -58,6 +60,7 @@ export async function openWindowsJobs(
     active,
     boot,
     terminal,
+    onLoss,
     live: new Set(),
     lost: false,
     closed: false,
@@ -280,7 +283,8 @@ export function spawnWindowsJob(
     failed = false,
     permitted = false,
     retired = false,
-    confirmedEmpty = false;
+    confirmedEmpty = false,
+    pruned = false;
   let confirmedCallbacks: Array<() => void> | null = [];
   const job: Job = {
     empty: new Promise<boolean>((done) => {
@@ -335,11 +339,12 @@ export function spawnWindowsJob(
     }
     resolve(empty);
   };
-  const fail = (err: Error) => {
+  const fail = (err: Error, reason = "control protocol failure") => {
     if (ended || failed) return;
     failed = true;
     control?.destroy();
     finish(!permitted);
+    if (permitted && scope.onLoss) invokeConfirmed(() => scope.onLoss!(reason));
     // The target's own exit remains valid. Its pipes may still contain
     // buffered data: let the consumer apply its normal drain policy.
     if (exited()) return;
@@ -377,16 +382,23 @@ export function spawnWindowsJob(
       return;
     }
     if (line === "pruned" && target.pid) {
-      scope.pruned = true;
+      pruned = true;
       return;
     }
     if (line === "empty" && exited()) {
+      if (pruned && !retired && !scope.settled) scope.pruned = true;
       finish(true);
+      control.destroy();
       return;
     }
     const frame = /^(started|exit|stopped|error|fault) (\d{1,10})$/.exec(line);
     const value = Number(frame?.[2]);
     if (frame && value <= 0xffffffff) {
+      if (frame[1] === "fault") {
+        const reason = `native fault ${value}`;
+        fail(new Error(reason), reason);
+        return;
+      }
       if (frame[1] === "error" && !target.pid) {
         permitted = false;
         fail(launchError(binary, value));
@@ -424,7 +436,9 @@ export function spawnWindowsJob(
     for (const line of frames) receive(line);
     if (partial.length > 64) fail(new Error("Invalid Windows Job control frame"));
   });
-  control.on("error", (error) => fail(error));
-  control.once("close", () => fail(new Error("Windows Job control lost")));
+  control.on("error", (error) => fail(error, "control I/O failure before empty"));
+  control.once("close", () =>
+    fail(new Error("Windows Job control lost"), "control closed before empty"),
+  );
   return child;
 }

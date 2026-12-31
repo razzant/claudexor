@@ -12,11 +12,19 @@ export const WINDOWS_JOB_DESCENDANTS_STOPPED_REASON =
   "Windows Job descendants were stopped after command exit; work may be partial; no environment census";
 
 export const PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE =
-  "Background processes force-stopped at run end";
+  "Background processes force-stopped after command exit";
+
+/** Compact historical timelines retain the title, not the original status phase. */
+export function isProcessScopeDescendantsStoppedTitle(title: unknown): boolean {
+  return (
+    title === PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE ||
+    title === "Background processes force-stopped at run end"
+  );
+}
 
 export const PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT =
   "Background processes started by a command were still running after it exited and were " +
-  "force-stopped at run end; files they were writing may be partial.";
+  "force-stopped; files they were writing may be partial.";
 
 /** The standard `harness.event` status payload emitted before terminal commit. */
 export function processScopeDescendantsStopped() {

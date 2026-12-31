@@ -410,7 +410,7 @@ async function afterFailedPreparation(
   noteCleanupFault(error, left);
   const stopped = unconfirmed !== undefined || error instanceof PreparationStopped;
   if (
-    (stopped && left instanceof PreparationHeld) ||
+    ((stopped || jobUnconfirmed) && left instanceof PreparationHeld) ||
     (stopped && left instanceof PreparationCleanupFailed)
   ) {
     // The stop's own facts, when the record could not take them (no read was made).
@@ -506,12 +506,14 @@ export async function purgeThreadWorktree(
     repository = null,
     recordRepository = async () => {},
     quiet,
+    runCleanup,
   }: {
     worktreeRecorded?: boolean;
     repository?: PurgeRepositoryRecord | null;
     recordRepository?: (repository: PurgeRepositoryRecord) => Promise<void>;
     /** The release criterion of an unfinished preparation (see ensureThreadWorktree). */
     quiet?: PreparationQuietRead;
+    runCleanup?: PreparationCleanupRunner;
   } = {},
 ): Promise<string | null> {
   if (!/^[A-Za-z0-9._-]+$/.test(threadId) || threadId === "." || threadId === "..") {
@@ -540,18 +542,25 @@ export async function purgeThreadWorktree(
     await releaseThreadPreparation(projectRoot, prepared, quiet, {
       repository,
       recordRepository: keep,
+      runCleanup,
     });
-  const owner = await resolveThreadRepository(
-    projectRoot,
-    path,
-    threadId,
-    repository,
-    worktreeRecorded,
-  );
-  if (owner !== null) {
+  let gitDir: string | null = null;
+  const removeGitState: Parameters<PreparationCleanupRunner>[0] = async (_marker, noteFolder) => {
+    const owner = await resolveThreadRepository(
+      projectRoot,
+      path,
+      threadId,
+      repository,
+      worktreeRecorded,
+    );
+    if (owner === null) return;
+    await noteFolder?.(owner.gitDir);
+    gitDir = owner.gitDir;
     await worktreeRemoveRegistered(owner.gitDir, path, () => keep(owner));
     await branchDeleteIfPresent(owner.gitDir, `claudexor/thread-${threadId}`, () => keep(owner));
-  }
+  };
+  if (runCleanup) await runCleanup(removeGitState, [projectRoot, path, repository?.gitDir ?? ""]);
+  else await removeGitState();
   rmSync(threadDir, { recursive: true, force: true });
-  return owner?.gitDir ?? null;
+  return gitDir;
 }

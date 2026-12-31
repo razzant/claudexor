@@ -299,7 +299,10 @@ export async function releaseRetainedEnvelope(
  * orphan the sweeper disposes as before. What cannot be read or compared throws:
  * the sweeper keeps it and asks again at the next start.
  */
-export async function recoverOrphanCustody(base: string): Promise<"kept" | "retained" | null> {
+export async function recoverOrphanCustody(
+  base: string,
+  compare: typeof envelopeTreeChanged = envelopeTreeChanged,
+): Promise<"kept" | "retained" | null> {
   // Strict: a record that cannot be read may name the only copy, and `null` disposes.
   const custody = readEnvelopeCustodyStrict(base);
   if (!custody) return null;
@@ -319,7 +322,7 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
   if (!present(custody.holder_run_dir)) return null;
   const session = holderSession(custody.holder_run_dir);
   if (!session.found) {
-    const changed = await envelopeTreeChanged(custody.envelope);
+    const changed = await compare(custody.envelope);
     // A clone borrows its objects from the project: with that disk away Git cannot
     // answer, and a tree nobody could compare may hold the run's only edits.
     if (changed === null && present(custody.envelope.worktree_path))

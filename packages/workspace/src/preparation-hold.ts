@@ -46,6 +46,7 @@ import { removeTree, writeTextAsync } from "@claudexor/util";
 import { git, terminationDisclosure } from "./git-run.js";
 import type { TerminationDisclosure, UnconfirmedTermination } from "./git-run.js";
 import { worktreeRegistered } from "./git.js";
+import { noteCleanupFault } from "./cleanup-fault.js";
 
 export const PREPARATION_RECORD = "preparation.json";
 
@@ -96,12 +97,7 @@ export interface ThreadPreparationRecord {
   cleanup_basis?: { generation: string; basis: "platform_limit" | "handover" };
 }
 
-/**
- * A stopped preparation's resources are held until their end is proven:
- * retryable later. Its context discloses the hold in the shape every
- * preparation stop uses: `termination_unconfirmed` (why, and which process
- * groups), `held` (the addresses kept) and `preparation` (the record's facts).
- */
+/** A retryable hold with the stopped processes, addresses and record facts. */
 export class PreparationHeld extends WorkspaceError {
   readonly code = "termination_unconfirmed";
   readonly status = 409;
@@ -135,13 +131,7 @@ export class PreparationHeld extends WorkspaceError {
   }
 }
 
-/**
- * An end or successful handover was accepted, but cleanup failed. The record
- * keeps the tree unready: this is a removal fault, not a new process claim.
- * The next changing turn or purge reads again and retries. Apply, read-only
- * turns and file reads release nothing: `cleanup_error` is the last saved
- * fault, not a fresh process read.
- */
+/** An accepted cleanup failed. The saved fault is not a fresh process read. */
 export class PreparationCleanupFailed extends WorkspaceError {
   readonly code = "preparation_cleanup_failed";
   readonly status = 409;
@@ -163,9 +153,7 @@ export class PreparationCleanupFailed extends WorkspaceError {
   }
 }
 
-/** An accepted cleanup step failed: the fault is kept at the record
- * once (rewritten only when its text changes; the same fault may refuse that write
- * too, and the refusal still names it), and the typed refusal is returned to throw. */
+/** Keep a changed cleanup fault on record and name it even if the write fails. */
 function cleanupFailed(
   tree: string,
   record: ThreadPreparationRecord | null,
@@ -361,17 +349,8 @@ export function afterDirectExit(
   void termination.directExit.then(later, () => {});
 }
 
-/**
- * One release for creator, Retry, next turn and purge. A fresh read or current
- * child can hold it; without proof, only a bound operator confirmation or saved
- * ordinary cleanup/handover decision authorizes retry. `complete` or the absence
- * of a hold alone never authorizes it. A new generation cannot inherit a basis.
- * Complete/early records go alone. Otherwise: own registration, tree, branch
- * still at its recorded tip, record last. Before losing .git, save its resolved
- * owner in preparation and purge. Failures after an established end or handover
- * are `PreparationCleanupFailed`; a platform-limit cleanup failure stays held,
- * retaining its basis but never claiming a proven end. `none`: no record.
- */
+/** Shared release: fresh read and generation-bound authority first; remove only
+ * owned Git state before the record. Complete/early records release alone. */
 export async function releaseThreadPreparation(
   projectRoot: string,
   tree: string,
@@ -404,28 +383,33 @@ export async function releaseThreadPreparation(
     savedCleanup: continued !== undefined,
   });
   if (!decision.release) throw heldRefusal(tree, record, decision);
+  const prior = record;
+  const cleanupBasis =
+    decision.basis === "platform_limit" && continued === undefined
+      ? { generation: threadGeneration(record), basis: "platform_limit" as const }
+      : record.cleanup_basis;
+  let replacedScope = false;
+  const saveBasis = () => {
+    if (cleanupBasis === record.cleanup_basis) return;
+    const next = { ...record, cleanup_basis: cleanupBasis };
+    writeThreadPreparation(next);
+    record = next;
+  };
   try {
-    if (decision.basis === "platform_limit" && continued === undefined) {
-      record = {
-        ...record,
-        cleanup_basis: { generation: threadGeneration(record), basis: "platform_limit" },
-      };
-      writeThreadPreparation(record);
-    }
-    if (record.complete === true) {
+    if (record.complete || record.early) {
+      saveBasis();
       unlinkSync(recordPath);
-      return "completed";
+      if (record.early) removeEmptyDir(dirname(tree));
+      return record.complete ? "completed" : "released";
     }
-    if (record.early === true) {
-      unlinkSync(recordPath);
-      removeEmptyDir(dirname(tree));
-      return "released";
-    }
-    const cleanup = async (cleanupMarker?: string) => {
+    const cleanup: Parameters<PreparationCleanupRunner>[0] = async (cleanupMarker, noteFolder) => {
       if (cleanupMarker && record.scope?.marker !== cleanupMarker) {
-        record = { ...record, scope: { marker: cleanupMarker } };
-        writeThreadPreparation(record);
-      }
+        const { operator_release, cleanup_basis, cleanup_error, ...current } = record;
+        const next = { ...current, scope: { marker: cleanupMarker } };
+        writeThreadPreparation(next);
+        record = next;
+        replacedScope = true;
+      } else saveBasis();
       const repository = await resolveThreadRepository(
         projectRoot,
         tree,
@@ -434,6 +418,7 @@ export async function releaseThreadPreparation(
         record.own_registration === true || !!record.own_branch,
       );
       if (repository !== null) {
+        await noteFolder?.(repository.gitDir);
         if (
           record.repository?.gitDir !== repository.gitDir ||
           record.repository.identity !== repository.identity
@@ -461,23 +446,32 @@ export async function releaseThreadPreparation(
       // A new cleanup hold supersedes even a confirmation in the same millisecond.
       const { operator_release, cleanup_basis, cleanup_error, ...current } = record;
       record = { ...current, held: heldFrom({ reason: "scope_unsettled", groups: [] }) };
+    } else {
+      const limited =
+        decision.basis === "platform_limit" ||
+        (decision.basis === "saved_cleanup" && continued === "platform_limit");
+      if (replacedScope) {
+        const operator_release = prior.operator_release;
+        record = { ...record, operator_release, cleanup_basis: cleanupBasis };
+      }
+      if (!limited) throw cleanupFailed(tree, record, fault);
+    }
+    if (unconfirmedJob || replacedScope) {
       try {
         writeThreadPreparation(record);
-      } catch {
-        /* keep last durable record */
+      } catch (writeError) {
+        noteCleanupFault(fault, writeError);
       }
     }
-    const limited =
-      decision.basis === "platform_limit" ||
-      (decision.basis === "saved_cleanup" && continued === "platform_limit");
-    if (!unconfirmedJob && !limited) throw cleanupFailed(tree, record, fault);
     const text = fault instanceof Error ? fault.message : String(fault);
     const held = withoutCleanupError(record);
-    throw new PreparationHeld(
+    const refusal = new PreparationHeld(
       `the thread worktree ${tree} could not be released (${text}) and the end of what its unfinished preparation started cannot be read`,
       { ...heldFacts(tree, held), unresolved: [...decision.unproven, text] },
       holdCause(held),
     );
+    noteCleanupFault(refusal, fault);
+    throw refusal;
   }
 }
 
@@ -563,7 +557,10 @@ export function writeAtomic(path: string, value: unknown): void {
 export function confirmThreadRelease(
   projectRoot: string,
   tree: string,
-  input: ConfirmationInput & { quiet?: PreparationQuietRead },
+  input: ConfirmationInput & {
+    quiet?: PreparationQuietRead;
+    runCleanup?: PreparationCleanupRunner;
+  },
 ): Promise<ConfirmationOutcome> {
   const quiet = input.quiet ?? ((facts) => preparationQuiet(facts));
   return confirmPreparationRelease<ThreadPreparationRecord>(input, {
@@ -586,7 +583,9 @@ export function confirmThreadRelease(
     },
     release: async () => {
       try {
-        const done = await releaseThreadPreparation(projectRoot, tree, quiet);
+        const done = await releaseThreadPreparation(projectRoot, tree, quiet, {
+          runCleanup: input.runCleanup,
+        });
         return done === "none" ? "released" : done;
       } catch (error) {
         if (error instanceof PreparationHeld) return "held";

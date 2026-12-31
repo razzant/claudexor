@@ -3,7 +3,7 @@ import {
   isTerminalLifecycle,
   acceptedReceiptMetadata,
   PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
-  PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE,
+  isProcessScopeDescendantsStoppedTitle,
   WINDOWS_JOB_DESCENDANTS_STOPPED_REASON,
   taskGroupReceiptMetadata,
   type ModeKind,
@@ -85,7 +85,7 @@ function terminalProcessScopeWarningLines(detail: Record<string, unknown> | null
       (row["textKind"] ?? null) === null &&
       (row["toolName"] ?? null) === null &&
       row["severity"] === "warning" &&
-      row["title"] === PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE
+      isProcessScopeDescendantsStoppedTitle(row["title"])
     );
   }) as Record<string, unknown> | undefined;
   if (!hit) return [];

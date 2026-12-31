@@ -8009,6 +8009,10 @@ not covered. A zero count proves neither that the intended files were finished n
 that a capture made inside the run was quiescent. In particular a delayed second
 write can be prevented, leaving only the first. The helper reports descendants
 it stopped after root exit during a run or its successful thread preparation.
+Pruning is confirmed only by that helper's own `empty` frame, even if another
+Job in the scope loses supervision. After `empty`, the helper keeps its
+control pipe open until the daemon closes it (bounded, with no live target),
+so a racing Stop cannot discard the final proof.
 `final/process_scope.yaml` records that work may be partial, alongside any
 unconfirmed run Job in `completeness_reason`. Right before
 deferred terminal commit the run emits one best-effort engine-owned
@@ -8036,9 +8040,10 @@ Job protection. Windows waits for the index write covering each execution root
 and copy before launching there, including concurrent starts and retries.
 Direct admission probes get their own short scope. A thread's Git preflight,
 checkout and final HEAD read share one scope even on a reused tree.
-Failed checkout cleanup gets a separate Job. An unconfirmed end keeps
-`preparation.json` under `scope_unsettled` even if Git failed too. A ticket
-clearing later cannot restore the previous cleanup authorization.
+Failed checkout cleanup (turn, explicit release or purge retry) and startup
+comparison of a crashed copy each get a short placed Job. Completion-only
+release and capsule-backed recovery need no Git. The cleanup marker invalidates
+the previous release basis before Git; clearing a ticket cannot restore it.
 Both isolated-thread auto-init (`beforeProjectMutation`, pre-binding 409
 `workspace_still_in_use`) and fresh-envelope auto-init (`beforeAutoInit`,
 post-binding `workspace_unavailable` forwarding typed `requiredActions`) recheck

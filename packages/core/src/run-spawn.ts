@@ -129,7 +129,14 @@ export async function withinTerminalJobs<T>(
     await prior.terminal.open(marker, placed);
   }
   try {
-    await openWindowsJobs(marker, prior.directory, prior.active, prior.boot, prior.terminal);
+    await openWindowsJobs(
+      marker,
+      prior.directory,
+      prior.active,
+      prior.boot,
+      prior.terminal,
+      prior.onLoss,
+    );
   } catch (error) {
     if (placed.length > 0 && prior.terminal)
       await prior.terminal.finish(marker, true).catch(() => {});

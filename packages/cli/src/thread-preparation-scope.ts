@@ -21,6 +21,7 @@
 import { join } from "node:path";
 import { daemonDir } from "@claudexor/daemon";
 import {
+  GitInitializationError,
   noteCleanupFault,
   PreparationHeld,
   probeGitCapability,
@@ -140,13 +141,17 @@ export function threadPreparationScope(
           let failed = false;
           let workError: unknown;
           try {
-            await withinRunScope(cleanupMarker, () => work(cleanupMarker));
+            await withinRunScope(cleanupMarker, () =>
+              work(cleanupMarker, (folder) => index.recordFolder(cleanupMarker, folder)),
+            );
           } catch (error) {
             failed = true;
             workError = error;
           }
           const outcome = await index.settle(cleanupId, cleanupMarker).catch((cause: unknown) => {
-            throw new Error(WINDOWS_JOB_UNCONFIRMED, { cause });
+            const refusal = new Error(WINDOWS_JOB_UNCONFIRMED, { cause });
+            if (failed) noteCleanupFault(refusal, workError);
+            throw refusal;
           });
           if (outcome.prunedDescendants) pruned = true;
           // A concurrent Git failure cannot authorize a later platform-limit
@@ -186,6 +191,8 @@ function jobHold(error?: unknown): PreparationHeld {
     { reason: "scope_unsettled", groups: [] },
   );
   if (error instanceof Error) held.message = `${error.message}. ${held.message}`;
+  if (error instanceof GitInitializationError)
+    held.context.project_git_initialization = error.context.project_git_initialization;
   noteCleanupFault(held, error);
   return held;
 }

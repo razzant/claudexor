@@ -41,9 +41,9 @@ vi.mock("node:fs", async (original) => {
   };
 });
 
-async function fixture() {
-  const marker = mintRunScopeMarker();
-  await openWindowsJobs(marker, tmpdir());
+async function fixture(existing?: string) {
+  const marker = existing ?? mintRunScopeMarker();
+  if (!existing) await openWindowsJobs(marker, tmpdir());
   const scope = windowsJobScope(marker)!;
   const commands: string[] = [];
   const control = new Duplex({
@@ -66,7 +66,7 @@ async function fixture() {
     control.destroy();
     stdout.destroy();
     stderr.destroy();
-    await settleWindowsJobs(marker, 0);
+    if (!existing) await settleWindowsJobs(marker, 0);
   });
   const launch = vi.fn(() => helper as unknown as ChildProcess);
   const launched = vi.fn();
@@ -219,7 +219,7 @@ it("drains both pipes after exit even when control is lost before empty", async 
 });
 
 it("shares in-flight settlement across concurrent callers and forwards pruned", async () => {
-  const { marker, spawn, frame, control } = await fixture();
+  const { marker, spawn, frame, control, commands } = await fixture();
   const child = spawn();
   child.on("error", () => {});
   await frame("ready");
@@ -232,10 +232,31 @@ it("shares in-flight settlement across concurrent callers and forwards pruned", 
   await frame("pruned");
   await frame("empty");
   expect(await Promise.all([first, second])).toEqual([true, true]);
+  expect(control.destroyed).toBe(true);
+  expect(commands).toContain("S");
   expect(prunedA).toHaveBeenCalledTimes(1);
   expect(prunedB).toHaveBeenCalledTimes(1);
   control.destroy();
 });
+
+it.each([false, true])(
+  "keeps only confirmed pruning when another Job is lost (%s)",
+  async (confirmed) => {
+    const first = await fixture();
+    const second = await fixture(first.marker);
+    first.spawn();
+    second.spawn();
+    await first.frame("ready\nstarted 202\nexit 0\npruned");
+    await second.frame("ready\nstarted 203\nexit 0\npruned");
+    if (confirmed) await first.frame("empty");
+    else first.control.destroy();
+    second.control.destroy();
+    await setImmediate();
+    const onPruned = vi.fn();
+    expect(await settleWindowsJobs(first.marker, 0, onPruned)).toBe(false);
+    expect(onPruned).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+  },
+);
 
 it("registers and retires placed terminal Jobs before launch and after settlement", async () => {
   const marker = mintRunScopeMarker();

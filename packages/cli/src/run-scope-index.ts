@@ -57,6 +57,7 @@ import { daemonDir, logPath } from "@claudexor/daemon";
 import { logLine } from "./log-line.js";
 import { ScopeSeeds } from "./run-scope-seeds.js";
 import { WindowsJobScopeBridge } from "./windows-job-reuse.js";
+import { threadPreparationScope } from "./thread-preparation-scope.js";
 import type { WindowsJobSweepCheck } from "./orphan-sweeper.js";
 
 export const RUN_SCOPE_INDEX_FILE = "run-scopes.json";
@@ -353,8 +354,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     const outcome = await (entry
       ? reapRow(entry, this.reap, options)
       : this.reap({ marker, ...options }));
+    if (pruned) outcome.prunedDescendants = true;
     if (pruned && jobsEmpty) {
-      outcome.prunedDescendants = true;
       outcome.completenessReason = WINDOWS_JOB_DESCENDANTS_STOPPED_REASON;
     } else if (!jobsEmpty) {
       outcome.incomplete = true;
@@ -519,7 +520,11 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return this.winJobs?.pendingOutsideActive();
   }
   async windowsJobCheck(): Promise<WindowsJobSweepCheck | undefined> {
-    return this.winJobs?.sweepCheck();
+    if (!this.winJobs) return undefined;
+    return {
+      ...(await this.winJobs.sweepCheck()),
+      runComparison: threadPreparationScope(this, "orphan-recovery").runCleanup,
+    };
   }
   windowsJobsDir(): string | undefined {
     return this.winJobs?.directory;

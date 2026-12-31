@@ -28,6 +28,7 @@ import {
   processBirthReader,
 } from "./lib/win32-observed-processes.mjs";
 import { jobTicketName } from "../packages/core/dist/windows-job-ticket.js";
+import { helperPath } from "../packages/core/dist/windows-run-job.js";
 import {
   mintRunScopeMarker,
   openWindowsJobs,
@@ -263,6 +264,58 @@ async function startRun(api, path, body, label) {
   });
 }
 
+/** Stop racing a settled command must still be writable until the reader closes. */
+async function checkFinalFrameHandoff(root, env) {
+  const ticket = join(root, jobTicketName(mintRunScopeMarker()));
+  const helper = spawn(
+    helperPath(),
+    ["--run-job", String(process.pid), ticket, "hidden", process.execPath, "-e", "process.exit(0)"],
+    { cwd: root, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "pipe"] },
+  );
+  helper.stdout.resume();
+  helper.stderr.resume();
+  const control = helper.stdio[3];
+  let frames = "",
+    failure;
+  helper.once("error", (error) => {
+    failure = error;
+  });
+  control.on("error", (error) => {
+    failure = error;
+  });
+  control.setEncoding("ascii").on("data", (chunk) => {
+    frames += chunk;
+  });
+  const wait = (label, pattern) =>
+    until(
+      label,
+      () => {
+        if (failure) throw failure;
+        assert.equal(helper.exitCode, null, `helper exited early; frames: ${frames}`);
+        return pattern.test(frames);
+      },
+      5000,
+    );
+  try {
+    await wait("helper ready", /^ready\n/m);
+    control.write("G");
+    await wait("protected process created", /^started \d+\n/m);
+    control.write("R");
+    await wait("command exit and Job empty", /^exit 0\nempty\n/m);
+    assert(!existsSync(ticket));
+    await delay(150);
+    await wait("helper remains connected", /^empty\n/m);
+    await new Promise((ok, fail) => control.write("S", (error) => (error ? fail(error) : ok())));
+  } finally {
+    control.destroy();
+    await until(
+      "helper exits after reader closes",
+      () => !helper.pid || helper.exitCode !== null,
+      5000,
+    );
+  }
+}
+
 async function exercise(root) {
   let sandbox;
   try {
@@ -321,6 +374,7 @@ async function exercise(root) {
   const dirs = [];
   let originals = [];
   try {
+    await checkFinalFrameHandoff(root, env);
     await start();
     const thread = await api("/threads", {
       scope: { kind: "project", root: repo },
@@ -474,7 +528,7 @@ async function exercise(root) {
                 row.harnessId === null &&
                 row.attemptId === null &&
                 row.severity === "warning" &&
-                row.title === "Background processes force-stopped at run end" &&
+                row.title === "Background processes force-stopped after command exit" &&
                 /may be partial/i.test(row.detail ?? ""),
             ),
             `success: missing pruned-descendants warning in timeline`,
@@ -803,6 +857,17 @@ async function exercise(root) {
     } finally {
       await settleWindowsJobs(refusalMarker, 5000);
     }
+  } catch (error) {
+    const log = join(config, "daemon", "claudexord.log");
+    if (existsSync(log))
+      for (const line of read(log).split("\n")) {
+        const detail =
+          /Windows Job supervision: (native fault \d+|control protocol failure|control I\/O failure before empty|control closed before empty)/.exec(
+            line,
+          );
+        if (detail) console.error(detail[0]);
+      }
+    throw error;
   } finally {
     if (daemon?.pid && daemon.exitCode === null && daemon.signalCode === null) await killDaemon();
     for (const dir of dirs) writeFileSync(join(dir, "cleanup"), "");

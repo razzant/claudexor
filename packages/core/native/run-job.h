@@ -67,6 +67,22 @@ static DWORD job_permission(HANDLE parent, HANDLE pipe, char expected) {
   }
 }
 
+/* Stop can race delivery of `empty`. Hold the channel until the daemon reads
+ * that frame and closes its end. The Job and ticket are already settled. */
+static void job_wait_for_control_close(HANDLE parent, HANDLE pipe) {
+  ULONGLONG start = GetTickCount64();
+  while (GetTickCount64() - start < JOB_HANDSHAKE_MS) {
+    DWORD pending = 0;
+    if (!PeekNamedPipe(pipe, NULL, 0, NULL, &pending, NULL)) return;
+    if (pending != 0) {
+      char command;
+      DWORD bytes;
+      if (!ReadFile(pipe, &command, 1, &bytes, NULL) || bytes != 1) return;
+    }
+    if (WaitForSingleObject(parent, JOB_POLL_MS) != WAIT_TIMEOUT) return;
+  }
+}
+
 /* CREATE_NEW and exclusive sharing keep this exact file ours, even across
  * launch errors. Never delete by path, or delete on mere handle closure:
  * helper death must leave the pending record behind. */
@@ -275,7 +291,10 @@ static int run_job(int argc, wchar_t **argv) {
   }
   CloseHandle(child.hProcess);
   if (fault != ERROR_SUCCESS) (void)job_report(pipe, "fault", fault);
-  else if (write_all(pipe, "empty\n", 6)) result = HELPER_EXIT_OK;
+  else if (write_all(pipe, "empty\n", 6)) {
+    result = HELPER_EXIT_OK;
+    job_wait_for_control_close(parent, pipe);
+  }
   goto cleanup;
 
 refused:

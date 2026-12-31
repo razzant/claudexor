@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   isProcessScopeDescendantsStopped,
+  isProcessScopeDescendantsStoppedTitle,
   PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
   PROCESS_SCOPE_DESCENDANTS_STOPPED_TITLE,
   processScopeDescendantsStopped,
@@ -16,6 +17,11 @@ it("builds and recognizes the force-stopped descendants status payload by typed 
     text: PROCESS_SCOPE_DESCENDANTS_STOPPED_TEXT,
   });
   expect(isProcessScopeDescendantsStopped({ ...status, title: "other", text: "other" })).toBe(true);
+  expect(isProcessScopeDescendantsStoppedTitle(status.title)).toBe(true);
+  expect(
+    isProcessScopeDescendantsStoppedTitle("Background processes force-stopped at run end"),
+  ).toBe(true);
+  expect(isProcessScopeDescendantsStoppedTitle("unrelated warning")).toBe(false);
   for (const other of [
     { ...status, type: "message" },
     { ...status, source: "codex" },

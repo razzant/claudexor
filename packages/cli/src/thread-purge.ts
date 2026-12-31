@@ -32,7 +32,7 @@ import {
   type PurgeRepositoryRecord,
 } from "@claudexor/workspace";
 import { daemonRunScopeIndex } from "./run-scope-index.js";
-import { daemonPreparationQuiet } from "./thread-preparation-scope.js";
+import { threadPreparationScope } from "./thread-preparation-scope.js";
 
 /** What the purge obligation keeps of the thread's repository until it clears. */
 export interface ThreadPurgeRepository {
@@ -107,7 +107,8 @@ export function threadPurgeEffect(noProjectRoot: string, laneStores?: LaneCreden
   ): Promise<string[]> => {
     // Startup replays purges before crash GC. Lanes and even a ready tree can
     // lack a preparation marker: leave the deletion obligation open on doubt.
-    if (await daemonRunScopeIndex().hasPendingWindowsJobs())
+    const index = daemonRunScopeIndex();
+    if (await index.hasPendingWindowsJobs())
       throw new Error(`Thread purge deferred: ${WINDOWS_JOB_UNCONFIRMED}`);
     const root = thread.repo?.root ?? noProjectRoot;
     const parents = [join(projectRuntimeDir(root), "lanes")];
@@ -132,11 +133,13 @@ export function threadPurgeEffect(noProjectRoot: string, laneStores?: LaneCreden
         )
       : null;
     if (thread.repo && thread.workspace.mode === "isolated") {
+      const preparation = threadPreparationScope(index, `purge:${thread.id}`);
       const gitDir = await purgeThreadWorktree(thread.repo.root, thread.id, {
         worktreeRecorded: thread.workspace.worktree_path !== null,
         repository: repository?.recorded ?? null,
         recordRepository: repository ? (record) => repository.record(record) : undefined,
-        quiet: daemonPreparationQuiet(daemonRunScopeIndex()),
+        quiet: preparation.quiet,
+        runCleanup: preparation.runCleanup,
       });
       parents.push(join(projectRuntimeDir(thread.repo.root), "threads"));
       if (gitDir)

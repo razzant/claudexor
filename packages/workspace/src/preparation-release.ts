@@ -41,7 +41,10 @@ import type { ThreadPreparationRecord } from "./preparation-hold.js";
 
 /** Cleanup must settle its own commands before releasing the preparation record. */
 export type PreparationCleanupRunner = (
-  work: (marker?: string) => Promise<void>,
+  work: (
+    marker?: string,
+    noteFolder?: (folder: string) => Promise<void> | undefined,
+  ) => Promise<void>,
   folders: readonly string[],
 ) => Promise<void>;
 

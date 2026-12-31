@@ -1,18 +1,6 @@
-/**
- * Held preparation maintenance (#694 r17): inspection after an unproven stop or
- * crash, and explicit release of one resource.
- *
- * The recorded roots supply thread directories (including hidden
- * and purged threads), envelopes, object stores, delegated execution envelopes
- * and the one-shot namespace. Selectors are addresses, not credentials: `locate`
- * resolves them again under current roots, by the discovery rule. Below a runtime
- * root, links, `.` and `..` are refused; the record must be a regular file.
- *
- * Inspection only reads. Release compares the digest and records consent only
- * when needed, under the owner's serialization: thread chain without queued or
- * running turns (read-only and before-run included), envelope turn or prune lock.
- * A saved ordinary basis needs no new consent. Stop, cost and dispatch facts stay.
- */
+/** Held-preparation inspection is read-only. Release resolves the selected
+ * regular record under current roots again, then checks its digest and authority
+ * under the resource's owner. Queued/live turns and links hold the resource. */
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -48,6 +36,7 @@ import {
   type ConfirmationOutcome,
   type EnvelopeOwnerRecord,
   type OperatorReleaseBasis,
+  type PreparationCleanupRunner,
   type PreparationHeldFacts,
   type PreparationQuietRead,
   type StagingOwnerRecord,
@@ -75,6 +64,7 @@ export interface HeldPreparationDeps {
   jobs: () => ReadonlyArray<{ state: string; params?: unknown }>;
   /** The release criterion with the scope index (`daemonPreparationQuiet`). */
   quiet?: PreparationQuietRead;
+  runCleanup?: (threadId: string) => PreparationCleanupRunner | undefined;
   /** The recorded writer's birth reader at this boundary; default: Windows' opt-in reader. */
   readWriter?: ((pid: number) => Promise<ProcessIdentity>) | null;
 }
@@ -126,7 +116,10 @@ export function heldPreparationServices(deps: HeldPreparationDeps) {
         outcome = await serializeThread(selector.id, async () =>
           activeTurn(selector.id)
             ? { outcome: "refused", reasons: ["a turn of this thread is queued or running"] }
-            : confirmThreadRelease(selector.root, where.path, input),
+            : confirmThreadRelease(selector.root, where.path, {
+                ...input,
+                runCleanup: deps.runCleanup?.(selector.id),
+              }),
         );
       } else if (selector.k === "envelope") {
         outcome = await confirmEnvelopeRelease(where.path, input);

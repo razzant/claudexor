@@ -557,7 +557,7 @@ describe("Windows folder identity, aliases, ENOENT and compact warning rules", (
     expect(await sweep2.isBlocked!(folderB)).toBe(false);
   });
 
-  it("sets prunedDescendants only when pruned and confirmed empty", async () => {
+  it("keeps confirmed pruning while another Job leaves the scope unresolved", async () => {
     const root = await mkdtemp(join(tmpdir(), "cx-wj-pruned-"));
     roots.push(root);
     const reapOutcome = (): ScopeReapOutcome => ({
@@ -590,7 +590,7 @@ describe("Windows folder identity, aliases, ENOENT and compact warning rules", (
       .mockResolvedValueOnce({ empty: true, pruned: true });
     try {
       const first = await index.settle("run-unconfirmed", unconfirmed.marker);
-      expect(first.prunedDescendants).toBeUndefined();
+      expect(first.prunedDescendants).toBe(true);
       expect(first.incomplete).toBe(true);
       expect(first.settled).toBe(false);
       expect(first.completeness).toBe("not_provable");

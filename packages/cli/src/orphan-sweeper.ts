@@ -41,6 +41,7 @@ import {
   WorkspaceManager,
   absentPath,
   envelopePreparationVerdict,
+  envelopeTreeChanged,
   hasVerifiedRetainedPointer,
   isReleasedEnvelope,
   processStartTime,
@@ -51,6 +52,7 @@ import {
   recoverOrphanCustody,
   removeReleasedEnvelope,
   type PreparationQuietRead,
+  type PreparationCleanupRunner,
 } from "@claudexor/workspace";
 import {
   canonicalProjectRoot,
@@ -78,6 +80,7 @@ export interface WindowsJobSweepCheck {
   pending: boolean;
   /** Shared folder-disjointness rule: true when a pending ticket may touch `folder`. */
   isBlocked?: (folder: string) => Promise<boolean>;
+  runComparison?: PreparationCleanupRunner;
 }
 
 // Archiving a Windows ticket permits a sweep, not necessarily recovery of
@@ -117,7 +120,13 @@ export async function sweepOrphanWorkspaces(
   const sweep: OrphanSweep = { actions: [], orphans: [] };
   const { actions } = sweep;
   const gaps: string[] = [];
-  const inventory: Inventory = { gaps, holds: deferred, only: !!pending, isBlocked };
+  const inventory: Inventory = {
+    gaps,
+    holds: deferred,
+    only: !!pending,
+    isBlocked,
+    runComparison: typeof pendingJobs === "object" ? pendingJobs.runComparison : undefined,
+  };
   for (const runtime of await occupiedNamespaces(gaps)) {
     // Before anything is read through it.
     const link = namespaceLink(runtime, "workspaces");
@@ -205,11 +214,10 @@ function presentButNotPlainDirectory(path: string): boolean {
   }
 }
 
-interface Inventory {
+interface Inventory extends Pick<WindowsJobSweepCheck, "isBlocked" | "runComparison"> {
   gaps: string[];
   holds: Set<string> | undefined;
   only: boolean;
-  isBlocked?: (folder: string) => Promise<boolean>;
 }
 
 function holdUnrecovered(base: string, { holds, gaps }: Inventory): void {
@@ -339,7 +347,18 @@ async function sweepEnvelope(
     return kept(
       `its stopped preparation may still run (${preparation.reasons.join("; ")})${preparation.operatorMayConfirm ? "; 'claudexor gc preparations' shows it, and releases it once you confirm its processes ended" : ""}`,
     );
-  const held = await recoverOrphanCustody(base);
+  const compare = inventory.runComparison;
+  const held = await recoverOrphanCustody(
+    base,
+    compare &&
+      (async (envelope) => {
+        let changed: boolean | null = null;
+        await compare(async () => {
+          changed = await envelopeTreeChanged(envelope);
+        }, [envelope.worktree_path]);
+        return changed;
+      }),
+  );
   if (held) {
     // A capture-refused source is kept for inspection only, not continuation.
     const purpose =

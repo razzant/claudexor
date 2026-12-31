@@ -334,7 +334,9 @@ export class WindowsJobScopeBridge {
   }
 
   async open(marker: string): Promise<void> {
-    await openWindowsJobs(marker, this.directory, this.active, this.boot, this.terminal);
+    await openWindowsJobs(marker, this.directory, this.active, this.boot, this.terminal, (reason) =>
+      this.deps.log(`Windows Job supervision: ${reason}`),
+    );
     this.active.add(marker);
   }
 

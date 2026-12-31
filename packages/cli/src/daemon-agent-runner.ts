@@ -139,11 +139,11 @@ export function createDaemonAgentRunner(deps: {
       ),
       deferredDefaults,
     };
-    const continuation = continuationForRun(p, deps.commands);
     const mode = p.mode;
     const noProjectAsk = mode === "ask" && p.scope.kind === "none";
     const repoRoot = p.scope.kind === "project" ? p.scope.root : NO_PROJECT_ROOT;
     const runConfig = loadConfig(repoRoot);
+    const continuation = continuationForRun(p, deps.commands, runConfig.trust.access_default);
     if (p.council) assertCouncilWidth(p.n, runtimeConcurrencyCaps.max_council_members);
     if (noProjectAsk) mkdirSync(NO_PROJECT_ROOT, { recursive: true, mode: 0o700 });
     const { threadId, turnId } = threads.assertKnownIds(p.threadId, p.turnId);

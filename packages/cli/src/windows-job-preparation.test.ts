@@ -44,6 +44,7 @@ import {
   readThreadPreparation,
   recordDigest,
   threadPreparationRecordPath,
+  threadGeneration,
   writeThreadPreparation,
 } from "@claudexor/workspace";
 import { runStartupCrashGc } from "./daemon-lifecycle.js";
@@ -64,6 +65,7 @@ import {
 } from "./thread-preparation-scope.js";
 import { threadPurgeEffect } from "./thread-purge.js";
 import { WindowsJobScopeBridge } from "./windows-job-reuse.js";
+import { heldPreparationServices } from "./held-preparations.js";
 
 const marker = mintRunScopeMarker();
 const reason = "Windows Job termination not confirmed";
@@ -109,6 +111,20 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   }, 0);
+
+  it("withdraws an ordinary Windows scope if its index cannot be written", async () => {
+    const blocked = join(root, "not-a-directory");
+    writeFileSync(blocked, "block index writes");
+    const index = new DaemonRunScopeIndex({
+      path: join(blocked, "index.json"),
+      windowsJobs: jobs,
+      roots: () => [],
+    });
+    const abortOpen = vi.spyOn(WindowsJobScopeBridge.prototype, "abortOpen");
+    await expect(index.open("ordinary-run")).rejects.toThrow();
+    expect(abortOpen).toHaveBeenCalledOnce();
+    expect(index.list()).toEqual([]);
+  });
 
   it("keeps a completed tree held; neither a missing index row nor confirmation frees a pending Job", async () => {
     const quiet = preparationQuietFor({ list: () => [] }, jobs);
@@ -409,8 +425,29 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     vi.spyOn(daemonRunScopeIndex(), "hasPendingWindowsJobs").mockImplementation(() =>
       next.hasPendingWindowsJobs(),
     );
-    const remove = await runStartupCrashGc({ daemonDir: root, runScopes: next });
-    await remove(new AbortController().signal);
+    const comparisons: Array<{ marker?: string; folders?: string[] }> = [];
+    const stopObserving = observeRunOwnedLaunches(({ args, marker }) => {
+      if (args.includes("status"))
+        comparisons.push({
+          marker,
+          folders: next.list().find((row) => row.marker === marker)?.folders,
+        });
+    });
+    try {
+      const remove = await runStartupCrashGc({ daemonDir: root, runScopes: next });
+      await remove(new AbortController().signal);
+    } finally {
+      stopObserving();
+    }
+    expect(comparisons).toHaveLength(2);
+    for (const env of [envB, envBClean]) {
+      const paths = [env.worktree_path, realpathSync.native(env.worktree_path)];
+      expect(
+        comparisons.some(
+          ({ marker, folders }) => marker && folders?.some((f) => paths.includes(f)),
+        ),
+      ).toBe(true);
+    }
 
     // Project B Continue recovers its edited copy on the same boot.
     const resume = (id: string, dir: string, repo: string) =>
@@ -867,12 +904,21 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
       return origSettle(runId, m);
     });
     try {
+      const service = heldPreparationServices({
+        roots: () => ({ projects: () => [project], execution: () => [] }),
+        jobs: () => [],
+        readWriter: null,
+        quiet: prepOk.quiet,
+        runCleanup: () => prepOk.runCleanup,
+      });
+      const [held] = (await service.heldPreparations()).preparations;
+      expect(held?.path).toBe(clean.target);
       await expect(
-        releaseThreadPreparation(project, clean.target, prepOk.quiet, {
-          platformLimit: true,
-          runCleanup: prepOk.runCleanup,
-        }),
-      ).resolves.toBe("released");
+        service.releasePreparation(
+          { selector: held!.selector, digest: held!.digest, confirm_processes_ended: true },
+          (_threadId, work) => work(),
+        ),
+      ).resolves.toMatchObject({ outcome: "released" });
     } finally {
       stopObserving();
       settleSpy.mockRestore();
@@ -888,6 +934,31 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
       true,
     );
     expect(existsSync(threadPreparationRecordPath(clean.target))).toBe(false);
+
+    const purgeId = "th-cleanup-purge";
+    const purge = makeHeldWorktree(purgeId);
+    const recorded = readThreadPreparation(purge.target)!;
+    writeThreadPreparation({
+      ...recorded,
+      cleanup_basis: { generation: threadGeneration(recorded), basis: "platform_limit" },
+    });
+    vi.spyOn(scopes, "daemonRunScopeIndex").mockReturnValue(index);
+    const purgeGit: Array<{ args: readonly string[]; marker?: string }> = [];
+    const observePurge = observeRunOwnedLaunches(({ args, marker }) =>
+      purgeGit.push({ args, marker }),
+    );
+    try {
+      await threadPurgeEffect(project)({
+        id: purgeId,
+        repo: { root: project },
+        workspace: { mode: "isolated", worktree_path: purge.target },
+      } as Thread);
+    } finally {
+      observePurge();
+    }
+    expect(purgeGit.some(({ args }) => args.includes("update-ref"))).toBe(true);
+    expect(purgeGit.every(({ marker }) => marker)).toBe(true);
+    expect(existsSync(purge.target)).toBe(false);
 
     // 2) Negative control: unconfirmed cleanup settlement keeps preparation.json held with the
     //    cleanup scope's marker, blocks project A & tree, and does not block unrelated project B.
@@ -948,15 +1019,30 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     // saved platform-limit decision, even on an immediate retry.
     const both = makeHeldWorktree("th-cleanup-both");
     const quiet = async () => ({ status: "quiet" as const, unproven: "no census" });
+    const bothPath = threadPreparationRecordPath(both.target);
+    const before = readThreadPreparation(both.target)!;
+    writeThreadPreparation({
+      ...before,
+      cleanup_basis: { generation: threadGeneration(before), basis: "platform_limit" },
+    });
     const lost = vi
       .spyOn(WindowsJobScopeBridge.prototype, "settle")
       .mockImplementationOnce(async (m) => {
         await settleWindowsJobs(m, 5000);
+        cleanupMarker = m;
+        writeFileSync(join(jobs, `${m}.fixture.pending`), "");
         return { empty: false, pruned: false };
       });
     const stop = observeRunOwnedLaunches(({ args }) => {
       if (args.includes("remove")) throw new Error("Git cleanup failed");
     });
+    const rename = fs.renameSync;
+    const rejectHold = vi.spyOn(fs, "renameSync").mockImplementation((src, dest) => {
+      if (dest === bothPath && readFileSync(src, "utf8").includes('"scope_unsettled"'))
+        throw new Error("Cannot write hold");
+      rename(src, dest);
+    });
+    syncBuiltinESMExports();
     try {
       await expect(
         releaseThreadPreparation(project, both.target, quiet, {
@@ -967,8 +1053,14 @@ describe("Windows Job preparation and cleanup without a surviving PID", () => {
     } finally {
       stop();
       lost.mockRestore();
+      rejectHold.mockRestore();
+      syncBuiltinESMExports();
     }
-    expect(readThreadPreparation(both.target)?.held?.reason).toBe("scope_unsettled");
+    const last = readThreadPreparation(both.target);
+    expect(last?.scope?.marker).toBe(cleanupMarker);
+    expect(last?.held).toBeUndefined();
+    expect(last?.cleanup_basis).toBeUndefined();
+    rmSync(join(jobs, `${cleanupMarker}.fixture.pending`));
     await expect(releaseThreadPreparation(project, both.target, quiet)).rejects.toMatchObject({
       context: { release_requires: "operator_confirmation" },
     });
