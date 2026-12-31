@@ -19,12 +19,21 @@ import {
 
 export const QUOTA_POLL_INTERVAL_MS = 60_000;
 
+/** In-process source evidence, dropped before resource merge and publication. */
+export type QuotaResourcePoll = AccountResourceObservation & {
+  /** In parsed grant order. usable_now alone cannot distinguish a paused
+   * grant from one waiting for a limit. */
+  claude_active_grants?: boolean[];
+  /** May disprove a binding on failure or match it on an unchanged legacy read. */
+  codex_precheck_digest?: string | null;
+};
+
 /** One refresh cycle's fruit: the snapshots a source observed, plus the typed
  * absences it CLAIMS for subjects it tried and could not observe. Absence is
  * stated by the source, never inferred from an empty snapshot list. */
 export interface QuotaRefreshResult {
   snapshots: QuotaSnapshot[];
-  resources?: AccountResourceObservation[];
+  resources?: QuotaResourcePoll[];
   absences?: QuotaAbsence[];
   /** In-process binding of a named, authenticated Codex poll; never journaled or published. */
   codexCreditPayers?: {

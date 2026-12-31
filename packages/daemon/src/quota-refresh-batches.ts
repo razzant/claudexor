@@ -1,24 +1,25 @@
 import {
   AccountResourceObservation,
+  AccountResetGrant,
+  ContentHash,
   QuotaSnapshot as QuotaSnapshotSchema,
   QuotaAbsence as QuotaAbsenceSchema,
   accountResourceSourceHarnesses,
-  type QuotaSnapshot,
-  type QuotaAbsence,
   type AccountResourceTarget,
 } from "@claudexor/schema";
 import type { QuotaRefreshResult } from "./quota-poll-lanes.js";
 import { resourceKey } from "./quota-resources.js";
+
+const resourcePoll = AccountResourceObservation.extend({
+  claude_active_grants: AccountResetGrant.shape.usable_now.unwrap().array().optional(),
+  codex_precheck_digest: ContentHash.regex(/^sha256:[a-f0-9]{64}$/).nullish(),
+});
+
 export function validatedRefreshBatches(
   settled: PromiseSettledResult<QuotaRefreshResult>[],
   target?: AccountResourceTarget,
 ) {
-  const batches: Array<{
-    snapshots: QuotaSnapshot[];
-    absences: QuotaAbsence[];
-    resources: AccountResourceObservation[];
-    codexCreditPayers: NonNullable<QuotaRefreshResult["codexCreditPayers"]>;
-  } | null> = [];
+  const batches: Array<Required<QuotaRefreshResult> | null> = [];
   const failures: string[] = [];
   // Validate EVERY fulfilled source batch before the first durable write.
   // Declaration order below, not completion order, remains the deterministic
@@ -35,7 +36,7 @@ export function validatedRefreshBatches(
           (row) => !target || (target.harness === "codex" && row.profileId === target.profile_id),
         ),
         resources: (result.value.resources ?? [])
-          .map((value) => AccountResourceObservation.parse(value))
+          .map((value) => resourcePoll.parse(value))
           .filter((value) => !target || resourceKey(value.target) === resourceKey(target)),
         snapshots: result.value.snapshots
           .filter(

@@ -20,6 +20,7 @@ import {
 } from "@claudexor/config";
 import { defaultNativeClaudeConfigDir } from "@claudexor/harness-claude";
 import { defaultNativeCodexHome } from "@claudexor/harness-codex";
+import { GlobalConfig } from "@claudexor/schema";
 import { laneHomeDir } from "@claudexor/workspace";
 import { noProjectRepoRoot, projectRuntimeDir } from "@claudexor/util";
 import {
@@ -365,6 +366,42 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     expect(existsSync(rowLane)).toBe(false);
   });
 
+  it.each(["allowlist", "replacement"])(
+    "preserves account policy on rollback conflict (%s)",
+    (conflict) => {
+      seedCodexLogin();
+      const { stores, calls } = stubStores();
+      runAccountsUnifiedMigration(stores);
+      const row = registryRows()[0]!;
+      const other = { ...row, isolation_locator: join(configDir, "other") };
+      const { config: before } = updateGlobalConfig((cfg) =>
+        GlobalConfig.parse({
+          ...cfg,
+          credential_profiles:
+            conflict === "replacement" ? [other] : [row, { ...other, profile_id: "other" }],
+          harnesses: {
+            codex: {
+              profile_policy: {
+                rotation_eligible: [row.profile_id],
+                accounts: { [row.profile_id]: { role: "reserve" } },
+              },
+            },
+          },
+        }),
+      );
+      const record = readAccountsMigrationFile();
+      const removed = [...calls.removedSubjects];
+      expect(() => rollbackAccountsUnifiedMigration(stores, "codex")).toThrow(
+        conflict === "replacement" ? /another registration/ : /rotation_eligible/,
+      );
+      expect(loadConfig(noProjectRepoRoot()).global.harnesses).toEqual(before.harnesses);
+      expect(registryRows()).toEqual(before.credential_profiles);
+      expect(readAccountsMigrationFile()).toEqual(record);
+      expect(calls.rolledBack).toEqual([]);
+      expect(calls.removedSubjects).toEqual(removed);
+    },
+  );
+
   it("case 10 (rollback): the row leaves the registry, its enabled state returns to the mirror, and the record clears", () => {
     seedCodexLogin();
     const { stores, calls } = stubStores();
@@ -381,18 +418,36 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     updateAccountCreditGrants(() => [grant]);
     // Disable the migrated row the unified way first, so rollback must carry
     // that state back onto the deprecated key.
-    updateGlobalConfig((config) => ({
-      ...config,
-      credential_profiles: config.credential_profiles.map((p) =>
-        p.profile_id === "codex-default" ? { ...p, enabled: false } : p,
-      ),
-    }));
+    updateGlobalConfig((config) =>
+      GlobalConfig.parse({
+        ...config,
+        harnesses: {
+          ...config.harnesses,
+          codex: {
+            ...config.harnesses.codex,
+            profile_policy: {
+              accounts: { "codex-default": { role: "manual" } },
+              rotation_eligible: ["codex-default"],
+              prioritize_expiring_bonus: true,
+            },
+          },
+        },
+        credential_profiles: config.credential_profiles.map((p) =>
+          p.profile_id === "codex-default" ? { ...p, enabled: false } : p,
+        ),
+      }),
+    );
     const receipts = rollbackAccountsUnifiedMigration(stores);
     expect(receipts.map((r) => [r.harness_id, r.row_id])).toEqual([["codex", "codex-default"]]);
     expect(registryRows()).toEqual([]);
     expect(readAccountCreditGrants()).toEqual([]);
     const cfg = loadConfig(noProjectRepoRoot()).global;
     expect(cfg.harnesses["codex"]?.native_credentials_enabled).toBe(false);
+    expect(cfg.harnesses.codex?.profile_policy).not.toHaveProperty("accounts");
+    expect(cfg.harnesses.codex?.profile_policy).toMatchObject({
+      rotation_eligible: [],
+      prioritize_expiring_bonus: true,
+    });
     expect(readAccountsMigrationFile()).toEqual({});
     expect(calls.rolledBack).toEqual([{ harness: "codex", rowId: "codex-default" }]);
     expect(calls.removedSubjects.at(-1)).toEqual({ harness: "codex", subjectId: "codex-default" });

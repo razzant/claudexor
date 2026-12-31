@@ -26,9 +26,8 @@ const ACCOUNTS = [
 ];
 const PICKED_BY = { default: "roomy", weekly_reset_first: "ending" };
 
-it("reports the order next_up was picked by, also where a hand-written one has no effect", async () => {
-  const harnesses = [...buildRegistry({ includeFakes: false }).keys()].sort();
-  const rows = harnesses.flatMap((harness_id) =>
+function fixtures(harnesses: string[]) {
+  return harnesses.flatMap((harness_id) =>
     ACCOUNTS.map((account) => {
       const profile = CredentialProfile.parse({
         profile_id: account.id,
@@ -74,6 +73,11 @@ it("reports the order next_up was picked by, also where a hand-written one has n
       return { profile, status, quota };
     }),
   );
+}
+
+it("reports the order next_up was picked by, also where a hand-written one has no effect", async () => {
+  const harnesses = [...buildRegistry({ includeFakes: false }).keys()].sort();
+  const rows = fixtures(harnesses);
   // Settings refuses the order where nothing dates a week; a hand can write it anywhere.
   const byHand = GlobalConfig.parse({
     harnesses: Object.fromEntries(
@@ -105,4 +109,65 @@ it("reports the order next_up was picked by, also where a hand-written one has n
   );
   for (const { harness_id, order, account } of picked)
     expect(account, harness_id).toBe(PICKED_BY[order ?? "default"]);
+});
+
+async function project(rows: ReturnType<typeof fixtures>, harnesses: object) {
+  const cfg = GlobalConfig.parse({
+    credential_profiles: rows.map(({ profile }) => profile),
+    harnesses,
+  });
+  updateGlobalConfig(() => cfg);
+  const pools = await accountPoolsProjection(
+    noProjectRepoRoot(),
+    createAccountEvidence(),
+    rows.map(({ quota }) => quota),
+    { profiles: rows, statuses: [] },
+  );
+  return Object.fromEntries(pools.map((pool) => [pool.harness_id, pool]));
+}
+
+it("dates only a started week governing the configured model", async () => {
+  const agy = fixtures(["agy"])[0];
+  const codex = fixtures(["codex"])[0];
+  const week = agy.quota.constraints[0];
+  week.applies_to_models = ["gemini-fast"];
+  agy.quota.constraints.push({
+    ...week,
+    id: "other",
+    applies_to_models: ["gemini-slow"],
+    resets_at: new Date(now + DAY).toISOString(),
+  });
+  codex.quota.constraints[0].used_ratio = 0;
+  codex.quota.constraints[0].resets_at = new Date(now + 7 * DAY).toISOString();
+  const pools = await project([agy, codex], {
+    agy: { default_model: "gemini-fast" },
+    codex: { profile_policy: { order: "weekly_reset_first" } },
+  });
+  expect(pools.agy.policy?.accounts[0].weekly_resets_at).toBe(week.resets_at);
+  expect(pools.codex.policy?.accounts[0].weekly_resets_at).toBeNull();
+});
+
+it("names a live provider block before the weekly reserve", async () => {
+  const claude = fixtures(["claude"])[0];
+  const week = claude.quota.constraints[0];
+  week.used_ratio = 0.8;
+  const policy = {
+    claude: { profile_policy: { accounts: { roomy: { weekly_keep_percent: 20 } } } },
+  };
+  const blockedUntil = new Date(now + 60000).toISOString();
+  claude.quota.constraints.push({
+    ...week,
+    id: "short",
+    window_seconds: 18000,
+    used_ratio: null,
+    resets_at: null,
+    cooldown_until: blockedUntil,
+  });
+  const reason = async () => (await project([claude], policy)).claude.next_up;
+  expect(await reason()).toMatchObject({
+    kind: "none",
+    reason: expect.stringContaining(blockedUntil),
+  });
+  claude.quota.constraints.pop();
+  expect(await reason()).toMatchObject({ kind: "none", reason: expect.stringContaining("20%") });
 });

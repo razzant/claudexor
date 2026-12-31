@@ -188,6 +188,7 @@ import type {
   WorkspaceKind,
   CredentialUnusableObservation,
   QuotaAbsence,
+  AccountPolicyFact,
   QuotaAdmissionSnapshot,
   QuotaSnapshot,
   RoutingGoal,
@@ -472,12 +473,12 @@ export interface OrchestratorDeps {
   routingGoal?: RoutingGoal;
   /** Internal quota admission projection; financial evidence uses public measurements only. */
   quotaSnapshots?: () => readonly QuotaAdmissionSnapshot[];
+  /** Usage polls can confirm shared quotas, bonus reset expiry and paid extra usage. */
+  accountFacts?: () => readonly AccountPolicyFact[];
   accountCredits?: ConfiguredRunCreditReader;
   /** Harness transports with the named native-credit send hook. */
   accountCreditHarnesses?: readonly string[];
-  /** The same projection's typed ABSENCES — the half that carries
-   * `auth_revoked`, i.e. the vendor's own rejection of a profile's credential.
-   * Without it, admission can only read the local login store. */
+  /** Includes vendor credential rejections (`auth_revoked`) that local login checks miss. */
   quotaAbsences?: () => readonly QuotaAbsence[];
   /** Persist typed live quota/cooldown events into that same projection. */
   quotaEventSink?: (harnessId: string, event: HarnessEvent) => void;
@@ -839,6 +840,8 @@ export interface RoutedAdapter {
     /** Billing verification of THAT profile (#260); null = no profile, so the
      * default doctor's sources classify the route. */
     profileVerification: AuthVerification | null;
+    /** Pace calculations include other enabled profiles confirmed to share this quota. */
+    sharedWith?: readonly string[];
     /** Set when a withheld $0 mode admitted this profileless read-only lane on its
      * vendor-verified native session: its spawn is pinned to that same route. */
     pinnedNative?: true;
@@ -1181,6 +1184,7 @@ export class Orchestrator {
     registry: () => this.deps.registry,
     quotaSnapshots: () => this.deps.quotaSnapshots?.() ?? [],
     quotaAbsences: () => this.deps.quotaAbsences?.() ?? [],
+    accountFacts: () => this.deps.accountFacts?.() ?? [],
     credentialUnusable: () => this.deps.credentialUnusable?.() ?? [],
     recordCredentialUnusable: (obs) => this.deps.recordCredentialUnusable?.(obs),
     credentialObserverFactory: () => this.deps.credentialObserverFactory,
@@ -1276,11 +1280,8 @@ export class Orchestrator {
     // Every auto-pool drop is recorded with its typed STAGE so the disclosure preserves the
     // real cause instead of collapsing to one reason.
     const droppedLanes: { harnessId: string; stage: RouteDropStage; detail: string }[] = [];
-    // The ONE explicit-lane admission gate shared by every drop site (QA-043 /
-    // QA-047 meta-move): an EXPLICITLY selected lane that becomes ineligible is
-    // a loud typed refusal naming the lane + reason — never a silent
-    // substitution or self-race duplication; an AUTO lane is dropped with a
-    // typed omission recorded for the degradation receipt.
+    // QA-043/QA-047: every drop names the lane and cause. Explicit pools throw a typed error;
+    // never substitute or duplicate a lane. Auto pools log a typed omission for the receipt.
     const auxiliaryUnsupported = new Set<string>();
     const dropLane = (harnessId: string, stage: RouteDropStage, detail: string): void => {
       if (explicitPool) {
@@ -1329,10 +1330,8 @@ export class Orchestrator {
         dropLane(id, "credential", migrationBlock.reason);
         continue;
       }
-      // INV-135: native login excluded + no rows + no pin ⇒ only the
-      // EXPLICITLY-requested paid route can serve (Q3=A — `auto` never
-      // silently takes the API key); everything else refuses/drops here,
-      // never a silent spawn INTO the disabled login.
+      // INV-135 (Q3=A): with native login disabled, no rows and no pin, only an explicit
+      // api_key preference can proceed. Never default to paid usage or the disabled login.
       if (
         this.credentials.effectiveProfileId(input, id) === null &&
         this.credentials.nativeCredentialsDisabled(input.repoRoot, id) &&
@@ -1547,11 +1546,8 @@ export class Orchestrator {
             : null,
         });
       } else {
-        // QA-043: an intent- or access-incompatible lane. For an EXPLICIT pool
-        // this is a loud refusal (dropLane throws) naming the lane and the
-        // exact capability gap — never a silent omission that a surviving lane
-        // then masks by modulo self-duplication. The typed stage distinguishes
-        // an access refusal from a capability one so the disclosure is honest.
+        // QA-043: distinguish access from intent gaps. In an explicit pool, dropLane throws
+        // with the lane and reason so modulo selection cannot silently duplicate a survivor.
         dropLane(
           id,
           accessSupported ? "capability" : "access",
@@ -2254,7 +2250,7 @@ export class Orchestrator {
       ...(scopedEnv ? { env: scopedEnv } : {}),
       stream_deltas: streamDeltas,
     });
-    if (runInput) this.credentials.stampProfileSelection(spec, runInput, adapter.id);
+    if (runInput) this.credentials.stampProfileSelection(spec, runInput, adapter.id, sessionFields);
     // #147: bound to the project's context config; each try's dispatch sizes its own
     // packet for THIS request from the catalog read the gate makes for that try.
     const { context } = this.projectConfig(contract.repo.root);
@@ -2825,6 +2821,7 @@ export class Orchestrator {
       registry,
       policy: this.credentials.profilePolicy(repoRoot, adapter.id),
       quotaSnapshots: () => this.deps.quotaSnapshots?.() ?? [],
+      accountRules: () => this.credentials.accountRules(repoRoot, adapter.id),
       retryPolicy: transientRetryPolicy(this.config(repoRoot)),
       pinned: runInput?.credentialProfileId != null, // D-U6: a pin never rotates
       defaultRouteWasVendorNative: routed.authRouteEstimate === "local_session",
@@ -4412,6 +4409,7 @@ export class Orchestrator {
         input,
         this.deps.quotaSnapshots,
         (harnessId) => this.credentials.profilePolicy(input.cwd, harnessId).headroom_threshold,
+        (harnessId) => this.credentials.accountRules(input.cwd, harnessId),
       ),
       credentialObserverFactory: this.deps.credentialObserverFactory,
       reviewerTimeoutMs: input.reviewerTimeoutMs ?? reviewerTimeoutMs(this.config(input.cwd)),
@@ -5610,7 +5608,7 @@ export class Orchestrator {
               : null) ?? args.fallbackHome,
           ),
         });
-        this.credentials.stampProfileSelection(spec, input, adapter.id);
+        this.credentials.stampProfileSelection(spec, input, adapter.id, sessionFields);
         const plannerAbort = new AbortController();
         spec.extra["abortSignal"] = input.signal
           ? AbortSignal.any([input.signal, plannerAbort.signal])
@@ -6144,7 +6142,7 @@ export class Orchestrator {
           env_inheritance: envInheritance(this.config(input.repoRoot)),
           env: scopedSpecEnv(input.runScopeMarker, homeEnv),
         });
-        this.credentials.stampProfileSelection(spec, input, routed.adapter.id);
+        this.credentials.stampProfileSelection(spec, input, routed.adapter.id, sessionFields);
         // D-16: compile the WorkReport transport onto the reducer spec (the
         // reducer is non-interactive) so its output is unwrapped + finalized
         // through the shared attempt contract, not a fourth deliverable predicate.
@@ -6483,7 +6481,7 @@ export class Orchestrator {
               : null) ?? roHome.env,
           ),
         });
-        this.credentials.stampProfileSelection(spec, input, adapter.id);
+        this.credentials.stampProfileSelection(spec, input, adapter.id, sessionFields);
         const reportInteraction = interactionChannelFor(
           input,
           log,

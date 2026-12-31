@@ -4,18 +4,97 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DurableJournal } from "../../daemon/src/store/test-support/fixtures/legacy/journal/index.js";
 import { QuotaRegistry, createAccountEvidence } from "@claudexor/daemon";
+import { updateGlobalConfig } from "@claudexor/config";
+import { Orchestrator } from "@claudexor/orchestrator";
 import {
   bindCredentialMutationWindow,
   type CredentialExecutionObserverFactory,
   type CredentialExecutionSubject,
 } from "@claudexor/core";
-import type { CredentialProfile, HarnessEvent } from "@claudexor/schema";
+import { GlobalConfig, type CredentialProfile, type HarnessEvent } from "@claudexor/schema";
+import { createDaemonAgentRunner } from "./daemon-agent-runner.js";
+import { setup } from "./test-support/credit-consent-fixture.js";
 import { bustLoginCredentialState } from "./credential-status-invalidation.js";
 import { buildRunOrchestrator } from "./run-orchestrator.js";
 
 // The store graph's evidence, injected like the daemon does.
 const accounts = createAccountEvidence();
 const credentialUnusableLedger = accounts.unusable;
+
+it("uses the thread pin for a manual credit account, but never its binding after an explicit null", async () => {
+  const f = setup();
+  await f.registry.refresh();
+  await f.set(true);
+  const { revision, payerId } = await f.row();
+  const { config } = updateGlobalConfig((cfg) =>
+    GlobalConfig.parse({
+      ...cfg,
+      harnesses: { codex: { profile_policy: { accounts: { work: { role: "manual" } } } } },
+    }),
+  );
+  const threadId = "th-credits";
+  const runner = createDaemonAgentRunner({
+    accounts: f.accounts,
+    quotaStore: () => f.registry,
+    threads: {
+      getThread: () => ({
+        id: threadId,
+        workspace: { mode: "in_place" },
+        credential_profile_id: "work",
+      }),
+      assertKnownIds: () => ({ threadId }),
+      turnsFor: () => [],
+      laneCheckpointsForThread: () => [],
+      resumeMap: () => ({}),
+      resumeMapAuto: () => ({}),
+      accountBindings: () => ({ codex: "work" }),
+    } as never,
+    commands: { getByRunId: () => undefined, select: () => [] },
+    interactions: {} as never,
+    liveInputs: {} as never,
+    resources: () => ({ resolve: () => [] }) as never,
+    bus: {} as never,
+    delegationBudgetAuthority: {} as never,
+  });
+  const calls: unknown[] = [];
+  const facts = vi.spyOn(f.registry, "readAccountPolicyFacts");
+  const run = vi.spyOn(Orchestrator.prototype, "run").mockImplementation(async function (
+    this: Orchestrator,
+    input,
+  ) {
+    const deps = this["deps"];
+    facts.mockClear();
+    deps.quotaSnapshots?.();
+    deps.accountFacts?.();
+    expect(facts).toHaveBeenCalledTimes(1);
+    calls.push({
+      pin: input.credentialProfileId,
+      credit: deps.accountCredits?.(f.profile, null, config),
+    });
+    expect(facts).toHaveBeenCalledTimes(2); // One more for this new credit decision.
+    return {} as never;
+  });
+  try {
+    for (const controls of [{}, { credentialProfileId: null }, { credentialProfileId: "work" }])
+      await runner(
+        {
+          mode: "ask",
+          scope: { kind: "none" },
+          prompt: "fixture",
+          threadId,
+          harnesses: ["codex"],
+          creditApproval: { client: "claudexor", revisions: [revision] },
+          ...controls,
+        },
+        { jobId: "job", signal: new AbortController().signal, onRunStart: () => {} },
+      );
+    const pinned = { pin: "work", credit: expect.objectContaining({ profileId: "work", payerId }) };
+    expect(calls).toEqual([pinned, { pin: null, credit: undefined }, pinned]);
+  } finally {
+    run.mockRestore();
+    facts.mockRestore();
+  }
+});
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {

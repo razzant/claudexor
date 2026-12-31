@@ -62,6 +62,7 @@ async function select(options: {
   listed?: string[];
   /** Accounts with a live soft refusal observation for the model (no capability row). */
   marked?: string[];
+  reserve?: string[];
   /** Record a newer catalog while the selection awaits its live recheck. */
   during?: (id: string, move: (id: string) => void) => void;
   /** No account left is the pool's own exhaustion, so retained fallbacks are tried. */
@@ -140,7 +141,7 @@ async function select(options: {
     if (!next && options.exhausted) throw poolExhausted(source, null, new Map());
     if (!next) throw new Error("unexpected pick after the outage");
     picks.push(next);
-    return profile(next);
+    return { profile: profile(next), onCredits: false };
   };
   let selection: ModelCatalogSelection | undefined;
   let error: unknown;
@@ -161,7 +162,10 @@ async function select(options: {
       recheck: async (selected: CredentialProfile) => {
         rechecks.push(selected.profile_id);
         options.during?.(selected.profile_id, move);
-        return { refusal: options.recheck?.(selected.profile_id) ?? null };
+        return {
+          refusal: options.recheck?.(selected.profile_id) ?? null,
+          reserve: options.reserve?.includes(selected.profile_id),
+        };
       },
       pick,
     });
@@ -170,6 +174,12 @@ async function select(options: {
   }
   return { selection, error, reads, picks, rechecks, capabilities };
 }
+
+it("keeps a marked ordinary account ahead of a clean reserve when both can serve", async () => {
+  const choices = { accounts: ["a", "c"], listed: ["a", "c"], marked: ["a"], exhausted: true };
+  expect((await select(choices)).selection?.profile.profile_id).toBe("c");
+  expect((await select({ ...choices, reserve: ["c"] })).selection?.profile.profile_id).toBe("a");
+});
 
 describe("selectModelCatalog and a proven shared-endpoint failure", () => {
   it.each([false, true])(

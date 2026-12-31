@@ -17,7 +17,53 @@ import { quotaConstraintAppliesToModel } from "@claudexor/budget";
 
 /** A window is weekly by the length its source declares, never by its id, its
  * label or the account's plan. */
-const WEEK_SECONDS = 604_800;
+export const WEEK_SECONDS = 604_800;
+
+/** Whether a window governs this request: its kind, and the model a `context/`
+ * selector really sends. */
+export function windowGoverns(
+  harnessId: string,
+  model: string | null | undefined,
+  requestKind: QuotaRequestKind | undefined,
+): (window: QuotaConstraint) => boolean {
+  const sent = parseModelContextSelectorForHarness(harnessId, model)?.nativeId ?? model;
+  return (window) =>
+    quotaConstraintAppliesToRequestKind(window, requestKind) &&
+    quotaConstraintAppliesToModel(window, sent);
+}
+
+/** An account's own subscription readings and the latest full usage poll among
+ * them. `askedAt` is when that poll was last asked: after a restart the reading
+ * can be of an earlier poll that the latest one only repeated. */
+export function usageReadings(
+  snapshots: readonly QuotaAdmissionSnapshot[],
+  profile: Pick<CredentialProfile, "harness_id" | "profile_id">,
+): { own: QuotaAdmissionSnapshot[]; poll: QuotaAdmissionSnapshot | undefined; askedAt: number } {
+  const own = snapshots.filter(
+    ({ subject }) =>
+      subject.harness === profile.harness_id &&
+      (subject.subject_id ?? null) === profile.profile_id &&
+      subject.credential_route === "vendor_native",
+  );
+  const [poll] = own
+    .filter(({ source }) => {
+      const traits = quotaSourceTraits(source);
+      return traits.vendorAuthenticated && traits.refreshDemandHarness === profile.harness_id;
+    })
+    .sort((a, b) => Date.parse(b.observed_at) - Date.parse(a.observed_at));
+  const askedAt = poll ? Date.parse(poll[POLL_REPEATED_AT] ?? poll.observed_at) : -Infinity;
+  return { own, poll, askedAt };
+}
+
+/** A preceding login cannot describe this week's balance. A denial of
+ * ordinary usage leaves only the independent image allowance in scope. */
+export function pollAppliesToWeek(poll: QuotaAdmissionSnapshot, kind?: QuotaRequestKind) {
+  return (
+    poll.freshness !== "unknown" &&
+    poll.datesNoWeek !== "any_request" &&
+    (poll.datesNoWeek !== "ordinary_usage" || kind === "image")
+  );
+}
 
 /** Whether this order says anything about this harness's accounts. Without a
  * usage poll nothing dates a week, so a hand-written setting changes nothing. */
@@ -48,27 +94,10 @@ export function weeklyResetAt(args: {
   requestKind?: QuotaRequestKind;
   now: number;
 }): number | null {
-  const { profile, now } = args;
-  const sent =
-    parseModelContextSelectorForHarness(profile.harness_id, args.model)?.nativeId ?? args.model;
-  const governs = (window: QuotaConstraint) =>
-    quotaConstraintAppliesToRequestKind(window, args.requestKind) &&
-    quotaConstraintAppliesToModel(window, sent);
-  const own = args.snapshots.filter(
-    ({ subject }) =>
-      subject.harness === profile.harness_id &&
-      (subject.subject_id ?? null) === profile.profile_id &&
-      subject.credential_route === "vendor_native",
-  );
-  const [poll] = own
-    .filter(({ source }) => {
-      const traits = quotaSourceTraits(source);
-      return traits.vendorAuthenticated && traits.refreshDemandHarness === profile.harness_id;
-    })
-    .sort((a, b) => Date.parse(b.observed_at) - Date.parse(a.observed_at));
+  const { now } = args;
+  const governs = windowGoverns(args.profile.harness_id, args.model, args.requestKind);
+  const { own, poll, askedAt } = usageReadings(args.snapshots, args.profile);
   if (!poll) return null;
-  // After a restart the reading can be of an earlier poll that the latest one only repeated.
-  const askedAt = Date.parse(poll[POLL_REPEATED_AT] ?? poll.observed_at);
   // Without a known reset a window has not been shown to reset; it dates nothing itself.
   const openWindows = (reading: QuotaSnapshot) =>
     reading.constraints.flatMap((window) => {
@@ -83,9 +112,7 @@ export function weeklyResetAt(args: {
   // owner's reserve that has not reset (usage only grows inside a window), or when the vendor
   // has since refused usage without naming a reset (#558): only a later poll answers that.
   if (
-    poll.freshness === "unknown" ||
-    poll.datesNoWeek === "any_request" ||
-    (poll.datesNoWeek === "ordinary_usage" && args.requestKind !== "image") ||
+    !pollAppliesToWeek(poll, args.requestKind) ||
     own.some(
       (reading) =>
         (reading === poll || Date.parse(reading.observed_at) > askedAt) &&

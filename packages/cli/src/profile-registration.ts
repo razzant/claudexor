@@ -12,6 +12,7 @@ import { defaultNativeCodexHome } from "@claudexor/harness-codex";
 import { harnessSupportsBootstrapLogin, type CredentialProfile } from "@claudexor/schema";
 import { claudexorOwnedRoot, noProjectRepoRoot, nowIso } from "@claudexor/util";
 import { buildRegistry } from "./registry.js";
+import { assertRemovalKeepsPool, withoutProfile } from "./profile-policy-settings.js";
 
 /**
  * The ONE owner of config-dir credential-profile registration (INV-135),
@@ -231,24 +232,14 @@ export function removeProfileFromRegistry(harnessId: string, profileId: string):
         { status: 404 },
       );
     }
-    // INV-135 durable-pin invalidation: a deleted account must not dangle as a
-    // harness's `rotation_eligible` entry (rotation would then target a
-    // removed profile). Clear it in the SAME locked write.
-    const harnesses = Object.fromEntries(
-      Object.entries(config.harnesses).map(([id, h]) => [
-        id,
-        {
-          ...h,
-          profile_policy: {
-            ...h.profile_policy,
-            rotation_eligible:
-              id === harnessId
-                ? h.profile_policy.rotation_eligible.filter((rid) => rid !== profileId)
-                : h.profile_policy.rotation_eligible,
-          },
-        },
-      ]),
-    );
+    assertRemovalKeepsPool(config, harnessId, profileId);
+    const harnesses = { ...config.harnesses };
+    const harness = harnesses[harnessId];
+    if (harness)
+      harnesses[harnessId] = {
+        ...harness,
+        profile_policy: withoutProfile(harness.profile_policy, profileId),
+      };
     return {
       ...config,
       harnesses,

@@ -29,6 +29,18 @@ function snapshot(id: string, ratio: number, models?: string[]): QuotaSnapshot {
 }
 
 describe("budget incremental quota storage", () => {
+  it("ranks a shared allowance by the tightest applicable reading on either login", () => {
+    const ledger = new BudgetLedger();
+    const other = snapshot("weekly", 0.85, ["opus"]);
+    ledger.observeQuotaSnapshot(snapshot("weekly", 0.15));
+    ledger.observeQuotaSnapshot({ ...other, subject: { ...other.subject, subject_id: "copy" } });
+    const slack = (model: string, peers?: string[]) =>
+      ledger.bindingPaceSlack("claude", "vendor_native", "work", now, model, peers);
+    expect(slack("opus")).toBe(-0.15);
+    expect(slack("opus", ["copy"])).toBe(-0.85);
+    expect(slack("sonnet", ["copy"])).toBe(-0.15);
+  });
+
   it("retains a binding sibling window instead of the last source receipt", () => {
     const ledger = new BudgetLedger();
     ledger.observeQuotaSnapshot(snapshot("five_hour", 1));

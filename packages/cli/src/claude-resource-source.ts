@@ -66,6 +66,10 @@ export async function observeClaudeAccountResources(input: {
   };
   let throttled = false;
   const observation = parseClaudeAccountResources(usage, profileId, requestStartedAt);
+  // Explicit null resolves the spending inventory. A missing field or failed
+  // read leaves the last observation intact.
+  if (objectValue(usage)?.["extra_usage"] === null)
+    observation.spending = observedResourceFacet([], "claude_oauth_usage", requestStartedAt);
   const granted = observation.resets?.value?.find((offer) => offer.id === "claude_granted");
   observation.resets_resolved_ids = [];
   // The ordinary usage reader owns the grant; only the supplementary reader

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   CONTROL_ACCOUNT_ORDER_HEADER,
+  CONTROL_ACCOUNT_POLICY_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
   AccountCreditClient,
@@ -8,7 +9,9 @@ import {
   ControlAccountCreditsUpdateRequest,
   ControlAccountResourcesResponse,
   ControlAccountRoutingEvidenceResponse,
+  type ControlCredentialProfilesQueryResponse,
   ControlCredentialProfilesResponse,
+  ControlSettingsSnapshot,
   ControlQuotaFreshnessResponse,
   ControlAccountResourcesFreshnessResponse,
   ControlQuotaResponse,
@@ -32,6 +35,7 @@ import { assertOnlyQueryParams, optionalBooleanQuery, singleQuery } from "./quer
 import { requiredIdempotencyKey } from "./run-start.js";
 import {
   ACCOUNT_ORDER_HEADER,
+  ACCOUNT_POLICY_HEADER,
   ATTACHMENT_INPUT_LIMITS_HEADER,
   PROFILE_REASONS_HEADER,
   queryParam,
@@ -111,25 +115,75 @@ export function profileReasonsView(
   return (parsed) => forProfileReasonReader(parsed, optIn);
 }
 
-/** A response's account pools for this request's reader (INV-135), varying on the
- * order opt-in: without it every pool keeps its earlier exact shape. */
-export function accountOrderView(
+// Released JSON Schemas close both the snapshot and each harness row. Keep
+// the independent profileOrder read and every existing setting on both paths.
+const legacySettings = ControlSettingsSnapshot.transform(
+  ({ profilePolicySupport: _support, harnesses, ...snapshot }) => ({
+    ...snapshot,
+    harnesses: Object.fromEntries(
+      Object.entries(harnesses).map(
+        ([
+          id,
+          {
+            accountPolicies: _accounts,
+            prioritizeExpiringBonus: _bonus,
+            skipExtraUsage: _extra,
+            ...settings
+          },
+        ]) => [id, settings],
+      ),
+    ),
+  }),
+);
+
+// Keep the service boundary independent of the schema package's Zod implementation.
+type ResponseParser<T> = { parse(value: unknown): T };
+
+export function settingsResponseSchema(
+  req: IncomingMessage,
+  res: ServerResponse,
+): ResponseParser<ControlSettingsSnapshot> {
+  res.appendHeader("Vary", CONTROL_ACCOUNT_POLICY_HEADER);
+  return req.headers[CONTROL_ACCOUNT_POLICY_HEADER] === "1"
+    ? ControlSettingsSnapshot
+    : legacySettings;
+}
+
+/** The order and policy have independent opt-ins. Strict readers that already
+ * request the order still need their exact pool shape (INV-135). */
+export function accountPoolView(
   req: IncomingMessage,
   res: ServerResponse,
 ): (parsed: unknown) => unknown {
   res.appendHeader("Vary", CONTROL_ACCOUNT_ORDER_HEADER);
-  if (req.headers[CONTROL_ACCOUNT_ORDER_HEADER] === "1") return (parsed) => parsed;
+  res.appendHeader("Vary", CONTROL_ACCOUNT_POLICY_HEADER);
+  const order = req.headers[CONTROL_ACCOUNT_ORDER_HEADER] === "1";
+  const policy = req.headers[CONTROL_ACCOUNT_POLICY_HEADER] === "1";
+  if (order && policy) return (parsed) => parsed;
   return (parsed) => {
     const response = parsed as { accountPools: ControlHarnessAccountPool[] };
-    const accountPools = response.accountPools.map(({ order: _order, ...pool }) => pool);
+    const accountPools = response.accountPools.map((entry) => {
+      const pool = { ...entry };
+      if (!order) delete pool.order;
+      if (!policy) delete pool.policy;
+      return pool;
+    });
     return { ...response, accountPools };
   };
 }
 
-export function credentialProfilesReadView(req: IncomingMessage, res: ServerResponse, url: URL) {
+export function credentialProfilesReadView(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+): {
+  input: ReturnType<typeof parseCredentialProfilesSnapshotQuery>;
+  schema: ResponseParser<ControlCredentialProfilesQueryResponse>;
+  transform: (parsed: unknown) => unknown;
+} {
   const input = parseCredentialProfilesSnapshotQuery(url);
   const reasons = profileReasonsView(req, res, CONTROL_QUOTA_SOURCES_HEADER);
-  const order = accountOrderView(req, res);
+  const pools = accountPoolView(req, res);
   const limits = input.snapshot ? attachmentInputSchemas(req, res) : undefined;
   const quotaSources = wantsQuotaSources(req);
   return {
@@ -140,7 +194,7 @@ export function credentialProfilesReadView(req: IncomingMessage, res: ServerResp
         : limits.snapshot
       : ControlCredentialProfilesResponse,
     transform: (parsed: unknown) =>
-      order(reasons(forCredentialProfilesQuotaReader(parsed, quotaSources))),
+      pools(reasons(forCredentialProfilesQuotaReader(parsed, quotaSources))),
   };
 }
 
@@ -283,6 +337,7 @@ export const ACCOUNT_RESOURCE_OPERATION_DRAFTS: OperationDraft[] = [
       QUOTA_SOURCES_HEADER,
       PROFILE_REASONS_HEADER,
       ACCOUNT_ORDER_HEADER,
+      ACCOUNT_POLICY_HEADER,
       ATTACHMENT_INPUT_LIMITS_HEADER,
     ],
   },

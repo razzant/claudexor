@@ -75,12 +75,7 @@ extension AppModel {
                       self.isCurrentGateway(requestClient, at: locationID),
                       self.settingsLoadTokens[locationID] == token
                 else { return "Settings context changed while loading. Retry." }
-                if locationID == .local {
-                    self.settingsSnapshot = answer
-                } else {
-                    self.remoteSettingsSnapshots[locationID] = answer
-                }
-                self.expireNextUpPickedByAnotherOrder(answer, at: locationID)
+                self.storeSettings(answer, at: locationID)
                 return nil
             } catch {
                 guard self.executionLocationGeneration(for: locationID) == generation,
@@ -159,11 +154,7 @@ extension AppModel {
                 else {
                     return .failed("Settings context changed while this save was in flight.")
                 }
-                if locationID == .local {
-                    self.settingsSnapshot = answer
-                } else {
-                    self.remoteSettingsSnapshots[locationID] = answer
-                }
+                self.storeSettings(answer, at: locationID)
                 if self.settingsLoadTokens[locationID] == nil {
                     self.settingsLoadStates[locationID] = .loaded
                 }
@@ -184,5 +175,73 @@ extension AppModel {
                 return .failed(message)
             }
         }
+    }
+}
+
+extension AppModel {
+    /// Both GET and POST return the stored settings. A later answer from a
+    /// different client can make an earlier pool's pick and shared rules stale.
+    /// Only the engine can supply a new pick or the effective settings.
+    func storeSettings(_ settings: SettingsSnapshot, at location: ExecutionLocationID) {
+        let pools = location == .local ? accountPools : remoteAccountPools[location] ?? []
+        let previous = location == .local ? settingsSnapshot : remoteSettingsSnapshots[location]
+        if location == .local { settingsSnapshot = settings }
+        else { remoteSettingsSnapshots[location] = settings }
+
+        // The pick and weekly dates belong to the configured model. A read
+        // already in flight can bring back a pool we haven't displayed yet.
+        let readingPool = accountsRefreshTasks[location] != nil || accountsRegistryLoadTasks[location] != nil
+        if let previous {
+            let before = previous.harnesses ?? [:], after = settings.harnesses ?? [:]
+            let ids = readingPool ? Set(before.keys).union(after.keys) : Set(pools.map(\.harnessId))
+            if ids.contains(where: { before[$0]?.defaultModel != after[$0]?.defaultModel }) {
+                expireAccountPolicy(at: location)
+                return
+            }
+        }
+
+        for pool in pools {
+            let id = pool.harnessId
+            let stored = settings.harnesses?[id]
+            if let order = pool.order, settings.profileOrders?[id] != nil,
+               order != stored?.profileOrder ?? "default" {
+                accountsNextUpAuthorityFresh[location] = false
+            }
+            guard let policy = pool.policy else { continue }
+            let support = AccountPolicySupport.of(id, in: settings)
+            let enabled = Set(policy.accounts.map(\.profileId))
+            if (support.expiringBonus && policy.prioritizeExpiringBonus != (stored?.prioritizeExpiringBonus ?? false))
+                || (support.skipExtraUsage && policy.skipExtraUsage != (stored?.skipExtraUsage ?? false))
+                || (support.editsAccounts && policy.accounts.contains {
+                    !$0.agrees(with: stored?.accountPolicies ?? [:], enabled: enabled)
+                }) {
+                expireAccountPolicy(at: location)
+                return
+            }
+        }
+        // A read already under way may have seen the older rules even when
+        // the currently displayed pool has no affected rows yet.
+        if readingPool, let previous, settings.profilePolicySupport?.keys.contains(where: { id in
+            let before = previous.harnesses?[id], after = settings.harnesses?[id]
+            return (before?.accountPolicies ?? [:]) != (after?.accountPolicies ?? [:])
+                || (before?.skipExtraUsage ?? false) != (after?.skipExtraUsage ?? false)
+                || (before?.prioritizeExpiringBonus ?? false) != (after?.prioritizeExpiringBonus ?? false)
+        }) == true {
+            expireAccountPolicy(at: location)
+        }
+    }
+}
+
+private extension AccountPoolPolicy.Account {
+    /// Checks consistency even on the first Settings read, with no earlier
+    /// snapshot to diff. Role and reserve can each come from a different
+    /// sibling. Never substitute an app-computed rule for the engine's.
+    func agrees(with saved: [String: AccountPolicySettings], enabled: Set<String>) -> Bool {
+        let members = [profileId] + sharedWith
+        // A disabled sharer still protects the allowance, but cannot set a role.
+        let roles = members.filter(enabled.contains).map { saved[$0]?.role ?? "auto" }
+        let keeps = members.map { saved[$0]?.weeklyKeepPercent ?? 0 }
+        return roles.contains(role) && !roles.contains { AccountPolicyPresentation.isStricter($0, than: role) }
+            && keeps.contains(weeklyKeepPercent) && !keeps.contains { $0 > weeklyKeepPercent }
     }
 }

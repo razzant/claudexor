@@ -448,6 +448,18 @@ export function buildWireFixtures() {
     authPreference: "subscription",
     profileLimitAction: "rotate",
     profileOrder: "weekly_reset_first",
+    accountPolicy: {
+      profileId: "work",
+      expectedRegistration: {
+        credential_kind: "config_dir_login",
+        created_at: NOW,
+        isolation_locator: "/fixture/work",
+      },
+      role: "reserve",
+      weeklyKeepPercent: 20,
+    },
+    prioritizeExpiringBonus: true,
+    skipExtraUsage: true,
   });
 
   // POST /settings answers with the effective snapshot (GET's shape), not the
@@ -525,9 +537,17 @@ export function buildWireFixtures() {
         authPreference: "subscription",
         profileLimitAction: "rotate",
         profileOrder: "weekly_reset_first",
+        accountPolicies: { work: { role: "manual", weeklyKeepPercent: 20 } },
+        prioritizeExpiringBonus: true,
+      },
+      claude: {
+        accountPolicies: {},
+        prioritizeExpiringBonus: false,
+        skipExtraUsage: true,
       },
     },
     profileOrders: { codex: ["default", "weekly_reset_first"] },
+    profilePolicySupport: schema.profilePolicySupport(),
   });
 
   // #118/#413: what each route was prepared with, and the scope of web evidence.

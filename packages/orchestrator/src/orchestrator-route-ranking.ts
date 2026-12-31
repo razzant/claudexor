@@ -30,6 +30,7 @@ export function quotaLedgerView(ledger: BudgetLedger, routes: readonly RoutedAda
             route.quotaAdmission.profile?.profile_id ?? null,
             Date.now(),
             quotaAdmissionModel(route),
+            route.quotaAdmission.sharedWith,
           )
         : ledger.bindingPaceSlack(id);
     },
@@ -161,6 +162,7 @@ export function laneRankingCandidates(
             : undefined),
       ...(authRoute ? { authRoute } : {}),
       credentialSubjectId,
+      sharedWith: r.quotaAdmission.sharedWith,
     };
   });
 }

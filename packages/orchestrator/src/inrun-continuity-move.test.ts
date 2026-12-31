@@ -55,6 +55,7 @@ import {
   WorkspaceManager,
 } from "@claudexor/workspace";
 import { claudeContinuity, claudeProjectDirName } from "../../harness-claude/src/continuity.js";
+import { createClaudeAdapter } from "../../harness-claude/src/index.js";
 import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { claudeApiRetryEvents } from "../../harness-claude/src/retry-signals.js";
 import { withClaudeApiFailureParser } from "../../harness-claude/src/vendor-failure.js";
@@ -63,6 +64,7 @@ import {
   limit,
   RESET,
   run,
+  saveAccountRules,
   seedSession,
   tempStoreRoot,
   UNPINNED,
@@ -1361,6 +1363,186 @@ it("accepts B only with ordered evidence and verified growth, then publishes its
       allow ? ["passed"] : [],
     );
   }
+});
+
+it.each([
+  ["b", false],
+  ["a", true],
+] as const)(
+  "account %s set to manual before B starts: B may take the session over is %s",
+  async (manual, allowed) => {
+    const consent: unknown[] = [];
+    const o = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a", "b"],
+      storeRoot: storeRoot(),
+      continuity: continuity(),
+      script: function* (ctx) {
+        if (ctx.profile === "a") return yield* prior(ctx);
+        consent.push(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec));
+        // B was chosen and is about to start: only the account being entered is a new choice.
+        saveAccountRules("claude", { [manual]: { role: "manual" } });
+        consent.push(ctx.context?.mayConsentToAccountSwitch?.(ctx.spec));
+        yield* finishedTurn(ctx);
+      },
+    });
+    expect(spawnsOf(o)).toEqual([
+      ["a", null],
+      ["b", SID],
+    ]);
+    expect(consent).toEqual([true, allowed]);
+  },
+);
+
+it.each([
+  ["passed", "manual"],
+  ["omitted", "reserve reached"],
+  ["omitted", "allowed"],
+  ["omitted", "B signed in during move"],
+  ["omitted", "unrelated sign-in during move"],
+] as const)("first send on moved Claude session, switch flag %s, %s", async (support, change) => {
+  const launches: boolean[] = [];
+  const writes: string[] = [];
+  const week = {
+    id: "seven_day",
+    label: "week",
+    used_ratio: 0.72,
+    window_seconds: 604800,
+    resets_at: new Date(Date.now() + 86400000).toISOString(),
+    cooldown_until: null,
+  };
+  const probe = vi.fn(async () => support);
+  vi.stubEnv("CLAUDEXOR_CLAUDE_BIN", join(testStore, "fixture-claude"));
+  const adapter = createClaudeAdapter({
+    detectVersion: async () => "2.1.341",
+    probeAuthStatus: async () => ({
+      authed: true,
+      loggedIn: true,
+      authMethod: "oauth",
+      probeError: null,
+    }),
+    probeReadonlyProfile: async () => ({ supported: true, detail: "fixture", missingFlags: [] }),
+    probeEffortLevels: async () => ({ levels: ["high"], live: true }),
+    probeAccountSwitch: probe,
+    runCliHarness: (opts) =>
+      runCliHarness({
+        ...opts,
+        spawn: async function* (_bin, args, options) {
+          launches.push(args.includes("--allow-account-switch"));
+          options?.onLaunched?.();
+          options?.onSpawn?.({
+            write: (line) => {
+              writes.push(line);
+            },
+            end() {},
+            closed: Promise.resolve(),
+          });
+          options?.onTerminationConfirmed?.();
+          yield { type: "exit", code: 1, signal: null };
+        },
+      }),
+  });
+  const root = tempStoreRoot();
+  const file = (id: string) =>
+    join(testStore, "store-" + id, "projects", claudeProjectDirName(root), SID + ".jsonl");
+  mkdirSync(join(testStore, "store-b"));
+  const history = JSON.stringify({ type: "assistant", message: DECISION }) + "\n";
+  const opened = vi.fn();
+  const { credentials } = createAccountEvidence();
+  const changedTarget = change === "B signed in during move";
+  const changedOther = change === "unrelated sign-in during move";
+  const allowed = change === "allowed" || changedOther;
+  const o = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: testStore,
+    root,
+    continuity: {
+      ...claudeContinuity,
+      async move(...args) {
+        const moved = await claudeContinuity.move(...args);
+        if (moved.ok && (changedTarget || changedOther))
+          credentials.noteCredentialChange({
+            harnessId: "claude",
+            profileId: changedTarget ? "b" : "c",
+          });
+        return moved;
+      },
+    },
+    deps: {
+      preProgressRefusals: {
+        live: () => [],
+        generation: (h, id) => credentials.generation(h, id),
+        bindingGeneration: (h, id) => credentials.bindingGeneration(h, id),
+        record() {},
+        clear() {},
+      },
+    },
+    scriptedLaunch: true,
+    input: () => {
+      saveAccountRules("claude", { b: { weekly_keep_percent: 20 } });
+      return {
+        workspaceKind: "directory",
+        threadId: "thread-move",
+        threadAccountBindings: { claude: "a" },
+        threadContinuity: { turnId: "now", profileId: "a", priorTurns: [], laneCheckpoints: [] },
+      };
+    },
+    snapshots: [
+      {
+        subject: {
+          harness: "claude",
+          subject_id: "b",
+          plan_label: null,
+          credential_route: "vendor_native",
+        },
+        source: "claude_oauth_usage",
+        freshness: "fresh",
+        observed_at: new Date().toISOString(),
+        constraints: [week],
+      },
+    ],
+    script: async function* (ctx) {
+      if (ctx.profile === "a") {
+        mkdirSync(dirname(file("a")), { recursive: true });
+        writeFileSync(file("a"), history);
+        yield init(ctx.emit);
+        yield ctx.emit({ type: "tool_call", tool: { name: "Read", kind: "file" } });
+        return yield* exitedLimit(ctx.emit);
+      }
+      const hooks = {
+        ...ctx.hooks,
+        async beforeClaudeResume() {
+          await ctx.hooks.beforeClaudeResume!();
+          opened();
+          if (change === "manual") saveAccountRules("claude", { b: { role: "manual" } });
+          if (change === "reserve reached") week.used_ratio = 0.8;
+        },
+      };
+      for await (const event of adapter.runWithContext!(ctx.spec, hooks)) yield ctx.emit(event);
+    },
+  });
+  if (changedTarget || changedOther)
+    expect(credentials.bindingGeneration("claude", changedTarget ? "b" : "c")).toBeGreaterThan(0);
+  expect(writes, o.result.summary).toHaveLength(allowed ? 1 : 0);
+  expect(launches).toEqual(allowed ? [false] : []);
+  if (changedTarget) {
+    expect(o.result.summary).toContain("subscription login changed");
+    expect(spawnsOf(o)).toEqual([["a", null]]);
+  } else {
+    expect(spawnsOf(o), o.result.summary).toEqual([
+      ["a", null],
+      ["b", SID],
+    ]);
+    expect(probe).toHaveBeenCalledOnce();
+    expect(opened).toHaveBeenCalledOnce();
+  }
+  expect(receiptsOf(o)[0]?.payload).toMatchObject({ move_outcome: "reversed" });
+  expect(o.capsule).toMatchObject({ holderProfileId: "a", nativeSessionId: SID });
+  expect(readFileSync(file("a"), "utf8")).toBe(history);
+  expect(existsSync(file("b"))).toBe(false);
 });
 
 it("publishes B's binding when the turn's thread record failed, and does not count the turn as seen", async () => {

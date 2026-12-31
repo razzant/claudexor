@@ -7,11 +7,7 @@ import { interpretedCommand } from "@claudexor/core";
  */
 import { spawnSync } from "node:child_process";
 import { registerConfigDirProfile } from "./profile-registration.js";
-import {
-  poolOrderLabel,
-  readRoutingEvidence,
-  routingEvidenceLines,
-} from "./account-routing-read.js";
+import { accountNoteLines, poolOrderLabel, readRoutingEvidence } from "./account-routing-read.js";
 import {
   ControlAccountsMigrationRollbackResponse,
   ControlCredentialProfileDeleteResponse,
@@ -115,7 +111,7 @@ export async function accountsCommandWithDeps(
       const principal = identity?.email ? ` (${identity.email})` : "";
       print(`  ${profile.harness_id}/${profile.profile_id}: ${state}${principal}`);
       if (status.detail) print(`    ${status.detail}`);
-      for (const line of routingEvidenceLines(evidence, profile.harness_id, profile.profile_id))
+      for (const line of accountNoteLines(evidence, snapshot.accountPools, profile))
         print(`    ${line}`);
     }
   }
@@ -502,7 +498,7 @@ export async function profilesCommandWithDeps(
       print(
         `  ${profile.profile_id} [${profile.credential_kind}] ${state}${status.detail ? ` — ${status.detail}` : ""}`,
       );
-      for (const line of routingEvidenceLines(evidence, harnessId, profile.profile_id))
+      for (const line of accountNoteLines(evidence, result.accountPools, profile))
         print(`    ${line}`);
     }
     // Informational: the first candidate in ordinary pool order for the configured

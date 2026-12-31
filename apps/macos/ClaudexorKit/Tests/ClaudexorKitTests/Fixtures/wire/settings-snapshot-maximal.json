@@ -96,13 +96,60 @@
         "web": "live",
         "authPreference": "subscription",
         "profileLimitAction": "rotate",
-        "profileOrder": "weekly_reset_first"
+        "profileOrder": "weekly_reset_first",
+        "accountPolicies": {
+          "work": {
+            "role": "manual",
+            "weeklyKeepPercent": 20
+          }
+        },
+        "prioritizeExpiringBonus": true
+      },
+      "claude": {
+        "enabled": true,
+        "nativeCredentialsEnabled": true,
+        "defaultModel": null,
+        "effort": null,
+        "maxTurns": null,
+        "maxRounds": null,
+        "toolsAllow": [],
+        "toolsDeny": [],
+        "fallbackModel": null,
+        "web": "auto",
+        "authPreference": "auto",
+        "profileLimitAction": "auto",
+        "accountPolicies": {},
+        "prioritizeExpiringBonus": false,
+        "skipExtraUsage": true
       }
     },
     "profileOrders": {
       "codex": [
         "default",
         "weekly_reset_first"
+      ]
+    },
+    "profilePolicySupport": {
+      "claude": [
+        "role",
+        "weeklyKeepPercent",
+        "prioritizeExpiringBonus",
+        "skipExtraUsage"
+      ],
+      "codex": [
+        "role",
+        "weeklyKeepPercent",
+        "prioritizeExpiringBonus"
+      ],
+      "cursor": [
+        "role"
+      ],
+      "agy": [
+        "role",
+        "weeklyKeepPercent"
+      ],
+      "grok": [
+        "role"
       ]
     },
     "notes": []

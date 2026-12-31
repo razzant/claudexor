@@ -119,7 +119,7 @@ export function writeFailure(
       ...new Set([
         ...(failure.quotaRefusal?.basis === "owner_reserve"
           ? [
-              "The account reached your saved quota reserve (headroom_threshold), not a provider limit; wait for the reset, choose another account, or change the reserve in Settings",
+              "Your saved quota reserve (headroom_threshold or the account's weekly reserve) holds the account back, not a provider limit; wait for the reset, choose another account, or change the reserve in Settings",
             ]
           : []),
         // An untyped harness failure names the vendor's own record first; a

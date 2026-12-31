@@ -18,7 +18,8 @@ import { trackRequest } from "./request-timing.js";
 import { runDetailReadOptions, serveRunDetail } from "./run-detail-route.js";
 import { handleDeferredMessageRoute } from "./deferred-message-routes.js";
 import {
-  accountOrderView,
+  accountPoolView,
+  settingsResponseSchema,
   credentialProfilesReadView,
   handleAccountResourceRoute,
   type AccountCreditRouteServices,
@@ -144,7 +145,6 @@ import {
   ControlSetupJobListResponse,
   type ControlRunStartRequest,
   ControlRunSummary,
-  ControlSettingsSnapshot,
   ControlSettingsUpdateRequest,
   ControlQuotaRefreshRequest,
   type ControlQuotaReadRequest,
@@ -1597,7 +1597,7 @@ export class DaemonControlApiServer {
     )
       return;
     if (method === "GET" && path === "/settings")
-      return this.service(res, "settings", undefined, ControlSettingsSnapshot);
+      return this.service(res, "settings", undefined, settingsResponseSchema(req, res));
     if (method === "POST" && path === "/settings") {
       let body: ControlSettingsUpdateRequest;
       try {
@@ -1606,7 +1606,7 @@ export class DaemonControlApiServer {
       } catch (err) {
         return this.requestError(res, err);
       }
-      return this.service(res, "updateSettings", body, ControlSettingsSnapshot);
+      return this.service(res, "updateSettings", body, settingsResponseSchema(req, res));
     }
     if (
       await handleAccountResourceRoute(
@@ -1631,7 +1631,7 @@ export class DaemonControlApiServer {
         "accountPools",
         undefined,
         ControlAccountPoolsResponse,
-        accountOrderView(req, res),
+        accountPoolView(req, res),
       );
     if (method === "GET" && path === "/credential-profiles") {
       try {

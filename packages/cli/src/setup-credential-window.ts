@@ -19,22 +19,55 @@
  * login-lifecycle invalidation, so what was observed before the window, and
  * anything a fenced observer saw during it, is void after it.
  */
+import { isAbsolute } from "node:path";
+import { loadConfig } from "@claudexor/config";
+import type { CredentialMutationWindowSource } from "@claudexor/core";
+import { noProjectRepoRoot } from "@claudexor/util";
+import { locatorIsDefaultNativeStore } from "./accounts-unified-migration.js";
 import type { ControlHarnessSetupHarness, ControlSetupJob } from "@claudexor/schema";
-import { ACTIVE_SETUP_STATES, type SetupJobStorePort } from "./setup-job-projection.js";
-import { hasUnconfirmedSetupTermination } from "./setup-job-reducer.js";
+import {
+  credentialMutationWindowOpenFor,
+  type SetupJobStorePort,
+  type SetupWindowFacts,
+} from "./setup-job-projection.js";
 
-type WindowFacts = Pick<
-  ControlSetupJob,
-  "state" | "execution" | "outcome" | "terminationReconciliation"
->;
+export { credentialMutationWindowOpenFor };
 type ControlSetupJobFacts = Pick<ControlSetupJob, "nativeCommand">;
 
-/** Whether this permitted login is unfinished or its termination is unproven. */
-export function credentialMutationWindowOpenFor(job: WindowFacts): boolean {
-  return (
-    Boolean(job.execution?.permitIssuedAt) &&
-    (ACTIVE_SETUP_STATES.has(job.state) || hasUnconfirmedSetupTermination(job))
+/** An unnamed login still verifies the default store. Its unique registered
+ * locator, never a reserved profile name, scopes policy reads and invalidation. */
+export function defaultLoginScope(harness: string) {
+  if (harness !== "codex" && harness !== "claude") return;
+  const rows = loadConfig(noProjectRepoRoot()).global.credential_profiles.filter(
+    (row) => row.harness_id === harness && row.credential_kind === "config_dir_login",
   );
+  const matches = rows.filter((row) => locatorIsDefaultNativeStore(harness, row.isolation_locator));
+  if (matches.length !== 1) return;
+  const profileId = matches[0]!.profile_id;
+  const independent = new Set(
+    rows.flatMap((row) =>
+      row.profile_id !== profileId && row.isolation_locator && isAbsolute(row.isolation_locator)
+        ? [row.profile_id]
+        : [],
+    ),
+  );
+  return { profileId, independent };
+}
+
+// The projection replaces a job object on every durable update and on replay.
+// Resolve an open job once, never once per account in a poll or pool read.
+const independentStores = new WeakMap<Readonly<ControlSetupJob>, ReadonlySet<string>>();
+function unaffected(job: Readonly<ControlSetupJob>, profileId: string) {
+  let ids = independentStores.get(job);
+  if (!ids) {
+    try {
+      ids = defaultLoginScope(job.harness)?.independent ?? new Set();
+    } catch {
+      ids = new Set(); // An unreadable registry proves no separation.
+    }
+    independentStores.set(job, ids);
+  }
+  return ids.has(profileId);
 }
 
 /** The daemon's projection for `credentialMutationWindowOpen` (core): any job of
@@ -42,19 +75,21 @@ export function credentialMutationWindowOpenFor(job: WindowFacts): boolean {
  * `profileId` (every profile when undefined/null, or OS-user-scoped Windows AGY).
  * The store scan throws while the setup journal requires recovery. */
 export function open(
-  store: Pick<SetupJobStorePort, "some">,
+  store: Pick<SetupJobStorePort, "some" | "someOpenWindow">,
   harness?: string,
   profileId?: string | null,
   platform: NodeJS.Platform = process.platform,
+  purpose?: "account_policy",
 ): boolean {
-  return store.some((job) => {
+  const matches = (job: Readonly<ControlSetupJob>) => {
     if (harness !== undefined && job.harness !== harness) return false;
     if (!credentialMutationWindowOpenFor(job)) return false;
     if (profileId === undefined || profileId === null) return true;
-    if (job.profileId == null) return true;
+    if (job.profileId == null) return purpose !== "account_policy" || !unaffected(job, profileId);
     if (job.harness === "agy" && platform === "win32") return true;
     return job.profileId === profileId;
-  });
+  };
+  return store.someOpenWindow ? store.someOpenWindow(matches) : store.some(matches);
 }
 
 /** `loginCompleted` is true only on the CLOSING edge of a login whose native
@@ -70,7 +105,10 @@ export type CredentialStateChangeCallback = (
 ) => void;
 
 /** A started, verified login that has now closed its credential-mutation window. */
-function completedStartedLogin(before: WindowFacts, after: WindowFacts & ControlSetupJobFacts) {
+function completedStartedLogin(
+  before: SetupWindowFacts,
+  after: SetupWindowFacts & ControlSetupJobFacts,
+) {
   return (
     credentialMutationWindowOpenFor(before) &&
     !credentialMutationWindowOpenFor(after) &&
@@ -80,10 +118,10 @@ function completedStartedLogin(before: WindowFacts, after: WindowFacts & Control
 }
 
 export function mutationOpen(
-  store: Pick<SetupJobStorePort, "some">,
+  store: Pick<SetupJobStorePort, "some" | "someOpenWindow">,
   platform: NodeJS.Platform = process.platform,
-): (harness?: string, profileId?: string | null) => boolean {
-  return (harness, profileId) => open(store, harness, profileId, platform);
+): CredentialMutationWindowSource {
+  return (harness, profileId, purpose) => open(store, harness, profileId, platform, purpose);
 }
 
 /**

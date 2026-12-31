@@ -66,6 +66,108 @@
           ],
           "description": "Server-computed informational pool verdict for one harness (unified account model): the first candidate in ordinary pool order for the configured default model, which a run's own pin, thread binding, model, mode, paid budget or auth preference can change."
         },
+        "policy": {
+          "type": "object",
+          "properties": {
+            "accounts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "profile_id": {
+                    "$ref": "#/definitions/ControlHarnessAccountPool/properties/next_up/anyOf/0/properties/profileId"
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "manual",
+                      "reserve"
+                    ]
+                  },
+                  "weekly_keep_percent": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100
+                  },
+                  "shared_with": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/ControlHarnessAccountPool/properties/next_up/anyOf/0/properties/profileId"
+                    }
+                  },
+                  "weekly_resets_at": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "ISO-8601 timestamp string."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "End of a started week for the configured default model, or null without a known date."
+                  },
+                  "bonus_expires_at": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/ControlHarnessAccountPool/properties/policy/properties/accounts/items/properties/weekly_resets_at/anyOf/0"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "ISO-8601 timestamp string."
+                  },
+                  "extra_usage_enabled": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "excluded_reason": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": "\\S",
+                        "description": "User-supplied string that must contain visible content, not just whitespace."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "User-supplied string that must contain visible content, not just whitespace."
+                  }
+                },
+                "required": [
+                  "profile_id",
+                  "role",
+                  "weekly_keep_percent",
+                  "shared_with",
+                  "bonus_expires_at",
+                  "extra_usage_enabled",
+                  "excluded_reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "prioritize_expiring_bonus": {
+              "type": "boolean"
+            },
+            "skip_extra_usage": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "accounts",
+            "prioritize_expiring_bonus",
+            "skip_extra_usage"
+          ],
+          "additionalProperties": false,
+          "description": "Effective policy for the same account pool as next_up, with other profile ids sharing each confirmed allowance. Sent only with X-Claudexor-Account-Policy: 1."
+        },
         "order": {
           "type": "string",
           "enum": [
