@@ -1,5 +1,13 @@
-import { describe, expect, it } from "vitest";
-import { type DaemonWriterLeaseStatus } from "@claudexor/daemon";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  acquireRootAuthority,
+  awaitDaemonTermination,
+  inspectDaemonWriterLease,
+  type DaemonWriterLeaseStatus,
+} from "@claudexor/daemon";
 import { stopDaemonForOperator } from "./ops-commands.js";
 
 const IDENTITY = {
@@ -27,6 +35,48 @@ const CAPABLE_LEASE = {
 } satisfies DaemonWriterLeaseStatus;
 
 describe("ordinary daemon stop writer-owner pin", () => {
+  it.runIf(process.platform === "win32")(
+    "never signals a live identity copied over a different tagged generation",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "writer-stop-"));
+      const socket = join(dir, "daemon");
+      const grant = acquireRootAuthority({
+        socketPath: socket,
+        canonicalSocketPath: socket,
+        version: "6.12.0",
+      });
+      const identity = { read: () => IDENTITY, self: () => IDENTITY };
+      const kill = vi.fn();
+      let clock = 0;
+      try {
+        writeFileSync(join(grant.lease.path, "owner.json"), JSON.stringify(OWNER));
+        const result = await stopDaemonForOperator(socket, {
+          inspectLease: (path) => inspectDaemonWriterLease(path, { identity }),
+          shutdown: async () => grant.release(),
+          awaitTermination: (path, options) =>
+            awaitDaemonTermination(
+              path,
+              { ...options, deadlineMs: 2, killAfterMs: 0 },
+              {
+                identity,
+                isAlive: () => true,
+                kill,
+                now: () => clock,
+                sleep: async () => {
+                  clock++;
+                },
+              },
+            ),
+        });
+        expect(kill).not.toHaveBeenCalled();
+        expect(result.outcome).toBe("still_alive");
+        expect(inspectDaemonWriterLease(socket, { identity }).status).toBe("unknown");
+      } finally {
+        grant.release();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
   it("captures one strict capable owner before shutdown and passes that exact owner to the waiter", async () => {
     const events: string[] = [];
     await expect(

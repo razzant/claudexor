@@ -8,7 +8,7 @@ import {
   writeFileSync,
   type Stats,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   compareProcessIdentity,
   defaultProcessIdentityService,
@@ -22,7 +22,12 @@ import {
   type ProcessObservation,
   type ProcessObservationReader,
 } from "@claudexor/core";
-import { daemonDir, isWindowsPipePath } from "./token.js";
+import { canonicalDefaultSocketPath, daemonDir, isWindowsPipePath } from "./token.js";
+import {
+  windowsWriterMayBeActive,
+  windowsWriterTag,
+  WindowsWriterLock,
+} from "./windows-writer-lock.js";
 
 const daemonIdentity =
   process.platform === "win32"
@@ -198,7 +203,7 @@ function isLinuxZombieObservation(observation: ProcessObservation, pid: number):
   );
 }
 
-function parseLeaseOwner(raw: string): DaemonLeaseOwner | null {
+function parseOwnerRecord(raw: string): Record<string, unknown> | null {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -206,28 +211,13 @@ function parseLeaseOwner(raw: string): DaemonLeaseOwner | null {
     return null;
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  if (!validPositiveInteger(record.pid) || typeof record.token !== "string" || !record.token) {
-    return null;
-  }
-  if (!Object.prototype.hasOwnProperty.call(record, "identity")) {
-    return { pid: record.pid, token: record.token };
-  }
-  if (!isKnownProcessIdentity(record.identity) || record.identity.pid !== record.pid) return null;
-  return { pid: record.pid, token: record.token, identity: record.identity };
+  return value as Record<string, unknown>;
 }
 
 /** Preserve the pre-strict public projection exactly; never use for authority. */
 function parseLegacyLeaseOwner(raw: string): DaemonLeaseOwner | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  if (!validPositiveInteger(record.pid) || typeof record.token !== "string") return null;
+  const record = parseOwnerRecord(raw);
+  if (!record || !validPositiveInteger(record.pid) || typeof record.token !== "string") return null;
   return {
     pid: record.pid,
     token: record.token,
@@ -293,10 +283,20 @@ function inspectWriterLeasePath(
     if (errorCode(error) === "ENOENT") return inspectLeaseAfterOwnerMissing(path, fs);
     return { status: "unknown", path, reason: "owner_unreadable" };
   }
-  const owner = parseLeaseOwner(raw);
-  return owner
-    ? { status: "owned", path, owner }
-    : { status: "unknown", path, reason: "owner_malformed" };
+  const malformed = { status: "unknown", path, reason: "owner_malformed" } as const;
+  const record = parseOwnerRecord(raw);
+  if (!record) return malformed;
+  const { pid, token, identity } = record;
+  if (!validPositiveInteger(pid) || typeof token !== "string" || !token) return malformed;
+  // A readable key disagreement vetoes even malformed-birth recovery. The tag
+  // can disprove a signal target but can never supply one.
+  const tag = windowsWriterTag(path);
+  if (tag === null || (tag && !sameOwner(tag, { pid, token }))) {
+    return { status: "unknown", path, reason: "lease_unstable" };
+  }
+  if (!Object.hasOwn(record, "identity")) return { status: "owned", path, owner: { pid, token } };
+  if (!isKnownProcessIdentity(identity) || identity.pid !== pid) return malformed;
+  return { status: "owned", path, owner: { pid, token, identity } };
 }
 
 type ProcessPresence = "present" | "missing" | "permission_denied" | "unknown";
@@ -363,18 +363,25 @@ export function classifyDaemonLeaseOwner(
 export function inspectDaemonWriterLease(
   socketPath: string,
   deps: DaemonWriterLeaseDependencies = {},
+  guard?: WindowsWriterLock,
 ): DaemonWriterLeaseStatus {
   const path = writerLeasePath(socketPath);
+  const anchor = writerLeaseAnchorPath(socketPath);
+  const uncertain = () => !guard?.covers(anchor) && windowsWriterMayBeActive(anchor);
+  const unknown = { status: "unknown", path, reason: "lease_unstable" } as const;
   const fs = filesystem(deps);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const raw = inspectWriterLeasePath(path, fs);
+    if (raw.status === "absent" && uncertain()) return unknown;
     if (raw.status !== "owned") return raw;
     const capability = classifyDaemonLeaseOwner(raw.owner, deps);
     const confirmed = inspectWriterLeasePath(path, fs);
     if (confirmed.status === "owned" && sameOwner(confirmed.owner, raw.owner)) {
+      if (capability.status === "proven_stale" && uncertain()) return unknown;
       return { ...confirmed, capability };
     }
     if (attempt === 1) {
+      if (confirmed.status === "absent" && uncertain()) return unknown;
       return confirmed.status === "owned"
         ? { status: "unknown", path, reason: "lease_unstable" }
         : confirmed;
@@ -389,7 +396,11 @@ export function writerLeaseTombstonePath(leasePath: string, owner: DaemonLeaseOw
     .update("\0")
     .update(owner.token)
     .digest("hex");
-  return `${leasePath}.stale-${owner.pid}-${digest}`;
+  const legacy = `${leasePath}.stale-${owner.pid}-${digest}`;
+  // Preserve the shared legacy fence whenever it can exist on Windows.
+  return process.platform === "win32" && basename(legacy).length > 255
+    ? join(dirname(leasePath), `.stale-${owner.pid}-${digest}`)
+    : legacy;
 }
 
 type DaemonWriterLeaseQuarantineResult =
@@ -436,6 +447,32 @@ export function acquireDaemonWriterLease(
   socketPath: string,
   deps: { identity?: ProcessIdentityReader } = {},
   acquisitionDeps: Omit<DaemonWriterLeaseDependencies, "identity"> = {},
+  guard?: WindowsWriterLock,
+): DaemonWriterLease {
+  const anchor = writerLeaseAnchorPath(socketPath);
+  const path = writerLeasePath(socketPath);
+  // Flat Unix-style standalone test/legacy endpoints do not share a root.
+  // A direct caller on a real pipe or a root slot also participates.
+  const own =
+    !guard && (isWindowsPipePath(socketPath) || path !== anchor)
+      ? WindowsWriterLock.take(
+          isWindowsPipePath(socketPath)
+            ? writerLeaseAnchorPath(canonicalDefaultSocketPath())
+            : anchor,
+          () => writerBusy(path),
+        )
+      : undefined;
+  if (!guard && !own && windowsWriterMayBeActive(anchor)) throw writerBusy(path);
+  const claim = () => claimGeneration(path, deps, acquisitionDeps, guard ?? own, anchor);
+  return own ? own.bind(claim) : claim();
+}
+
+function claimGeneration(
+  path: string,
+  deps: { identity?: ProcessIdentityReader },
+  acquisitionDeps: Omit<DaemonWriterLeaseDependencies, "identity">,
+  guard: WindowsWriterLock | undefined,
+  anchor: string,
 ): DaemonWriterLease {
   // The second argument is a published compatibility boundary. Read only its
   // original `identity` field: downstream objects may already use any newer
@@ -447,8 +484,8 @@ export function acquireDaemonWriterLease(
     probeProcess: acquisitionDeps.probeProcess,
     filesystem: acquisitionDeps.filesystem,
   };
-  const path = writerLeasePath(socketPath);
   const token = randomUUID();
+  const locked = guard?.coversSlot(anchor, path) ? guard : undefined;
   const ownerPath = join(path, "owner.json");
   const fs = filesystem(effectiveDeps);
   const self = (identity ?? daemonIdentity).self();
@@ -461,14 +498,32 @@ export function acquireDaemonWriterLease(
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      fs.createLeaseDirectory(path);
-      fs.writeOwner(ownerPath, `${JSON.stringify(owner)}\n`);
+      if (locked) locked.publish(path, owner, fs);
+      else {
+        fs.createLeaseDirectory(path);
+        fs.writeOwner(ownerPath, `${JSON.stringify(owner)}\n`);
+      }
       acquired = true;
       break;
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
       const existing = inspectWriterLeasePath(path, fs);
       if (existing.status === "absent") continue;
+      const previous = locked?.previous(path);
+      if (previous) {
+        // A legacy reclaimer must target the very same nonempty tombstone.
+        if (
+          existing.status === "unknown" &&
+          existing.reason !== "owner_malformed" &&
+          existing.reason !== "owner_missing"
+        )
+          throw writerBusy(path);
+        if (existing.status === "owned" && !sameOwner(previous, existing.owner))
+          throw writerBusy(path);
+        if (attempt === 1) throw writerBusy(path);
+        quarantineDaemonWriterLeaseGeneration({ path, owner: previous }, effectiveDeps);
+        continue;
+      }
       if (existing.status === "unknown") throw writerBusy(path);
 
       const capability = classifyDaemonLeaseOwner(existing.owner, effectiveDeps);
@@ -510,7 +565,12 @@ export function acquireDaemonWriterLease(
       if (released) return;
       released = true;
       const current = inspectWriterLeasePath(path, fs);
-      if (current.status === "owned" && sameOwner(current.owner, owner)) fs.remove(path);
+      if (current.status !== "owned" || !sameOwner(current.owner, owner)) return;
+      if (!locked) return fs.remove(path);
+      // Never strand a partially deleted claim at the live address.
+      const retired = join(dirname(path), `.released-${owner.token}`);
+      fs.rename(path, retired);
+      fs.remove(retired);
     },
   };
 }

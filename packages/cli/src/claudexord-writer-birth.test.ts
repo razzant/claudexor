@@ -482,3 +482,46 @@ it("runs the built daemon's writer lease through its default endpoint and stop p
     }
   }
 }, 300_000);
+
+// A malformed owner is deliberately ambiguous in the legacy protocol. Only
+// a new generation and the kernel lock together allow unattended recovery.
+it.runIf(process.platform === "win32")(
+  "survives owner corruption and forced writer death",
+  async () => {
+    const fixture = createFixture();
+    try {
+      const socket = canonicalDefaultSocketPath();
+      const first = fixture.launch("writer", [DAEMON]);
+      const before = await awaitServing(first);
+      expect(before.storeId).toBeTruthy();
+      const active = writerLeasePath(socket);
+      const file = join(active, "owner.json");
+      const owner = JSON.parse(readFileSync(file, "utf8")) as DaemonLeaseOwner;
+      const damaged = Buffer.alloc(149);
+      writeFileSync(file, damaged);
+      const blocked = await fixture.finish("contender", [DAEMON]);
+      expect(blocked.code).toBe(1);
+      expect(blocked.stderr).toContain(`another claudexor daemon owns ${active}`);
+      expect(readFileSync(file)).toEqual(damaged);
+      expect((await awaitServing(first)).storeId).toBe(before.storeId);
+      expect(first.child.kill("SIGKILL")).toBe(true);
+      await waitForClose(first, 30_000);
+      const next = fixture.launch("successor", [DAEMON]);
+      expect((await awaitServing(next)).storeId).toBe(before.storeId);
+      expect(readFileSync(join(writerLeaseTombstonePath(active, owner), "owner.json"))).toEqual(
+        damaged,
+      );
+      expect(inspectDaemonWriterLease(socket)).toMatchObject({
+        status: "owned",
+        owner: { pid: next.child.pid },
+      });
+      const stop = await fixture.finish("clean stop", [CLI, "daemon", "stop", "--json"]);
+      expect(stop.code, stop.stderr).toBe(0);
+      expect((await waitForClose(next, 30_000)).code).toBe(0);
+      expect(inspectDaemonWriterLease(socket).status).toBe("absent");
+    } finally {
+      expect(await fixture.dispose()).toEqual([]);
+    }
+  },
+  240_000,
+);

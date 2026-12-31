@@ -444,6 +444,8 @@ jobs:
           CLAUDEXOR_VITEST_FORK_DIAGNOSTICS: "1"
         run: >
           pnpm vitest run packages/daemon/src/writer-lease-pid-reuse.test.ts
+          packages/daemon/src/windows-writer-lock.test.ts
+          packages/cli/src/ops-commands-daemon-stop.test.ts
           packages/cli/src/claudexord-writer-birth.test.ts
 
       - name: Reproduce Codex cleanup control loss on the known broken control (Windows, no credentials)

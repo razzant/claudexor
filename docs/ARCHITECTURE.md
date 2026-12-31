@@ -6994,14 +6994,46 @@ proof remain fail-closed. Recovery never signals the stale owner. Acquisition
 moves the exact stale generation to a deterministic, nonempty tombstone keyed
 by pid and a digest of its token, then preserves that tombstone so a delayed
 contender cannot quarantine a live successor. Acquisition is the only
-quarantine mutator and tombstones have no automatic GC.
+quarantine mutator and tombstones have no automatic GC. On Windows the
+following additional proof applies to generations published under the new lock.
+
+**Windows root writer lock.**
+
+Before reading or installing the barrier, the Windows daemon takes an OS file
+lock in its private daemon directory. Like the installer it uses Node's built-in
+SQLite as the locking provider. `BEGIN EXCLUSIVE` on `root-writer-lock.sqlite`
+holds Windows byte-range locks; the file stays empty and the rollback journal
+stays in memory. This is not the engine store. Never remove, move or replace
+it. A contender fails immediately; a lock
+error does not authorize a PID-only fallback. The connection stays alive until
+the last claim is released, or until process death if shutdown cannot finish.
+The system can take time to release the locks after a crash. A still-busy
+response is not permission to remove anything. A read-only probe prevents a
+missing or stale slot from establishing absence while the lock is held.
+
+For compatibility a daemon still occupies the legacy address. On Windows it
+publishes each nested or same-directory custom slot with one directory rename. An empty file named
+`win32-lock-v1.<pid>.<token>` identifies the generation created under this
+protocol, independently of `owner.json`. Once a successor holds the same
+exclusive lock, the prior tagged claim can no longer be writing under it. The
+successor preserves the whole slot under its original deterministic tombstone,
+even for a missing or malformed owner. Conflicting readable owner keys refuse
+takeover and cannot authorize a Stop signal. Reclaimers using the deterministic
+quarantine protocol share the same tombstone. As before, a pre-barrier claimant
+already past its stale check cannot be revoked. On Windows,
+when a long custom name would exceed the Windows component limit of 255,
+the tombstone uses only the generation suffix in the same directory. An untagged slot
+still requires the legacy proof below. A tag never authorizes a signal, raises
+the serving floor, repairs a broken root marker or proves child processes gone.
+Earlier binaries cannot honor a lock they do not know: do not move a live
+slot or alter its contents. Use a single local, canonical data directory.
 
 Windows daemon leases opt into the kernel birth reader and record FILETIME at
 acquisition, so a reused PID is rejected by exact identity comparison rather
 than treated as a live legacy owner. Core defaults are unchanged. A birth read
 that fails at acquisition still writes a PID-only record with the legacy limits
-below. A recorded birth that cannot be read later stays
-`identity_unavailable` while the pid is present or inaccessible, so it blocks
+below for untagged generations. A recorded birth that cannot be read later stays
+`identity_unavailable` while the pid is present or inaccessible, so on legacy records it blocks
 instead of proving anything. Existing PID-only records cannot acquire a
 historical identity retrospectively: file timestamps are not process identity
 (a clock correction can reverse their ordering). Their recovery requires the
@@ -8063,7 +8095,7 @@ the generation to its tombstone, with nothing to do by hand. There is no recover
 command and no automatic release, because no safe signal distinguishes that writer
 from whatever now holds its pid.
 
-This section covers only records without `identity`. A record that carries one
+This section covers only untagged records without `identity`. An untagged record that carries one
 and refuses is held, with no manual step: either its process is alive with that
 birth, or the birth cannot be read (`identity_unavailable`). The next start
 replaces it once that pid is free or its holder's different birth can be read.

@@ -34,15 +34,17 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import type { ProcessIdentityReader } from "@claudexor/core";
 import { compareRuntimeSemver, isRuntimeSemver } from "@claudexor/util";
 import { canonicalDefaultSocketPath } from "./token.js";
+import { WindowsWriterLock } from "./windows-writer-lock.js";
 import {
   acquireDaemonWriterLease,
   inspectDaemonWriterLease,
   resolveWriterLeaseFilesystem,
   writerLeaseAnchorPath,
+  writerLeasePath,
   ROOT_AUTHORITY_MARKER_FILE,
   type DaemonLeaseOwner,
   type DaemonWriterLease,
@@ -182,7 +184,7 @@ export function assertRootAuthorityAdmits(record: RootAuthorityRecord, version: 
 function writeRootAuthorityRecord(anchorPath: string, record: RootAuthorityRecord): void {
   const markerPath = join(anchorPath, ROOT_AUTHORITY_MARKER_FILE);
   const temp = join(anchorPath, `.${ROOT_AUTHORITY_MARKER_FILE}.${process.pid}-${randomUUID()}`);
-  writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: "wx" });
+  writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: "wx", flush: true });
   try {
     renameSync(temp, markerPath);
   } catch (error) {
@@ -296,8 +298,9 @@ function migrateStaleFlatGenerationInPlace(
   anchorPath: string,
   canonical: string,
   deps: DaemonWriterLeaseDependencies,
+  guard?: WindowsWriterLock,
 ): void {
-  const status = inspectDaemonWriterLease(canonical, deps);
+  const status = inspectDaemonWriterLease(canonical, deps, guard);
   if (status.path !== anchorPath) return; // a barrier already resolved the nested slot
   const fs = resolveWriterLeaseFilesystem(deps);
   try {
@@ -355,12 +358,32 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
   }
   const canonical = input.canonicalSocketPath ?? canonicalDefaultSocketPath();
   const anchorPath = writerLeaseAnchorPath(canonical);
+  const guard = WindowsWriterLock.take(anchorPath, () =>
+    Object.assign(new Error(`another claudexor daemon owns ${writerLeasePath(canonical)}`), {
+      code: "daemon_writer_busy",
+      status: 409,
+    }),
+  );
+  try {
+    return claimRoot(input, canonical, anchorPath, guard);
+  } catch (error) {
+    guard?.release();
+    throw error;
+  }
+}
+
+function claimRoot(
+  input: AcquireRootAuthorityInput,
+  canonical: string,
+  anchorPath: string,
+  guard?: WindowsWriterLock,
+): RootAuthorityGrant {
   const effectiveDeps: DaemonWriterLeaseDependencies = {
     identity: input.identity,
     ...(input.deps ?? {}),
   };
   const acquireClaim = (socketPath: string): DaemonWriterLease =>
-    acquireDaemonWriterLease(socketPath, { identity: input.identity }, input.deps ?? {});
+    acquireDaemonWriterLease(socketPath, { identity: input.identity }, input.deps ?? {}, guard);
 
   const before = readRootAuthority(anchorPath);
   if (before.status === "invalid") {
@@ -369,10 +392,8 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
       `root authority barrier at ${before.markerPath} is unusable (${before.reason}); refusing to serve this data root`,
     );
   }
-  let record: RootAuthorityRecord | null = null;
   if (before.status === "valid") {
     assertRootAuthorityAdmits(before.record, input.version);
-    record = before.record;
   } else if (isMigrationSentinel(anchorPath)) {
     // A previous fixed candidate crashed between neutralizing the owner and
     // publishing the marker. The address stayed opaque throughout; finish the
@@ -382,7 +403,20 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
     // C4: a PROVEN-STALE flat generation migrates in place BEFORE any claim,
     // so the shared quarantine's rename-away/recreate absence window never
     // opens on the legacy-visible address.
-    migrateStaleFlatGenerationInPlace(anchorPath, canonical, effectiveDeps);
+    migrateStaleFlatGenerationInPlace(anchorPath, canonical, effectiveDeps, guard);
+    // Never expose a bare mkdir on a fresh Windows root. A competing old
+    // daemon wins or loses this directory rename; either way it sees a barrier.
+    if (guard && !lstatSync(anchorPath, { throwIfNoEntry: false })) {
+      const staging = join(dirname(anchorPath), `.install-${randomUUID()}`);
+      resolveWriterLeaseFilesystem(effectiveDeps).createLeaseDirectory(staging);
+      try {
+        completeBarrierInstallation(staging);
+        renameSync(staging, anchorPath);
+      } catch (error) {
+        rmSync(staging, { recursive: true, force: true });
+        throw error;
+      }
+    }
   }
 
   // Claim the canonical root address. With a barrier installed the lease
@@ -409,27 +443,28 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
     }
     rootClaim = acquireClaim(canonical);
   }
-  if (record === null) {
+  // An older binary can advance the floor between preflight and claim.
+  let record: RootAuthorityRecord;
+  let socketLease: DaemonWriterLease | null;
+  try {
     const installed = readRootAuthority(anchorPath);
     if (installed.status !== "valid") {
-      rootClaim.release();
       throw rootAuthorityRefusal(
         "root_authority_unreadable",
         `root authority barrier at ${anchorPath} did not settle after installation`,
       );
     }
-    try {
-      assertRootAuthorityAdmits(installed.record, input.version);
-    } catch (error) {
-      rootClaim.release();
-      throw error;
-    }
+    assertRootAuthorityAdmits(installed.record, input.version);
     record = installed.record;
+    // D4: a custom endpoint also needs its own socket-adjacent lease.
+    const sameEndpoint =
+      input.socketPath === canonical ||
+      (guard && relative(anchorPath, writerLeaseAnchorPath(input.socketPath)) === "");
+    socketLease = sameEndpoint ? null : acquireClaim(input.socketPath);
+  } catch (error) {
+    rootClaim.release();
+    throw error;
   }
-
-  // D4: a custom socket spelling still serves under the canonical root
-  // authority; its own socket-adjacent lease is claimed in addition.
-  const socketLease = input.socketPath === canonical ? null : acquireClaim(input.socketPath);
   const lease = socketLease ?? rootClaim;
   let released = false;
   return {
@@ -489,8 +524,15 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
     release: () => {
       if (released) return;
       released = true;
-      socketLease?.release();
-      rootClaim.release();
+      try {
+        socketLease?.release();
+      } finally {
+        try {
+          rootClaim.release();
+        } finally {
+          guard?.release();
+        }
+      }
     },
   };
 }
