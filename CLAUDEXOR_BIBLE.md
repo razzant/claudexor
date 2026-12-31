@@ -1329,6 +1329,25 @@ invariant or operator decision before proceeding.
   cooldowns only pause use; changes outside the engine await the next poll.
   See [Account order](docs/ARCHITECTURE.md#account-order-weekly-reset-first)
   for window scope, refusal lifetime and restart behavior.
+  **CONCEPT-CHANGE(INV-135):** to protect capacity for other work, the operator
+  may set rules for individual subscriptions. `manual` requires an explicit pin,
+  even on the next turn of a bound thread. The optional Claude extra-usage skip
+  works the same way when paid extra usage is known to be enabled; unknown
+  status excludes nothing. A weekly reserve on a managed login refuses new work,
+  pins included, when that share or less remains or no current poll shows the
+  remaining share. These rules neither stop work in flight nor authorize payment.
+  A usable thread binding stays on its account, even in `reserve`. A new pool
+  choice tries eligible ordinary accounts before reserves. Within a role, live
+  marks still defer accounts. Among unmarked accounts, the earliest enabled
+  date wins (weekly reset, bonus expiry or the sooner of both), then the prior
+  order breaks ties. Rotation also respects roles and enabled date priorities.
+  Ordering never redeems a bonus.
+  Count a proven shared allowance once and disclose the other registrations.
+  Apply the highest weekly reserve saved on any of them, even a disabled one.
+  Only enabled logins supply roles, readings and dates; the strictest role wins.
+  An email, plan or organization alone cannot prove sharing. Each login keeps
+  its own readiness and credit consent. See
+  [Rules for single accounts](docs/ARCHITECTURE.md#rules-for-single-accounts).
   **CONCEPT-CHANGE(INV-135), owner decision 2026-11-12:** raw-model
   selection may reuse a dated positive raw login probe within the existing
   positive doctor TTL (90 seconds by default, `CLAUDEXOR_DOCTOR_TTL_MS`).
@@ -1446,6 +1465,10 @@ invariant or operator decision before proceeding.
   `packages/cli/src/weekly-reset-order.test.ts` +
   `packages/cli/src/account-pool-order.test.ts` +
   `packages/daemon/src/sql-quota.test.ts` (opt-in account order);
+  `packages/orchestrator/src/account-policy.test.ts` +
+  `packages/orchestrator/src/inrun-account-policy.test.ts` +
+  `packages/cli/src/subscription-policies.test.ts` (roles, reserves, deadlines,
+  extra usage and shared allowances);
   `packages/harness-cursor/src/status-cache.test.ts` +
   `packages/orchestrator/src/rowAdmission.test.ts` (#363 stale admission);
   `packages/daemon/src/store/account-service.test.ts` +

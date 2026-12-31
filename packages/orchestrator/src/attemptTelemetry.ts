@@ -88,6 +88,7 @@ export interface AttemptTelemetry
     FailureTelemetryState,
     routes.RouteControlsTelemetry {
   requestRefusal?: HarnessRequestRefusal;
+  limitedProfiles?: Set<import("./account-policy.js").LimitedAccount>; // Typed limits across tries.
   creditAdmissions?: import("@claudexor/schema").CreditAdmissionRecord[];
   creditContinuationStopped?: true;
   lastCreditSessionId?: string;
@@ -111,8 +112,7 @@ export interface AttemptTelemetry
   currentAuthMode: "local_session" | "api_key" | null;
   /** Concrete credential source disclosed alongside the route (never guessed). */
   authSource: AuthSourceKind | null;
-  /** Effective profile, last-wins across credential rotation (INV-135). */
-  profileId: string | null;
+  profileId: string | null; // Last effective profile across rotations (INV-135).
   /** Sent model hint, distinct from observedModel. */
   requestedModel: string | null;
   transientRetries: number; // same-profile transient retries that actually RAN (observed)

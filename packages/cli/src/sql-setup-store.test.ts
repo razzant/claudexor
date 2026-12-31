@@ -2,6 +2,7 @@ import { mkdtempSync, realpathSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { bindCredentialMutationWindow, credentialMutationWindowOpen } from "@claudexor/core";
 import {
   BlobFiles,
   EngineStore,
@@ -16,6 +17,7 @@ import { queuedSetupJob } from "./test-support/queued-setup-job.js";
 import { insertEventInTx, restoreEventSequenceInTx } from "../../daemon/src/store/retention.js";
 import { SetupJobStore as FrozenSetupJobStore } from "../../daemon/src/store/test-support/fixtures/legacy/cli/setup-job-store.js";
 import { SqlSetupJobStore } from "./sql-setup-store.js";
+import * as CredentialWindow from "./setup-credential-window.js";
 import type { SetupJournalPayload } from "./setup-job-persistence.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 
@@ -320,5 +322,124 @@ describe("SQL setup persistence with the shared lifecycle projection", () => {
         }),
       }),
     );
+  });
+
+  it("reads credentialMutationWindowOpen in O(open windows) regardless of settled history", async () => {
+    const f = await fixture();
+    const exec = {
+      executionId: "exec-1",
+      commandDigest: "a".repeat(64),
+      manifestDigest: "b".repeat(64),
+      processGroup: {
+        schemaVersion: 1 as const,
+        pgid: 41,
+        leader: {
+          status: "known" as const,
+          pid: 41,
+          platform: "darwin" as const,
+          source: "proc_pidinfo" as const,
+          startToken: "darwin:1710000000:000001",
+          processGroupId: 41,
+        },
+      },
+      observedAt: TIME,
+    };
+    const make = (id: string, harness: "codex" | "claude" | "agy", profileId: string) => {
+      const base = job(id);
+      return {
+        ...base,
+        harness,
+        profileId,
+        authCapability: base.authCapability && {
+          ...base.authCapability,
+          disclosure: { ...base.authCapability.disclosure, harness },
+        },
+      };
+    };
+    const permit = (id: string) => {
+      f.api.update(id, { state: "waiting_for_input", phase: "launching", startedAt: TIME });
+      f.api.update(id, { execution: exec });
+      f.api.update(id, { phase: "awaiting_user", execution: { ...exec, permitIssuedAt: TIME } });
+    };
+    for (let i = 0; i < 8; i += 1) {
+      const id = `setup-done-${i}`;
+      f.api.create(make(id, i % 2 === 0 ? "codex" : "claude", `p-${i}`));
+      permit(id);
+      f.api.update(id, {
+        state: "succeeded",
+        phase: "completed",
+        finishedAt: TIME,
+        outcome: { reason: "completed" },
+      });
+    }
+    let inspected = 0;
+    const countOpen = (harness?: string, profileId?: string | null, platform?: NodeJS.Platform) => {
+      inspected = 0;
+      return CredentialWindow.open(
+        {
+          some: () => {
+            throw new Error("unexpected setup history scan");
+          },
+          someOpenWindow: (predicate) =>
+            f.api.someOpenWindow((row) => {
+              inspected++;
+              return predicate(row);
+            }),
+        },
+        harness,
+        profileId,
+        platform,
+      );
+    };
+    expect([countOpen("codex"), inspected, countOpen(), inspected]).toEqual([false, 0, false, 0]);
+    f.api.create(make("setup-unpermitted", "claude", "alpha"));
+    expect([countOpen("claude", "alpha"), inspected]).toEqual([false, 0]);
+
+    f.api.create(make("setup-agy-open", "agy", "p1"));
+    permit("setup-agy-open");
+    f.api.create(make("setup-unconfirmed", "claude", "beta"));
+    permit("setup-unconfirmed");
+    f.api.update("setup-unconfirmed", {
+      state: "failed",
+      phase: "completed",
+      finishedAt: TIME,
+      outcome: { reason: "termination_unconfirmed" },
+    });
+    expect([countOpen("agy", "p2", "darwin"), inspected]).toEqual([false, 2]);
+    expect(countOpen("agy", "p2", "win32")).toBe(true);
+    expect(countOpen("claude", "beta")).toBe(true);
+    expect(inspected).toBeLessThanOrEqual(2);
+
+    const rebuilt = new SqlSetupJobStore(f.dataRoot, f.store, f.ledger);
+    const visit = vi.fn(() => false);
+    rebuilt.someOpenWindow(visit);
+    expect(visit).toHaveBeenCalledTimes(2);
+    expect(CredentialWindow.open(rebuilt, "claude", "beta")).toBe(true);
+
+    f.api.update("setup-unconfirmed", {
+      terminationReconciliation: { status: "empty", observedAt: TIME },
+    });
+    expect([countOpen("claude", "beta"), inspected]).toEqual([false, 1]);
+    f.api.update("setup-agy-open", {
+      state: "cancelled",
+      phase: "completed",
+      finishedAt: TIME,
+      outcome: { reason: "cancelled_by_user" },
+    });
+    expect([countOpen(), inspected]).toEqual([false, 0]);
+
+    bindCredentialMutationWindow(CredentialWindow.mutationOpen(f.api));
+    try {
+      expect(credentialMutationWindowOpen("claude")).toBe(false);
+      f.store.transaction(() =>
+        f.store
+          .prepare("UPDATE partition SET status='quarantined' WHERE id=?")
+          .run(f.generation.pid),
+      );
+      expect(() => CredentialWindow.open(f.api, "claude")).toThrow(/requires recovery/);
+      expect(credentialMutationWindowOpen("claude")).toBe(true);
+    } finally {
+      bindCredentialMutationWindow(null);
+    }
   });
 });

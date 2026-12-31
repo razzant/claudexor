@@ -21,6 +21,7 @@
  * Same-major skew stays ADVISORY (a0c16964/PDR-02: the protocol major is the
  * only hard fence) — this module records evidence, it never blocks.
  */
+import { CliError, type CliProblemFields } from "./cli-problem.js";
 import { ControlHandshakeResponse } from "@claudexor/schema";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
 import { daemonOwner, EXTERNAL_DAEMON_REMEDY } from "./daemon-owner.js";
@@ -46,15 +47,10 @@ export interface EngineIdentity {
   servingMode: "normal" | "recovery_only";
 }
 
-/** The ONE remedy wording — stderr advisory and typed requiredActions speak
- * with the same voice, so it must stay CALLER-NEUTRAL: acting commands
- * (`ensureDaemon`) auto-start the CLI's own dist daemon after the stop, which
- * cannot mismatch, but read-only paths (`connectDaemonIfRunning`: bare
- * `follow`/`inspect`, the release check) never auto-start and need an
- * explicit `claudexor daemon start` (a running macOS app may still relaunch
- * its own runtime afterwards; its reconciler owns that lifecycle). */
+/** A refused handshake can suggest restoring a matching daemon. A successful
+ * one may precede an accepted write, so it only reports the versions. */
 export const ENGINE_STOP_REMEDY =
-  "run `claudexor daemon stop`, then rerun — an acting command starts a matching daemon (read-only commands: run `claudexor daemon start` first)";
+  "to switch to a matching daemon, run `claudexor daemon stop`, then `claudexor daemon start`";
 
 export function engineSkewRemedy(): string {
   return daemonOwner() === "external" ? EXTERNAL_DAEMON_REMEDY : ENGINE_STOP_REMEDY;
@@ -97,12 +93,11 @@ export interface HandshakeIdentity {
 export function consumeHandshakeIdentity(body: unknown): HandshakeIdentity {
   const parsed = ControlHandshakeResponse.safeParse(body);
   if (!parsed.success) {
-    // Identity is advisory; a malformed body never fails the handshake.
     recordEngineSkew(null);
-    return {
-      engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
-      skewAdvisory: null,
-    };
+    throw new CliError("operational", "invalid Control API handshake response", {
+      code: "daemon_handshake_invalid",
+      retryable: true,
+    });
   }
   const { version, sha } = parsed.data.engine;
   const servingMode = parsed.data.servingMode ?? "normal";
@@ -116,9 +111,7 @@ export function consumeHandshakeIdentity(body: unknown): HandshakeIdentity {
     });
     return {
       engine: { engineVersion: daemonVersion, engineBuildSha, servingMode },
-      skewAdvisory:
-        `claudexor: daemon is engine ${daemonVersion} but this CLI is ${CLAUDEXOR_VERSION}; ` +
-        `${engineSkewRemedy()}\n`,
+      skewAdvisory: `claudexor: daemon is engine ${daemonVersion} but this CLI is ${CLAUDEXOR_VERSION}.\n`,
     };
   }
   recordEngineSkew(null);
@@ -126,18 +119,6 @@ export function consumeHandshakeIdentity(body: unknown): HandshakeIdentity {
     engine: { engineVersion: daemonVersion, engineBuildSha, servingMode },
     skewAdvisory: null,
   };
-}
-
-/** The typed-problem fields `stampEngineSkew` shapes — a structural mirror of
- * cli-error's CliProblemFields (deliberately NOT imported: the projector's
- * dependency graph stays acyclic and last-resort-safe). */
-export interface SkewStampableFields {
-  code?: string;
-  retryable?: boolean;
-  fieldErrors?: Record<string, string[]>;
-  requiredActions?: string[];
-  details?: Record<string, unknown>;
-  context?: Record<string, unknown>;
 }
 
 /**
@@ -149,9 +130,9 @@ export interface SkewStampableFields {
  * unskewed envelopes are byte-identical to before this fix.
  */
 export function stampEngineSkew(
-  fields: SkewStampableFields,
+  fields: CliProblemFields,
   appendRequiredActions?: string[],
-): SkewStampableFields {
+): CliProblemFields {
   const skew = observedSkew;
   const existing = fields.requiredActions ?? [];
   const appended = [...(appendRequiredActions ?? []), ...(skew ? [engineSkewRemedy()] : [])].filter(

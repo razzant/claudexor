@@ -45,6 +45,7 @@ const unsupported = { error: { code: -32601, message: "Method not found" } };
 type Frame = Record<string, unknown>;
 type Call = { id: number; method: string; params: Frame };
 type Script = {
+  onOpen?: () => void;
   resume?: Frame | "ok" | "disconnect";
   refuseTurn?: boolean;
   refuseStart?: boolean;
@@ -92,6 +93,7 @@ function peer(calls: Call[], script: Script): typeof spawnProcess {
         const call = JSON.parse(line) as Call;
         calls.push(call);
         const { id, method } = call;
+        if (method === "thread/start") script.onOpen?.();
         const result = (value: Frame) => queue.push({ id, result: value });
         if (method === "initialize") result({ userAgent: "codex/0.179.0" });
         if (method === "config/read" && script.configRead) queue.push({ id, ...script.configRead });
@@ -430,6 +432,63 @@ it.each(["ask", "agent"] as const)(
     ]);
   },
 );
+
+it.each([
+  ["disabled", "b"],
+  ["replaced", "b"],
+  ["pinned disabled", ""],
+  ["renamed", "a"],
+  ["shared after limit", "ac"],
+  ["shared after structural refusal", "b"],
+] as const)("first send after recovery, %s", async (change, expected) => {
+  const s = thread();
+  const profiles = ["a", "b", "c"];
+  for (const id of profiles.slice(1)) mkdirSync(join(s.storeRoot, "store-" + id));
+  const calls = new Map(profiles.map((id) => [id, [] as Call[]]));
+  const shared = change.startsWith("shared");
+  let changed = false;
+  const outcome = await run({
+    ...s,
+    profiles,
+    mode: "ask",
+    pinned: change === "pinned disabled" ? "a" : undefined,
+    // A typed limit reaches the attempt, with no external quota event sink.
+    deps: {
+      accountFacts: () =>
+        shared && changed
+          ? ["a", "b"].map((profile_id) => ({
+              profile_id,
+              harness_id: "codex",
+              shared_key: "same",
+            }))
+          : [],
+    },
+    script: async function* (ctx) {
+      yield* scripted(calls.get(ctx.profile)!, {
+        quota: ctx.profile === "a" && change === "shared after limit",
+        refuseStart: ctx.profile === "a" && change === "shared after structural refusal",
+        onOpen: () => {
+          if (ctx.profile !== (shared ? "b" : "a")) return;
+          changed = true;
+          if (shared) return;
+          const path = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+          const config = JSON.parse(readFileSync(path, "utf8"));
+          const row = config.credential_profiles[0];
+          if (change === "renamed") row.display_name = "renamed";
+          else if (change === "replaced") row.isolation_locator += "-new";
+          else row.enabled = false;
+          writeFileSync(path, JSON.stringify(config));
+        },
+      })(ctx);
+    },
+  });
+  expect(changed).toBe(true);
+  const sends = profiles.flatMap((id) => methods(calls.get(id)!, "turn/start").map(() => id));
+  expect(sends.join(""), outcome.result.summary).toBe(expected);
+  expect(outcome.result.lifecycle).toBe(expected ? "succeeded" : "failed");
+  if (expected) assertPacket(calls.get(expected.at(-1)!)!);
+  else expect(outcome.rotated).toEqual([]);
+});
 
 function persistRejection(s: ReturnType<typeof thread>) {
   const saved = new Map(Object.entries(s.input.resumeSessions));

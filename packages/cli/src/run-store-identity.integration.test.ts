@@ -7,6 +7,7 @@
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { Ajv } from "ajv";
 import { describe, expect, it, vi } from "vitest";
@@ -26,6 +27,9 @@ import { sqlFixture } from "../../daemon/src/store/test-support/sql-fixture.js";
 import { defaultClaudexorTools } from "../../mcp-server/src/index.js";
 import { formatRunResult, structuredRunResult } from "../../mcp-server/src/run-result-format.js";
 import * as daemonRun from "./daemon-run.js";
+import * as credits from "./account-credits-client.js";
+import { runRepl } from "./repl.js";
+import { captureText } from "./test-support/command-output.js";
 import { mcpSurfaceRunner } from "./mcp-runner.js";
 import { projectTerminalRunOutput } from "./terminal-run-output.js";
 import { threadTurnServices } from "./thread-turn-services.js";
@@ -239,16 +243,36 @@ describe("an accepted job whose start could not be read back", () => {
     const f = await engine({ statusFails: true });
     const run = await f.post("/runs", f.run(WAIT), "run", true);
     expect(run.status).toBe(500);
-    const runContext = ControlProblem.parse(await run.json()).context;
+    const { context: runContext, code } = ControlProblem.parse(await run.json());
+    expect.soft(code).toBe("run_observation_lost");
     expect(runContext["jobId"]).toMatch(/.+/);
     expect(runContext).not.toHaveProperty("storeId");
     const threadId = f.thread();
     const turn = await f.post(`/threads/${threadId}/turns`, { prompt: WAIT }, "turn", true);
     expect(turn.status).toBe(500);
-    const turnContext = ControlProblem.parse(await turn.json()).context;
+    const { context: turnContext, code: turnCode } = ControlProblem.parse(
+      await turn.clone().json(),
+    );
+    expect.soft(turnCode).toBe("run_observation_lost");
     expect(turnContext).toMatchObject({ threadId, jobId: expect.stringMatching(/.+/) });
     expect(f.sql.records().map((row) => row.id)).toEqual([runContext.jobId, turnContext.jobId]);
     expect(turnContext).not.toHaveProperty("storeId");
+
+    // Feed the actual HTTP problem back through the prompt, without submitting a third job.
+    const input = new PassThrough();
+    input.write("/ask hello\n/quit\n");
+    vi.spyOn(process, "stdin", "get").mockReturnValue(input as unknown as typeof process.stdin);
+    vi.spyOn(daemonRun, "ensureDaemon").mockResolvedValue(f as never);
+    vi.spyOn(credits, "cliCreditApproval").mockResolvedValue(undefined);
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ id: threadId }))
+      .mockResolvedValueOnce(turn);
+    const { text } = await captureText(() => runRepl(f.root)).finally(() => input.destroy());
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(text).toContain(`claudexor follow ${turnContext.jobId}`);
+    expect(text).not.toContain("turn failed");
+    expect(text).toContain("Do not start it again");
   });
 });
 

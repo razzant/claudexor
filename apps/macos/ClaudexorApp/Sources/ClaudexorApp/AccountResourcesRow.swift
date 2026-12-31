@@ -12,6 +12,7 @@ struct AccountResourcesRow: View {
     let setEnabled: (Bool) -> Void
     let delete: (() -> Void)?
     @State private var expanded = false
+    @State private var selectionExpanded = false
     @State private var confirmation: Confirmation?
     @State private var creditConfirmation: CreditConfirmation?
 
@@ -44,7 +45,9 @@ struct AccountResourcesRow: View {
                        setEnabled: setEnabled, delete: delete,
                        resourceSummary: AccountResourcePresentation.summary(snapshot, attempts: attempts),
                        resourceStatus: compactStatus, expanded: expanded,
-                       toggleResources: { expanded.toggle() })
+                       toggleResources: { expanded.toggle() },
+                       selectionExpanded: selectionExpanded,
+                       toggleSelection: { selectionExpanded.toggle() })
             .confirmationDialog(confirmation?.title ?? "Use reset", isPresented: Binding(
                 get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
                 titleVisibility: .visible) {
@@ -60,8 +63,17 @@ struct AccountResourcesRow: View {
                     }
                     Button("Cancel", role: .cancel) { confirmation = nil }
                 } message: { Text(confirmation?.message ?? "") }
-            .onChange(of: location) { _, _ in confirmation = nil; expanded = false }
+            .onChange(of: location) { _, _ in confirmation = nil; expanded = false; selectionExpanded = false }
             .onChange(of: model.activeAccountCreditConnection) { _, _ in creditConfirmation = nil }
+        if selectionExpanded, let policy = row.policy, policy.support.editsAccounts {
+            GridRow {
+                AccountPolicySection(row: row, policy: policy)
+                    .frame(width: contentWidth, alignment: .leading)
+                    .gridCellColumns(AccountsPresentation.AccountRowColumn.allCases.count + 1)
+                    .gridCellUnsizedAxes(.horizontal)
+                    .padding(.bottom, Theme.Spacing.sm)
+            }
+        }
         if expanded {
             GridRow {
                 AccountResourceDetails(

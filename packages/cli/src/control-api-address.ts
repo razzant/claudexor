@@ -10,7 +10,10 @@ export interface ControlApiAddress {
   token: string;
 }
 
-export function controlApiAddress(): ControlApiAddress {
+/** An authenticated legacy socket can outlive a non-atomic descriptor write. */
+export class IncompleteControlPointer extends CliError {}
+
+export function controlApiAddress(legacyProbe = false): ControlApiAddress {
   daemonOwner(); // Validate explicit lifecycle/root before even locating its descriptor.
   const pointer = join(daemonDir(), "control-api.json");
   const absence = (): Error =>
@@ -29,7 +32,7 @@ export function controlApiAddress(): ControlApiAddress {
       `daemon control-api pointer ${pointer} is ${cause}; ` +
         (daemonOwner() === "external"
           ? engineSkewRemedy()
-          : "run `claudexor daemon stop` and rerun so a healthy daemon rewrites it"),
+          : "run `claudexor daemon stop`, then `claudexor daemon start` to rewrite it"),
       { code: "control_pointer_invalid", retryable: false, context: { pointer } },
     );
   let raw: string;
@@ -40,21 +43,27 @@ export function controlApiAddress(): ControlApiAddress {
     if (errno === "ENOENT" || errno === "ENOTDIR") throw absence();
     throw invalid(`unreadable${errno ? ` (${errno})` : ""}`);
   }
-  // An EMPTY (or whitespace-only) pointer stays ABSENCE: the daemon's pointer
-  // write has an open-truncate→write window, and a racing reader must keep
-  // polling, never fail loud on the transient zero-byte state.
-  if (raw === "") throw absence();
+  if (raw === "") {
+    if (!legacyProbe) throw absence();
+    throw new IncompleteControlPointer("operational", "daemon control-api pointer is empty", {
+      code: "daemon_unavailable",
+      retryable: true,
+    });
+  }
   let info: { host?: unknown; port?: unknown };
   try {
     info = (JSON.parse(raw) ?? {}) as { host?: unknown; port?: unknown };
   } catch {
-    throw invalid("not valid JSON");
+    const error = invalid("not valid JSON");
+    if (legacyProbe) throw new IncompleteControlPointer(error.category, error.message, error);
+    throw error;
   }
   const { host, port } = info;
-  if (typeof host !== "string" || host === "") throw invalid("structurally invalid (bad host)");
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]")
+    throw invalid("structurally invalid (bad host)");
   if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)
     throw invalid("structurally invalid (bad port)");
   const token = readToken();
   if (!token) throw absence();
-  return { baseUrl: `http://${host}:${port}`, token };
+  return { baseUrl: `http://${host === "::1" ? "[::1]" : host}:${port}`, token };
 }

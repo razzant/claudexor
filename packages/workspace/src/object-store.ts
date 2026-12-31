@@ -17,6 +17,7 @@ import { projectRuntimeDir } from "@claudexor/util";
 import { gitObserved, GitOperationError } from "./git-observed.js";
 import { throwIfCancelled } from "./git-run.js";
 import { repositoryObjectFormat, repositoryObjectFormatOrNull } from "./git-result.js";
+import { liveObjects } from "./object-store-reachability.js";
 import { liveRootRecords, retainedPairOf, writeRootRecord } from "./object-store-roots.js";
 import { clearStoreSkeleton, removePack, retireEmptyObjectStore } from "./object-store-retire.js";
 import {
@@ -452,7 +453,8 @@ function containerAge(path: string): number {
  * live pending records, and everything younger than `graceMs`. Packs whose
  * objects are all unreachable and old are removed; mixed old packs are
  * rewritten with their kept objects. Returns the bytes freed. A pass that finds
- * a live import yields without deleting anything.
+ * a live import, or cannot tell all that the roots reach (see liveObjects),
+ * yields without deleting any object.
  */
 export async function pruneObjectStore(input: {
   store: string;
@@ -483,18 +485,8 @@ export async function pruneObjectStore(input: {
         ...liveRootRecords(store, input.dryRun, input.retiredOwners),
       ]),
     ];
-    const absentRoots = new Set(await missingObjects(endpoint, roots));
-    const starts = roots.filter((oid) => !absentRoots.has(oid));
-    const live = new Set<string>();
-    if (starts.length > 0) {
-      // On stdin: a busy project's roots outgrow a command line (32K characters on Windows).
-      const listed = await gitObserved(
-        store,
-        ["rev-list", "--objects", "--no-walk", "--missing=allow-any", "--stdin"],
-        { env: endpoint.env, input: `${starts.join("\n")}\n`, label: "rev-list reachable" },
-      );
-      for (const line of listed.stdout.split("\n")) if (line) live.add(line.split(" ")[0]!);
-    }
+    const live = await liveObjects(endpoint, roots, HASH_LENGTH[input.objectFormat]);
+    if (!live) return { freedBytes: 0, yielded: true };
     const cutoff = Date.now() - input.graceMs;
     let freedBytes = 0;
     const objectsDir = join(store, "objects");

@@ -6,17 +6,22 @@ import {
 } from "./codex-included-usage.js";
 import { CODEX_CREDIT_RETIREMENT, parseCodexCreditRetirement } from "./codex-credit-retirement.js";
 import { UNDATED_POLL, parseUndatedPoll, type UndatedPoll } from "./undated-polls.js";
+import { POLICY_POLL, PolicyPoll, type AccountPolicyPolls } from "./account-policy-polls.js";
 import { hashJson } from "@claudexor/util";
 import {
   AccountResourcesInvalidated,
   AccountResourcesObserved,
+  QUOTA_GAP_ABSENCE_REASONS,
+  QuotaAbsenceReason,
   QuotaSnapshot as QuotaSnapshotSchema,
   QuotaWindowObservation,
   QuotaWindowSupersession,
   withCurrentQuotaScopes,
   type QuotaSnapshot,
   type AccountResourceObservation,
+  type AccountResourceSnapshot,
   type AccountTarget,
+  type ControlSetupJob,
 } from "@claudexor/schema";
 import { legacyV320Snapshot } from "./quota-registry-support.js";
 export const RESOURCES_INVALIDATED = "quota.resources.invalidated";
@@ -37,9 +42,81 @@ const REPLAY_TYPES = [
   CODEX_INCLUDED_USAGE,
   CODEX_CREDIT_RETIREMENT,
   UNDATED_POLL,
+  POLICY_POLL,
   REMOVED,
   PROJECTION_UPDATED,
 ];
+
+// The marker only acknowledges publication. Pending credit retirements affect
+// live grants, which replay never imports. Track only types the replay needed,
+// including setup saves when an older Claude spending switch survives.
+export function affectsAdmission(type: string): boolean {
+  return type !== PROJECTION_UPDATED && type !== CODEX_CREDIT_RETIREMENT;
+}
+
+/** Before policy records existed, the ordinary Claude usage read already
+ * stored its switch. Recover that one fact from the final resource projection.
+ * A policy record (including an empty login marker) always takes precedence. */
+export function restoreLegacySpending(
+  journal: EventLedger,
+  polls: AccountPolicyPolls,
+  resources: Iterable<AccountResourceSnapshot>,
+  now: () => Date,
+): void {
+  const legacy = new Map<string, PolicyPoll>();
+  for (const { target, spending, credential_fingerprint } of resources) {
+    const { harness, profile_id } = target;
+    if (harness !== "claude" || !profile_id || credential_fingerprint) continue;
+    const row = { harness, profile_id };
+    if (polls.has(row) || spending.source !== "claude_oauth_usage") continue;
+    const { observed_at, value, last_error, last_attempt_at, freshness } = spending;
+    const extra = value?.length === 1 && value[0]?.id === "extra_usage" ? value[0].enabled : null;
+    // The spending switch survives a failed refresh under its original
+    // observation time. A failed sign-in or an unknown facet is no such gap.
+    const gap = QuotaAbsenceReason.safeParse(last_error);
+    const retained =
+      freshness === "stale" &&
+      (last_error === "not_reported" || (gap.success && QUOTA_GAP_ABSENCE_REASONS.has(gap.data)));
+    if (
+      typeof extra === "boolean" &&
+      observed_at &&
+      last_attempt_at &&
+      Date.parse(last_attempt_at) <= now().getTime() &&
+      (retained
+        ? Date.parse(observed_at) <= Date.parse(last_attempt_at)
+        : freshness === "fresh" && last_error === null && last_attempt_at === observed_at)
+    )
+      legacy.set(profile_id, { version: 1, target: row, observed_at, extra });
+  }
+  if (!legacy.size) return;
+  // Resources can outlive a revoked login. Older engines also kept every
+  // permitted setup job, even before they marked weeks undated on login.
+  const retire = (id: string, at: string) => {
+    const poll = legacy.get(id);
+    if (poll && !(Date.parse(poll.observed_at) > Date.parse(at))) legacy.delete(id);
+  };
+  for (const { type, time, payload } of journal.records(0, [REMOVED, UNDATED_POLL])) {
+    if (type === REMOVED) {
+      const removed = payload as { harness?: unknown; subject_id?: unknown };
+      if (removed.harness === "claude" && typeof removed.subject_id === "string")
+        retire(removed.subject_id, time);
+    } else {
+      const mark = parseUndatedPoll(payload);
+      if (mark?.scope === "any_request" && mark.target.harness === "claude")
+        retire(mark.target.profile_id, time ?? mark.observed_at);
+    }
+  }
+  if (legacy.size > 0) {
+    for (const { time, payload } of journal.records(0, ["setup.job.saved"])) {
+      const job = (payload as { job?: ControlSetupJob } | null)?.job;
+      if (job?.harness !== "claude" || !job.execution?.permitIssuedAt) continue;
+      for (const id of job.profileId ? [job.profileId] : [...legacy.keys()])
+        retire(id, time ?? job.execution.permitIssuedAt);
+      if (!legacy.size) break;
+    }
+  }
+  for (const poll of legacy.values()) polls.set(poll, true);
+}
 
 /** Current producers already write the current scope representation; only a
  * restored record can carry a retired one. History keeps its original bytes. */
@@ -62,6 +139,7 @@ export function replayQuotaJournal(
       value: NonNullable<ReturnType<typeof parseCodexCreditRetirement>>,
     ) => void;
     restoreUndatedPoll: (value: UndatedPoll) => void;
+    restorePolicyPoll: (value: PolicyPoll) => void;
   },
 ) {
   let projectionSignature: string | null = null;
@@ -125,6 +203,11 @@ export function replayQuotaJournal(
       // Read by the weekly order alone (INV-135): no published projection waits for it.
       const mark = parseUndatedPoll(record.payload);
       if (mark) owner.restoreUndatedPoll(mark);
+      continue;
+    }
+    if (record.type === POLICY_POLL) {
+      owner.restorePolicyPoll(PolicyPoll.parse(record.payload));
+      rawMutationAfterMarker = true;
       continue;
     }
     if (record.type === RESOURCES_INVALIDATED) {

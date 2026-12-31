@@ -446,6 +446,11 @@ fixtures:
   # recording at the next smoke that meets one.
   signals/scripted-overload-then-401.jsonl:
     source: synthetic
+  # Scripted raw model launch. Four retries, a synthetic CLI error message and
+  # a failed result with no HTTP status. Replace at the next paid smoke that
+  # captures this failure.
+  signals/scripted-connection-failed.jsonl:
+    source: synthetic
   # CONTROLLED ENDPOINT (2.1.358): unmodified stock CLI against local loopback
   # Anthropic Messages endpoint serving stop_reason="refusal" (category
   # frontier_llm). Captures the CLI's automatic refusal_retry frame followed by

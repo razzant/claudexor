@@ -349,6 +349,17 @@ export async function run(scenario: Scenario) {
   };
 }
 
+/** Save the owner's rules for single accounts, as Settings does while a run goes on. */
+export function saveAccountRules(
+  harnessId: string,
+  accounts: Record<string, { role?: "manual" | "reserve"; weekly_keep_percent?: number }>,
+): void {
+  const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+  const config = JSON.parse(readFileSync(file, "utf8"));
+  config.harnesses[harnessId].profile_policy.accounts = accounts;
+  writeFileSync(file, JSON.stringify(config));
+}
+
 /** Script helpers. */
 export function seedSession(root: string, profile: string, sid: string): void {
   const dir = join(root, `store-${profile}`, "sessions");

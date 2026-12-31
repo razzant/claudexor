@@ -1,0 +1,312 @@
+/**
+ * The owner's rules for single accounts (INV-135) inside a run, through the real orchestrator
+ * and an offline fake harness: who takes the work over after a limit. The rules themselves are
+ * covered in account-policy.test.ts.
+ */
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import type { AccountPolicyFact, QuotaSnapshot } from "@claudexor/schema";
+import {
+  fileStoreContinuity,
+  limit,
+  run,
+  saveAccountRules,
+  tempStoreRoot,
+} from "./inrun-continuity.test-support.js";
+
+it.each(["b", "c"])("fallback keeps B's selected login when %s signs in", async (changed) => {
+  let selected = false;
+  const result = await run({
+    mode: "ask",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    root: tempStoreRoot(),
+    storeRoot: tempStoreRoot(),
+    limitAction: "fail",
+    maxRetries: 0,
+    harnessSettings: { fallback_model: "m2" },
+    capabilities: { known_models: ["m1", "m2"] },
+    models: async () =>
+      ["m1", "m2"].map((id) => ({ id, label: null, context_window: null, routes: null })),
+    deps: {
+      preProgressRefusals: {
+        live: () => [],
+        generation: () => Number(selected),
+        bindingGeneration: (_h, id) => Number(selected && id === changed),
+        record() {},
+        clear() {},
+      },
+    },
+    continuity: fileStoreContinuity({
+      async resumeBlocked(sessionId) {
+        // The original choice was A. Only the fallback takes B's session.
+        selected = sessionId === "stored-b";
+        return null;
+      },
+    }),
+    input: {
+      workspaceKind: "directory",
+      strictModel: false,
+      threadId: "thread-fallback",
+      resumeSessions: { claude: { sessionId: "stored-b", profileId: "b" } },
+    },
+    script: function* ({ model, emit }) {
+      if (model === "m1") {
+        saveAccountRules("claude", { a: { role: "manual" } });
+        yield emit({ type: "error", error: "fixture failure" });
+        yield emit({ type: "completed", payload: { exit_code: 1 } });
+        return;
+      }
+      yield emit({ type: "message", final: true, text: "done" });
+      yield emit({ type: "completed" });
+    },
+  });
+  expect(selected).toBe(true);
+  expect(result.spawns.map(({ profile }) => profile)).toEqual(changed === "b" ? ["a"] : ["a", "b"]);
+  expect(result.result.lifecycle).toBe(changed === "b" ? "failed" : "succeeded");
+});
+
+it("spends one attempt on two logins of one proven allowance, whichever hop meets them", async () => {
+  const attempts = async (facts: AccountPolicyFact[]) => {
+    const o = await run({
+      mode: "ask",
+      profiles: ["a", "b", "c"],
+      // The other login of a's allowance is allowed to take over, after c.
+      rotationEligible: ["a", "c", "b"],
+      deps: { accountFacts: () => facts },
+      script: function* ({ profile, emit }) {
+        yield emit({ type: "started", payload: { native_session_id: `sid-${profile}` } });
+        yield* limit(emit);
+      },
+    });
+    const { payload } = o.events.findLast((e) => e.type === "route.profile.rotation_exhausted")!;
+    return {
+      spawned: o.spawns.map((spawn) => spawn.profile),
+      passedOver: (payload["candidates"] as Array<Record<string, unknown>>).map(
+        (row) => `${row["profile_id"]}: ${row["rejected"]}`,
+      ),
+    };
+  };
+  expect(await attempts([])).toEqual({
+    spawned: ["a", "c", "b"],
+    passedOver: ["a: already_tried", "b: current", "c: already_tried"],
+  });
+  const shared = ["a", "b"].map((profile_id) => ({
+    harness_id: "fake",
+    profile_id,
+    shared_key: "one-workspace",
+  }));
+  expect(await attempts(shared)).toEqual({
+    spawned: ["a", "c"],
+    passedOver: ["a: already_tried", "b: shared_limit", "c: current"],
+  });
+});
+
+it("hands work over by the rules saved at that moment, not by those the run began with", async () => {
+  /** The accounts that worked, when these rules were saved while the first one did. */
+  const worked = async (saved?: Parameters<typeof saveAccountRules>[1]) => {
+    const o = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a", "b", "c"],
+      continuity: null,
+      script: function* ({ profile, emit }) {
+        yield emit({ type: "started", payload: { native_session_id: `sid-${profile}` } });
+        if (profile === "a") {
+          if (saved) saveAccountRules("claude", saved);
+          yield* limit(emit);
+          return;
+        }
+        yield emit({ type: "message", text: "finished", final: true });
+        yield emit({ type: "completed" });
+      },
+    });
+    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+    return o.spawns.map((spawn) => spawn.profile);
+  };
+  expect(await worked()).toEqual(["a", "b"]);
+  expect(await worked({ b: { role: "manual" } })).toEqual(["a", "c"]);
+  expect(await worked({ b: { role: "reserve" } })).toEqual(["a", "c"]);
+  // No current reading shows b's week.
+  expect(await worked({ b: { weekly_keep_percent: 20 } })).toEqual(["a", "c"]);
+  // Leaving an account is no choice of it.
+  expect(await worked({ a: { role: "manual" } })).toEqual(["a", "b"]);
+});
+
+it("reads both live rotation priorities from one rules snapshot when saved mid-run", async () => {
+  const inHours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
+  const weekSnapshot = (profileId: string, hours: number, used = 0.2): QuotaSnapshot => ({
+    subject: {
+      harness: "claude",
+      credential_route: "vendor_native",
+      plan_label: null,
+      subject_id: profileId,
+    },
+    source: "claude_oauth_usage",
+    observed_at: new Date().toISOString(),
+    freshness: "fresh",
+    constraints: [
+      {
+        id: "seven_day",
+        label: "seven_day",
+        used_ratio: used,
+        window_seconds: 604_800,
+        resets_at: inHours(hours),
+        cooldown_until: null,
+      },
+    ],
+  });
+  const facts: AccountPolicyFact[] = [
+    { harness_id: "claude", profile_id: "b", bonus_expires_at: inHours(1) },
+  ];
+  const snapshots = [
+    weekSnapshot("a", 0.5, 0.1),
+    weekSnapshot("b", 48, 0.2),
+    weekSnapshot("c", 2, 0.2),
+  ];
+  const savePolicy = (patch: Record<string, unknown>) => {
+    const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+    const cfg = JSON.parse(readFileSync(file, "utf8"));
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) delete cfg.harnesses.claude.profile_policy[k];
+      else cfg.harnesses.claude.profile_policy[k] = v;
+    }
+    writeFileSync(file, JSON.stringify(cfg));
+  };
+  const nextAfterA = async (
+    startOrder: "default" | "weekly_reset_first",
+    patch: Record<string, unknown>,
+  ) => {
+    const o = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a", "b", "c"],
+      root: tempStoreRoot(),
+      storeRoot: tempStoreRoot(),
+      profileOrder: startOrder === "weekly_reset_first" ? "weekly_reset_first" : undefined,
+      continuity: null,
+      deps: { quotaSnapshots: () => snapshots, accountFacts: () => facts },
+      script: function* ({ profile, emit }) {
+        yield emit({ type: "started", payload: { native_session_id: `sid-${profile}` } });
+        if (profile === "a") {
+          savePolicy(patch);
+          yield* limit(emit);
+          return;
+        }
+        yield emit({ type: "message", text: "finished", final: true });
+        yield emit({ type: "completed" });
+      },
+    });
+    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+    return o.spawns.map((s) => s.profile);
+  };
+  // Saved mid-run: weekly_reset_first picks c (2h week) over b (48h week).
+  expect(await nextAfterA("default", { order: "weekly_reset_first" })).toEqual(["a", "c"]);
+  // Saved mid-run: both priorities together pick b (1h bonus) ahead of c (2h week).
+  expect(
+    await nextAfterA("default", { order: "weekly_reset_first", prioritize_expiring_bonus: true }),
+  ).toEqual(["a", "b"]);
+  // Saved mid-run: turning weekly_reset_first off restores policy order (b before c).
+  expect(await nextAfterA("weekly_reset_first", { order: undefined })).toEqual(["a", "b"]);
+});
+
+it.each([false, true])("keeps disabled A's shared limit (open login: %s)", async (open) => {
+  const harnessId = open ? "codex" : "fake";
+  const shared = ["a", "b"].map((profile_id) => ({
+    harness_id: harnessId,
+    profile_id,
+    shared_key: "one-workspace",
+  }));
+  const o = await run({
+    mode: "ask",
+    harnessId,
+    profiles: ["a", "b", "c"],
+    rotationEligible: ["a", "c", "b"],
+    deps: {
+      accountFacts: () => shared,
+      // An unrelated default login hides the epoch but leaves this allowance known.
+      preProgressRefusals: open
+        ? {
+            live: () => [],
+            generation: () => Number.NaN,
+            bindingGeneration: () => Number.NaN,
+            record() {},
+            clear() {},
+          }
+        : undefined,
+    },
+    script: function* ({ profile, emit }) {
+      yield emit({ type: "started", payload: { native_session_id: `sid-${profile}` } });
+      if (profile === "c") {
+        const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+        const cfg = JSON.parse(readFileSync(file, "utf8"));
+        cfg.credential_profiles.find((p: { profile_id: string }) => p.profile_id === "a").enabled =
+          false;
+        writeFileSync(file, JSON.stringify(cfg));
+      }
+      yield* limit(emit);
+    },
+  });
+  expect(o.spawns.map((s) => s.profile)).toEqual(["a", "c"]);
+  const exhausted = o.events.findLast((e) => e.type === "route.profile.rotation_exhausted")!;
+  expect(
+    (exhausted.payload["candidates"] as Array<Record<string, unknown>>).map(
+      (row) => `${row["profile_id"]}: ${row["rejected"]}`,
+    ),
+  ).toEqual(["a: already_tried", "b: shared_limit", "c: current"]);
+});
+
+it.each([
+  [1, 1, "c"],
+  [1, 2, "b"],
+  [Number.NaN, Number.NaN, "b"],
+  [Number.NaN, 2, "b"],
+] as const)(
+  "late shared proof during pre-dispatch await on A's login %s → %s selects %s",
+  async (initial, current, expected) => {
+    let lateFacts: AccountPolicyFact[] = [];
+    let genA: number = initial;
+    let sawModelsForB = false;
+    const o = await run({
+      mode: "ask",
+      harnessId: "claude",
+      profiles: ["a", "b", "c"],
+      continuity: null,
+      models: async (profileId) => {
+        if (profileId === "b") {
+          sawModelsForB = true;
+          genA = current;
+          lateFacts = ["a", "b"].map((profile_id) => ({
+            harness_id: "claude",
+            profile_id,
+            shared_key: "late-shared",
+          }));
+        }
+        return [{ id: "m1", label: null, context_window: null, routes: null }];
+      },
+      deps: {
+        accountFacts: () => lateFacts,
+        preProgressRefusals: {
+          live: () => [],
+          generation: () => genA,
+          bindingGeneration: (_h, id) => (id === "a" ? genA : 1),
+          record() {},
+          clear() {},
+        },
+      },
+      script: function* ({ profile, emit }) {
+        yield emit({ type: "started", payload: { native_session_id: `sid-${profile}` } });
+        if (profile === "a") {
+          yield* limit(emit);
+          return;
+        }
+        yield emit({ type: "message", text: `done-by-${profile}`, final: true });
+        yield emit({ type: "completed" });
+      },
+    });
+    expect(sawModelsForB).toBe(true);
+    expect(o.result.lifecycle, o.result.summary).toBe("succeeded");
+    expect(o.spawns.map((s) => s.profile)).toEqual(["a", expected]);
+  },
+);

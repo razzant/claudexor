@@ -13,7 +13,7 @@ import {
   taskGroupLaunchMetadata,
 } from "@claudexor/schema";
 import { connectDaemonIfRunning, ensureDaemon, enqueueAndAwait } from "./daemon-run.js";
-import { controlProblemError } from "./cli-error.js";
+import { CliError, controlProblemError, unsentAction } from "./cli-error.js";
 import { controlApiFetch, type ControlApiAddress } from "./live.js";
 import { makeInteractionBridge } from "./interaction-bridge.js";
 import { absentDaemonRecovery, daemonUnavailableError } from "./mcp-daemon-unavailable.js";
@@ -80,84 +80,54 @@ export interface McpSurfaceRunnerOptions {
  */
 export function mcpSurfaceRunner(options: McpSurfaceRunnerOptions = {}) {
   return async (p: any, hooks?: SurfaceRunnerHooks) => {
-    const beltContext = Boolean(options.delegationParentRunId);
-    if (p?.mode === "__thread_history" || p?.mode === "__thread_prompt") {
-      // History receipt negotiation is on the MCP result, not an HTTP query key.
-      const { mode, ...query } = p;
-      const { includeRouteReceipt: _receipt, ...historyInput } = query;
-      const input = mode === "__thread_history" ? historyInput : query;
-      return threadHistoryQuery(input, mode === "__thread_prompt", beltContext, hooks?.signal);
+    const { mode: op, ...input } = p ?? {};
+    const { delegationParentRunId: parent, requireExistingDaemon: existing = false } = options;
+    const beltContext = Boolean(parent);
+    const signal = hooks?.signal;
+    if (op === "__thread_history" || op === "__thread_prompt") {
+      // Receipt negotiation stays on the MCP result, outside the history query.
+      if (op === "__thread_history") delete input.includeRouteReceipt;
+      return threadHistoryQuery(input, op === "__thread_prompt", beltContext, signal);
     }
-    if (typeof p?.mode === "string" && p.mode.startsWith("__upload_")) {
-      const { mode, ...input } = p;
-      return uploadQuery(mode.slice("__upload_".length), input, beltContext, hooks?.signal);
-    }
-    if (p?.mode === "__next_message" || p?.mode === "__next_message_read")
-      return deferredMessageQuery(p, beltContext, hooks?.signal);
-    if (p?.mode === "__task_group_runs") {
-      const { mode: _mode, ...input } = p;
-      return taskGroupRunsQuery(input, beltContext, hooks?.signal);
-    }
-    if (p?.mode === "__runs_wait") {
-      const { mode: _mode, ...input } = p;
-      return runsWaitQuery(input, beltContext, hooks?.signal);
-    }
-    if (p?.mode === "__run_wait") {
-      const { mode: _mode, ...input } = p;
-      return runWaitQuery(input, beltContext, hooks?.signal);
-    }
-    if (p?.mode === "__run_event_read") {
-      const { mode: _mode, ...input } = p;
-      return runEventReadQuery(input, beltContext, hooks?.signal);
-    }
-    if (p?.mode === "__run_message") return runMessageQuery(p, beltContext, hooks?.signal);
-    if (p?.mode === "__run_continue") return runContinueQuery(p, beltContext);
-    if (p?.mode === "__run_time_limit") return runTimeLimitQuery(p, beltContext);
-    if (p?.mode === "__account_resources")
-      return accountResourceQuery(
-        "resources",
-        p,
-        options.requireExistingDaemon === true,
-        beltContext,
-      );
-    if (p?.mode === "__account_reset")
-      return accountResourceQuery("reset", p, options.requireExistingDaemon === true, beltContext);
-    if (p?.mode === "__status" || p?.mode === "__capabilities" || p?.mode === "__accounts") {
-      return catalogQuery(p.mode, options.requireExistingDaemon === true, {
-        fresh: p?.fresh === true,
-        beltContext,
-      });
-    }
+    if (typeof op === "string" && op.startsWith("__upload_"))
+      return uploadQuery(op.slice("__upload_".length), input, beltContext, signal);
+    if (op === "__next_message" || op === "__next_message_read")
+      return deferredMessageQuery(p, beltContext, signal);
+    if (op === "__task_group_runs") return taskGroupRunsQuery(input, beltContext, signal);
+    if (op === "__runs_wait") return runsWaitQuery(input, beltContext, signal);
+    if (op === "__run_wait") return runWaitQuery(input, beltContext, signal);
+    if (op === "__run_event_read") return runEventReadQuery(input, beltContext, signal);
+    if (op === "__run_message") return runMessageQuery(p, beltContext, signal);
+    if (op === "__run_continue") return runContinueQuery(p, beltContext, signal);
+    if (op === "__run_time_limit") return runTimeLimitQuery(p, beltContext, signal);
+    if (op === "__account_resources")
+      return accountResourceQuery("resources", p, existing, beltContext, signal);
+    if (op === "__account_reset")
+      return accountResourceQuery("reset", p, existing, beltContext, signal);
+    if (op === "__status" || op === "__capabilities" || op === "__accounts")
+      return catalogQuery(op, existing, { fresh: p.fresh === true, beltContext, signal });
     if (
-      p?.mode === "__runs_list" ||
-      p?.mode === "__run_inspect" ||
-      p?.mode === "__run_status" ||
-      p?.mode === "__run_result" ||
-      p?.mode === "__run_cancel" ||
-      p?.mode === "__run_interactions" ||
-      p?.mode === "__run_answer" ||
-      p?.mode === "__apply_check"
-    ) {
+      [
+        "__runs_list",
+        "__run_inspect",
+        "__run_status",
+        "__run_result",
+        "__run_cancel",
+        "__run_interactions",
+        "__run_answer",
+        "__apply_check",
+      ].includes(op)
+    )
       return recoveryQuery(
-        p.mode,
-        typeof p?.runId === "string" ? p.runId : "",
-        options.delegationParentRunId
-          ? { ...p, delegatedFromRunId: options.delegationParentRunId }
-          : p,
-        {
-          beltContext,
-        },
+        op,
+        typeof p.runId === "string" ? p.runId : "",
+        parent ? { ...p, delegatedFromRunId: parent } : p,
+        { beltContext, signal },
       );
-    }
-    if (p?.mode === "__journal_recovery") return journalRecoveryQuery(p);
-    if (
-      p?.mode === "__thread_create" ||
-      p?.mode === "__thread_turn" ||
-      p?.mode === "__thread_read"
-    ) {
-      return threadQuery(p, options.requireExistingDaemon === true, beltContext);
-    }
-    if (typeof p?.mode === "string" && p.mode.startsWith("__acp_session_")) {
+    if (op === "__journal_recovery") return journalRecoveryQuery(p, signal);
+    if (op === "__thread_create" || op === "__thread_turn" || op === "__thread_read")
+      return threadQuery(p, existing, beltContext, signal);
+    if (typeof op === "string" && op.startsWith("__acp_session_")) {
       if (!options.acpSessionQuery) {
         throw new Error("ACP session operation reached a non-ACP surface");
       }
@@ -166,7 +136,7 @@ export function mcpSurfaceRunner(options: McpSurfaceRunnerOptions = {}) {
         interactions: makeInteractionBridge,
       });
     }
-    const mode = ModeKind.parse(p?.mode ?? "agent");
+    const mode = ModeKind.parse(op ?? "agent");
     const attachments =
       p?.attachments === undefined ? undefined : ResourceAttachmentRef.array().parse(p.attachments);
     const metadata = taskGroupLaunchMetadata(p, beltContext);
@@ -181,15 +151,13 @@ export function mcpSurfaceRunner(options: McpSurfaceRunnerOptions = {}) {
       !noProject
     )
       throw keyedLaunchNeedsProject(mode);
-    const connection = options.requireExistingDaemon
-      ? await connectDaemonIfRunning()
-      : await ensureDaemon();
+    const connection = existing
+      ? await connectDaemonIfRunning(undefined, { signal })
+      : await ensureDaemon(undefined, signal);
     if (!connection) throw daemonUnavailableError(beltContext, "no run was started");
     const { client, addr, engine } = connection;
-    const repoRoot =
-      options.delegationRepoRoot ??
-      (typeof p?.repoPath === "string" && p.repoPath.trim() ? p.repoPath : process.cwd());
-    const processingPreference = options.delegationParentRunId
+    const repoRoot = options.delegationRepoRoot ?? (explicitRoot ? p.repoPath : process.cwd());
+    const processingPreference = parent
       ? options.delegationProcessingPreference
       : p?.processingPreference;
     const body: Record<string, unknown> = {
@@ -242,20 +210,13 @@ export function mcpSurfaceRunner(options: McpSurfaceRunnerOptions = {}) {
       ...(Array.isArray(p?.protectedPathApprovals)
         ? { protectedPathApprovals: p.protectedPathApprovals }
         : {}),
-      ...(options.delegationParentRunId
-        ? {
-            parentRunId: options.delegationParentRunId,
-            delegatedFromRunId: options.delegationParentRunId,
-          }
-        : {}),
+      ...(parent ? { parentRunId: parent, delegatedFromRunId: parent } : {}),
     };
     const interactionBridge = hooks?.onInteraction
       ? makeInteractionBridge(addr, hooks.onInteraction, hooks.signal)
       : undefined;
-    // Host cancellation (MCP notifications/cancelled -> ctx signal) becomes
-    // the same TYPED daemon cancel the CLI's Ctrl-C path posts; the wait loop
-    // then resolves with the honest cancelled terminal.
-    const cancelBridge = hooks?.signal ? makeCancelBridge(addr, hooks.signal) : undefined;
+    // After submission the blocking caller still cancels via the poll bridge.
+    const cancelBridge = signal ? makeCancelBridge(addr, signal) : undefined;
     const onPollTick =
       interactionBridge || cancelBridge
         ? async (info: { runId: string }) => {
@@ -267,9 +228,10 @@ export function mcpSurfaceRunner(options: McpSurfaceRunnerOptions = {}) {
     try {
       out = await enqueueAndAwait(client, addr, body, {
         waitForTerminal: p?.deferred !== true,
+        ...(signal && { signal }),
         ...(p?.deferred === true ? { acceptUnbound: true } : {}),
         ...(p?.idempotencyKey !== undefined ? { idempotencyKey: p.idempotencyKey } : {}),
-        ...(options.delegationParentRunId ? { internalDaemonEnqueue: true } : {}),
+        ...(parent ? { internalDaemonEnqueue: true } : {}),
         ...(onPollTick ? { onPollTick } : {}),
       });
     } finally {
@@ -280,21 +242,82 @@ export function mcpSurfaceRunner(options: McpSurfaceRunnerOptions = {}) {
   };
 }
 
+async function cancelRun(addr: ControlApiAddress, runId: string) {
+  const res = await controlApiFetch(addr, `/runs/${encodeURIComponent(runId)}/control`, {
+    method: "POST",
+    redirect: "error",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      control: {
+        kind: "cancel",
+        reason: "MCP host requested durable run cancellation",
+        reason_code: "host_cancelled",
+      },
+    }),
+  });
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    if (!ControlProblem.safeParse(body).success)
+      throw new CliError("operational", "Invalid cancellation response", {
+        code: "invalid_service_response",
+      });
+    throw controlProblemError(res.status, body, `cancel failed (HTTP ${res.status})`);
+  }
+  const control = ControlRunControlResponse.safeParse(body).data;
+  if (
+    !control ||
+    control.accepted !== (control.status === "applied" || control.status === "queued")
+  )
+    throw new CliError("operational", "Missing cancellation confirmation", {
+      code: "invalid_service_response",
+    });
+  if (!control.accepted)
+    throw new CliError("operational", control.message ?? `Cancellation ${control.status}`, {
+      code: control.status,
+      retryable: false,
+      context: { runId },
+    });
+  const deferred = control.deferredMessage;
+  return {
+    summary: deferred
+      ? `${control.message ?? "cancel applied"} (run ${runId})`
+      : `cancellation acknowledged for run ${runId}`,
+    runId,
+    acknowledged: true,
+    ...(deferred ? { deferredMessage: deferred } : {}),
+  };
+}
+
 /**
- * Recovery queries — thin read-only projections over the daemon control API
- * (auto-starting it like every daemon-tracked path). A host that lost a run
- * handle finds it again without shelling out to the CLI.
+ * Recover a lost handle through the existing daemon without starting one.
  */
 async function recoveryQuery(
   mode: string,
   runId: string,
   input: Record<string, unknown> = {},
-  context: { beltContext?: boolean } = {},
+  context: { beltContext?: boolean; signal?: AbortSignal } = {},
 ): Promise<unknown> {
-  // Read-only recovery must not BOOT a daemon: with no daemon there are no
-  // daemon-tracked runs to recover — say so instead of spawning one.
-  const conn = await connectDaemonIfRunning();
-  if (!conn) return absentDaemonRecovery(mode, context.beltContext);
+  const action =
+    mode === "__run_cancel" ? "Cancellation" : mode === "__run_answer" ? "Answer" : null;
+  const { signal } = context;
+  let conn;
+  try {
+    conn = await connectDaemonIfRunning(undefined, { signal });
+    signal?.throwIfAborted();
+    if (!conn) return absentDaemonRecovery(mode, context.beltContext);
+  } catch (error) {
+    if (action) throw unsentAction(action, error);
+    if (!(error instanceof CliError)) throw error;
+    if (error.code === "daemon_busy")
+      throw new CliError(
+        error.category,
+        `${error.message} Retry the state read. Do not start the work again.`,
+        error,
+      );
+    if (error.code === "daemon_stopping")
+      throw new CliError(error.category, `Run state was not read. ${error.message}`, error);
+    throw error;
+  }
   const { addr } = conn;
   const get = async (path: string, runDetail = false): Promise<Record<string, unknown>> => {
     const res = runDetail
@@ -387,37 +410,65 @@ async function recoveryQuery(
       return projectDegradedRecoveryRunDetail(runId, error, read);
     }
   }
-  if (mode === "__run_cancel") {
-    const res = await controlApiFetch(addr, `/runs/${encodeURIComponent(runId)}/control`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        control: {
-          kind: "cancel",
-          reason: "MCP host requested durable run cancellation",
-          reason_code: "host_cancelled",
+  if (action) {
+    try {
+      if (mode === "__run_answer") return await answerInteraction(addr, runId, input);
+      return await cancelRun(addr, runId);
+    } catch (error) {
+      if (
+        error instanceof TypeError &&
+        (error.cause as NodeJS.ErrnoException | undefined)?.code === "ECONNREFUSED"
+      )
+        throw new CliError("operational", `${action} was not sent. Control connection refused.`, {
+          code: "daemon_unavailable",
+          retryable: true,
+          context: { runId },
+        });
+      const problem = error instanceof CliError ? error : undefined;
+      const code = problem ? (problem.code ?? "invalid_service_response") : "delivery_unknown";
+      let effect;
+      switch (code) {
+        case "next_message_hold_failed":
+          effect = "Stop could not save the next message hold. The run may already have stopped.";
+          break;
+        case "delegation_cancel_incomplete":
+          effect =
+            "Cancellation is incomplete. The parent or some children may already have stopped.";
+          break;
+        case "delivery_unknown":
+        case "daemon_busy":
+        case "daemon_unavailable":
+        case "invalid_service_response":
+        case "internal_error":
+        case "store_busy":
+        case "store_flush_unavailable":
+          effect = `${action} outcome unknown.`;
+          break;
+        default:
+          throw error;
+      }
+      const read = mode === "__run_answer" ? "claudexor_run_wait" : "claudexor_run_status";
+      const check = `Check ${read} for ${runId} before acting again.`;
+      throw new CliError(
+        "operational",
+        [effect, check, problem?.message].filter(Boolean).join(" "),
+        {
+          ...problem,
+          code,
+          retryable: false,
+          requiredActions: [check, ...(problem?.requiredActions ?? [])],
+          context: {
+            ...problem?.context,
+            runId,
+            ...(mode === "__run_answer" && { interactionId: input["interactionId"] }),
+          },
         },
-      }),
-    });
-    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    // Typed refusal: an already accepted next message names its successor job.
-    if (!res.ok)
-      throw controlProblemError(res.status, body, `run cancel failed (HTTP ${res.status})`);
-    const control = ControlRunControlResponse.safeParse(body).data;
-    const deferred = control?.deferredMessage;
-    return {
-      summary: deferred
-        ? `${control?.message ?? "cancel applied"} (run ${runId})`
-        : `cancellation acknowledged for run ${runId}`,
-      runId,
-      acknowledged: true,
-      ...(deferred ? { deferredMessage: deferred } : {}),
-    };
+      );
+    }
   }
   if (mode === "__run_interactions") {
     return projectRunInteractions(runId, await get(`/runs/${encodeURIComponent(runId)}`));
   }
-  if (mode === "__run_answer") return answerInteraction(addr, runId, input);
   // __apply_check: the server-side dry gate + patch check (no mutation).
   const res = await controlApiFetch(addr, `/runs/${encodeURIComponent(runId)}/apply/check`, {
     method: "POST",

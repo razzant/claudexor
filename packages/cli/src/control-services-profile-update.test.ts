@@ -801,11 +801,11 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
       expect(response).toMatchObject({
         quotaEventCursor: "codex-denial-fence",
         accountPools: expect.arrayContaining([
-          {
+          expect.objectContaining({
             harness_id: "codex",
             order: "default",
             next_up: { kind: "profile", profileId: "spare" },
-          },
+          }),
         ]),
         quota: {
           snapshots: [
@@ -884,10 +884,25 @@ describe("updateCredentialProfile (INV-135 Enabled toggle) + accounts projection
       },
     }));
     const listing = ControlCredentialProfilesResponse.parse(await services().credentialProfiles());
-    expect(listing.accountPools.find((pool) => pool.harness_id === "claude")?.next_up).toEqual({
-      kind: "profile",
-      profileId: "work",
+    const pool = listing.accountPools.find((pool) => pool.harness_id === "claude")!;
+    expect(pool.next_up).toEqual({ kind: "profile", profileId: "work" });
+    expect(pool.policy?.accounts).toMatchObject([
+      { profile_id: "work", excluded_reason: null },
+      {
+        profile_id: "spare",
+        excluded_reason: "outside the saved rotation list (rotation_eligible)",
+      },
+    ]);
+
+    gatewayMock.profileReadinessById.work = { availability: "unavailable", verification: "failed" };
+    const snapshot = await services().credentialProfiles({ snapshot: true });
+    const blocked = snapshot.accountPools.find((pool) => pool.harness_id === "claude")!;
+    expect(blocked.next_up).toEqual({
+      kind: "none",
+      reason:
+        "no enabled account is ready (work: live profile probe disabled in projection unit test)",
     });
+    expect(blocked.policy?.accounts).toEqual(pool.policy?.accounts);
   });
 
   it("projects the API-key ROUTE for an exhausted pool only under the EXPLICIT api_key preference (Q3=A)", async () => {

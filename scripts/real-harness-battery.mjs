@@ -1504,6 +1504,18 @@ async function runReadonlyPhase() {
   } else skip(phase, "multi read-only", { reason: "need >=2 automatic-route harnesses" });
 }
 
+function successfulRun({ code, json }) {
+  return (
+    code === 0 &&
+    json?.ok !== false &&
+    json?.status === "succeeded" &&
+    typeof json.runId === "string" &&
+    !!json.runId.trim() &&
+    typeof json.runDir === "string" &&
+    !!json.runDir.trim()
+  );
+}
+
 function runWritePhase() {
   const phase = "phase2";
   for (const h of automaticallyAvailable(requestedHarnesses)) {
@@ -1518,7 +1530,7 @@ function runWritePhase() {
     const ev = recordRunEvidence(phase, `${h} run evidence`, out, repo);
     if (!ev) continue;
     const succeededWithChecks =
-      out.json?.status === "succeeded" &&
+      successfulRun(out) &&
       ev.decision?.facts?.lifecycle === "succeeded" &&
       ev.decision?.facts?.checks === "passed";
     if (patchLooksReal(ev) && gatePassed(ev.detail) && succeededWithChecks)
@@ -1660,7 +1672,7 @@ function runMultiWritePhase() {
       ev?.wp?.meta?.lifecycle === "succeeded" &&
       ev.wp.meta.outcome_facts?.checks === "passed" &&
       ev.wp.meta.review_verified === true &&
-      out.json?.status === "succeeded" &&
+      successfulRun(out) &&
       runApplyable(ev) &&
       ev.decision?.verification_basis === "both" &&
       gatePassed(ev.detail)
@@ -1779,12 +1791,8 @@ function runDegradationControl(phase, onlyHarness) {
 }
 
 function chooseVerifiedRun() {
-  return (
-    state.verifiedRuns.find((r) => r.out.json?.status === "succeeded" && runApplyable(r.ev)) ??
-    (state.multiRace?.out?.json?.status === "succeeded" && runApplyable(state.multiRace?.ev)
-      ? state.multiRace
-      : null)
-  );
+  const ready = (run) => run?.out && successfulRun(run.out) && runApplyable(run.ev);
+  return state.verifiedRuns.find(ready) ?? (ready(state.multiRace) ? state.multiRace : null);
 }
 
 function checkApply(phase, repo, runId, mode, result = null) {
@@ -1885,7 +1893,7 @@ async function runLifecyclePhase() {
       { cwd: repo, name: `${phase}-${mode}-source` },
     );
     const ev = recordRunEvidence(phase, `apply ${mode} source`, out, repo);
-    if (out.json?.status === "succeeded" && runApplyable(ev))
+    if (successfulRun(out) && runApplyable(ev))
       checkApply(
         phase,
         repo,
@@ -2021,7 +2029,7 @@ function runRevertScenario(phase, multi) {
       { cwd, name },
     );
   const out = start(repo, `${phase}-in-place-revert`);
-  if (out.json?.runId && out.json.status === "succeeded") {
+  if (successfulRun(out)) {
     const rev = runCliJson(["decision", out.json.runId, "--revert"], {
       cwd: repo,
       name: `${phase}-revert`,
@@ -2058,7 +2066,7 @@ function runRevertScenario(phase, multi) {
 
   const repo2 = makeMathRepo(`${phase}-revert-diverged`, { addBug: true });
   const out2 = start(repo2, `${phase}-in-place-diverge-source`);
-  if (out2.json?.runId && out2.json.status === "succeeded") {
+  if (successfulRun(out2)) {
     const touchedPath = join(repo2, "src", "math.js");
     const postimage = readFileSync(touchedPath, "utf8");
     const userEdit = postimage.replace(

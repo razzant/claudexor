@@ -283,8 +283,9 @@ describe("profileQuotaBlock (A4 cooldown reader)", () => {
       reason: "profile_headroom_preflight",
       candidates: candidates.slice(0, 1),
       subjectLimit: null,
-    }) as Error & { problem: { context: { poolCauses: string[] } } };
-    expect(alone.problem.context.poolCauses).toEqual(["unavailable"]);
+    });
+    expect(alone.resetsAt).toBeNull();
+    expect(alone).toHaveProperty("problem.context.poolCauses", ["unavailable"]);
     // A reserve breach's date on the same member is that window's, and promises the pool nothing.
     const breached = credentialPoolExhausted({
       harnessId: "cursor",

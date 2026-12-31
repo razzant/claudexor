@@ -340,7 +340,7 @@ function holdNotSaved(draft: DeferredMessageProjection, error: unknown) {
     status: 503,
     retryable: true,
     context: { deferredMessage: draft },
-    requiredActions: ["Retry the Stop to record the hold."],
+    requiredActions: ["Check the run and draft state before deciding whether to stop again."],
   });
 }
 function assertOperatorCaller(raw: unknown): void {

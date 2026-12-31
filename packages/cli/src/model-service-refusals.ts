@@ -1,5 +1,5 @@
 import { ControlProblem } from "@claudexor/schema";
-import type { AccountPoolCause } from "@claudexor/orchestrator";
+import { heldAccountsText, type AccountPoolCause } from "@claudexor/orchestrator";
 
 /** Preserve precise pool causes: catalog absence is not quota and unknown reset stays unknown. */
 export function modelError(code: string, message: string, status = 409): Error {
@@ -65,6 +65,10 @@ export const poolExhausted = (
     error && typeof error === "object" && "problem" in error ? error.problem : null,
   ).data?.context;
   const poolCauses = Array.isArray(context?.poolCauses) ? context.poolCauses : [];
+  // The resolver names them with the owner's rule: no quota or sign-in stops these accounts.
+  const heldAccounts: Parameters<typeof heldAccountsText>[0] = Array.isArray(context?.heldAccounts)
+    ? context.heldAccounts
+    : [];
   const unmet = [...catalogRefusals.values()].filter(
     (refusal) => refusal.code === "input_requirements_unmet",
   );
@@ -98,13 +102,14 @@ export const poolExhausted = (
   if (causes.size === 0 && unmet.length > 0 && unavailableAccounts.length === 0)
     return modelRefusal({
       code: "input_requirements_unmet",
-      message: "No managed account proves the requested input for this model. Nothing was sent.",
+      message: `No managed account proves the requested input for this model${heldAccountsText(heldAccounts)}. Nothing was sent.`,
       retryable: false,
       context: {
         source: sourceId,
         poolCause: "unavailable",
         resetsAt: null,
         unmetAccounts,
+        ...(heldAccounts.length > 0 ? { heldAccounts } : {}),
       },
     });
   const poolCause =
@@ -137,12 +142,13 @@ export const poolExhausted = (
       : null;
   return modelRefusal({
     code,
-    message,
+    message: message + heldAccountsText(heldAccounts),
     retryable: false,
     context: {
       source: sourceId,
       poolCause,
       resetsAt,
+      ...(heldAccounts.length > 0 ? { heldAccounts } : {}),
       ...(unmetAccounts.length > 0 ? { unmetAccounts } : {}),
       ...(unavailableAccounts.length > 0 ? { unavailableAccounts } : {}),
     },

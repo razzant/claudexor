@@ -51,6 +51,10 @@ struct AccountRowModel: Identifiable {
     let nextUp: Bool
     /// The account order this harness's `nextUp` was picked by; nil when the engine does not say.
     var accountOrder: String? = nil
+    /// Whether that pick put expiring bonus resets first.
+    var bonusFirst = false
+    /// How the engine picks this row; nil from an engine without the rules.
+    var policy: AccountRowPolicy? = nil
     /// Live pre-progress refusal marks of this row, each scoped to the one
     /// requested model it orders (`GET /v2/accounts/routing-evidence`).
     var refusalMarks: [AccountRefusalMark] = []
@@ -202,12 +206,12 @@ enum AccountsPresentation {
 
     /// "A", "A or B", "A, B, or C" — an Oxford list, so a two-family future
     /// does not read "A, or B".
-    static func listed(_ labels: [String]) -> String {
+    static func listed(_ labels: [String], joiner: String = "or") -> String {
         switch labels.count {
         case 0: return ""
         case 1: return labels[0]
-        case 2: return "\(labels[0]) or \(labels[1])"
-        default: return labels.dropLast().joined(separator: ", ") + ", or \(labels[labels.count - 1])"
+        case 2: return "\(labels[0]) \(joiner) \(labels[1])"
+        default: return labels.dropLast().joined(separator: ", ") + ", \(joiner) \(labels[labels.count - 1])"
         }
     }
 
@@ -294,6 +298,9 @@ enum AccountsPresentation {
             let availability = accountsReadinessFresh ? entry.status.availability : "unknown"
             let verification = accountsReadinessFresh ? entry.status.verification : "not_run"
             let pool = model.authoritativePool(for: entry.profile.harnessId)
+            let quota = groups.filter {
+                $0.subjectId == entry.profile.profileId && $0.harness == entry.profile.harnessId
+            }
             return AccountRowModel(
                 id: "profile/\(entry.profile.harnessId)/\(entry.profile.profileId)",
                 displayName: entry.profile.displayName,
@@ -305,12 +312,12 @@ enum AccountsPresentation {
                 detail: accountsReadinessFresh
                     ? entry.status.detail
                     : "Readiness is stale; refresh Accounts.",
-                quotaGroups: groups.filter {
-                    $0.subjectId == entry.profile.profileId && $0.harness == entry.profile.harnessId
-                },
+                quotaGroups: quota,
                 enabled: entry.profile.enabled,
                 nextUp: pool?.nextUp.isProfile(entry.profile.profileId) ?? false,
                 accountOrder: pool?.order,
+                bonusFirst: pool?.policy?.prioritizeExpiringBonus ?? false,
+                policy: AccountPolicyPresentation.rowPolicy(model: model, profile: entry.profile),
                 // Joined by account id from separate state: a PATCHed row keeps it.
                 refusalMarks: model.accountsRoutingEvidence.marks(
                     harnessId: entry.profile.harnessId, profileId: entry.profile.profileId,
@@ -533,67 +540,5 @@ enum AccountsPresentation {
         let tail = head.union("-_")
         guard let first = s.first, head.contains(first) else { return false }
         return s.dropFirst().allSatisfy { tail.contains($0) }
-    }
-}
-
-// MARK: - Auto-switch-at-quota (batch-6 item b; tri-state since A6)
-//
-// The accounts-popover control maps to each eligible harness's per-harness
-// `profile_limit_action` (On = `rotate`, Auto = the stored kind-aware `auto`
-// default, Off = `fail`). Only harnesses that actually have a SECOND account
-// can rotate. Under the unified account model every identity is a registry
-// row — there is no native login to fall back on — so eligibility is
-// uniformly "≥2 registered rows". Pure so the target set and the aggregate
-// state are unit-tested rather than eyeballed.
-enum AccountsAutoBalance {
-    /// Aggregate across the eligible harnesses. `auto` = every harness is on the
-    /// stored kind-aware default; `mixed` = they disagree (rendered as "—");
-    /// `unavailable` = no harness has a second account yet.
-    enum State: Equatable { case on, off, auto, mixed, unavailable }
-
-    /// The user's tri-state pick (A6): Off pins `fail`, Auto restores the stored
-    /// kind-aware default (rotate for subscription subjects, fail for metered),
-    /// On pins `rotate`. Raw values are the wire `profileLimitAction` strings.
-    enum Choice: String, CaseIterable { case fail, auto, rotate }
-
-    /// Harnesses eligible for the toggle: a server-projected pool with enough
-    /// identities to rotate BETWEEN. Every account is a registry row (unified
-    /// model) and rotation only draws from the ENABLED pool, so that uniformly
-    /// means two or more ENABLED rows — a disabled row is not a rotation
-    /// target, and counting it offered a toggle with nothing to switch to.
-    /// An absent `enabled` (nil) fails open as enabled, the same rule the
-    /// rest of the surface applies.
-    static func eligibleHarnessIds(
-        profiles: [(harnessId: String, enabled: Bool?)],
-        serverEligibleHarnessIds: Set<String>
-    ) -> [String] {
-        var counts: [String: Int] = [:]
-        for profile in profiles where profile.enabled != false {
-            counts[profile.harnessId, default: 0] += 1
-        }
-        return counts.keys
-            .filter { serverEligibleHarnessIds.contains($0) && (counts[$0] ?? 0) >= 2 }
-            .sorted()
-    }
-
-    /// Aggregate on/off/auto/mixed/unavailable from each eligible harness's
-    /// stored action. A hand-configured `ask` counts toward Off (it is not
-    /// auto-switch), matching the setter that never erases it.
-    static func state(actions: [String]) -> State {
-        guard !actions.isEmpty else { return .unavailable }
-        if actions.allSatisfy({ $0 == "rotate" }) { return .on }
-        if actions.allSatisfy({ $0 == "auto" }) { return .auto }
-        if actions.allSatisfy({ $0 == "fail" || $0 == "ask" }) { return .off }
-        return .mixed
-    }
-
-    /// The wire value one harness should be patched to for a pick, or nil for
-    /// no-op. Off (`fail`) downgrades rotation — explicit `rotate` or the
-    /// kind-aware `auto` — but never erases a hand-configured `ask`; Auto and
-    /// On set their exact value everywhere (an explicit pick of a mode).
-    static func patchValue(current: String, choice: Choice) -> String? {
-        if current == choice.rawValue { return nil }
-        if choice == .fail, current == "ask" { return nil }
-        return choice.rawValue
     }
 }

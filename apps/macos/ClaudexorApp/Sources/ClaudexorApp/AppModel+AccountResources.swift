@@ -26,6 +26,7 @@ extension AppModel {
     /// cannot install another key, while a refresh begun after it still can.
     func noteAccountResourceBindingWrite(_ target: AccountTarget, at location: ExecutionLocationID) {
         accountResourceBindingChanges[location, default: [:]][target, default: 0] &+= 1
+        expireAccountPolicy(at: location)
     }
 
     func accountResourceConnection(at location: ExecutionLocationID) -> AccountResourceConnection? {
@@ -36,6 +37,7 @@ extension AppModel {
                 AccountRequestObservation(displayGeneration: self?.accountsQuotaDisplayGenerations[location] ?? 0,
                                           bindingChanges: self?.accountResourceBindingChanges[location]?[target] ?? 0)
             },
+            invalidatePolicy: { [weak self] in self?.expireAccountPolicy(at: location) },
             accept: { [weak self] response, target, observation in
                 guard let self else { return }
                 // Reset/refresh responses retain all accounts server-side. Only
@@ -45,7 +47,7 @@ extension AppModel {
                 let merged = response.replacingAccount(target, in: previous,
                     reboundSinceRequest: (self.accountResourceBindingChanges[location]?[target] ?? 0) != observation.bindingChanges,
                     preferPreviousOnTie: (self.accountsQuotaDisplayGenerations[location] ?? 0) != observation.displayGeneration)
-                self.accountsNextUpAuthorityFresh[location] = false
+                self.expireAccountPolicy(at: location)
                 guard merged != previous else { return }
                 self.storeAccountsQuotaSnapshot(merged, at: location)
             })

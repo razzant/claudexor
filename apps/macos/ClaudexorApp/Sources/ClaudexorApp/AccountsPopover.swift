@@ -148,7 +148,7 @@ struct AccountsPopover: View {
         .frame(maxHeight: PopoverLayout.currentMaximumHeight)
         // Root-level text selection for the popover (batch-6 item c / §2.9).
         .textSelection(.enabled)
-        .task { await model.refreshSettings() }   // profiles refresh lives in AccountsSurface
+        .task(id: model.activeExecutionLocation) { await model.refreshSettings() }
         .popover(isPresented: $showQuotaDetail, arrowEdge: .trailing) {
             QuotaDetailView().environment(model).frame(width: 420, height: 460)
         }
@@ -309,6 +309,15 @@ struct AccountsSurface: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             accountCreditReadNotice(model: model)
+            let location = model.activeExecutionLocation
+            if rows.contains(where: { $0.policy?.effectiveUnknown == true }) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text("Showing saved settings. Shared limits, bonus resets and paid usage may have changed.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Reload selection details") { Task { await model.refreshCredentialProfiles(locationID: location) } }
+                        .controlSize(.small).disabled(model.activeAccountsRegistryLoadState == .loading)
+                }
+            }
             accountsList
             ForEach(apiKeyRouteDisclosures, id: \.self) { harness in
                 Label(
@@ -396,14 +405,7 @@ struct AccountsSurface: View {
     }
 
     private var accountsList: some View {
-        // ONE shared Grid, owned by AlignedList (owner F8 / §2.8): every
-        // AccountRowView is an AlignedListRow (a GridRow), so the trailing
-        // controls are real columns whose edges are shared across ALL rows — the
-        // Enabled toggle stays collinear regardless of per-row content (a profile
-        // carries a trash where the CLI-login row reserves a clear spacer). The
-        // identity cell's single-line discipline lives in the component, so a long
-        // quota/detail line can never wrap into fragments that flow around the
-        // trailing columns (the owner-round-3 bug).
+        // One Grid keeps every account's management controls aligned (§2.8).
         AlignedList {
             switch model.activeAccountsQuotaDisplayState {
             case .stale(let reason, let observedAt):
@@ -495,8 +497,6 @@ struct AccountsSurface: View {
                         contentWidth: accountContentWidth,
                         login: { login(row) },
                         loginDisabled: loginDisabled(row),
-                        // The Enabled toggle is the ONLY routing control — the
-                        // profile PATCH route, uniformly on every row.
                         setEnabled: enabledAction(row),
                         // Unified account model: Delete on EVERY row.
                         delete: deleting ? nil : { pendingDelete = row }

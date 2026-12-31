@@ -46,6 +46,7 @@ struct AccountResourceConnection {
     let client: GatewayClient
     let isCurrent: () -> Bool
     var observe: (AccountTarget) -> AccountRequestObservation = { _ in AccountRequestObservation() }
+    var invalidatePolicy: () -> Void = {}
     let accept: (ControlQuotaResponse, AccountTarget, AccountRequestObservation) -> Void
 }
 
@@ -205,7 +206,11 @@ final class AccountsResourceActions {
             resets[location]?[index].inFlight = false
             resets[location]?[index].token = UUID() // Retire any read admitted before this outcome.
             persistUnresolved()
-            if let response = receipt.resources { connection.accept(response.quota, attempt.request.target, observation) }
+            if let response = receipt.resources {
+                connection.accept(response.quota, attempt.request.target, observation)
+            } else {
+                connection.invalidatePolicy()
+            }
         } catch {
             guard let index = resets[location]?.firstIndex(where: { $0.id == key && $0.token == attempt.token }) else { return }
             resets[location]?[index].inFlight = false

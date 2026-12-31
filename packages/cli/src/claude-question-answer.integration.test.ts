@@ -30,14 +30,12 @@ import {
 import { readRunExchanges } from "../../orchestrator/src/continuation-evidence-io.js";
 import { interactionChannelFor } from "../../orchestrator/src/interaction.js";
 import { harnessEventPayload } from "../../orchestrator/src/runSupport.js";
-import { followRun } from "./live.js";
+import { followCommand } from "./ops-commands.js";
 import { afterEachClosed } from "./test-support/after-each-closed.js";
 import { mcpWire, startInteractionDaemon } from "./test-support/interaction-daemon.js";
 
 type Json = Record<string, any>;
 
-const address = vi.hoisted(() => ({ baseUrl: "", token: "fixture" }));
-vi.mock("./control-api-address.js", () => ({ controlApiAddress: () => address }));
 // `claudexor follow` reads the controlling terminal through readline/promises.
 const tty = vi.hoisted(() => ({ replies: [] as string[], prompts: [] as string[] }));
 vi.mock("node:readline/promises", () => ({
@@ -253,7 +251,6 @@ async function fixture() {
       return events;
     },
   });
-  address.baseUrl = daemon.baseUrl;
   const started = (questions: Json[], extra: Record<string, unknown> = {}) =>
     daemon.started({ questions, ...extra });
   return { ...daemon, started, harnessEvents };
@@ -565,7 +562,7 @@ describe("Claude AskUserQuestion answers reach the native process exactly (#560)
     // A numeric pick, then one line of prose typed with surrounding spaces.
     tty.replies.splice(0, tty.replies.length, "2", "  use the staged rollout  ");
     try {
-      await followRun(run.runId, false);
+      await followCommand(run.runId, false);
     } finally {
       if (oldTty) Object.defineProperty(process.stdin, "isTTY", oldTty);
       else delete (process.stdin as { isTTY?: boolean }).isTTY;

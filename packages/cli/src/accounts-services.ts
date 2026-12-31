@@ -118,7 +118,7 @@ export function createCredentialProfilesService(
     const probed = rows.map(({ later: _later, ...row }) => row);
     // Cards keep display freshness; next_up judges each window like run admission (#457).
     const quota = quotaRegistry().read();
-    const admission = quotaRegistry().readAdmission().snapshots;
+    const { snapshots: admission, accountFacts } = quotaRegistry().readAdmission();
     const unusable = accounts.unusable.live();
     const evidence = { ...quota, honored: accounts.unusable.honored() };
     const out = withAccountEvidence(probed, evidence, unusable);
@@ -132,6 +132,7 @@ export function createCredentialProfilesService(
         statuses,
         quota: unrevoked(evidence),
         unusable,
+        accountFacts,
       }),
     };
   };
@@ -169,6 +170,7 @@ export function createCredentialProfilesService(
             statuses,
             quota: unrevoked(evidence),
             unusable,
+            accountFacts: fencedQuota.admission.accountFacts,
           },
         ),
         harnesses: await projectHarnessStatuses(statuses),

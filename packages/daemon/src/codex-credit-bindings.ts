@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  QUOTA_FRESHNESS_TTL_MS,
   quotaWindowFreshness,
   type AccountResourceObservation,
   type AccountResourceTarget,
@@ -38,7 +39,55 @@ export type CodexCreditBindingsOptions = {
   unusable?: CredentialUnusableLedger;
 };
 type Payer = NonNullable<QuotaRefreshResult["codexCreditPayers"]>[number];
-type Binding = Payer & { revisionScope: string; paired: boolean };
+type Binding = Payer & {
+  revisionScope: string;
+  paired: boolean;
+};
+type CreditVeto = {
+  observedAt: string;
+  reason: "provider_spending_blocked" | "credits_unavailable";
+};
+
+/** A peer can disprove an older positive reading only with an explicit
+ * negative from the same authenticated poll. Missing facets prove nothing. */
+function creditVeto(
+  { diagnostics, balances }: AccountResourceObservation,
+  observedAt: string,
+): CreditVeto | undefined {
+  const paired = (facet: NonNullable<typeof diagnostics | typeof balances>) =>
+    facet.source === "codex_app_server" &&
+    facet.observed_at === observedAt &&
+    facet.freshness === "fresh" &&
+    facet.last_error === null;
+  if (
+    diagnostics &&
+    paired(diagnostics) &&
+    diagnostics.value?.some(({ code }) =>
+      [
+        "spend_control_reached",
+        "workspace_member_credits_depleted",
+        "workspace_owner_credits_depleted",
+        "workspace_member_usage_limit_reached",
+        "workspace_owner_usage_limit_reached",
+      ].includes(code),
+    )
+  )
+    return { observedAt, reason: "provider_spending_blocked" };
+  if (
+    balances &&
+    paired(balances) &&
+    balances.value?.some(
+      (row) =>
+        (row.id === "codex:credits" || row.id === "default:credits") &&
+        row.unit === "credits" &&
+        row.has_balance === false &&
+        row.unlimited === false &&
+        row.amount !== null &&
+        /^(?:0+(?:\.0+)?|\.0+)$/.test(row.amount),
+    )
+  )
+    return { observedAt, reason: "credits_unavailable" };
+}
 
 function freshPayer({ observedAt }: Pick<Payer, "observedAt">, now: number): boolean {
   return (
@@ -55,6 +104,8 @@ function freshPayer({ observedAt }: Pick<Payer, "observedAt">, now: number): boo
  * wire never contain these proofs; durable consent belongs to the caller. */
 export class CodexCreditBindings {
   private readonly bindings = new Map<string, Binding>();
+  private readonly vetoes = new Map<string, CreditVeto>();
+  private pruneVetoesAt = 0;
   private readonly retirements = new Map<
     string,
     { pending: PendingCreditRetirement; durable: boolean }
@@ -145,6 +196,20 @@ export class CodexCreditBindings {
       : snapshot;
   }
 
+  /** A spending refusal belongs to the verified payer, independent of which
+   * login reported it or remains enabled. Only a newer own poll can pay. */
+  private veto(payerId: string, fact: CreditVeto) {
+    const prior = this.vetoes.get(payerId);
+    if (prior && prior.observedAt >= fact.observedAt) return;
+    const now = this.now();
+    if (now >= this.pruneVetoesAt) {
+      // An expired veto can no longer contradict any fresh payer proof.
+      for (const [id, old] of this.vetoes) if (!freshPayer(old, now)) this.vetoes.delete(id);
+      this.pruneVetoesAt = now + QUOTA_FRESHNESS_TTL_MS;
+    }
+    this.vetoes.set(payerId, fact);
+  }
+
   observeDepletion(event: HarnessEvent, payerId: string): boolean {
     const profileId = event.credential_profile_id;
     const at = Date.parse(event.ts);
@@ -169,6 +234,7 @@ export class CodexCreditBindings {
     // Keep the payer fence live for a poll already in flight. The complete
     // resource row persists only its consequence, never the payer proof.
     this.depletion.set(profileId, { payerId, observedAt });
+    this.veto(payerId, { observedAt, reason: "credits_unavailable" });
     const { resources } = this.projection();
     const row = resources.get(resourceKey({ harness: "codex", profile_id: profileId }));
     if (!row) return false;
@@ -211,31 +277,36 @@ export class CodexCreditBindings {
       : row;
   }
 
-  facts(profileId: string) {
+  facts(profileId: string, sharedWith: readonly string[] = []) {
     const { resources, snapshots, resourceCutoffs } = this.projection();
     const row = resources.get(resourceKey({ harness: "codex", profile_id: profileId }));
     const now = this.now();
     const payer = this.read(profileId);
     const account = row && resourceSnapshots([row], resourceCutoffs, now)[0];
+    const readings = resourceQuotaSnapshots(
+      [...snapshots.values()].filter(
+        ({ subject: s }) =>
+          s.harness === "codex" &&
+          s.credential_route === "vendor_native" &&
+          (s.subject_id === profileId || sharedWith.includes(s.subject_id ?? "")),
+      ),
+      resourceCutoffs,
+      now,
+      true,
+    );
+    const veto = payer && this.vetoes.get(payer.payerId);
     return {
       now,
       payer,
       resources: account && this.projectBalance(account),
-      snapshots: resourceQuotaSnapshots(
-        [...snapshots.values()].filter(
-          ({ subject }) =>
-            subject.harness === "codex" &&
-            subject.subject_id === profileId &&
-            subject.credential_route === "vendor_native",
-        ),
-        resourceCutoffs,
-        now,
-        true,
-      ),
+      snapshots: readings.filter((s) => s.subject.subject_id === profileId),
+      shared: readings.filter((s) => s.subject.subject_id !== profileId),
+      sharedVeto: payer && veto && veto.observedAt >= payer.observedAt ? veto.reason : undefined,
     };
   }
 
-  record(target: AccountResourceTarget, proofs: readonly Payer[]): void {
+  record(row: AccountResourceObservation, proofs: readonly Payer[], poll?: QuotaSnapshot): void {
+    const { target } = row;
     const profileId = target.profile_id;
     if (target.harness !== "codex" || profileId === null) return;
     const proof = proofs.find(
@@ -253,6 +324,13 @@ export class CodexCreditBindings {
     }
     if (previous && previous.observedAt > proof.observedAt) return;
     const samePayer = previous !== undefined && previous.payerId === proof.payerId;
+    const veto =
+      poll?.freshness === "fresh" &&
+      namedCodexPoll(poll) === profileId &&
+      poll.observed_at === proof.observedAt
+        ? creditVeto(row, proof.observedAt)
+        : undefined;
+    if (veto) this.veto(proof.payerId, veto);
     this.bindings.set(profileId, {
       ...proof,
       paired: Boolean(samePayer && previous.paired) || this.confirm(profileId, proof.payerId),

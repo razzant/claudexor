@@ -1,14 +1,8 @@
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import {
-  DaemonClient,
   awaitDaemonTermination,
   inspectDaemonWriterLease,
-  canonicalDefaultSocketPath,
-  daemonDir,
-  defaultSocketPath,
-  ensureToken,
-  readToken,
   type DaemonClient as DaemonClientType,
 } from "@claudexor/daemon";
 import { harnessRuntimeEnv } from "@claudexor/core";
@@ -18,175 +12,73 @@ import { daemonOwner, managedDaemonUnavailable } from "./daemon-owner.js";
 import {
   CLI_DAEMON_LAUNCH_SOURCES,
   launchDetachedDaemon,
+  type CliDaemonLaunchSource,
   type DetachedDaemonLaunch,
 } from "./daemon-launch.js";
-import { recordEngineSkew, type EngineIdentity } from "./engine-skew.js";
-import {
-  controlApiAddress,
-  controlApiFetch,
-  handshakeControlApi,
-  type ControlApiAddress,
-} from "./live.js";
+import { probeDaemon, pause, DAEMON_START_READY_TIMEOUT_MS } from "./daemon-probe.js";
+export { DAEMON_START_READY_TIMEOUT_MS } from "./daemon-probe.js";
+import { controlApiFetch, followRun, type ControlApiAddress } from "./live.js";
+import { mergeDaemonRunOutcome } from "./daemon-outcome.js";
 import {
   ControlRunState,
-  TERMINAL_LIFECYCLES,
+  isTerminalLifecycle,
   taskGroupLaunchMetadata,
   acceptedReceiptMetadata,
   CONTROL_STORE_IDENTITY_HEADER,
   type TaskGroupReceipt,
+  type RunOutcomeFacts,
 } from "@claudexor/schema";
-import { acceptedPreRunFailure } from "./run-start-acceptance.js";
-export { projectOutcomeBanner } from "./run-detail-projections.js";
-export { projectRunOutcomeFacts, mergeDaemonRunOutcome } from "./daemon-outcome.js";
+import { acceptedPreRunFailure, runStartError } from "./run-start-acceptance.js";
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** A null result proves absence. No read-only caller may start a replacement. */
+export const connectDaemonIfRunning = probeDaemon;
 
-// A real journal-heavy default data root can spend tens of seconds replaying
-// and recovering before the socket and control API are ready. Both explicit
-// `daemon start` and acting-command auto-start use this one bounded budget so
-// neither reports a false failure while the detached daemon is still starting.
-export const DAEMON_START_READY_TIMEOUT_MS = 90_000;
-
-// The bounded TAIL of that fresh-start budget spent waiting for the control
-// API after the daemon socket already answers (C10): the pointer file lands
-// as soon as the control transport binds — on the recovery plane too — so
-// this tail covers only bind/pointer-write latency, never journal replay
-// (that part is behind the socket wait above).
-export const DAEMON_CONTROL_API_FRESH_START_TAIL_MS = 10_000;
-
-/** Is something accepting on the daemon socket right now? (cheap reachability probe). */
-async function daemonReachable(client: DaemonClientType): Promise<boolean> {
-  return client.health().then(
-    () => true,
-    () => false,
-  );
+export function waitForDaemonReady(
+  timeoutMs = DAEMON_START_READY_TIMEOUT_MS,
+  launch?: DetachedDaemonLaunch,
+) {
+  return connectDaemonIfRunning(Date.now() + timeoutMs, { purpose: "wait", launch });
 }
 
-/** Is the daemon's control-api up and answering /healthz right now? Returns
- * the address WITH the handshake's validated engine identity — callers that
- * need capability negotiation (gc's data_root_report) reuse this one
- * handshake instead of performing a second.
- * Absence-vs-refusal (#93): null means ABSENCE only — no pointer file, connect
- * refused/timeout, non-ok healthz (a STOPPING daemon's 503 included, R1 C-C3b),
- * or the same stopping daemon losing the healthz/handshake race and answering
- * the handshake with its typed `daemon_stopping` problem (R2) — and clears the
- * skew record; any OTHER typed handshake problem THROWS, because "not
- * reachable" would send callers into a doomed wait/auto-start. */
-async function controlApiReachable(): Promise<{
-  addr: ControlApiAddress;
-  engine: EngineIdentity;
-} | null> {
-  try {
-    const addr = controlApiAddress();
-    const res = await controlApiFetch(addr, "/healthz", { signal: AbortSignal.timeout(1500) });
-    if (res.ok) {
-      const engine = await handshakeControlApi(addr);
-      return { addr, engine };
-    }
-  } catch (err) {
-    if (err instanceof CliError && err.code !== "daemon_stopping") throw err;
-  }
-  recordEngineSkew(null); // absence (stopping included): no live connection to be skewed with
-  return null;
+export function launchDaemon(launchSource: CliDaemonLaunchSource) {
+  return launchDetachedDaemon({
+    entryPath:
+      process.env["CLAUDEXOR_DAEMON_ENTRY"] ??
+      fileURLToPath(new URL("./claudexord.js", import.meta.url)),
+    launchSource,
+    env: harnessRuntimeEnv(),
+  });
 }
 
-/**
- * Ensure a daemon (and its control API) is running and return a connected
- * client + control-api address. Connects to the existing socket; if unreachable,
- * AUTO-STARTS claudexord as a detached process and waits (bounded) for both the
- * socket and the control-api.json pointer to come up. FAILS LOUDLY if the daemon
- * cannot be started — never silently falls back to an in-process run (the apply
- * gate refuses a run no daemon tracks, so an in-process run is un-unblockable).
- * A daemon that is up but REFUSES the typed handshake fails IMMEDIATELY with
- * that typed problem — including after an auto-start that lost the singleton
- * race to a foreign daemon (macOS app relaunch) this CLI then handshakes (#93).
- */
+/** Auto-start only on absence. A busy daemon or a typed handshake refusal
+ * never authorizes a replacement or an in-process fallback (#93). */
 export async function ensureDaemon(
   timeoutMs = DAEMON_START_READY_TIMEOUT_MS,
-): Promise<{ client: DaemonClientType; addr: ControlApiAddress; engine: EngineIdentity }> {
+  signal?: AbortSignal,
+) {
   // Attach before any token/root creation. Recovery-only is a real connection;
   // its existing route admission errors remain authoritative.
   if (daemonOwner() === "external") {
-    const connection = await connectDaemonIfRunning();
+    const connection = await connectDaemonIfRunning(undefined, { signal });
     if (!connection) throw managedDaemonUnavailable();
     return connection;
   }
-  const token = ensureToken();
-  const socketPath = defaultSocketPath();
-  let client = new DaemonClient(socketPath, token);
-  let launch: DetachedDaemonLaunch | null = null;
-  // ONE shared budget for the whole readiness sequence (socket, pointer,
-  // normal admission): a journal-heavy startup may spend most of it in any
-  // single phase, and stacking per-phase budgets would multiply the worst case.
-  const overallDeadline = Date.now() + timeoutMs;
-
-  const ok = await daemonReachable(client);
-  if (!ok) {
-    // Auto-start the daemon entry (the same one `claudexor daemon start` spawns).
-    const daemonScript =
-      process.env["CLAUDEXOR_DAEMON_ENTRY"] ??
-      fileURLToPath(new URL("./claudexord.js", import.meta.url));
-    launch = launchDetachedDaemon({
-      entryPath: daemonScript,
-      launchSource: CLI_DAEMON_LAUNCH_SOURCES.ensureDaemon,
-      env: harnessRuntimeEnv(),
-    });
-    // Wait for the socket to accept connections (health round-trip).
-    let started = false;
-    while (Date.now() < overallDeadline) {
-      await sleep(150);
-      // Re-read the token: ensureToken() above generated it before spawn, and the
-      // daemon reuses the same per-user token file, so this client stays valid.
-      client = new DaemonClient(socketPath, token);
-      if (await daemonReachable(client)) {
-        started = true;
-        break;
-      }
-      if (launch.failure()) throw launch.callerError("socket_wait", timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  const probe = { purpose: "ensure", signal } as const;
+  let connection = await connectDaemonIfRunning(deadline, probe);
+  if (!connection) {
+    signal?.throwIfAborted();
+    const launch = launchDaemon(CLI_DAEMON_LAUNCH_SOURCES.ensureDaemon);
+    try {
+      connection = await connectDaemonIfRunning(deadline, { ...probe, launch, timeoutMs });
+      if (!connection) throw launch.callerError("socket_wait", timeoutMs);
+    } finally {
+      launch.closeCapture();
     }
-    if (!started) throw launch.callerError("socket_wait", timeoutMs);
-  }
-
-  // The control API (HTTP/SSE viewport over the daemon) is what streams events
-  // and resolves the run for apply/decision. Wait for its pointer to be written.
-  let reached = await controlApiReachable();
-  if (!reached) {
-    const deadline = Date.now() + DAEMON_CONTROL_API_FRESH_START_TAIL_MS;
-    while (Date.now() < deadline && !reached) {
-      await sleep(150);
-      reached = await controlApiReachable();
-      if (!reached && launch?.failure()) {
-        throw launch.callerError("control_api_wait", DAEMON_CONTROL_API_FRESH_START_TAIL_MS);
-      }
-    }
-  }
-  if (!reached) {
-    if (launch)
-      throw launch.callerError("control_api_wait", DAEMON_CONTROL_API_FRESH_START_TAIL_MS);
-    throw new Error(
-      `daemon is up but its control API is not reachable (no ${daemonDir()}/control-api.json); it may be disabled by CLAUDEXOR_NO_CONTROL_API=1`,
-    );
-  }
-  launch?.markReady();
-  // C7d × D5: the daemon binds its transport and writes the pointer in
-  // startup stage 3 with product admission still CLOSED (handshake reports
-  // recovery_only), and only stage 4 — journal revalidation, crash-GC, the
-  // full recover(), activation — opens normal admission. On journal-heavy
-  // roots stage 4 takes the tens of seconds this shared start budget exists
-  // for, so a recovery_only handshake here is AMBIGUOUS between "still
-  // starting" and "genuinely blocked". Keep re-handshaking until the budget
-  // expires; a genuinely blocked root never opens normal and still gets the
-  // typed error below (the macOS app connect loop waits the same way).
-  while (reached.engine.servingMode !== "normal" && Date.now() < overallDeadline) {
-    await sleep(150);
-    if (launch?.failure()) throw launch.callerError("normal_admission_wait", timeoutMs);
-    // Absence mid-wait (daemon died or is restarting) keeps the last observed
-    // identity: the loop stays bounded and the deadline names the state.
-    reached = (await controlApiReachable()) ?? reached;
   }
   // C7d: acting paths must not proceed into a wall of daemon_recovery_only
   // route refusals — name the recovery state once, typed and retryable.
-  if (reached.engine.servingMode !== "normal") {
+  if (connection.engine.servingMode !== "normal") {
     throw new CliError(
       "operational",
       "daemon is serving recovery only; product routes are closed until journal recovery completes",
@@ -200,76 +92,17 @@ export async function ensureDaemon(
       },
     );
   }
-  return { client, addr: reached.addr, engine: reached.engine };
+  return connection;
 }
-
-/**
- * Connect to an ALREADY-RUNNING daemon + control API WITHOUT ever spawning one.
- * Returns null when no token exists, the socket is unreachable, or the control
- * API is down. Used by read-only run lookups (inspect, MCP recovery reads) so a
- * typo'd run id never silently launches a background daemon (`ensureDaemon`, by
- * contrast, auto-starts and is reserved for paths that act — enqueue/decision/
- * apply). A daemon that REFUSES the typed handshake is NOT "not
- * running": the typed problem propagates — still without spawning (#93).
- */
-export async function connectDaemonIfRunning(): Promise<{
-  client: DaemonClientType;
-  addr: ControlApiAddress;
-  /** Handshake identity incl. servingMode (C7): read-only paths stay
-   * connectable to a recovery-only daemon and report the mode honestly. */
-  engine: EngineIdentity;
-} | null> {
-  const external = daemonOwner() === "external";
-  const token = readToken();
-  if (!token) return null;
-  const client = new DaemonClient(
-    external ? canonicalDefaultSocketPath() : defaultSocketPath(),
-    token,
-  );
-  if (!(await daemonReachable(client))) return null;
-  const reached = await controlApiReachable();
-  if (!reached) return null;
-  return { client, addr: reached.addr, engine: reached.engine };
-}
-
-/**
- * Poll until the daemon (socket + control API) is fully ready, or the timeout
- * elapses. Lets `claudexor daemon start` return only once a subsequent `status`
- * is guaranteed to succeed (no start/status race). A typed handshake refusal
- * propagates — waiting cannot fix an incompatible daemon (#93).
- */
-export async function waitForDaemonReady(
-  timeoutMs = DAEMON_START_READY_TIMEOUT_MS,
-  abort?: () => Error | null,
-): Promise<{ client: DaemonClientType; addr: ControlApiAddress; engine: EngineIdentity } | null> {
-  const deadline = Date.now() + timeoutMs;
-  // D5: a reachable daemon may still be mid-startup (stage 3 binds the
-  // transport recovery-only; stage 4 opens normal admission after journal
-  // recovery). Report the TERMINAL mode, not the transient stage-3 value:
-  // keep polling a recovery_only handshake until it opens normal or the
-  // budget expires — a genuinely blocked root is then reported honestly.
-  let last: Awaited<ReturnType<typeof connectDaemonIfRunning>> = null;
-  for (;;) {
-    const conn = await connectDaemonIfRunning();
-    if (conn?.engine.servingMode === "normal") return conn;
-    last = conn ?? last;
-    const failure = abort?.();
-    if (failure) throw failure;
-    if (Date.now() >= deadline) return last;
-    await sleep(150);
-  }
-}
-
-// The daemon job state IS the run lifecycle (D8): the terminal set is the ONE
-// projection-owned TERMINAL_LIFECYCLES, never a local re-derivation.
-const TERMINAL_STATES: ReadonlySet<string> = TERMINAL_LIFECYCLES;
 
 export interface DaemonRunOutcome extends Partial<TaskGroupReceipt> {
   runId: string;
   runDir: string;
-  /** The daemon job state (honest terminal: succeeded | blocked | failed | no_op | ...). */
+  /** Daemon job state or the lifecycle confirmed by the run stream. */
   status: string;
   jobId: string;
+  outcomeFacts?: RunOutcomeFacts;
+  streamIncomplete?: boolean;
   error?: string;
   errorCode?: string;
   errorStatus?: number;
@@ -278,57 +111,40 @@ export interface DaemonRunOutcome extends Partial<TaskGroupReceipt> {
   errorContext?: Record<string, unknown>;
 }
 
-/**
- * Enqueue a run via the control API and wait until the daemon binds its
- * runId/runDir, then (optionally) wait for it to reach a terminal state.
- * The run lives under the DAEMON dir, not project-local: apply/decision/inspect
- * resolve it via the daemon/registry, and a blocked run is unblockable through
- * `claudexor decision`.
- */
+/** Wait for binding and, for blocking callers, the terminal job state. */
 export async function enqueueAndAwait(
   client: DaemonClientType,
   addr: ControlApiAddress,
   body: Record<string, unknown>,
   opts: {
     waitForTerminal: boolean;
+    signal?: AbortSignal;
     /** Caller-owned HTTP admission key; omitted keeps transport-generated keys. */
     idempotencyKey?: string;
-    /** Durable-handle callers (MCP deferred launches): return an accepted job
-     * the daemon has not bound yet — still queued, or terminal before any run
-     * started — instead of polling for binding. Streaming callers need a bound
-     * run and leave this unset. */
+    /** Deferred MCP callers can use the job ID before binding. */
     acceptUnbound?: boolean;
     /** Belt-only path: enqueue through the authenticated daemon socket so
      * server-owned delegation lineage never becomes forgeable on POST /runs. */
     internalDaemonEnqueue?: boolean;
     startTimeoutMs?: number;
-    /** Invoked each terminal-wait iteration once the run is bound (MCP uses
-     * this to bridge pendingInteractions -> host elicitation). Awaited: it
-     * must return promptly, or status polling and the terminal wait stop;
-     * the interaction bridge asks its prompts beside this loop. */
+    /** Keep interaction prompts off the polling path. This hook is awaited. */
     onPollTick?: (info: { runId: string }) => void | Promise<void>;
   } = { waitForTerminal: true },
 ): Promise<DaemonRunOutcome> {
   taskGroupLaunchMetadata(body, opts.internalDaemonEnqueue);
-  // Belt tools do not expose caller keys: their local budget/count admission
-  // is per invocation. Never silently drop a key or bypass that boundary by
-  // moving server-owned Delegate lineage onto public HTTP admission.
+  // Delegate accounts per invocation, so it cannot accept replay keys.
   if (opts.internalDaemonEnqueue && opts.idempotencyKey !== undefined) {
     throw new CliError("usage", "Caller idempotency keys are not supported by the Delegate belt.", {
       code: "delegation_idempotency_unsupported",
       retryable: false,
     });
   }
-  // D10 transport split: a thread continuation (`--thread`/`--resume`) ALWAYS
-  // goes through POST /threads/:id/turns — the route owns scope resolution,
-  // turn lineage, and the continuation packet. POST /runs is the one-shot,
-  // thread-less surface and now REFUSES threadId. Server-owned keys (scope,
-  // execution, lineage) are stripped: the turns request schema is strict and
-  // the route derives them from the thread, so a turn registers no project,
-  // whatever the caller's cwd (INV-071).
+  // Thread turns inherit scope and lineage. Never register the caller's cwd (INV-071).
   const threadId = opts.internalDaemonEnqueue ? undefined : body["threadId"];
   const turnThreadId = typeof threadId === "string" ? threadId : "";
+  opts.signal?.throwIfAborted();
   if (!turnThreadId) await ensureRunProject(addr, body);
+  opts.signal?.throwIfAborted();
   let jobId = "";
   let runId = "";
   let runDir = "";
@@ -340,12 +156,7 @@ export async function enqueueAndAwait(
     });
     jobId = accepted.id;
   } else {
-    const { url, postBody } = turnThreadId
-      ? {
-          url: `/threads/${encodeURIComponent(turnThreadId)}/turns`,
-          postBody: threadTurnBody(body),
-        }
-      : { url: "/runs", postBody: body };
+    const url = turnThreadId ? `/threads/${encodeURIComponent(turnThreadId)}/turns` : "/runs";
     const startRes = await controlApiFetch(addr, url, {
       method: "POST",
       headers: {
@@ -353,18 +164,14 @@ export async function enqueueAndAwait(
         [CONTROL_STORE_IDENTITY_HEADER]: "1",
         ...(opts.idempotencyKey !== undefined ? { "Idempotency-Key": opts.idempotencyKey } : {}),
       },
-      body: JSON.stringify(postBody),
+      body: JSON.stringify(turnThreadId ? threadTurnBody(body) : body),
     });
     const startText = await startRes.text();
     const start = startText ? (JSON.parse(startText) as Record<string, unknown>) : {};
     if (!startRes.ok) {
       const failedJob = opts.acceptUnbound ? acceptedPreRunFailure(startRes.status, start) : null;
       if (failedJob) return failedJob;
-      throw controlProblemError(
-        startRes.status,
-        start,
-        `run enqueue failed (HTTP ${startRes.status})`,
-      );
+      throw runStartError(startRes.status, start);
     }
     jobId = String(start["jobId"] ?? "");
     metadata = acceptedReceiptMetadata(start);
@@ -374,15 +181,11 @@ export async function enqueueAndAwait(
     // accepted job itself is the durable handle.
     if (opts.acceptUnbound && jobId && (!runId || !runDir)) {
       const state = ControlRunState.safeParse(start["state"]);
-      return { jobId, runId: "", runDir: "", status: state.success ? state.data : "", ...metadata };
+      return { jobId, runId, runDir, status: state.data ?? "", ...metadata };
     }
   }
 
-  // Ctrl-C while the CLI waits on a daemon run must CANCEL THE RUN, not just
-  // kill the waiting CLI (which would leave the daemon mutating the tree with
-  // nobody watching — the orphan the audit called out). First signal posts the
-  // typed cancel and keeps waiting for the honest terminal; a second signal
-  // force-quits the CLI (the daemon still owns the cancel).
+  // First Ctrl-C requests cancellation and waits for the terminal. A second detaches.
   let sigCount = 0;
   const onSignal = (): void => {
     sigCount += 1;
@@ -414,106 +217,96 @@ export async function enqueueAndAwait(
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
-  const removeSignalHandlers = (): void => {
-    process.removeListener("SIGINT", onSignal);
-    process.removeListener("SIGTERM", onSignal);
-  };
 
   try {
-    // A 202 (queued) response carries only the jobId; poll the daemon socket
-    // until the run binds its id/dir (single canonical state source).
+    // A status that binds the job can itself be the last terminal we ever see.
     const startDeadline = Date.now() + (opts.startTimeoutMs ?? 30_000);
-    while ((!runId || !runDir) && Date.now() < startDeadline) {
-      if (!jobId) break;
+    const outcome = (record: Awaited<ReturnType<typeof client.status>> | null) =>
+      mergeDaemonRunOutcome(
+        { runId, runDir, jobId, ...metadata, status: opts.acceptUnbound ? "" : "running" },
+        record,
+      );
+    while ((!runId || !runDir) && jobId && Date.now() < startDeadline) {
       const rec = await client.status(jobId);
+      if (rec.id !== jobId) throw new Error("daemon returned a different job before binding");
+      if (isTerminalLifecycle(rec.state)) {
+        runId ||= rec.runId ?? "";
+        return outcome(rec);
+      }
       if (rec.runId && rec.runDir) {
         runId = rec.runId;
         runDir = rec.runDir;
         break;
       }
-      if (TERMINAL_STATES.has(rec.state) && !rec.runDir) {
-        // Terminal with no runDir = the run never materialized (e.g. validation
-        // failure pre-run-dir). Surface it honestly.
-        return {
-          runId: rec.runId ?? "",
-          runDir: "",
-          status: rec.state,
-          jobId,
-          ...metadata,
-          error: rec.error,
-          errorCode: rec.errorCode,
-          errorStatus: rec.errorStatus,
-          errorRetryable: rec.errorRetryable,
-          errorRequiredActions: rec.errorRequiredActions,
-          errorContext: rec.errorContext,
-        };
-      }
-      await sleep(120);
+      await pause(120);
     }
     if (!runId || !runDir) {
-      throw new Error(`run did not start within the timeout (jobId ${jobId})`);
+      throw new Error(`could not confirm run binding within the timeout (jobId ${jobId})`);
     }
-
-    if (!opts.waitForTerminal) {
-      // The caller keeps watching this run (text mode streams it); hand the
-      // signal responsibility back with the outcome. A durable-handle caller
-      // keeps its bound handle even when this state read fails (state unknown).
-      const rec = jobId
-        ? await client.status(jobId).catch((error: unknown) => {
-            if (!opts.acceptUnbound) throw error;
-            return null;
-          })
-        : null;
-      return {
-        runId,
-        runDir,
-        status: rec?.state ?? (opts.acceptUnbound ? "" : "running"),
-        jobId,
-        ...metadata,
-        error: rec?.error,
-        errorCode: rec?.errorCode,
-        errorStatus: rec?.errorStatus,
-        errorRetryable: rec?.errorRetryable,
-        errorRequiredActions: rec?.errorRequiredActions,
-        errorContext: rec?.errorContext,
-      };
-    }
-
-    // Poll the daemon socket for the terminal job state (the canonical outcome).
+    if (!opts.waitForTerminal && !jobId) return outcome(null);
     for (;;) {
-      const rec = await client.status(jobId);
-      if (TERMINAL_STATES.has(rec.state)) {
-        return {
-          runId: rec.runId ?? runId,
-          runDir: rec.runDir ?? runDir,
-          status: rec.state,
-          jobId,
-          ...metadata,
-          error: rec.error,
-          errorCode: rec.errorCode,
-          errorStatus: rec.errorStatus,
-          errorRetryable: rec.errorRetryable,
-          errorRequiredActions: rec.errorRequiredActions,
-          errorContext: rec.errorContext,
-        };
-      }
-      if (opts.onPollTick) await opts.onPollTick({ runId: rec.runId ?? runId });
-      await sleep(250);
+      const rec = await client.status(jobId).catch((error: unknown) => {
+        if (!opts.acceptUnbound || opts.waitForTerminal) throw error;
+        return null;
+      });
+      if (!opts.waitForTerminal || !rec || isTerminalLifecycle(rec.state)) return outcome(rec);
+      await opts.onPollTick?.({ runId: rec.runId ?? runId });
+      await pause(250);
     }
   } catch (error) {
     // The job stays accepted whatever failed here; keep its receipt.
-    throw jobId ? withAcceptedReceipt(error, { jobId, ...metadata }) : error;
+    if (!jobId && !runId) throw error;
+    throw withAcceptedReceipt(
+      error,
+      { jobId, ...metadata, ...(runId && { runId }) },
+      !opts.internalDaemonEnqueue,
+    );
   } finally {
-    removeSignalHandlers();
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
   }
 }
 
-/**
- * Strip the server-owned keys the strict ControlThreadTurnRequest schema
- * rejects (scope/execution/lineage/frozen-plan reference):
- * POST /threads/:id/turns derives them from the thread itself. Everything else
- * the user passed (mode, prompt, harness pool, budget, ...) rides through.
- */
+/** A lost stream can still have a confirmed terminal. A queued or running job
+ * must never produce a terminal frame just because observation ended. */
+export async function followAcceptedRun(
+  client: DaemonClientType,
+  addr: ControlApiAddress,
+  started: DaemonRunOutcome,
+  json: boolean,
+) {
+  try {
+    if (!json) process.stdout.write(`Following run ${started.runId}\n`);
+    const stream = await followRun(started.runId, json, addr).catch((error) => {
+      if (!(error instanceof CliError && error.code === "run_observation_lost")) throw error;
+      return error;
+    });
+    // Binding may already have returned the terminal socket status.
+    const lost = stream instanceof CliError;
+    const status = lost || isTerminalLifecycle(started.status) ? started.status : stream.status;
+    const final = started.jobId
+      ? await client.status(started.jobId).catch((error) => {
+          if (!isTerminalLifecycle(status)) throw error;
+          return null;
+        })
+      : null;
+    const facts = lost ? undefined : stream.facts;
+    const out = mergeDaemonRunOutcome({ ...started, status }, final, facts);
+    if (lost) {
+      if (!isTerminalLifecycle(out.status)) throw stream;
+      out.streamIncomplete = true;
+      if (!json)
+        process.stderr.write(
+          `claudexor: ${stream.message}. Run output may be incomplete. Read it with \`claudexor follow ${started.runId}\`.\n`,
+        );
+    } else if (stream.streamIncomplete) out.streamIncomplete = true;
+    return out;
+  } catch (error) {
+    throw withAcceptedReceipt(error, started);
+  }
+}
+
+/** The strict thread-turn route derives these fields from the thread. */
 function threadTurnBody(body: Record<string, unknown>): Record<string, unknown> {
   const {
     threadId: _threadId,
@@ -564,17 +357,7 @@ async function ensureRunProject(
 
 // Run-detail fetch wrappers + terminal projections live in run-detail-fetch.ts
 // (ratchet split); re-exported so existing import sites stay stable.
-export {
-  exitCodeForState,
-  fetchPlanReadiness,
-  fetchPlanQuestions,
-  fetchCouncil,
-  fetchRunDetail,
-  fetchApplyEligibility,
-  fetchRunOutcomeFacts,
-  fetchOutcomeBanner,
-  daemonOutcomeSummary,
-} from "./run-detail-fetch.js";
+export { exitCodeForState, fetchRunDetail, daemonOutcomeSummary } from "./run-detail-fetch.js";
 
 interface OperatorDaemonStopDeps {
   inspectLease: typeof inspectDaemonWriterLease;

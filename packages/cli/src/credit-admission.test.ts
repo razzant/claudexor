@@ -2,7 +2,7 @@ import { accessSync, writeFileSync } from "node:fs";
 import type { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { updateGlobalConfig } from "@claudexor/config";
 import { DaemonControlApiServer, type DaemonControlApiOptions } from "@claudexor/control-api";
 import { QuotaRegistry } from "@claudexor/daemon";
@@ -296,9 +296,11 @@ describe("account credit consent", () => {
           raw.recheck(
             {
               sourceId: "codex",
+              creditPool: new Set(),
               harnessId: "codex",
               policy,
               profiles: [f.profile],
+              bound: null,
               probe: undefined,
               pinnedProfile: f.profile,
               signal: new AbortController().signal,
@@ -332,6 +334,48 @@ describe("account credit consent", () => {
       expect(image.snapshots[0]?.availability?.state).toBe("available");
     },
   );
+
+  it("keeps only a proven allowance across numeric legacy replies for the same user and workspace", async () => {
+    const f = setup();
+    const legacy = {
+      ...legacyQuotaReply(70),
+      rateLimitResetCredits: {
+        availableCount: 1,
+        credits: [
+          {
+            id: "gift",
+            status: "available",
+            resetType: "codexRateLimits",
+            expiresAt: Math.floor(Date.now() / 1000) + 3600,
+          },
+        ],
+      },
+    };
+    let reply: unknown = legacy;
+    const registry = new QuotaRegistry(f.journal, [() => pollQuota(reply)]);
+    await registry.refresh();
+    expect(registry.readAccountPolicyFacts()).toEqual([]);
+    reply = { ...legacy, ordinaryUsageAllowed: true };
+    await registry.refresh();
+    const [confirmed] = registry.readAccountPolicyFacts();
+    expect(confirmed?.shared_key).toBeDefined();
+    expect(confirmed?.bonus_expires_at).toBeDefined();
+    expect(registry.codexCredits.read("work")).toBeDefined();
+    for (const accountId of [legacy.accountId, undefined]) {
+      reply = { ...legacy, accountId };
+      await registry.refresh();
+      for (const owner of [registry, f.buildRegistry()]) {
+        expect(owner.readAccountPolicyFacts()).toEqual([
+          { ...confirmed, bonus_expires_at: undefined },
+        ]);
+        expect(owner.codexCredits.read("work")).toBeUndefined();
+        expect(JSON.stringify(owner.readResources())).not.toContain("codex_precheck_digest");
+      }
+    }
+    f.writeFixtureIdentity(legacy.accountId, "another-user");
+    await registry.refresh();
+    expect(f.buildRegistry().readAccountPolicyFacts()).toEqual([]);
+  });
 
   it("replaces a full legacy inventory without refreshing text usage from an image reading", async () => {
     const f = setup();
@@ -715,6 +759,56 @@ describe("account credit consent", () => {
     expect(creditForProfile(f.registry, approval, f.profile, "other-model")).toBeDefined();
   });
 
+  it("a shared login can veto credit coverage but cannot supply the paired poll", async () => {
+    const f = setup();
+    await f.registry.refresh();
+    await f.set(true);
+    const peer = {
+      ...f.profile,
+      profile_id: "other",
+      isolation_locator: f.profile.isolation_locator + "-other",
+    };
+    updateGlobalConfig((config) =>
+      GlobalConfig.parse({
+        ...config,
+        credential_profiles: [...config.credential_profiles, peer],
+      }),
+    );
+    const approval = creditApprovalForClient(f.registry, "claudexor");
+    const read = (model: string) => creditForProfile(f.registry, approval, f.profile, model);
+    const own = f.registry.codexCredits.facts("work").snapshots[0]!;
+    const subject = { ...own.subject, subject_id: "other" };
+    f.registry.upsert({ ...own, subject });
+    f.registry.upsert({
+      ...own,
+      subject,
+      source: "codex_rollout",
+      constraints: [
+        {
+          ...own.constraints[0]!,
+          id: "cooldown",
+          applies_to_models: ["limited"],
+          used_ratio: null,
+          cooldown_until: new Date(f.time() + 60_000).toISOString(),
+        },
+      ],
+    });
+    expect(read("limited")).toBeDefined();
+    vi.spyOn(f.registry, "readAccountPolicyFacts").mockReturnValue(
+      ["work", "other"].map((profile_id) => ({
+        harness_id: "codex",
+        profile_id,
+        shared_key: "confirmed",
+      })),
+    );
+    expect(read("limited")).toBeUndefined();
+    expect(read("unrelated")?.profileId).toBe("work");
+    expect(creditForProfile(f.registry, approval, peer, "unrelated")).toBeUndefined();
+    // Both primary snapshots have the same timestamp. Only the peer's still shows 100%.
+    f.registry.upsert({ ...own, constraints: [] });
+    expect(read("unrelated")).toBeUndefined();
+  });
+
   it("does not replace a dated text refusal with a shorter included-usage denial", async () => {
     const f = setup();
     await f.registry.refresh();
@@ -785,6 +879,55 @@ describe("account credit consent", () => {
       harnesses: { codex: { profile_policy: { headroom_threshold: 0.95 } } },
     });
     expect(creditForProfile(f.registry, approval, f.profile, null, config)).toBeUndefined();
+  });
+
+  it("keeps the credits of an account with a weekly reserve, and of no other, unspent", async () => {
+    const f = setup();
+    await f.registry.refresh();
+    await f.set(true);
+    const approval = creditApprovalForClient(f.registry, "claudexor");
+    const spendable = () => creditForProfile(f.registry, approval, f.profile, null) !== undefined;
+    const reserveOn = (id: string) => {
+      const isolation_locator = `${f.profile.isolation_locator}-other`;
+      const other = { ...f.profile, profile_id: "other", isolation_locator };
+      updateGlobalConfig((config) =>
+        GlobalConfig.parse({
+          ...config,
+          credential_profiles: [...config.credential_profiles, other].filter(
+            (row, at, all) => all.findIndex((r) => r.profile_id === row.profile_id) === at,
+          ),
+          harnesses: {
+            codex: { profile_policy: { accounts: { [id]: { weekly_keep_percent: 20 } } } },
+          },
+        }),
+      );
+    };
+    expect(spendable()).toBe(true);
+    reserveOn("other");
+    expect(spendable()).toBe(true);
+    // The provider proved that both names spend one allowance: its strictest rule holds.
+    const facts = vi.spyOn(f.registry, "readAccountPolicyFacts").mockReturnValue(
+      ["work", "other"].map((profile_id) => ({
+        harness_id: "codex",
+        profile_id,
+        shared_key: "one-workspace",
+      })),
+    );
+    expect(spendable()).toBe(false);
+    updateGlobalConfig((config) => ({
+      ...config,
+      credential_profiles: config.credential_profiles.map((row) =>
+        row.profile_id === "other" ? { ...row, enabled: false } : row,
+      ),
+    }));
+    expect(spendable()).toBe(false);
+    expect(await f.row()).toMatchObject({ enabled: true, reason: "owner_reserve" });
+    facts.mockRestore();
+    expect(spendable()).toBe(true);
+    reserveOn("work");
+    expect(spendable()).toBe(false);
+    // The grant itself stays: only the saved reserve stops it, and Accounts says so.
+    expect(await f.row()).toMatchObject({ enabled: true, reason: "owner_reserve" });
   });
 
   it("dispatches and advertises the real authenticated GET/PATCH routes and rejects malformed inputs", async () => {

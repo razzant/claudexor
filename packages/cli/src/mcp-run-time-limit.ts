@@ -8,6 +8,7 @@ import { daemonUnavailableError } from "./mcp-daemon-unavailable.js";
 export async function runTimeLimitQuery(
   input: Record<string, unknown>,
   beltContext = false,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   if (beltContext) {
     throw Object.assign(new Error("the delegation belt cannot access run time limits"), {
@@ -20,9 +21,10 @@ export async function runTimeLimitQuery(
     throw Object.assign(new Error("runId is required"), { code: "invalid_argument", status: 400 });
   }
   const request = RunTimeLimitRequest.parse(input["request"]);
-  const connection = await connectDaemonIfRunning();
+  const connection = await connectDaemonIfRunning(undefined, { signal });
   if (!connection) throw daemonUnavailableError(false, "time-limit access does not start one");
   const path = `/runs/${encodeURIComponent(runId)}/time-limit`;
+  signal?.throwIfAborted();
   const response = await controlApiFetch(
     connection.addr,
     path,

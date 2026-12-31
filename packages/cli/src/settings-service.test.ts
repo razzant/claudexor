@@ -1,7 +1,7 @@
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ControlSettingsUpdateRequest, GlobalConfig } from "@claudexor/schema";
 import type { GlobalConfig as GlobalConfigT } from "@claudexor/schema";
 import { rmSync as __rmSyncReap } from "node:fs";
@@ -47,8 +47,10 @@ const {
   assertModelContextPairsValid,
   assertSettingsPatchValid,
   commitSettingsUpdate,
+  settingsControlServices,
   settingsSnapshot,
 } = await import("./settings-service.js");
+const { removeProfileFromRegistry } = await import("./profile-registration.js");
 const { loadConfig, updateGlobalConfig } = await import("@claudexor/config");
 
 describe("startup-frozen concurrency projection", () => {
@@ -461,6 +463,313 @@ describe("commitSettingsUpdate atomic validate+write (A-1 TOCTOU race)", () => {
         message: expect.stringContaining("harness 'cursor' reports no weekly usage"),
       });
       await expect(cursor("default")).resolves.toBeDefined();
+    });
+  });
+
+  function seedPolicyProfiles() {
+    const profileFixture = (harness_id: string, profile_id: string) => ({
+      harness_id,
+      profile_id,
+      display_name: profile_id,
+      credential_kind: "config_dir_login",
+      isolation_locator: `/fixture/${harness_id}-${profile_id}`,
+    });
+    updateGlobalConfig((cfg) =>
+      GlobalConfig.parse({
+        ...cfg,
+        credential_profiles: [
+          profileFixture("claude", "work"),
+          { ...profileFixture("claude", "two"), enabled: false },
+          profileFixture("codex", "work"),
+          profileFixture("cursor", "work"),
+          {
+            harness_id: "claude",
+            profile_id: "paid",
+            display_name: "Paid",
+            credential_kind: "api_key",
+            secret_ref: "anthropic:paid",
+          },
+        ],
+        harnesses: {
+          claude: {
+            profile_policy: {
+              order: "weekly_reset_first",
+              limit_action: "ask",
+              headroom_threshold: 0.9,
+              rotation_eligible: ["work", "two"],
+            },
+          },
+        },
+      }),
+    );
+  }
+
+  it("writes and clears one account policy without replacing its siblings or the order", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      const changed = vi.fn();
+      const service = settingsControlServices(root, undefined, changed);
+      expect((await service.settings()).profilePolicySupport.claude).toContain("skipExtraUsage");
+      seedPolicyProfiles();
+      const save = (claude: unknown) => service.updateSettings({ harnesses: { claude } });
+      const stored = () => loadConfig(root).global.harnesses.claude!.profile_policy;
+      const prior = stored();
+      const clear = { profileId: "work", role: "auto", weeklyKeepPercent: 0 };
+      const first = await save({
+        accountPolicy: { ...clear, role: "manual", weeklyKeepPercent: 25 },
+        prioritizeExpiringBonus: true,
+        skipExtraUsage: true,
+      });
+      expect(first.notes).toEqual([]);
+      expect(first.harnesses.claude).toMatchObject({
+        accountPolicies: { work: { role: "manual", weeklyKeepPercent: 25 } },
+        prioritizeExpiringBonus: true,
+        skipExtraUsage: true,
+      });
+      await save({ accountPolicy: { ...clear, profileId: "two", role: "reserve" } });
+      await save({ web: "off" });
+      await save({ accountPolicy: { ...clear, weeklyKeepPercent: 20 } });
+      expect(stored()).toStrictEqual({
+        ...prior,
+        skip_extra_usage: true,
+        prioritize_expiring_bonus: true,
+        accounts: { work: { weekly_keep_percent: 20 }, two: { role: "reserve" } },
+      });
+      const next = await save({ accountPolicy: clear, skipExtraUsage: false });
+      expect(next.harnesses.claude).toMatchObject({
+        skipExtraUsage: false,
+        prioritizeExpiringBonus: true,
+      });
+      expect(stored()).toStrictEqual({
+        ...prior,
+        prioritize_expiring_bonus: true,
+        accounts: { two: { role: "reserve" } },
+      });
+      const last = await save({
+        accountPolicy: { ...clear, profileId: "two" },
+        prioritizeExpiringBonus: false,
+      });
+      expect(last.harnesses.claude).toMatchObject({
+        accountPolicies: {},
+        prioritizeExpiringBonus: false,
+      });
+      expect(stored()).toStrictEqual(prior);
+      expect(readFileSync(join(root, "config.yaml"), "utf8")).not.toMatch(
+        /accounts:|prioritize_expiring_bonus|skip_extra_usage/,
+      );
+      expect(changed).toHaveBeenCalledTimes(6);
+    });
+  });
+
+  it("merges concurrent role and reserve edits under the lock and clears them separately", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      seedPolicyProfiles();
+      const service = settingsControlServices(root, undefined, () => {});
+      const save = (fields: { role?: string; weeklyKeepPercent?: number }) =>
+        service.updateSettings({
+          harnesses: { claude: { accountPolicy: { profileId: "work", ...fields } } },
+        });
+      const stored = () => loadConfig(root).global.harnesses.claude!.profile_policy.accounts;
+      await Promise.all([save({ weeklyKeepPercent: 20 }), save({ role: "reserve" })]);
+      expect(stored()).toStrictEqual({ work: { role: "reserve", weekly_keep_percent: 20 } });
+      await save({ role: "auto" });
+      expect(stored()).toStrictEqual({ work: { weekly_keep_percent: 20 } });
+      await Promise.all([save({ role: "manual" }), save({ weeklyKeepPercent: 10 })]);
+      expect(stored()).toStrictEqual({ work: { role: "manual", weekly_keep_percent: 10 } });
+      await save({ weeklyKeepPercent: 0 });
+      expect(stored()).toStrictEqual({ work: { role: "manual" } });
+      await save({ role: "auto" });
+      expect(stored()).toBeUndefined();
+    });
+  });
+
+  it("rejects unsupported account policy controls, unknown and paid rows without a partial write", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      seedPolicyProfiles();
+      const changed = vi.fn();
+      const service = settingsControlServices(root, undefined, changed);
+      const accountPolicy = { profileId: "work", role: "manual", weeklyKeepPercent: 0 };
+      const initial = readFileSync(join(root, "config.yaml"), "utf8");
+      for (const harnesses of [
+        { claude: { accountPolicy: { ...accountPolicy, profileId: "paid" } } },
+        { codex: { accountPolicy: { ...accountPolicy, profileId: "two", role: "auto" } } },
+        { cursor: { accountPolicy: { ...accountPolicy, weeklyKeepPercent: 1 } } },
+        { cursor: { prioritizeExpiringBonus: false } },
+        { codex: { skipExtraUsage: true } },
+      ]) {
+        await expect(
+          service.updateSettings({ harnesses, interactionTimeoutMs: 1212 }),
+        ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      }
+      expect(changed).not.toHaveBeenCalled();
+      expect(readFileSync(join(root, "config.yaml"), "utf8")).toEqual(initial);
+      const result = await service.updateSettings({ harnesses: { cursor: { accountPolicy } } });
+      expect(result.harnesses.cursor).toMatchObject({
+        accountPolicies: { work: { role: "manual" } },
+      });
+      expect(result.harnesses.cursor).not.toHaveProperty("skipExtraUsage");
+    });
+  });
+
+  it("keeps Claude token roles editable but rejects a weekly reserve atomically", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      updateGlobalConfig((cfg) =>
+        GlobalConfig.parse({
+          ...cfg,
+          credential_profiles: [
+            {
+              harness_id: "claude",
+              profile_id: "token",
+              display_name: "Token",
+              credential_kind: "oauth_token",
+              secret_ref: "claude_oauth:token",
+            },
+          ],
+        }),
+      );
+      const changed = vi.fn();
+      const service = settingsControlServices(root, undefined, changed);
+      const save = (fields: { role?: string; weeklyKeepPercent?: number }) =>
+        service.updateSettings({
+          harnesses: {
+            claude: { accountPolicy: { profileId: "token", ...fields } },
+          },
+        });
+      expect((await save({ role: "manual" })).harnesses.claude?.accountPolicies).toEqual({
+        token: { role: "manual" },
+      });
+      const prior = readFileSync(join(root, "config.yaml"), "utf8");
+      for (const fields of [{ weeklyKeepPercent: 20 }, { role: "reserve", weeklyKeepPercent: 20 }])
+        await expect(save(fields)).rejects.toMatchObject({
+          status: 400,
+          code: "invalid_request",
+          message: expect.stringContaining("claude/token"),
+        });
+      expect(readFileSync(join(root, "config.yaml"), "utf8")).toBe(prior);
+      expect(changed).toHaveBeenCalledTimes(1);
+      const result = await save({ role: "reserve", weeklyKeepPercent: 0 });
+      expect(result.harnesses.claude?.accountPolicies).toEqual({
+        token: { role: "reserve" },
+      });
+      expect((await save({ role: "auto" })).harnesses.claude?.accountPolicies).toEqual({});
+    });
+  });
+
+  it("deletes one account policy in the registry transaction and rechecks a racing clear", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      seedPolicyProfiles();
+      const accountPolicy = { profileId: "work", role: "reserve", weeklyKeepPercent: 10 };
+      const save = (harnesses: unknown) =>
+        commitSettingsUpdate(root, ControlSettingsUpdateRequest.parse({ harnesses }));
+      await Promise.all([
+        save({ claude: { accountPolicy, skipExtraUsage: true }, codex: { accountPolicy } }),
+        save({ claude: { accountPolicy: { ...accountPolicy, profileId: "two" } } }),
+      ]);
+      const pending = save({
+        claude: { accountPolicy: { ...accountPolicy, role: "auto", weeklyKeepPercent: 0 } },
+      });
+      removeProfileFromRegistry("claude", "work");
+      await expect(pending).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      const { claude, codex } = loadConfig(root).global.harnesses;
+      const stored = { role: "reserve", weekly_keep_percent: 10 };
+      expect(claude!.profile_policy.accounts).toStrictEqual({ two: stored });
+      expect(claude!.profile_policy.rotation_eligible).toEqual(["two"]);
+      expect(claude!.profile_policy.skip_extra_usage).toBe(true);
+      expect(codex!.profile_policy.accounts).toStrictEqual({ work: stored });
+      removeProfileFromRegistry("claude", "two");
+      expect(loadConfig(root).global.harnesses.claude!.profile_policy).not.toHaveProperty(
+        "accounts",
+      );
+    });
+  });
+
+  it("binds queued edits to the displayed registration before and inside the lock", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      seedPolicyProfiles();
+      const registration = {
+        credential_kind: "config_dir_login",
+        isolation_locator: "/fixture/claude-work",
+        created_at: "2026-12-15T00:00:00Z",
+      };
+      const replace = (created_at: string, enabled: boolean) =>
+        updateGlobalConfig((cfg) => ({
+          ...cfg,
+          credential_profiles: cfg.credential_profiles.map((row) =>
+            row.harness_id === "claude" && row.profile_id === "work"
+              ? { ...row, display_name: "Renamed", enabled, created_at }
+              : row,
+          ),
+        }));
+      const service = settingsControlServices(root, undefined, () => {});
+      const save = (patch: object, expectedRegistration: object) =>
+        service.updateSettings({
+          harnesses: {
+            claude: { accountPolicy: { profileId: "work", ...patch, expectedRegistration } },
+          },
+        });
+      const clear = { role: "auto", weeklyKeepPercent: 0 };
+      const expected = { role: "manual", weeklyKeepPercent: 20 };
+      const refused = { status: 400, code: "invalid_request" };
+      replace(registration.created_at, false);
+      const saved = await save(expected, registration);
+      expect(saved.harnesses.claude.accountPolicies?.work).toEqual(expected);
+      await expect(
+        save(clear, { ...registration, isolation_locator: "/fixture/other" }),
+      ).rejects.toMatchObject(refused);
+      replace(registration.created_at, true);
+      const pending = save(clear, registration);
+      // The replacement uses the exact same login directory and profile id.
+      replace("2026-12-29T00:00:00Z", true);
+      await expect(pending).rejects.toMatchObject(refused);
+      await expect(save({ weeklyKeepPercent: 0 }, registration)).rejects.toMatchObject(refused);
+      await expect(save({ role: "auto" }, registration)).rejects.toMatchObject(refused);
+      expect((await service.settings()).harnesses.claude.accountPolicies?.work).toEqual(expected);
+    });
+  });
+
+  it("keeps a replacement account policy when a clear was validated for the previous registration", async () => {
+    await withSeededConfig({ goal: "auto", qualityTiers: {} }, async (root) => {
+      seedPolicyProfiles();
+      const save = (role: string) =>
+        commitSettingsUpdate(
+          root,
+          ControlSettingsUpdateRequest.parse({
+            harnesses: {
+              claude: { accountPolicy: { profileId: "work", role, weeklyKeepPercent: 0 } },
+            },
+          }),
+        );
+      await save("reserve");
+      const pending = save("auto");
+      removeProfileFromRegistry("claude", "work");
+      updateGlobalConfig((cfg) =>
+        GlobalConfig.parse({
+          ...cfg,
+          credential_profiles: [
+            ...cfg.credential_profiles,
+            {
+              profile_id: "work",
+              display_name: "Replacement",
+              harness_id: "claude",
+              credential_kind: "config_dir_login",
+              isolation_locator: "/fixture/replacement",
+            },
+          ],
+          harnesses: {
+            ...cfg.harnesses,
+            claude: {
+              ...cfg.harnesses.claude,
+              profile_policy: {
+                ...cfg.harnesses.claude.profile_policy,
+                accounts: { work: { role: "manual" } },
+              },
+            },
+          },
+        }),
+      );
+      await expect(pending).rejects.toThrow(/changed during the update/);
+      expect(loadConfig(root).global.harnesses.claude.profile_policy.accounts).toEqual({
+        work: { role: "manual" },
+      });
     });
   });
 

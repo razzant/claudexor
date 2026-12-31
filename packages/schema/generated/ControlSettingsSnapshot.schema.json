@@ -464,6 +464,44 @@
                   "weekly_reset_first"
                 ],
                 "description": "Account order of this harness's automatic choices: default, or weekly_reset_first (the account whose current seven-day quota window resets soonest goes first). Writing default removes the stored setting. Absent on a read = an engine without this setting."
+              },
+              "accountPolicies": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "role": {
+                      "type": "string",
+                      "enum": [
+                        "manual",
+                        "reserve"
+                      ]
+                    },
+                    "weeklyKeepPercent": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 100
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "propertyNames": {
+                  "minLength": 1,
+                  "allOf": [
+                    {
+                      "pattern": "\\S"
+                    },
+                    {
+                      "pattern": "^(?!__proto__$)"
+                    }
+                  ]
+                }
+              },
+              "prioritizeExpiringBonus": {
+                "type": "boolean"
+              },
+              "skipExtraUsage": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false,
@@ -481,6 +519,22 @@
             }
           },
           "description": "Values `harnesses.<id>.profileOrder` accepts, by harness id. A harness without an entry reports no weekly usage to order its accounts by: a value stored by hand is shown there as stored and has no effect. Absent = an engine without this setting."
+        },
+        "profilePolicySupport": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "role",
+                "weeklyKeepPercent",
+                "prioritizeExpiringBonus",
+                "skipExtraUsage"
+              ]
+            }
+          },
+          "description": "Supported account controls by harness, even when no settings have been saved."
         },
         "notes": {
           "type": "array",

@@ -268,6 +268,13 @@ function hasStaleFlatOwnerPreservation(anchorPath: string): boolean {
   }
 }
 
+/** A missing or unreadable owner alone never authorizes a new start. */
+export function interruptedRootMigration(anchor: string, reason: string): boolean {
+  return reason === "owner_malformed"
+    ? isMigrationSentinel(anchor)
+    : reason === "owner_missing" && hasStaleFlatOwnerPreservation(anchor);
+}
+
 /** Atomically install the migration sentinel as owner.json (temp + rename). */
 function installMigrationSentinel(anchorPath: string, fs: DaemonWriterLeaseFilesystem): void {
   const temp = join(anchorPath, `.owner.json.${process.pid}-${randomUUID()}`);

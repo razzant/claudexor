@@ -226,7 +226,8 @@ async function main() {
           arguments: { runId: "smoke-missing-run" },
         },
       });
-      const response = await roundtripBelt.waitFor(requestId);
+      // Allow the belt's ten-second discovery to return its own result.
+      const response = await roundtripBelt.waitFor(requestId, 15_000);
       observed = String(response?.result?.content?.[0]?.text ?? "");
       if (response?.result?.isError === true && /no such run/i.test(observed)) {
         const detail = response.result.structuredContent;

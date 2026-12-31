@@ -7,6 +7,7 @@ import {
 } from "@claudexor/schema";
 import {
   formatAccountOrderSetting,
+  formatAccountPolicySettings,
   formatInteractionTimeoutSetting,
   GLOBAL_SETTING_FIELDS,
   HARNESS_SETTING_FIELDS,
@@ -42,6 +43,7 @@ describe("settings coverage sweep", () => {
   });
 
   it("every per-harness settable field is reachable via a CLI key", () => {
+    const policy = { profileId: "work", role: "reserve", weeklyKeepPercent: 20 };
     const examples = [
       ["claude", "enabled", "false", "enabled", false],
       ["codex", "native_credentials_enabled", "false", "nativeCredentialsEnabled", false],
@@ -56,6 +58,9 @@ describe("settings coverage sweep", () => {
       ["codex", "auth_preference", "subscription", "authPreference", "subscription"],
       ["codex", "profile_limit_action", "rotate", "profileLimitAction", "rotate"],
       ["codex", "profile_order", "weekly_reset_first", "profileOrder", "weekly_reset_first"],
+      ["codex", "account_policy", JSON.stringify(policy), "accountPolicy", policy],
+      ["claude", "skip_extra_usage", "true", "skipExtraUsage", true],
+      ["codex", "prioritize_expiring_bonus", "false", "prioritizeExpiringBonus", false],
     ] as const;
     expect(Object.values(HARNESS_SETTING_FIELDS).sort()).toEqual(
       Object.keys(ControlHarnessSettingsPatch.shape).sort(),
@@ -71,6 +76,41 @@ describe("settings coverage sweep", () => {
 });
 
 describe("settingPatch", () => {
+  it("shows supported switches and turns a single profile back into a complete replacement", () => {
+    expect(formatAccountPolicySettings(ControlSettingsSnapshot.parse({}))).toEqual([]);
+    const settings = ControlSettingsSnapshot.parse({
+      profilePolicySupport: {
+        claude: ["role", "skipExtraUsage"],
+        codex: ["prioritizeExpiringBonus"],
+      },
+      harnesses: {
+        claude: { skipExtraUsage: true, accountPolicies: { "work.2": { role: "manual" } } },
+      },
+    });
+    const key = "harness.claude.account_policy";
+    const manual = { profileId: "work.2", role: "manual", weeklyKeepPercent: 0 };
+    expect(formatAccountPolicySettings(settings)).toEqual([
+      "harness.claude.skip_extra_usage: true",
+      `${key}: ${JSON.stringify(manual)}`,
+      "harness.codex.prioritize_expiring_bonus: false",
+    ]);
+    const clear = { ...manual, role: "auto" };
+    expect(settingPatch(key, JSON.stringify(clear))).toStrictEqual({
+      harnesses: { claude: { accountPolicy: clear } },
+    });
+    for (const accountPolicy of [
+      { profileId: "work.2", role: "auto" },
+      { profileId: "work.2", weeklyKeepPercent: 20 },
+    ])
+      expect(settingPatch(key, JSON.stringify(accountPolicy))).toStrictEqual({
+        harnesses: { claude: { accountPolicy } },
+      });
+    expect(() => settingPatch(key, '{"profileId":"work"}')).toThrow();
+    expect(() => settingPatch(key, "none")).toThrow(/JSON/);
+    expect(() => settingPatch(key, '{"role":"manual"}')).toThrow();
+    expect(() => settingPatch("harness.claude.skip_extra_usage", "on")).toThrow(/true or false/);
+  });
+
   it("sets or disables the interactive-answer timeout without a magic number", () => {
     expect(settingPatch("interaction_timeout_ms", "60000")).toEqual({
       interactionTimeoutMs: 60_000,

@@ -15,14 +15,15 @@ import {
   isOrdinaryAsk,
   stampCredentialProfileSelection,
   type DiagnosticGeneration,
+  type HarnessAdapter,
 } from "@claudexor/core";
-import type { HarnessAdapter } from "@claudexor/core";
 import type { EventLog } from "@claudexor/event-log";
 import type { BudgetLedger } from "@claudexor/budget";
 import { accountPoolRows } from "./account-pool.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
-import { poolRefusalRows, profileQuotaBlock } from "./credential-cooldown.js";
-import { limitSubjectRoute, profileHeadroomBreach } from "./credential-profile-rotation.js";
+import { AccountRules } from "./account-policy.js";
+import type { LaneSession } from "./delegatedHome.js";
+import { poolRefusalRows } from "./credential-cooldown.js";
 import { quotaRefusalBasis, quotaRefusalResetsAt } from "./quota-refusal-scope.js";
 import {
   AdmissionProfileProbes,
@@ -57,6 +58,7 @@ import {
 } from "./credential-profiles.js";
 import { composeCredentialProfileEvidence } from "./account-evidence.js";
 import {
+  loginGeneration,
   preProgressPoolEvidence,
   preProgressRefusalSubject,
   type PreProgressRefusalSubject,
@@ -75,9 +77,7 @@ export class OrchestratorCredentials {
 
   constructor(private readonly host: CredentialResolutionHost) {}
 
-  /** Run start reuses a dated positive login probe under the rule raw-model
-   * selection uses (INV-135, owner decision 2026-11-18); a host without that owner
-   * keeps the adapter's physical probe. Mid-run `rotation` keeps physical probes. */
+  /** Run start may reuse dated readiness (INV-135). Rotation keeps physical probes. */
   runStartProbe(adapter: HarnessAdapter | undefined, rotation?: true): ProfileProbe | undefined {
     if (!adapter?.probeCredentialProfile) return undefined;
     const physical = adapter.probeCredentialProfile.bind(adapter);
@@ -88,23 +88,19 @@ export class OrchestratorCredentials {
     return input.credentialProfileId ?? null;
   }
 
-  /** #363: tell the adapter's spawn-time route check whether `spec`'s resolved
-   * profile is this run's explicit pin; only an unpinned choice may start on a
-   * row's bounded last positive status answer. */
-  stampProfileSelection(spec: HarnessRunSpec, input: RunInput, harnessId: string): void {
+  /** Only an unpinned choice may start on a bounded last positive status (#363). */
+  stampProfileSelection(spec: HarnessRunSpec, input: RunInput, id: string, lane?: LaneSession) {
+    const selected = lane?.credential_profile;
+    if (selected) spec.extra.selectedLogin = () => selected;
     bindCredentialExecutionObserverFactory(spec, this.host.credentialObserverFactory?.());
-    stampCredentialProfileSelection(spec, {
-      pinned: this.effectiveProfileId(input, harnessId) !== null,
-    });
+    stampCredentialProfileSelection(spec, { pinned: this.effectiveProfileId(input, id) !== null });
   }
 
   poolApiKeyRoute(input: RunInput, harnessId: string): boolean {
     return this.poolApiKeyRoutes.has(input, harnessId);
   }
 
-  /** Whether the native/CLI login is EXCLUDED from this harness's credential
-   * ladder (INV-135). When excluded, a harness with no effective profile has
-   * nothing routable and must refuse — never silently fall back into it. */
+  /** A disabled native login cannot serve as a profile-less fallback (INV-135). */
   nativeCredentialsDisabled(repoRoot: string, harnessId: string): boolean {
     return (
       this.host.config(repoRoot)?.global.harnesses?.[harnessId]?.native_credentials_enabled ===
@@ -147,21 +143,32 @@ export class OrchestratorCredentials {
 
   profilePolicy(repoRoot: string, harnessId: string): ProfilePolicy {
     const policy = this.host.config(repoRoot)?.global.harnesses?.[harnessId]?.profile_policy;
-    // A6: an ABSENT policy means `auto` (kind-aware: rotate for subscription
-    // subjects, fail for metered) — resolved later by effectiveLimitAction.
     return policy ?? { limit_action: "auto", rotation_eligible: [], headroom_threshold: 1 };
   }
 
-  /** The quota poller's authenticated vendor evidence for THIS decision epoch,
-   * read once so every profile in the epoch is judged against one observation
-   * set. This is what makes profile readiness at admission mean the same thing
-   * it means on the Accounts card (INV-135 honesty). */
+  /** One decision and the Accounts card use the same authenticated evidence (INV-135). */
   vendorQuotaObservations(): VendorQuotaObservations {
     return {
       snapshots: this.host.quotaSnapshots(),
       absences: this.host.quotaAbsences(),
       honored: this.host.credentialEvidence?.()?.honored?.(),
+      accountFacts: this.host.accountFacts?.(),
     };
+  }
+
+  accountRules(repoRoot: string, harnessId: string): AccountRules {
+    const config = this.host.config(repoRoot)?.global;
+    return new AccountRules({
+      registry: config?.credential_profiles ?? [],
+      harnessId,
+      facts: this.host.accountFacts?.(),
+      creditEvidence: () => ({
+        quota: this.vendorQuotaObservations(),
+        unusable: this.host.credentialUnusable(),
+      }),
+      policy: config?.harnesses?.[harnessId]?.profile_policy,
+      bindingGeneration: loginGeneration(this.host.preProgressRefusals?.()),
+    });
   }
 
   /** Fresh profile readiness for one rotation decision epoch, including the A7 overlay. */
@@ -186,9 +193,7 @@ export class OrchestratorCredentials {
     });
   }
 
-  /** #363: bind one try's pre-progress refusal and last-served subject before
-   * its session spawns, so its outcome never crosses a credential change made
-   * mid-try. */
+  /** #363: bind refusal and service evidence before a credential can change mid-try. */
   bindPreProgressRefusal(harnessId: string, spec: HarnessRunSpec, producer: ServiceProducer) {
     return preProgressRefusalSubject(this.host.preProgressRefusals(), harnessId, spec, producer);
   }
@@ -278,13 +283,8 @@ export class OrchestratorCredentials {
         `reviewer credential profile "${input.credentialProfileId}" is unknown, disabled, or belongs to another harness (${input.harnessId})`,
       );
     }
-    const quota = this.vendorQuotaObservations();
-    // The reviewer preflight must prove an explicit pin before any model
-    // inventory call. The ordinary resolver intentionally keeps this probe
-    // optional for legacy run admission; this caller opts into the stricter
-    // reviewer contract without changing ordinary runs.
+    // Wait for the pin's sign-in check (#532) before judging its current usage.
     if (pinnedProfile) {
-      // The seat's pin waits for its sign-in check like a run's pin (#532).
       const adapterProbe = this.runStartProbe(adapter);
       const status = composeCredentialProfileEvidence(
         await probeCredentialProfileStatus(
@@ -292,7 +292,7 @@ export class OrchestratorCredentials {
           adapterProbe && ((profile) => adapterProbe(profile, input.signal, { pinned: true })),
         ),
         {
-          quota,
+          quota: this.vendorQuotaObservations(),
           unusable: this.host.credentialUnusable(),
           model: input.model,
           route: pinnedProfile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
@@ -310,12 +310,14 @@ export class OrchestratorCredentials {
         : input.authPreference === "subscription"
           ? "local_session"
           : null;
+    const quota = this.vendorQuotaObservations();
     return resolveAccountForRun({
       harnessId: input.harnessId,
+      bindingGeneration: loginGeneration(this.host.preProgressRefusals()),
       registry,
       policy: this.profilePolicy(input.repoRoot, input.harnessId),
       profileCardinality,
-      snapshots: this.host.quotaSnapshots(),
+      snapshots: quota.snapshots,
       quota,
       unusable: this.host.credentialUnusable(),
       ...preProgressPoolEvidence(this.host.preProgressRefusals(), input.harnessId),
@@ -328,9 +330,10 @@ export class OrchestratorCredentials {
       defaultRoute,
       nativeCredentialsDisabled: this.nativeCredentialsDisabled(input.repoRoot, input.harnessId),
       authPreference: input.authPreference,
-      // Reviewer resolution has no ordinary RunInput identity to retain. The
-      // selected profile is returned directly; explicit api_key remains in the
-      // auth preference and therefore needs no pool flag.
+      readPoolEvidence: () => ({
+        quota: this.vendorQuotaObservations(),
+        unusable: this.host.credentialUnusable(),
+      }),
       notePoolApiKeyRoute: () => {},
       emit: () => {},
     });
@@ -355,6 +358,11 @@ export class OrchestratorCredentials {
           defaultRoute,
           declared,
           () => this.profilePolicy(input.repoRoot, harnessId).headroom_threshold,
+          {
+            rules: () => this.accountRules(input.repoRoot, harnessId),
+            pinned: this.effectiveProfileId(input, harnessId) !== null,
+            bound: input.threadAccountBindings?.[harnessId],
+          },
         ),
       reselect: async (harnessId, model, defaultRoute, excluded) => {
         if (this.effectiveProfileId(input, harnessId) !== null) return null;
@@ -420,6 +428,7 @@ export class OrchestratorCredentials {
     const quota = this.vendorQuotaObservations();
     return resolveAccountForRun({
       harnessId,
+      bindingGeneration: loginGeneration(this.host.preProgressRefusals()),
       registry,
       policy: this.profilePolicy(input.repoRoot, harnessId),
       profileCardinality,
@@ -434,6 +443,7 @@ export class OrchestratorCredentials {
       threadId: input.threadId ?? null,
       model,
       ...credits,
+      creditPool: credits?.creditAdmission ? new Set() : undefined,
       defaultRoute,
       nativeCredentialsDisabled: this.nativeCredentialsDisabled(input.repoRoot, harnessId),
       authPreference: this.host.authPreferenceForHarness(
@@ -516,7 +526,7 @@ export class OrchestratorCredentials {
     selection: RecentAskSelection,
     spec: HarnessRunSpec,
   ): Promise<void> {
-    const harness = selectedProfile.harness_id;
+    const { harness_id: harness, profile_id: profileId } = selectedProfile;
     if (
       !isDeepStrictEqual(spec.credential_profile, selectedProfile) ||
       spec.resume_session_id ||
@@ -536,18 +546,17 @@ export class OrchestratorCredentials {
       config.harnesses?.[harness]?.enabled !== false &&
       !cardinality.ambiguous &&
       accountPoolRows(registry, harness).some((row) => isDeepStrictEqual(row, selectedProfile)) &&
-      (policy.rotation_eligible.length === 0 ||
-        policy.rotation_eligible.includes(selectedProfile.profile_id));
+      this.accountRules(input.repoRoot, harness).of(profileId).excluded === null &&
+      (policy.rotation_eligible.length === 0 || policy.rotation_eligible.includes(profileId));
     if (!eligible) throw unknownAskReadiness(harness);
     if (typeof stillCurrent === "object")
       throw new AskReadinessRefusal(
-        `${harness} account "${selectedProfile.profile_id}" requires sign-in: ${stillCurrent.signedOut}. No Ask was sent.`,
+        `${harness} account "${profileId}" requires sign-in: ${stillCurrent.signedOut}. No Ask was sent.`,
         { nextActions: ["Sign in to the named account in Accounts, then retry."] },
       );
 
     const quota = this.vendorQuotaObservations();
     const unusable = this.host.credentialUnusable();
-    const profileId = selectedProfile.profile_id;
     // Some adapters encode effort in the submitted model id. Neither model
     // spelling exempts this send from its applicable observed restrictions.
     const models = new Set([spec.model_hint ?? null]);
@@ -564,20 +573,12 @@ export class OrchestratorCredentials {
           `${harness} account "${profileId}" is no longer ready: ${composed.detail ?? "the credential was refused"}. No Ask was sent.`,
           { nextActions: ["Check the account's reported refusal in Accounts before retrying."] },
         );
-      const breach = profileHeadroomBreach(
-        quota.snapshots,
-        harness,
-        profileId,
-        policy.headroom_threshold,
+      const { breach, block } = this.accountRules(input.repoRoot, harness).limits({
+        snapshots: quota.snapshots,
+        profile: selectedProfile,
+        headroomThreshold: policy.headroom_threshold,
         model,
-      );
-      const block = profileQuotaBlock(
-        quota.snapshots,
-        harness,
-        profileId,
-        limitSubjectRoute(selectedProfile),
-        model,
-      );
+      });
       const basis = quotaRefusalBasis(breach, block);
       if (basis) {
         const unknown = block?.reopening === "unknown";

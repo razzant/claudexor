@@ -39,6 +39,8 @@ struct HarnessDefaultsRow: View {
     }
 
     static let accountOrderTitle = "Account order"
+    static let expiringBonusTitle = "Prioritize accounts with an expiring bonus reset"
+    static let skipExtraUsageTitle = "Skip accounts with paid extra usage on"
 
     /// The account orders the engine accepts for a harness. None hides the
     /// control: an engine without the setting, or a harness it cannot order.
@@ -125,6 +127,39 @@ struct HarnessDefaultsRow: View {
                     .fixedSize()
                     .help("Which \(family.label) account Claudexor picks on its own. Soonest weekly reset first uses the weekly quota that renews next; accounts without a known date follow. Pinned accounts and threads already on an account stay on it.")
                     laneStatus(.profileOrder)
+                }
+            }
+
+            let support = AccountPolicySupport.of(family.rawValue, in: model.activeSettingsSnapshot)
+            if support.expiringBonus {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        Toggle(
+                            Self.expiringBonusTitle,
+                            isOn: draftBinding(\.prioritizeExpiringBonus, lane: .prioritizeExpiringBonus)
+                        )
+                        .toggleStyle(.checkbox)
+                        .help("Among otherwise equal \(family.label) accounts, the one whose bonus reset expires soonest is picked before the others.")
+                        laneStatus(.prioritizeExpiringBonus)
+                    }
+                    Text("Changes only which account is picked; a reset is never applied. With Soonest weekly reset first, the sooner of the two dates wins.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if support.skipExtraUsage {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
+                    HStack(spacing: Theme.Spacing.sm) {
+                        Toggle(
+                            Self.skipExtraUsageTitle,
+                            isOn: draftBinding(\.skipExtraUsage, lane: .skipExtraUsage)
+                        )
+                        .toggleStyle(.checkbox)
+                        .help("Claudexor does not pick an account with paid extra usage on, including for threads already on it; a pinned run still can. Accounts whose state is unknown stay selectable.")
+                        laneStatus(.skipExtraUsage)
+                    }
+                    Text("Pinned runs can still use them. This does not turn extra usage off at Anthropic.")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
             }
 

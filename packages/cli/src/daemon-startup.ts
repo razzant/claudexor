@@ -1,4 +1,5 @@
-import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DaemonClient, type DaemonServingMode } from "@claudexor/daemon";
 import { CONTROL_PROTOCOL_MAJOR } from "@claudexor/schema";
@@ -46,7 +47,11 @@ export async function bindRecoveryTransport(
 async function bindTransport(
   input: RecoveryTransportBind,
 ): Promise<{ host: string; port: number } | null> {
-  if (!input.requested()) await input.server.start();
+  if (input.requested()) return null;
+  // Under writer authority, retire the previous listener before exposing the socket.
+  const pointer = join(input.daemonDir, "control-api.json");
+  rmSync(pointer, { force: true });
+  await input.server.start();
   if (!input.requested()) {
     logLine(input.logPath, `claudexord listening on ${input.socketPath} (recovery-only admission)`);
   }
@@ -59,11 +64,17 @@ async function bindTransport(
   if (input.requested()) return null;
   const controlAddr = await input.control.start();
   if (input.requested()) return null;
-  writeFileSync(
-    join(input.daemonDir, "control-api.json"),
-    `${JSON.stringify({ ...controlAddr, tokenPath: join(input.daemonDir, "token") }, null, 2)}\n`,
-    { mode: 0o600 },
-  );
+  const temporary = pointer + "." + randomUUID();
+  try {
+    writeFileSync(
+      temporary,
+      `${JSON.stringify({ ...controlAddr, tokenPath: join(input.daemonDir, "token") }, null, 2)}\n`,
+      { mode: 0o600, flag: "wx" },
+    );
+    renameSync(temporary, pointer);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
   logLine(
     input.logPath,
     `claudexor control-api listening on http://${controlAddr.host}:${controlAddr.port}`,

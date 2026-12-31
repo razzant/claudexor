@@ -4,8 +4,11 @@ import { daemonUnavailableError } from "./mcp-daemon-unavailable.js";
 import { controlProblemError } from "./cli-error.js";
 
 /** Durable journal recovery through the existing daemon boundary. */
-export async function journalRecoveryQuery(input: Record<string, unknown>): Promise<unknown> {
-  const conn = await connectDaemonIfRunning();
+export async function journalRecoveryQuery(
+  input: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const conn = await connectDaemonIfRunning(undefined, { signal });
   if (!conn) throw daemonUnavailableError(false, "journal recovery requires an existing daemon");
   const action = String(input["action"] ?? "inspect");
   const partition = String(input["partition"] ?? "");
@@ -25,6 +28,7 @@ export async function journalRecoveryQuery(input: Record<string, unknown>): Prom
           confirmation: String(input["confirmation"] ?? ""),
         }
       : undefined;
+  signal?.throwIfAborted();
   const response = await controlApiFetch(conn.addr, `${base}${suffix}`, {
     method: action === "inspect" ? "GET" : "POST",
     ...(body
