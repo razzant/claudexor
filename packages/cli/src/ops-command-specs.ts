@@ -23,7 +23,7 @@ export const OPS_COMMAND_SPECS_BEFORE_REMOTE = [
       { prefix: ["enable"], min: 3, max: 3 },
       { prefix: ["revoke"], min: 3, max: 3 },
     ],
-    summary: "Show or change purchased-credit permissions for Claudexor CLI and macOS",
+    summary: "Manage Codex credit and Claude Extra usage permissions for CLI and macOS",
     flags: ["json"],
     mutability: "ops",
     stability: "stable",

@@ -29,6 +29,7 @@ export async function resolveClaudeProfileRoute(
   specEnv: Record<string, string>,
   runtime: ClaudeProfileRuntimeDeps,
   abortSignal?: AbortSignal,
+  credit = false,
 ): Promise<
   | {
       route: "subscription" | "api_key";
@@ -52,6 +53,7 @@ export async function resolveClaudeProfileRoute(
     try {
       const configDir = canonicalProfileConfigDir(profile.isolation_locator ?? "");
       nativeEnv = claudeNativeEnv(specEnv, configDir);
+      if (credit) nativeEnv = selectorFreeEnv(nativeEnv);
       // configDir rides EXPLICITLY (round-17 BLOCK): the production probe
       // re-normalizes its env, and without the explicit dir it would inspect
       // the DEFAULT store while claiming to verify the profile.
@@ -61,6 +63,13 @@ export async function resolveClaudeProfileRoute(
         abortSignal,
       });
       if (probe.authed) {
+        if (
+          credit &&
+          (probe.stale ||
+            probe.probeError ||
+            (probe.apiProvider !== undefined && probe.apiProvider !== "firstParty"))
+        )
+          return { refusal: "Claude Extra usage requires a current Anthropic login." };
         subscriptionSource = "native_session";
         authStatusStale = probe.stale === true;
         authStatusStaleAgeMs = probe.staleAgeMs;

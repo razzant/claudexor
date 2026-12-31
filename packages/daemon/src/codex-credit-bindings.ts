@@ -11,10 +11,10 @@ import {
 import { isCodexCreditWindow } from "./codex-credit-admission.js";
 import {
   CODEX_CREDIT_RETIREMENT,
-  type CodexCreditRetirement,
-  type CreditRetirement,
-  type PendingCreditRetirement,
-} from "./codex-credit-retirement.js";
+  CreditRetirements,
+  type CreditBindingObserver,
+  type CreditRetirementRecord,
+} from "./credit-retirement.js";
 import { codexIncludedUsageBinding, type CodexIncludedUsage } from "./codex-included-usage.js";
 import type { EventLedger } from "./store-contracts.js";
 import type { CredentialUnusableLedger } from "./credential-unusable-ledger.js";
@@ -27,13 +27,9 @@ import {
   type QuotaProjectionState,
 } from "./quota-resources.js";
 
-export type CodexCreditBindingObserver = (
-  profileId: string,
-  payerId: string,
-  retirement?: CreditRetirement,
-) => boolean;
 export type CodexCreditBindingsOptions = {
-  onBinding?: CodexCreditBindingObserver;
+  onBinding?: CreditBindingObserver;
+  onClaudeBinding?: CreditBindingObserver;
   currentPayer?: (profileId: string) => string | null;
   log?: (line: string) => void;
   unusable?: CredentialUnusableLedger;
@@ -106,10 +102,7 @@ export class CodexCreditBindings {
   private readonly bindings = new Map<string, Binding>();
   private readonly vetoes = new Map<string, CreditVeto>();
   private pruneVetoesAt = 0;
-  private readonly retirements = new Map<
-    string,
-    { pending: PendingCreditRetirement; durable: boolean }
-  >();
+  private readonly retirements: CreditRetirements;
   private readonly includedUsage = new Map<string, CodexIncludedUsage>();
   private readonly depletion = new Map<string, Pick<Payer, "payerId" | "observedAt">>();
 
@@ -118,11 +111,20 @@ export class CodexCreditBindings {
     private readonly now: () => number,
     readonly options: CodexCreditBindingsOptions = {},
     private readonly journal: EventLedger,
-  ) {}
+  ) {
+    this.retirements = new CreditRetirements(
+      CODEX_CREDIT_RETIREMENT,
+      journal,
+      options.onBinding,
+      options.log,
+    );
+  }
 
   read(profileId: string) {
     const binding = this.bindings.get(profileId);
-    return !this.retirements.has(profileId) && binding?.paired && freshPayer(binding, this.now())
+    return !this.retirements.pending(profileId) &&
+      binding?.paired &&
+      freshPayer(binding, this.now())
       ? binding
       : undefined;
   }
@@ -344,64 +346,13 @@ export class CodexCreditBindings {
     // enabled grant exists. Retire it on observed replacement, before I/O.
     const previous = this.bindings.get(profileId);
     if (previous && previous.payerId !== payerId) this.bindings.delete(profileId);
-    const check = this.options.onBinding;
-    if (!check) return !this.retirements.has(profileId);
-    let grantStoreConfirmed = false;
-    try {
-      grantStoreConfirmed = check(profileId, payerId, {
-        pending: this.retirements.get(profileId)?.pending,
-        prepare: (pending) => this.prepareRetirement(profileId, pending),
-      });
-      if (!grantStoreConfirmed) {
-        this.bindings.delete(profileId);
-        return false;
-      }
-      // A grant cannot be minted until both the locked rewrite and the clear
-      // are known. If the latter fails, a fresh poll retries the same debt.
-      if (this.retirements.has(profileId)) {
-        const record: CodexCreditRetirement = { version: 1, profileId, pending: null };
-        this.journal.append(CODEX_CREDIT_RETIREMENT, record);
-        this.restorePendingRetirement(record);
-      }
-    } catch {
-      this.bindings.delete(profileId);
-      this.options.log?.(
-        `Could not retire old Codex credit consent for ${profileId}; credit admission is unavailable.` +
-          (!grantStoreConfirmed && this.retirements.get(profileId)?.durable === false
-            ? " The retirement is not confirmed to survive restart."
-            : ""),
-      );
-      return false;
-    }
-    return true;
+    const confirmed = this.retirements.confirm(profileId, payerId);
+    if (!confirmed) this.bindings.delete(profileId);
+    return confirmed;
   }
 
-  restorePendingRetirement({ profileId, pending }: CodexCreditRetirement): void {
-    if (pending) this.retirements.set(profileId, { pending, durable: true });
-    else this.retirements.delete(profileId);
-  }
-
-  private prepareRetirement(profileId: string, pending: PendingCreditRetirement): void {
-    const previous = this.retirements.get(profileId);
-    if (
-      previous?.durable &&
-      previous.pending.registration === pending.registration &&
-      previous.pending.payerId === pending.payerId
-    )
-      return;
-    const row = { pending, durable: false };
-    this.retirements.set(profileId, row);
-    try {
-      this.journal.append<CodexCreditRetirement>(CODEX_CREDIT_RETIREMENT, {
-        version: 1,
-        profileId,
-        pending,
-      });
-      row.durable = true;
-    } catch {
-      // Keep the in-process fence, but still let the observer retire the old
-      // grants in the independently writable grant store.
-    }
+  restorePendingRetirement(record: CreditRetirementRecord): void {
+    this.retirements.restorePendingRetirement(record);
   }
 
   invalidate(target: AccountResourceTarget, removed = false): void {

@@ -1,26 +1,11 @@
 /**
  * The first try of a `continueFrom` successor (PLAN §2.3, INTERFACES §1 + §7).
  *
- * The in-run controller (`inrun-continuity.ts`) continues later tries of ONE
- * attempt; a successor run continues a terminal PREDECESSOR. Its first try is
- * planned here, once per run, through the same two planner functions: the
- * predecessor's session capsule, terminal `resumable` facts and evidence
- * decide the carrier; the spec is composed the way the controller composes a
- * continued try (a native carrier never resends the original prompt — the
- * notice plus the caller's text ride the user prompt; a packet re-briefs a
- * fresh session with the evidence index); the capsule is written into the
- * successor's attempt, so its later tries resume the same session; and the
- * controller is seeded with the predecessor's sticky `acted` and this try's
- * receipt (`from` = the predecessor, `same_root` / `different_root`), which
- * it emits when the try settles, with THIS try's attested model.
- *
- * A successor's work order is the chain's: the predecessor's work order plus
- * the caller's continuation text, recorded as `context/work-order.md` so the
- * next link reads one file instead of walking the chain. The receipt names the
- * actual source run, attempt and profile (an ancestor when the requested head
- * left no carrier); the requested head stays in the run's `continueFrom`.
- * Later attempts of the same run continue the recorded plan instead
- * (`continuation-later.ts`).
+ * The first try plans the predecessor's carrier once. A native session
+ * receives a notice, undelivered work and the caller's text. A packet
+ * re-briefs a fresh session. Later tries use the seeded controller.
+ * Keep the combined work order in context/work-order.md for the next link.
+ * The receipt names the actual source even if the requested head has none.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -134,6 +119,7 @@ interface PredecessorFacts {
   credential: RecordedCredential | null;
   /** The run and attempt that session was resumed from, when this run never started it. */
   resumedFrom: RunContinuityReceipt["from"] | null;
+  ownInputUnread: boolean;
   resumable: RunResumable | null;
   cause: ResumableCause;
   acted: boolean;
@@ -152,21 +138,7 @@ interface PredecessorFacts {
 
 function readSource(from: ContinueFromSource): PredecessorFacts {
   const evidence = readContinuationEvidence(from.runDir);
-  const {
-    resumable,
-    held,
-    sessionMemory,
-    credential,
-    resumedFrom,
-    attemptId,
-    attempts,
-    uncovered,
-    attempt,
-    observedModel,
-    patch,
-    output,
-    hasEvidence,
-  } = evidence;
+  const { resumable, held, attempt, patch, ...facts } = evidence;
   const cause: ResumableCause =
     resumable?.cause ??
     (from.state === "interrupted"
@@ -175,30 +147,22 @@ function readSource(from: ContinueFromSource): PredecessorFacts {
         ? "cancelled"
         : "other");
   return {
+    ...facts,
     runId: from.runId,
-    attemptId,
-    attempts,
-    uncovered,
     runDir: from.runDir,
     capsule: held?.capsule ?? null,
-    sessionMemory,
-    credential,
-    resumedFrom,
     resumable: resumable ?? null,
     cause,
     // Sticky `acted` of the predecessor: its terminal block lists `packet`
     // exactly when it acted; without the block, the evidence decides.
     acted: resumable
       ? resumable.carriers.includes("packet")
-      : hasEvidence || from.state === "succeeded",
-    hasEvidence,
+      : facts.hasEvidence || from.state === "succeeded",
     ownsSource: ownsContinuationSource(evidence),
-    observedModel,
     profileId: held?.capsule.holderProfileId ?? attempt?.profile_id ?? null,
     // Remove only the newline the work-order writer adds to the caller's text.
     workOrder:
       readTextSafe(join(from.runDir, WORK_ORDER_FILE))?.replace(/\n$/, "") || from.workOrder,
-    output,
     diffStat: diffStatFromPatch(patch),
     root: held?.capsule.cwd ?? resumable?.workspace.root ?? from.scopeRoot ?? null,
   };
@@ -209,6 +173,30 @@ function readChain(from: ContinueFromSource): PredecessorFacts[] {
   return [from, ...(from.ancestors ?? [])].map((source) =>
     readSource({ ...from, ...source, scopeRoot: source.scopeRoot }),
   );
+}
+
+/** A successor can copy the capsule but die before init. Only its exact
+ * native source can tell us what that conversation never received. */
+function unreadInSession(chain: readonly PredecessorFacts[], owner: PredecessorFacts): boolean {
+  const session = owner.capsule;
+  if (session?.harness !== "agy") return false;
+  if (!owner.resumedFrom) return owner.ownInputUnread;
+  let at = owner;
+  for (let i = chain.indexOf(owner) + 1; i < chain.length; i++) {
+    const link = at.resumedFrom;
+    if (!link) break;
+    const older = chain[i]!;
+    if (older.runId !== link.runId) continue;
+    if (
+      older.attemptId !== link.attemptId ||
+      older.capsule?.harness !== session.harness ||
+      older.capsule.nativeSessionId !== session.nativeSessionId ||
+      older.capsule.holderProfileId !== session.holderProfileId
+    )
+      return false;
+    at = older;
+  }
+  return at.ownInputUnread;
 }
 
 /**
@@ -435,16 +423,18 @@ export async function openContinuity(
       ? new PendingMove(prepared.move.source, prepared.capsule, prepared.move.custody, limit)
       : undefined;
   return prepareMovedSpec(deps, move, async () => {
+    const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
+    const unread = prepared.carrier === "native" && !completed && unreadInSession(chain, owner);
     const uncertainInput = uncertainInputFor(
       pred.runDir,
       unconfirmedContinuationInputs([from, ...(from.ancestors ?? [])]),
       undefined,
       deps.runDir,
+      unread ? pred.workOrder : undefined,
     );
     const expiredNote = from.expiredAncestors?.length
       ? `Earlier continuation evidence expired by retention: ${from.expiredAncestors.join(", ")}. Continue using the intact predecessor's evidence; the expired trees are unavailable.`
       : "";
-    const native = prepared.carrier === "native" || prepared.carrier === "native_moved";
     const folderNote = recordedFolderNote(deps.cwd, evidenceSources, previousFolder, native);
     // Native sessions need the work and replies they may lack. A packet carries them all.
     const outside =
@@ -563,6 +553,7 @@ export async function openContinuity(
           completed,
           continued,
           holderRoute: holder.route,
+          ownInputUnread: unread,
           evidenceSources,
           previousFolder,
           outside,

@@ -21,6 +21,7 @@ import {
 } from "@claudexor/orchestrator";
 import {
   GlobalConfig,
+  claudeCreditFamily,
   type ControlProblem,
   type CreditAdmission,
   type CredentialProfile,
@@ -245,7 +246,7 @@ export type ModelAccountJudgement = {
 async function liveAccountRefusal(args: {
   sourceId: string;
   harnessId: string;
-  profileId: string;
+  profile: CredentialProfile | string;
   profiles: readonly CredentialProfile[];
   bound?: string | null;
   model: string | null;
@@ -261,17 +262,18 @@ async function liveAccountRefusal(args: {
   fingerprints?: AccountResolutionContext["fingerprints"];
   pinnedProfile?: CredentialProfile | null;
 }): Promise<ModelAccountJudgement> {
-  const { harnessId, model, quota, unusable, pinnedProfile } = args;
+  const { harnessId, profile, model, quota, unusable, pinnedProfile } = args;
+  const profileId = typeof profile === "string" ? profile : profile.profile_id;
   if (args.config.harnesses[harnessId]?.enabled === false) throw sourceDisabled();
   let row: CredentialProfile;
   try {
-    row = pinnedRow(args.config, harnessId, args.profileId);
+    row = pinnedRow(args.config, harnessId, profileId);
   } catch (error) {
     return { refusal: error as Error };
   }
   const refusal = credentialRefusal(args.sourceId, row, quota, unusable, model, !!pinnedProfile);
   if (refusal) return { refusal };
-  const registry = managedRows(args.config);
+  const registry = args.config.credential_profiles;
   const policy = {
     ...(args.config.harnesses[harnessId]?.profile_policy ?? args.policy),
     headroom_threshold: args.policy.headroom_threshold,
@@ -283,13 +285,14 @@ async function liveAccountRefusal(args: {
     facts: quota.accountFacts,
     creditEvidence: () => ({ quota, unusable }),
   });
-  const selected = args.profiles.find(
-    (p) => p.harness_id === harnessId && p.profile_id === args.profileId,
-  );
+  const selected =
+    typeof profile === "string"
+      ? args.profiles.find((p) => p.harness_id === harnessId && p.profile_id === profileId)
+      : profile;
   const held = selected
     ? rules.assignmentHold(selected, { pinned: !!pinnedProfile, bound: args.bound })
     : "account not present at selection";
-  if (held)
+  if (!selected || held)
     return {
       refusal: modelError(
         "model_account_unavailable",
@@ -307,7 +310,9 @@ async function liveAccountRefusal(args: {
       unusable,
       requestKind: args.requestKind,
       probe: undefined,
-      pinnedProfile: row,
+      // The strict recheck keeps the resolver's choice and its ready binding.
+      // Only the caller's actual pin can override rules on a paid send.
+      pinnedProfile: selected,
       boundProfileId: null,
       threadId: null,
       model,
@@ -370,13 +375,13 @@ export function createModelAccountAdmission(args: {
     admitted: Awaited<ReturnType<typeof admitAccount>>,
     model: string | null,
     requestKind: QuotaRequestKind,
-    profileId: string,
+    profile: CredentialProfile | string,
     creditAdmission?: AccountResolutionContext["creditAdmission"],
     quota = admissionEvidence(),
   ) =>
     liveAccountRefusal({
       ...admitted,
-      profileId,
+      profile,
       model,
       requestKind,
       config: config(),
@@ -494,7 +499,7 @@ export function createModelAccountAdmission(args: {
         admitted,
         model,
         requestKind,
-        profile.profile_id,
+        profile,
         creditAdmission,
       );
       if (!refusal) return { profile, onCredits: !!admission };
@@ -502,5 +507,29 @@ export function createModelAccountAdmission(args: {
       excluded.add(profile.profile_id);
     }
   };
-  return { admitAccount, recheck, pickAccount, quotaEvidence, admissionEvidence };
+  /** Judge both selector and resolved model. Keep the selector on the request. */
+  const judgeModel = async (
+    source: ModelSource,
+    admitted: Parameters<typeof recheck>[0],
+    model: string | null,
+    catalogRead: object | undefined,
+    profile: CredentialProfile,
+    credit: Parameters<typeof recheck>[4],
+  ) => {
+    const asked = await recheck(admitted, model, "text", profile, credit);
+    const exact =
+      model !== null && catalogRead ? source.adapter.resolvedModel?.(catalogRead, model) : null;
+    if (asked.refusal) return asked;
+    const resolved =
+      exact && exact !== model ? await recheck(admitted, exact, "text", profile, credit) : asked;
+    if (resolved.refusal) return resolved;
+    if (source.credentialHarness !== "claude") return asked;
+    const selected = resolved.creditAdmission ? resolved : asked;
+    if (selected.creditAdmission?.harnessId === "claude" && !claudeCreditFamily(exact ?? model))
+      return {
+        refusal: modelError("model_unavailable", "No included Claude model was confirmed."),
+      };
+    return selected;
+  };
+  return { admitAccount, recheck, pickAccount, quotaEvidence, admissionEvidence, judgeModel };
 }

@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { join } from "node:path";
 import {
   AccountCreditGrants,
+  NATIVE_CREDIT_HARNESSES,
   type AccountCreditGrant,
   type CredentialProfile,
 } from "@claudexor/schema";
@@ -77,26 +78,25 @@ export function creditProfileBinding(profile: CredentialProfile): string {
 /** Called by the common registry writer under the global lock. Retire grants
  * before publishing the removal. If the config write fails later, the old
  * row may remain registered, but consent never comes back from a backup. */
-export function retireRemovedCodexCreditGrants(
+export function retireRemovedCreditGrants(
   previous: readonly CredentialProfile[],
   next: readonly CredentialProfile[],
 ): void {
-  const retained = new Map(
-    next.filter((p) => p.harness_id === "codex").map((p) => [p.profile_id, p]),
-  );
+  const slot = (row: Pick<CredentialProfile, "harness_id" | "profile_id">) =>
+    JSON.stringify([row.harness_id, row.profile_id]);
+  const retained = new Map(next.map((p) => [slot(p), creditProfileBinding(p)]));
   const removed = new Set(
     previous
-      .filter((p) => p.harness_id === "codex" && p.credential_kind === "config_dir_login")
-      .filter((p) => {
-        const retainedProfile = retained.get(p.profile_id);
-        return (
-          !retainedProfile || creditProfileBinding(p) !== creditProfileBinding(retainedProfile)
-        );
-      })
-      .map((p) => p.profile_id),
+      .filter(
+        (p) =>
+          NATIVE_CREDIT_HARNESSES.includes(p.harness_id) &&
+          p.credential_kind === "config_dir_login" &&
+          retained.get(slot(p)) !== creditProfileBinding(p),
+      )
+      .map(slot),
   );
   if (!removed.size) return;
   const grants = readAccountCreditGrants();
-  const kept = grants.filter((g) => g.harness_id !== "codex" || !removed.has(g.profile_id));
+  const kept = grants.filter((g) => !removed.has(slot(g)));
   if (kept.length !== grants.length) writeAccountCreditGrants(kept);
 }

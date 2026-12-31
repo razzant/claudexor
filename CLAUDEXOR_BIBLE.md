@@ -1416,18 +1416,27 @@ invariant or operator decision before proceeding.
   meaning and stored files are never rewritten (only the interpretation of
   an ABSENT key changed) — so a pool row's typed vendor limit fails over to
   the next ready pool sibling out of the box, never across credential kinds
-  and never for a pin. For eligible Codex text work, a new send may use native
-  credits only after an explicit, default-off grant for the requesting client,
-  named profile and verified payer. The grant includes that client's background
-  work and may be revoked for future sends. The request must carry its exact
-  current revision; a new request never inherits consent from history or replayed
-  controls. A confirmed change of payer retires the old grant. In Auto, first exhaust
-  selectable ordinary accounts for the same model, then consider that model's
-  credits before a configured model fallback. A strict pin considers only its
-  named row. Credit admission can cover only an ordinary spent text window
-  backed by fresh positive balance evidence for that payer. Independent provider
-  and model refusals, the operator's reserve and paid policy, and applicable
-  budgets still bind at dispatch. Credit admission neither changes quota
+  and never for a pin.
+  **CONCEPT-CHANGE(INV-135)** A new Codex or Claude Code text request may use
+  native credits only with the exact current revision of an explicit, default-off
+  grant for its client, named profile and verified payer. The grant includes that
+  client's background work and may be revoked for future sends. No new request
+  inherits consent from history or replayed controls. A confirmed payer change
+  retires the grant. In Auto, first exhaust selectable subscriptions for the same
+  model, then consider credits for that model before a configured model fallback.
+  A pin never moves. A Codex pin considers only its named row. Codex credits
+  cover only an ordinary spent text window with fresh positive balance evidence
+  for that payer.
+  Even on a pin, Claude Code Extra usage requires proof that every Claude
+  subscription eligible for automatic selection, reserves included, has used
+  up its allowance for this model. The paying login must show fresh evidence
+  of a spent window and remaining Extra usage for that account and organization.
+  A personal plan also requires a positive prepaid balance. A Team
+  member's remaining allowance permits an attempt when the shared balance is
+  hidden. A known empty balance or provider denial blocks it. See
+  [Native credit admission](docs/ARCHITECTURE.md#native-credit-admission).
+  Independent provider and model refusals, account rules, reserves, paid policy
+  and applicable budgets still bind at dispatch. Admission neither changes quota
   observations nor proves a debit. Without this admission an empty or exhausted
   pool is a TYPED TERMINAL: the
   run refuses `credential_pool_exhausted` (category `harness_unavailable`)

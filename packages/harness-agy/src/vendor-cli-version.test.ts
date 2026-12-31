@@ -38,6 +38,7 @@ describe("agy minimum CLI versions (#653)", () => {
   ] as const)("workspace_write reports %s as %s", (installed, status) => {
     const check = agyWorkspaceWriteDoctorCheck(installed);
     expect(check).toMatchObject({ id: "workspace_write_min_version", status });
+    expect(check.detail).toContain("1.5.22");
     // A request, made only where each terminal setting is unset or already
     // matches it, and no permission grant of the adapter's own.
     expect(check.detail).toContain(
@@ -67,14 +68,19 @@ describe("agy minimum CLI versions (#653)", () => {
   });
 
   it.each([
-    ["1.4.9", { determined: true, strictKept: false, terminal: false }],
-    ["1.4.10", { determined: true, strictKept: false, terminal: false }],
-    ["1.5.7-rc.1", { determined: true, strictKept: false, terminal: false }],
-    ["1.5.7", { determined: true, strictKept: true, terminal: false }],
-    ["1.5.8", { determined: true, strictKept: true, terminal: true }],
-    ["1.6.0-rc.1", { determined: true, strictKept: true, terminal: true }],
-    [null, { determined: false, strictKept: false, terminal: false }],
-    ["agy (version unknown)", { determined: false, strictKept: false, terminal: false }],
+    ["1.4.9", { determined: true, strictKept: false, terminal: false, folderRule: false }],
+    ["1.4.10", { determined: true, strictKept: false, terminal: false, folderRule: false }],
+    ["1.5.7-rc.1", { determined: true, strictKept: false, terminal: false, folderRule: false }],
+    ["1.5.7", { determined: true, strictKept: true, terminal: false, folderRule: false }],
+    ["1.5.8", { determined: true, strictKept: true, terminal: true, folderRule: false }],
+    ["1.5.21", { determined: true, strictKept: true, terminal: true, folderRule: false }],
+    ["1.5.22", { determined: true, strictKept: true, terminal: true, folderRule: true }],
+    ["1.6.0-rc.1", { determined: true, strictKept: true, terminal: true, folderRule: true }],
+    [null, { determined: false, strictKept: false, terminal: false, folderRule: false }],
+    [
+      "agy (version unknown)",
+      { determined: false, strictKept: false, terminal: false, folderRule: false },
+    ],
   ] as const)("judges each workspace_write threshold separately for %s", (installed, facts) => {
     expect(agyWorkspaceWriteCliFacts(installed)).toEqual({ installed, ...facts });
   });

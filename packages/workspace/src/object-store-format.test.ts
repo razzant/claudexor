@@ -1,28 +1,39 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { git, objectIds } from "../test-support/git.js";
 import { captureWorkingTreeTransient } from "./git.js";
 import { GitOperationError } from "./git-observed.js";
+import { repositoryObjectFormat } from "./git-result.js";
 import { WorkspaceManager } from "./manager.js";
 import {
+  ensureObjectStore,
   importIntoRepository,
   objectStorePath,
+  pruneProjectObjectStore,
   retainInObjectStore,
   storeEnv,
+  writeRootRecord,
 } from "./object-store.js";
+import { looseObjectPath } from "./object-transfer.js";
 
 // #535 round 9: one object store serves all of a project's execution roots, so
 // one project keeps one Git object format. A repository of the other format is
 // refused, typed and naming both formats, before its objects or a store of its
 // format are made, and no foreign-format store is ever read or mounted.
 let alternatesSeen: string[] | null = null;
+let formatReply: { code: number; stdout: string } | undefined;
 vi.mock("@claudexor/core", async (original) => {
   const core = await original<typeof import("@claudexor/core")>();
   return {
     ...core,
     runCaptureRaw: (...args: Parameters<typeof core.runCaptureRaw>) => {
+      if (formatReply && args[0] === "git" && args[1].at(-1) === "--show-object-format") {
+        const reply = formatReply;
+        formatReply = undefined;
+        return Promise.resolve({ ...reply, stderr: "private stderr", signal: null });
+      }
       const alternates = args[2]?.env?.["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
       if (alternatesSeen && typeof alternates === "string") alternatesSeen.push(alternates);
       return core.runCaptureRaw(...args);
@@ -38,35 +49,28 @@ beforeEach(() => {
 });
 afterEach(() => {
   alternatesSeen = null;
+  formatReply = undefined;
   if (configDir === undefined) delete process.env["CLAUDEXOR_CONFIG_DIR"];
   else process.env["CLAUDEXOR_CONFIG_DIR"] = configDir;
 });
 afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }, 0); // synchronous removal: no deadline (#376, see vitest.setup.ts)
-const ENV = {
-  ...process.env,
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_AUTHOR_NAME: "t",
-  GIT_AUTHOR_EMAIL: "t@example.invalid",
-  GIT_COMMITTER_NAME: "t",
-  GIT_COMMITTER_EMAIL: "t@example.invalid",
-};
 function temp(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
   return dir;
 }
-/** Auto-maintenance a command starts here finishes before it returns: since Git 2.55 a
- * detached one keeps `objects/maintenance.lock` after `git commit`, which the object
- * inventory would read as a write. */
-const git = (repo: string, args: string[], env: Record<string, string> = {}) =>
-  execFileSync("git", ["-C", repo, "-c", "maintenance.autoDetach=false", ...args], {
-    env: { ...ENV, ...env },
-  })
-    .toString("utf8")
-    .trim();
+/** The store has no refs. Pack by ID and remove the loose copies. */
+function packStore(store: string): string {
+  const env = storeEnv(store);
+  const base = join(store, "objects", "pack", "pack");
+  const ids = objectIds(store, env).join("\n");
+  const hash = git(store, ["pack-objects", "-q", base], env, `${ids}\n`);
+  git(store, ["prune-packed", "-q"], env);
+  git(store, ["verify-pack", `${base}-${hash}.idx`], env);
+  return `${base}-${hash}.pack`;
+}
 
 type Format = "sha1" | "sha256";
 /** A repository of `format` with one commit, and a change in its work tree. */
@@ -119,24 +123,7 @@ describe("one project keeps one Git object format", () => {
     const second = repo("sha1");
     expect((await capture(first, project)).captureIncomplete).toBe(false);
     const store = objectStorePath(project);
-    // As retention leaves it: the store's objects in a pack and its index.
-    // The store has no refs: explicitly pack its stored objects by ID,
-    // then remove their packed loose copies.
-    const env = storeEnv(store);
-    const stored = git(
-      store,
-      ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
-      env,
-    );
-    const packName = execFileSync(
-      "git",
-      ["-C", store, "pack-objects", "-q", join(store, "objects", "pack", "pack")],
-      { env: { ...ENV, ...env }, input: `${stored}\n` },
-    )
-      .toString("utf8")
-      .trim();
-    git(store, ["prune-packed", "-q"], env);
-    git(store, ["verify-pack", join(store, "objects", "pack", `pack-${packName}.idx`)], env);
+    packStore(store);
     expect(readdirSync(join(store, "objects", "pack")).some((name) => name.endsWith(".idx"))).toBe(
       true,
     );
@@ -224,4 +211,79 @@ describe("one project keeps one Git object format", () => {
     await expect(created).rejects.toThrow(/sha1[^]*sha256|sha256[^]*sha1/);
     expect(existsSync(join(runtimeRoot, "workspaces", "t1", "a01", "tree"))).toBe(false);
   });
+});
+
+describe("object format before pruning", () => {
+  const echo = "--show-object-format\n";
+
+  it("keeps the SHA-1 fallback for callers outside retention", async () => {
+    const project = repo("sha1");
+    for (const reply of [
+      { code: 128, stdout: "" },
+      { code: 0, stdout: echo },
+    ]) {
+      formatReply = reply;
+      await expect(repositoryObjectFormat(project)).resolves.toBe("sha1");
+      expect(formatReply).toBeUndefined();
+    }
+  });
+
+  it.each(["sha1", "sha256"] as const)(
+    "leaves a %s store untouched until Git identifies its format",
+    async (format) => {
+      const project = temp("cx-format-plain-");
+      const { store } = await ensureObjectStore(project, format);
+      const env = storeEnv(store);
+      const blob = (text: string) => git(store, ["hash-object", "-w", "--stdin"], env, text);
+      const live = blob("saved");
+      const tree = git(store, ["mktree"], env, `100644 blob ${live}\tfile.txt\n`);
+      writeRootRecord(store, project, [tree]);
+      const dead = blob("dead");
+      writeRootRecord(store, join(project, "retired"), [dead]);
+      const pack = packStore(store);
+      const loose = blob("loose garbage");
+      const old = new Date(Date.now() - 2 * 3_600_000);
+      for (const path of [pack, looseObjectPath(join(store, "objects"), loose)])
+        utimesSync(path, old, old);
+
+      const prune = (dryRun: boolean) => pruneProjectObjectStore(dirname(store), { dryRun });
+      const inventory = () => readdirSync(store, { recursive: true }).sort();
+      const before = inventory();
+      for (const dryRun of [false, true]) {
+        for (const reply of [
+          { code: 128, stdout: "" },
+          { code: 128, stdout: `${format}\n` },
+          { code: 128, stdout: echo },
+          { code: 0, stdout: "" },
+          { code: 0, stdout: " \t\n" },
+          { code: 0, stdout: "private stdout\n" },
+          { code: 0, stdout: echo },
+          { code: 0, stdout: ` ${echo}` },
+        ]) {
+          formatReply = reply;
+          const pass = prune(dryRun);
+          await expect(pass).rejects.toBeInstanceOf(GitOperationError);
+          await expect(pass).rejects.toMatchObject({
+            code: "capture_failed",
+            message: expect.stringContaining("Git object format"),
+          });
+          await expect(pass).rejects.not.toThrow(/private/);
+          expect(formatReply).toBeUndefined();
+          expect(inventory()).toEqual(before);
+        }
+      }
+
+      const preview = await prune(true);
+      expect(preview.freedBytes).toBeGreaterThan(0);
+      expect(inventory()).toEqual(before);
+      expect(objectIds(store, env)).toEqual([tree, live, dead, loose].sort());
+
+      const swept = await prune(false);
+      expect(swept.yielded).toBe(false);
+      expect(swept.freedBytes).toBeGreaterThan(0);
+      expect(existsSync(pack)).toBe(false);
+      expect(objectIds(store, env)).toEqual([tree, live].sort());
+      expect(git(store, ["cat-file", "blob", `${tree}:file.txt`], env)).toBe("saved");
+    },
+  );
 });

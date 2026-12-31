@@ -11,13 +11,11 @@ import {
 import { errorCode, orderedAppender, type AppendPacing } from "@claudexor/util";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import {
-  carriedRunAttempts,
   composeContinuedTry,
   pinnedPreProgressLimitApplies,
   relocateCapsule,
   resumableBlock,
   rotateAttemptProfile,
-  uncertainInputFor,
   type ContinuedTry,
   type LimitEvidenceState,
 } from "./inrun-continuity-carrier.js";
@@ -70,6 +68,7 @@ export class InRunContinuity {
   private tryAbort: AbortController | null = null;
   private startedAccepted = false;
   private readonly nativeTry = new NativeTry();
+  private readonly inputAttempt = {}; // An opaque key shared only by this attempt's processes.
   private continued: ContinuedTry | null = null;
   private pending: ContinuedTry | null = null;
   private tryUsesPacket = false; // kept by a pre-progress replay
@@ -77,7 +76,7 @@ export class InRunContinuity {
   private threadSwitch: { harness: string; profileId: string | null } | null = null;
   private readonly retainedOutput: RetainedAttemptOutput;
   private settledCarrier: RunContinuityReceipt["carrier"] | null = null;
-  private unstartedInputs: UncertainInput[] = [];
+  private unstartedInputs: UncertainInput[] | null = null;
   private refusal: PreProgressRefusalSubject | null = null;
   private readonly poolEvidence: PoolAttemptEvidence;
   private workspaceBefore: string | null | undefined; // the last settled try's tree identity
@@ -105,6 +104,7 @@ export class InRunContinuity {
     nativeTry: number,
     abort: AbortController,
   ): PreProgressRefusalSubject | null {
+    if (this.deps.adapter.id === "agy") runSpec.extra.agyInputAttempt = this.inputAttempt;
     this.poolEvidence.begin(runSpec, nativeTry);
     const { runId, attemptId } = this.deps;
     this.refusal = this.deps.bindRefusal(runSpec, { runId, attemptId, tryIndex: nativeTry });
@@ -281,7 +281,7 @@ export class InRunContinuity {
       !this.nativeTry.identity.startsWith("mismatch") &&
       (moveOutcome === undefined || moveOutcome === "accepted")
     )
-      this.unstartedInputs = [];
+      this.unstartedInputs = null;
     else if (this.tryIndex === 0) this.unstartedInputs = undeliveredInputs(this.deps);
     if (facts.budgetStopped) return this.breakWith("other");
     if (facts.aborted) return { kind: "break" };
@@ -310,6 +310,7 @@ export class InRunContinuity {
       return { kind: "terminal", error: modeRefusal };
     }
     if (this.permissionDenied) return this.breakWith("permission_denied");
+    if (facts.newTransients.some((f) => f.ownInputUnread)) return this.breakWith("other");
     if (facts.telemetry.contextExhausted) return this.breakWith("context_exhausted");
     if (facts.telemetry.turnLimitReached) return this.breakWith("turn_limit"); // #299
     if (move?.stopReason)
@@ -550,11 +551,7 @@ export class InRunContinuity {
         sourceWritersGone: (capsule) => claudeSourceWritersGone(this.deps, capsule),
         expectedMoveSource: reversedMove?.sourceProof,
         tryIndex: this.tryIndex,
-        uncertainInput: uncertainInputFor(
-          this.deps.runDir,
-          this.unstartedInputs,
-          carriedRunAttempts(this.deps),
-        ),
+        unstartedInputs: this.unstartedInputs,
         retainedOutput: () => this.retainedOutput.text(),
         sessionMemory: this.sessionMemory,
       },

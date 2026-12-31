@@ -82,8 +82,7 @@ import {
   safeErrorMessage,
 } from "./runSupport.js";
 
-/** Result of one planner spawn; caller-specific artifact/fallback bookkeeping
- * remains with solo-plan and Council owners. */
+/** One planner spawn. Solo and Council callers own artifacts and fallback. */
 export interface PlannerAttemptOutcome {
   attemptId: string;
   harnessId: string;
@@ -135,8 +134,7 @@ export interface PlannerAttemptArgs {
   fallbackHome: Record<string, string>;
   promptBody: string;
   intent: Intent;
-  /** Conservative admission floor for a parallel Council member or a real
-   * Delegate child that overlaps its still-running parent. */
+  /** Reservation floor for parallel Council or overlapping Delegate work. */
   reservationEstimateUsd?: number;
 }
 
@@ -155,8 +153,7 @@ export interface PreparedPlannerAttempt {
   untold: boolean;
 }
 
-/** Narrow owner boundary: Orchestrator prepares its private route/session
- * fields; this module owns the planner lease, stream, telemetry, and outcome. */
+/** Orchestrator supplies route and session preparation for the planner lease. */
 export interface PlannerAttemptDeps {
   prepare(
     args: PlannerAttemptArgs,
@@ -251,7 +248,6 @@ export async function runPlannerAttempt(
     ledger.markPhysicalDispatchStarted(lease.lease!.lease_id);
   };
   const admission = processingAdmissionForLease(ledger, lease.lease!, adapter.id, attemptId);
-  // Prepare spec and telemetry under the lease before announcing the harness.
   const preparation = await (async () => {
     const prepared = await deps.prepare(args, admission, markStarted);
     return {
@@ -322,8 +318,7 @@ export async function runPlannerAttempt(
     });
     if (!input.signal?.aborted) {
       const pacing = { waiting: false, version: 0 };
-      // A fresh launch too: a Stop can end it by signal, with no exit code. Only
-      // its recorded reap or observed exit then lets another account resume it.
+      // Even a fresh launch must exit or be reaped before a resume elsewhere.
       const context =
         adapter.id === "claude"
           ? claudeWriterHooks(
@@ -511,7 +506,11 @@ export async function runPlannerAttempt(
     harnessError ??
     (finalized.deliverablePresent ? null : "planner produced no plan text") ??
     (input.signal?.aborted ? "planner cancelled" : null);
-  if (attemptError && telemetry.lastCreditSessionId && !telemetry.tryQuotaRefusal)
+  if (
+    attemptError &&
+    telemetry.lastCreditSessionId &&
+    (adapter.id === "claude" || !telemetry.tryQuotaRefusal)
+  )
     telemetry.creditContinuationStopped = true;
   // A stricter cause (context, contract, other typed refusal, Stop) takes priority.
   const pinnedId = input.credentialProfileId;

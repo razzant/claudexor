@@ -250,3 +250,20 @@ describe("Claude processing", () => {
     });
   });
 });
+
+it.each(["fast", "standard"] as const)(
+  "preserves the paid Extra usage basis when a %s request ran at Standard",
+  (speed) => {
+    const basis = {
+      kind: "paid_credits" as const,
+      nativeMode: null,
+      source: "native-account-credits",
+      debit: "unobserved" as const,
+    };
+    const observe = claudeProcessingObserver(prepareClaudeProcessing(speed), basis);
+    observe(message("m", "standard"), [], "s");
+    const result = observe({ type: "result" }, [event()], "s")!;
+    expect(result[0]?.processing?.observed).toBe("standard");
+    expect(result[0]?.processing_cost_basis).toEqual(basis);
+  },
+);

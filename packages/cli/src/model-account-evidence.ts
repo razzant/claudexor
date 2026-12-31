@@ -1,4 +1,5 @@
 import type { ModelAdapterContext, ModelImageFacet } from "@claudexor/core";
+import { claudeCreditOrigin } from "@claudexor/harness-claude";
 import { redactSecrets } from "@claudexor/util";
 import {
   codexCreditPayerId,
@@ -50,11 +51,17 @@ export function bindModelAccountEvidence(args: {
     let failure: { error: unknown } | undefined;
     for (const event of events) {
       try {
-        args.quota().ingest(args.harnessId, {
-          ...event,
-          credential_route: "vendor_native",
-          credential_profile_id: args.profileId,
-        });
+        const current = args.unusable.current(binding);
+        const launch = args.harnessId === "claude" ? claudeCreditOrigin(event, current) : undefined;
+        // A stale launch can still veto its own payer. No other stale event crosses.
+        if (!current && !launch) continue;
+        args
+          .quota()
+          .ingest(
+            args.harnessId,
+            { ...event, credential_route: "vendor_native", credential_profile_id: args.profileId },
+            launch,
+          );
       } catch (error) {
         failed?.push(event);
         failure ??= { error };
@@ -73,7 +80,7 @@ export function bindModelAccountEvidence(args: {
         if (answeredAt !== null && args.model !== null)
           args.unusable.honorBound(binding, args.model, answeredAt);
       } finally {
-        if (retry.length > 0 && args.unusable.current(binding)) ingestNative(retry, null);
+        if (retry.length > 0) ingestNative(retry, null);
       }
     },
     /** The adapter's native rate-limit observations of this login (measured
@@ -81,7 +88,7 @@ export function bindModelAccountEvidence(args: {
      * session route records them: each keeps its own reset, scope or none, and
      * one the quota owner refused is tried once more, unchanged, at finish. */
     rateLimits: (events: readonly HarnessEvent[]) => {
-      if (args.authenticationOnly || !args.unusable.current(binding)) return;
+      if (args.authenticationOnly) return;
       if (events.some((event) => event.rate_limit)) nativePacing = true;
       ingestNative(events, unrecorded);
     },

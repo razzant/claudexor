@@ -58,7 +58,6 @@ const EXCEPTIONS: Record<string, string> = {
   "packages/cli/src/claude-oauth-credential.ts":
     "reads a profile's vendor credential (security on macOS) for the engine",
   "packages/cli/src/plugin-mcp.ts": "starts the plugin MCP bridge for an external host",
-  "packages/cli/src/credential-commands.ts": "operator credential command",
   "packages/cli/src/codex-quota-source.ts": "the daemon's quota poller, one app-server per home",
   "packages/cli/src/harness-install-runtime.ts": "operator harness installation",
   "packages/cli/src/daemon-launch.ts": "starts the daemon itself",

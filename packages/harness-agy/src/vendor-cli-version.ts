@@ -50,6 +50,15 @@ export const AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION = "1.5.7";
 export const AGY_WORKSPACE_WRITE_MIN_CLI_VERSION = "1.5.8";
 
 /**
+ * The oldest agy whose workspace_write session file names the run's own folder
+ * in a read rule (own-input.ts). The terminal sandbox mounts the paths such
+ * rules name, and before this release a rule on a symbolic link or another
+ * path it did not support could keep every sandboxed command from starting
+ * (1.5.22 release notes). Readonly has no additional version floor.
+ */
+export const AGY_FOLDER_RULE_BESIDE_SANDBOX_MIN_CLI_VERSION = "1.5.22";
+
+/**
  * The oldest agy that is offered attachments (attachments.ts). Print mode has
  * no native media input (its stdin, `--input-format stream-json` included,
  * carries text only), so an attachment reaches the model only through its own
@@ -88,6 +97,8 @@ export type AgyWorkspaceWriteCli = {
   /** The terminal sandbox request through session-only `--settings`, and
    * headless runs that apply Gemini Enterprise admin controls (1.5.8). */
   terminal: boolean;
+  /** A read rule on the run's own folder leaves sandboxed commands working (1.5.22). */
+  folderRule: boolean;
 };
 
 export function agyWorkspaceWriteCliFacts(installed: string | null): AgyWorkspaceWriteCli {
@@ -97,6 +108,7 @@ export function agyWorkspaceWriteCliFacts(installed: string | null): AgyWorkspac
     determined: at(AGY_WORKSPACE_WRITE_MIN_CLI_VERSION) !== null,
     strictKept: at(AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION) === true,
     terminal: at(AGY_WORKSPACE_WRITE_MIN_CLI_VERSION) === true,
+    folderRule: at(AGY_FOLDER_RULE_BESIDE_SANDBOX_MIN_CLI_VERSION) === true,
   };
 }
 
@@ -139,7 +151,7 @@ export function agyWorkspaceWriteDoctorCheck(installed: string | null): {
   const strictKept = isAgyVersionAtLeast(installed, AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION);
   return versionDoctorCheck(
     "workspace_write_min_version",
-    `workspace_write runs ask for agy's terminal sandbox for shell commands only on agy ${AGY_WORKSPACE_WRITE_MIN_CLI_VERSION} or newer, and only when each of the profile's two terminal settings is unset or already holds the requested value; the adapter adds no command, write or network permission of its own. They admit a profile set to strict only on agy ${AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION} or newer, where file edits still ask under strict, and one that saved command(*) or always-proceed, or whose settings cannot be checked, only on agy ${AGY_WORKSPACE_WRITE_MIN_CLI_VERSION} or newer, where headless runs apply Gemini Enterprise admin controls; full runs do not depend on either`,
+    `workspace_write runs ask for agy's terminal sandbox for shell commands only on agy ${AGY_WORKSPACE_WRITE_MIN_CLI_VERSION} or newer, and only when each of the profile's two terminal settings is unset or already holds the requested value; the adapter adds no command, write or network permission of its own. They admit a profile set to strict only on agy ${AGY_STRICT_OVER_ACCEPT_EDITS_MIN_CLI_VERSION} or newer, where file edits still ask under strict, and one that saved command(*) or always-proceed, or whose settings cannot be checked, only on agy ${AGY_WORKSPACE_WRITE_MIN_CLI_VERSION} or newer, where headless runs apply Gemini Enterprise admin controls; full runs do not depend on either. The exact folder read rule for long workspace_write tasks needs agy ${AGY_FOLDER_RULE_BESIDE_SANDBOX_MIN_CLI_VERSION} or newer on macOS and Linux.`,
     installed,
     AGY_WORKSPACE_WRITE_MIN_CLI_VERSION,
     `installed ${installed} runs workspace_write without that request: file edits follow accept-edits within the profile's settings, and a shell command agy would ask about is denied without asking, which can end a headless turn; Claudexor refuses ${strictKept === false ? "a strict profile, " : ""}a profile that saved command(*) or always-proceed, or one whose settings cannot be checked, before anything is sent; update agy`,

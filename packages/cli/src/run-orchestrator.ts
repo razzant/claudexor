@@ -14,6 +14,7 @@ import { creditForProfile, nativeCreditHarnesses } from "./credit-admission.js";
  * projection) reads them.
  */
 import { loadConfig } from "@claudexor/config";
+import { claudeCreditOrigin } from "@claudexor/harness-claude";
 import { codexAccountFingerprint } from "@claudexor/harness-codex";
 import type { CredentialExecutionSubject } from "@claudexor/core";
 import {
@@ -23,11 +24,7 @@ import {
   type AccountObservationBinding,
   type QuotaRegistry,
 } from "@claudexor/daemon";
-import {
-  Orchestrator,
-  createCredentialExecutionObserver,
-  liveSoftObservationMarks,
-} from "@claudexor/orchestrator";
+import { Orchestrator, createCredentialExecutionObserver } from "@claudexor/orchestrator";
 import { buildRegistry } from "./registry.js";
 import type {
   CredentialProfile,
@@ -141,7 +138,7 @@ export function buildRunOrchestrator(args: {
     accountCreditHarnesses: nativeCreditHarnesses,
     ...(p.creditApproval
       ? {
-          accountCredits: (profile, model, config, fingerprint) => {
+          accountCredits: (profile, model, config, fingerprint, requestedModel = model) => {
             const admission = creditForProfile(
               quotaStore(),
               p.creditApproval,
@@ -149,21 +146,15 @@ export function buildRunOrchestrator(args: {
               model,
               config,
               p.credentialProfileId,
+              requestedModel,
+              args.accounts.observations,
             );
             if (!admission) return undefined;
-            const observations = args.accounts.observations;
-            if (
-              liveSoftObservationMarks({
-                harnessId: profile.harness_id,
-                model,
-                now: Date.now(),
-                observations: observations.live().filter((row) => row.kind === "substituted"),
-                fingerprints: observations.fingerprintsFor(profile.harness_id),
-              }).isMarked(profile.profile_id)
-            )
-              return undefined;
             return fingerprint === undefined ||
-              (fingerprint && codexCreditPayerId(fingerprint) === admission.payerId)
+              (fingerprint &&
+                (admission.harnessId === "claude"
+                  ? fingerprint
+                  : codexCreditPayerId(fingerprint)) === admission.payerId)
               ? admission
               : undefined;
           },
@@ -176,6 +167,8 @@ export function buildRunOrchestrator(args: {
     credentialObserverFactory: (subject) => {
       const binding = credentialUnusableLedger.bind(subject);
       const credentialGeneration = credentialUnusableLedger.credentials;
+      const claudeLogin =
+        subject.harnessId === "claude" ? credentialGeneration.bindingFence("claude") : undefined;
       const codexFingerprint =
         subject.harnessId === "codex" &&
         subject.profileId !== null &&
@@ -248,7 +241,9 @@ export function buildRunOrchestrator(args: {
                 codexBindingGeneration ===
                   credentialGeneration.bindingGeneration("codex", subject.profileId)
                   ? codexPayer
-                  : undefined;
+                  : claudeLogin && subject.profileId && event.type === "status"
+                    ? claudeCreditOrigin(event, claudeLogin(subject.profileId))
+                    : undefined;
               quotaStore().ingest(
                 subject.harnessId,
                 {

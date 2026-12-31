@@ -11,6 +11,7 @@ import { BudgetLedger, observationsFromEvent } from "../../budget/src/index.js";
 import { createClaudeParser } from "../../harness-claude/src/parse.js";
 import { QuotaRegistry } from "../../daemon/src/quota-registry.js";
 import { memoryEventLedger } from "./test-support/memory-event-ledger.js";
+import { claudeCreditFixture, client, target } from "./test-support/claude-credit-fixture.js";
 import { profileQuotaBlock } from "../../orchestrator/src/credential-cooldown.js";
 import { profileHeadroomBreach } from "../../orchestrator/src/credential-profile-rotation.js";
 import { parseClaudeOauthUsage } from "./claude-oauth-codec.js";
@@ -230,5 +231,125 @@ describe("#394 Claude family scope through producers, registry and admission", (
     expect(agyBlocks("gemini-9-pro")).toBe(true);
     expect(agyBlocks("claude-sonnet-5")).toBe(false);
     expect(agyBlocks("mystery-1")).toBe(false);
+  });
+
+  const weeklyScoped = (display_name: string, percent: number) => ({
+    kind: "weekly_scoped",
+    percent,
+    resets_at: RESET_ISO,
+    scope: { model: { display_name } },
+  });
+
+  it.each([
+    {
+      family: "Opus",
+      opus: 100,
+      sonnet: 25,
+      blocked: ["opus", MODELS.futureOpus, "claude-opus-5-6[1m]"],
+      open: ["sonnet", MODELS.otherFamily, "claude-sonnet-5[1m]", MODELS.best, null],
+    },
+    {
+      family: "Sonnet",
+      opus: 20,
+      sonnet: 100,
+      blocked: ["sonnet", MODELS.otherFamily, "claude-sonnet-5-6[1m]"],
+      open: ["opus", MODELS.futureOpus, MODELS.best, null],
+    },
+  ])("binds top-level $family scope and deduplicates weekly_scoped", (row) => {
+    const snapshot = parseClaudeOauthUsage(
+      {
+        five_hour: { utilization: 10, resets_at: RESET_ISO },
+        seven_day_opus: { utilization: row.opus, resets_at: RESET_ISO },
+        seven_day_sonnet: { utilization: row.sonnet, resets_at: RESET_ISO },
+        limits: [weeklyScoped("Opus", row.opus), weeklyScoped("Sonnet", row.sonnet)],
+      },
+      "work",
+      "max",
+      new Date(NOW),
+    )!;
+    expect(snapshot.constraints.map((c) => c.id)).toEqual([
+      "five_hour",
+      "seven_day_opus",
+      "seven_day_sonnet",
+    ]);
+    const ledger = new BudgetLedger();
+    ledger.observeQuotaSnapshot(snapshot);
+    for (const m of row.blocked) {
+      expect(ledger.cooldownActive("claude", "vendor_native", "work", NOW, m)).toBe(true);
+      expect(blocks([snapshot], m)).toBe(true);
+    }
+    for (const m of row.open) {
+      expect(ledger.cooldownActive("claude", "vendor_native", "work", NOW, m)).toBe(false);
+      expect(blocks([snapshot], m)).toBe(false);
+    }
+  });
+
+  it("disallows Extra usage for spent model limits while allowing unspent families", async () => {
+    const disagreeing = parseClaudeOauthUsage(
+      {
+        seven_day_opus: { utilization: 40, resets_at: RESET_ISO },
+        limits: [weeklyScoped("Opus", 100)],
+      },
+      "work",
+      "max",
+      new Date(NOW),
+    )!;
+    expect(disagreeing.constraints.map((c) => c.id)).toEqual([
+      "seven_day_opus",
+      "weekly_scoped:Opus",
+    ]);
+    expect(blocks([disagreeing], MODELS.futureOpus)).toBe(true);
+    expect(blocks([disagreeing], MODELS.otherFamily)).toBe(false);
+
+    const f = claudeCreditFixture(["a", "b"]);
+    const usageA = f.state.usage.get("a")!;
+    usageA.seven_day_opus = { utilization: 100, resets_at: RESET_ISO };
+    usageA.seven_day_sonnet = { utilization: 20, resets_at: RESET_ISO };
+    usageA.limits = [weeklyScoped("Opus", 100), weeklyScoped("Sonnet", 20)];
+    await f.registry.refresh();
+    expect(
+      f.registry
+        .read()
+        .snapshots.find((s) => s.subject.subject_id === "a")
+        ?.constraints.map((c) => c.id),
+    ).toEqual(["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]);
+    const on = await f.set();
+    for (const pinned of [false, true]) {
+      expect(f.read(on, "opus", pinned)).toBeUndefined();
+      expect(f.read(on, "claude-opus-5-6[1m]", pinned)).toBeUndefined();
+      expect(f.read(on, "claude-sonnet-5-5", pinned)).toMatchObject({
+        harnessId: "claude",
+        profileId: "a",
+      });
+    }
+    const opusCatalog = await f.services.accountCredits({ client, model: "claude-opus-5-6" });
+    expect(opusCatalog.accounts[0]).toMatchObject({
+      profileId: "a",
+      enabled: true,
+      eligible: false,
+      reason: "quota_blocked",
+    });
+
+    usageA.seven_day_opus = { utilization: 30, resets_at: RESET_ISO };
+    usageA.seven_day_sonnet = { utilization: 100, resets_at: null };
+    usageA.limits = [weeklyScoped("Sonnet", 85)];
+    f.state.now += 1_000;
+    vi.setSystemTime(f.state.now);
+    await f.registry.refresh(target("a"));
+    const sonnetCatalog = await f.services.accountCredits({ client, model: "claude-sonnet-5-5" });
+    const refreshed = sonnetCatalog.accounts[0]!;
+    expect(refreshed).toMatchObject({
+      profileId: "a",
+      enabled: true,
+      eligible: false,
+      reason: "quota_blocked",
+    });
+    for (const pinned of [false, true]) {
+      expect(f.read(refreshed, "claude-sonnet-5-5", pinned)).toBeUndefined();
+      expect(f.read(refreshed, "claude-opus-5-6", pinned)).toMatchObject({
+        harnessId: "claude",
+        profileId: "a",
+      });
+    }
   });
 });

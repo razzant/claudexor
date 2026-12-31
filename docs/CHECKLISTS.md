@@ -450,7 +450,19 @@ pnpm test
   the new engine. Verify the new receipt limit and lookup without resend. On a
   stopped synthetic root, verify that 6.7.0 cannot serve the upgraded store and
   that it serves again after a [full restore](ARCHITECTURE.md#upgrade-backup-and-restore).
-  Include provider-managed UI; synthetic sends do not prove provider billing.
+  Keep `provider_managed` rows read-only on older engines. Synthetic sends
+  cannot verify provider billing.
+- For Claude Code, count run, thread turn and raw text launches with and
+  without approval. Exercise payer changes (account or organization) through
+  named `client_pty` login, including A → B → A. Check restart, revocation
+  and quota recovery before launch. Keep running work alive after revocation.
+  Block payment even on a pin for available or unknown quota on an eligible
+  reserve. With the extra-usage skip on, prove Automatic cannot spend and a
+  pin still needs a grant. Test throttled siblings up to reset and fresh
+  payer evidence. Cover [plan and usage checks](ARCHITECTURE.md#native-credit-admission)
+  with personal prepaid funds, hidden and empty Team balances, invalid
+  utilization, Enterprise and unknown plans. For Team Fable compare a started,
+  dated week with a label alone, a missing reset and a different model.
 - Reviewers must inspect the complete Git-visible candidate and read file-backed
   evidence (`DIFF.patch`, user dialogue, decided tradeoffs, tests, gate receipt)
   from the sealed evidence directory. Do not divide the repository into tiny

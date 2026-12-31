@@ -228,7 +228,7 @@ describe("claudexor profiles verb flags and the rollback operand (#570)", () => 
     ["rm", ["rm", "claude", "work", "--display-name", "x"]],
   ])("refuses --display-name where `%s` would ignore it: %j", async (verb, rest) => {
     const output = captureStreams();
-    const deps = { daemonGet: vi.fn(), ensureDaemon: vi.fn(), spawnSync: vi.fn() };
+    const deps = { daemonGet: vi.fn(), ensureDaemon: vi.fn(), attach: vi.fn() };
     const code = await profilesCommandWithDeps(
       parseArgs(["profiles", ...rest, "--json"]),
       true,
@@ -252,7 +252,7 @@ async function withScriptedSetupDaemon<T>(
   script: {
     afterCreate: ScriptedJobState[];
     onCancel?: ScriptedJobState;
-    harness?: "cursor" | "grok" | "agy";
+    harness?: "cursor" | "grok" | "agy" | "claude";
   },
   fn: (
     ensureDaemon: () => Promise<{ addr: { baseUrl: string; token: string } }>,
@@ -382,7 +382,6 @@ describe("claudexor profiles login machine output", () => {
       const output = captureStreams();
       const ensureDaemon = vi.fn();
       const attach = vi.fn();
-      const spawnSync = vi.fn();
       const code = await profilesCommandWithDeps(
         parseArgs(["profiles", "login", harness, "work", "--json"]),
         true,
@@ -394,13 +393,11 @@ describe("claudexor profiles login machine output", () => {
           }),
           ensureDaemon,
           attach,
-          spawnSync,
         },
       );
       expect(code).toBe(2);
       expect(ensureDaemon).not.toHaveBeenCalled();
       expect(attach).not.toHaveBeenCalled();
-      expect(spawnSync).not.toHaveBeenCalled();
       const refusal = JSON.parse(output.stdout);
       expect(refusal).toMatchObject({ ok: false, exitCode: 2 });
       expect(refusal.message).toContain("does not support --json");
@@ -453,7 +450,7 @@ describe("claudexor profiles login machine output", () => {
     options: {
       receipt: boolean;
       interruptDuringAttach?: Promise<void>;
-      harness?: "cursor" | "grok" | "agy";
+      harness?: "cursor" | "grok" | "agy" | "claude";
     },
   ) => {
     let interrupt: (() => void) | null = null;
@@ -495,7 +492,7 @@ describe("claudexor profiles login machine output", () => {
     };
   };
 
-  it.each(["grok", "agy"] as const)(
+  it.each(["grok", "agy", "claude"] as const)(
     "%s profile login uses managed completion and re-reads fresh account status",
     async (harness) => {
       const output = captureStreams();
@@ -564,19 +561,24 @@ describe("claudexor profiles login machine output", () => {
     },
   );
 
-  it.each([false, true])(
-    "turns Ctrl-C into cancellation while attached and exits 130 after the job ends (receipt: %s)",
-    async (receipt) => {
+  it.each([
+    ["cursor", false],
+    ["cursor", true],
+    ["claude", false],
+    ["claude", true],
+  ] as const)(
+    "%s turns Ctrl-C into cancellation while attached and exits 130 after the job ends (receipt: %s)",
+    async (harness, receipt) => {
       captureStreams();
-      await withScriptedSetupDaemon({ afterCreate: [] }, async (ensureDaemon, calls) => {
+      await withScriptedSetupDaemon({ harness, afterCreate: [] }, async (ensureDaemon, calls) => {
         let release!: () => void;
         const gate = new Promise<void>((resolve) => {
           release = resolve;
         });
         const login = profilesCommandWithDeps(
-          parseArgs(["profiles", "login", "cursor", "work"]),
+          parseArgs(["profiles", "login", harness, "work"]),
           false,
-          loginDeps(ensureDaemon, [], { receipt, interruptDuringAttach: gate }),
+          loginDeps(ensureDaemon, [], { harness, receipt, interruptDuringAttach: gate }),
         );
         try {
           await vi.waitUntil(() => calls.length >= 2, { timeout: 5000 });

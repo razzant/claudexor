@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,18 +65,26 @@ afterEach(() => {
 
 const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
-function prepare(access: HarnessRunSpec["access"], saved: string, version = "1.5.14") {
-  const home = mkdtempSync(join(tmpdir(), "agy-run-input-"));
+function prepare(
+  access: HarnessRunSpec["access"],
+  saved: string,
+  version = "1.5.14",
+  withContext?: (dir: string) => Partial<HarnessRunSpec>,
+) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "agy-run-input-")));
   homes.push(home);
   const path = agySettingsPath(home);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, saved);
+  const dir = join(home, "context");
+  if (withContext) mkdirSync(dir);
   const spec = HarnessRunSpec.parse({
     session_id: "agy-run-input",
     intent: "implement",
     cwd: home,
     prompt: "Fix it.",
     access,
+    ...(withContext ? { input_file_dir: dir, ...withContext(dir) } : {}),
   });
   const events: HarnessEvent[] = [];
   const run = prepareAgyRunInput(spec, home, agyWorkspaceWriteCliFacts(version));
@@ -81,6 +97,53 @@ function prepare(access: HarnessRunSpec["access"], saved: string, version = "1.5
 }
 
 describe("agy run preparation from one settings snapshot", () => {
+  it.each([
+    "prompt",
+    "instructions",
+    "directory",
+    "files",
+    "inline",
+    "sibling",
+    ",",
+    ".",
+    ":",
+    ";",
+  ])(
+    "only replaces allow for workspace_write with a context reference or file input (%s)",
+    (kind) => {
+      const saved = {
+        permissions: { allow: ["command(test)", "read_file(*)"], deny: [], ask: [] },
+      };
+      between.afterGrant = (home) =>
+        writeFileSync(
+          agySettingsPath(home),
+          JSON.stringify({
+            permissions: { ...saved.permissions, deny: ["command(test)"], ask: ["mcp(*)"] },
+          }),
+        );
+      const { home, prepared } = prepare(
+        "workspace_write",
+        JSON.stringify(saved),
+        "1.6.4",
+        (dir) => {
+          if (kind.length === 1) return { prompt: `Read ${dir}${kind} then report.` };
+          if (kind === "directory") return { prompt: `Read "${dir}" first.` };
+          if (kind === "files") return { prompt: "x".repeat(140000) };
+          if (kind === "sibling") return { prompt: `Read ${dir}-other/file.` };
+          if (kind === "inline") return {};
+          return { [kind]: `Read ${join(dir, "PLAN.md")}` };
+        },
+      );
+      expect(prepared).not.toBeNull();
+      const named = kind !== "sibling" && kind !== "inline" && process.platform !== "win32";
+      expect(prepared?.settings?.permissions).toEqual(
+        named
+          ? { allow: [...saved.permissions.allow, `read_file(${join(home, "context")})`] }
+          : undefined,
+      );
+    },
+  );
+
   it.each(["readonly", "workspace_write", "full"] as const)(
     "refuses a %s run before anything is sent when the settings change before its grant is saved",
     (access) => {

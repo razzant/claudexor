@@ -16,7 +16,11 @@ import {
   normalizeThroughExistingAncestor,
 } from "@claudexor/core";
 import type { SecretStore } from "@claudexor/secrets";
-import type { ControlSetupJob, CredentialProfile } from "@claudexor/schema";
+import {
+  NATIVE_CREDIT_HARNESSES,
+  type ControlSetupJob,
+  type CredentialProfile,
+} from "@claudexor/schema";
 import { claudexorOwnedRoot, noProjectRepoRoot } from "@claudexor/util";
 import { purgeProfileLanes } from "@claudexor/workspace";
 import { vendorVerifiedProfileStatus } from "@claudexor/orchestrator";
@@ -171,7 +175,7 @@ export function credentialProfileMutations(deps: CredentialProfileMutationDeps) 
       assertCredentialProfileRegistered(profiles, harnessId, profileId);
       assertRemovalKeepsPool(config, harnessId, profileId);
       if (
-        harnessId === "codex" &&
+        NATIVE_CREDIT_HARNESSES.includes(harnessId) &&
         profiles.some(
           (p) =>
             p.harness_id === harnessId &&

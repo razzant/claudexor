@@ -268,9 +268,10 @@ function blind(completed: HarnessEvent): boolean {
   );
 }
 
-const fields = (value: unknown): Record<string, unknown> =>
+export const fields = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
-const reported = (value: unknown): boolean => value !== undefined && value !== null && value !== "";
+export const reported = (value: unknown): boolean =>
+  value !== undefined && value !== null && value !== "";
 
 type ParseEvent = (obj: unknown, sessionId: string) => HarnessEvent[] | null;
 

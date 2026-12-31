@@ -4,6 +4,13 @@ import {
   abortSignalFromSpec,
   admitPreparedProcessing,
 } from "@claudexor/core";
+import { remainingInputNote } from "./input-file.js";
+import type { AgyOwnInputWatch } from "./own-input.js";
+import {
+  AgyContinuationPolicyError,
+  agyContinuationPolicyRefusal,
+  type AgyPolicyConfirmation,
+} from "./session-policy.js";
 import { nowIso, redactSecrets } from "@claudexor/util";
 import {
   runAgyTurn,
@@ -14,31 +21,16 @@ import {
 
 export type { AgyProcessLaunch, AgyUsage } from "./permission-continuation-turn.js";
 
-/**
- * Bounded continuation of a turn headless agy ended on a refused approval (#818).
- * One `adapter.run` / `adapter.review` call may continue the SAME confirmed
- * vendor conversation (`--conversation <id>`) with an engine note, at most
- * {@link AGY_MAX_PERMISSION_CONTINUATIONS} times, under an unchanged approved
- * policy (fresh session settings materialized from the parent snapshot, never
- * reusing the prior child's temp file; the refused action is never retried).
- * At the continuation notice the consumer can still cancel or update admission.
- * The launch checks therefore follow it; the notice alone is not a second send.
- * Externally the call stays one try: one `started`, one `completed`, no
- * `permission_denial` and no typed final from a cut turn. Only when
- * continuation cannot or may not go on does one typed `permission_denial` error
- * leave so the orchestrator ends the attempt without retrying.
- */
+/** #818: one adapter call, one confirmed conversation and unchanged policy.
+ * Recheck admission and materialize fresh settings after each notice. Retain
+ * interrupted speech, emitting only a surviving final or the terminal error. */
 export const AGY_MAX_PERMISSION_CONTINUATIONS = 2;
 
 /** `spec.extra` key a dispatch owner sets when exactly one native process may run. */
 export const AGY_SINGLE_NATIVE_DISPATCH = "singleNativeDispatch";
 
-/** Outcome of verifying policy immutability and materializing fresh settings before a continuation. */
-export type AgyPolicyConfirmation =
-  | { ok: true; settingsArgs?: readonly string[]; dispose?: () => void }
-  | { ok: false; reason: "policy_changed" | "policy_unverifiable"; detail: string };
-
 export type AgyContinuationOptions = {
+  ownInput?: AgyOwnInputWatch;
   spec: HarnessRunSpec;
   args: string[];
   input: string;
@@ -66,8 +58,12 @@ type GuardOutcome = {
   dispose?: () => void;
 };
 
-export function agyPermissionContinuationNote(n: number, denied: readonly string[]): string {
-  return `ENGINE NOTE (Claudexor continuation ${n} of ${AGY_MAX_PERMISSION_CONTINUATIONS}): your previous turn was ended by Antigravity because a tool call needed a permission that this headless run cannot grant (refused: ${denied.join(", ")}). That call was not executed, and the refusal is final for this session: do not repeat it, and do not work around it with another command, tool, script or sandbox setting. Continue the original task and finish everything that does not need the refused action. Your next final message is the only one the caller receives, so make it complete and self-contained under the original task's output requirements (including any required work_report block), and name in it what was not done and why.`;
+export function agyPermissionContinuationNote(
+  n: number,
+  denied: readonly string[],
+  missing: readonly string[] = [],
+): string {
+  return `ENGINE NOTE (Claudexor continuation ${n} of ${AGY_MAX_PERMISSION_CONTINUATIONS}): your previous turn was ended by Antigravity because a tool call needed a permission that this headless run cannot grant (refused: ${denied.join(", ")}). That call was not executed, and the refusal is final for this session: do not repeat it, and do not work around it with another command, tool, script or sandbox setting. Continue the original task and finish everything that does not need the refused action. Your next final message is the only one the caller receives, so make it complete and self-contained under the original task's output requirements (including any required work_report block), and name in it what was not done and why.${remainingInputNote(missing)}`;
 }
 
 function continuedArgs(
@@ -352,6 +348,7 @@ async function* prepareContinuation(args: {
   externalStopSignal: () => AbortSignal | undefined;
 }): AsyncGenerator<HarnessEvent, GuardOutcome> {
   const { options, turnIndex, turn, denied, previousDenied, stopped } = args;
+  if (turn.cut?.payload?.own_input_unread === true) return { reason: "own_input_unread" };
   const repeated =
     previousDenied !== null &&
     sameActions(denied, previousDenied) &&
@@ -411,20 +408,7 @@ async function* prepareContinuation(args: {
       return { reason: "stopped" };
     }
     if (!policy.ok) {
-      yield {
-        type: "status",
-        session_id: options.spec.session_id,
-        ts: nowIso(),
-        text: `agy continuation ${turnIndex + 1} stopped because approved policy could not be confirmed: ${policy.detail}`,
-        payload: {
-          code:
-            policy.reason === "policy_changed"
-              ? "agy_permission_continuation_policy_changed"
-              : "agy_permission_continuation_policy_unverifiable",
-          continuation: turnIndex + 1,
-          reason: policy.detail,
-        },
-      };
+      yield agyContinuationPolicyRefusal(options.spec.session_id, turnIndex + 1, policy);
       return { reason: policy.reason };
     }
     settingsArgs = policy.settingsArgs;
@@ -461,7 +445,7 @@ async function* prepareContinuation(args: {
 export async function* runAgyWithPermissionContinuation(
   options: AgyContinuationOptions,
 ): AsyncGenerator<HarnessEvent> {
-  const { spec } = options;
+  const { spec, ownInput } = options;
   const runSignal = abortSignalFromSpec(spec);
   const stopped = (): boolean => runSignal?.aborted === true || options.cancelled?.aborted === true;
   const stopSignals = [runSignal, options.cancelled].filter(
@@ -498,9 +482,12 @@ export async function* runAgyWithPermissionContinuation(
       try {
         turn = yield* runAgyTurn({
           turnIndex: n,
+          ownInput,
           spec,
           args: turnArgs,
-          input: n === 0 ? options.input : agyPermissionContinuationNote(n, previousDenied ?? []),
+          input: n
+            ? agyPermissionContinuationNote(n, previousDenied ?? [], ownInput?.missingPaths())
+            : options.input,
           stopSignals,
           launch: options.launch,
           expectedConversation: conversation,
@@ -510,14 +497,20 @@ export async function* runAgyWithPermissionContinuation(
           speechKey: options.speechKeys ? `agy-turn-${spec.session_id}-${n}` : null,
         });
       } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code;
-        if (!pending || code !== "credential_binding_changed") throw error;
-        // A continuation's pre-spawn check refused: nothing ran, the saved denial stands.
-        const refusal = admissionRefused(spec.session_id, n, error);
-        yield refusal.status;
-        yield annotateCut(pending.cut, pending.continuations, "admission_refused", {
-          admission_refusal: refusal.detail,
-        });
+        if (!pending) throw error;
+        // Only the proposed continuation was refused. The previous turn's work stands.
+        if (error instanceof AgyContinuationPolicyError) {
+          yield agyContinuationPolicyRefusal(spec.session_id, n, error.policy);
+          yield annotateCut(pending.cut, pending.continuations, error.policy.reason);
+        } else {
+          const code = (error as { code?: unknown } | null)?.code;
+          if (code !== "credential_binding_changed") throw error;
+          const refusal = admissionRefused(spec.session_id, n, error);
+          yield refusal.status;
+          yield annotateCut(pending.cut, pending.continuations, "admission_refused", {
+            admission_refusal: refusal.detail,
+          });
+        }
         if (pending.completed) yield pending.completed;
         return;
       } finally {
@@ -560,9 +553,8 @@ export async function* runAgyWithPermissionContinuation(
         return;
       }
 
-      // Cut turn: retain exact evidence in transcripts, and abandon review speech
-      // immediately so unfinished output never reaches the decision parser.
-      yield* turn.abandonSpeech("streamed text of the turn agy ended on a refused call");
+      // Keep the transcript, but never feed cut speech to the review decision parser.
+      yield* turn.abandonSpeech("streamed text of a turn cut by a refusal or unread input");
       const denied = deniedOf(turn.cut);
       const guard = yield* prepareContinuation({
         options,

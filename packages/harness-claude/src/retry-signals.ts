@@ -16,6 +16,30 @@ const CLAUDE_RETRY_CATEGORIES = new Set([
   "unknown",
 ]);
 
+/** A terminal API refusal may arrive without any retry notice. Both Claude
+ * readers report the same billing status without inspecting result text. */
+export function claudeBillingEvents(
+  result: Record<string, unknown>,
+  sessionId: string,
+  ts: string,
+): HarnessEvent[] {
+  if (
+    result.is_error !== true ||
+    (result.api_error_status !== 402 &&
+      result.api_error_code !== "billing_error" &&
+      result.api_error !== "billing_error")
+  )
+    return [];
+  return [
+    {
+      type: "status",
+      session_id: sessionId,
+      ts,
+      status: { kind: "api_retry", error_category: "billing_error" },
+    },
+  ];
+}
+
 /** Translate Claude's native retry frame into the shared typed retry signals. */
 export function claudeApiRetryEvents(
   obj: Record<string, unknown>,

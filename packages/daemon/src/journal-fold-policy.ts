@@ -58,7 +58,15 @@ import {
 } from "@claudexor/schema";
 import { legacyV320Snapshot, snapshotKey } from "./quota-registry-support.js";
 import { CODEX_INCLUDED_USAGE, parseCodexIncludedUsage } from "./codex-included-usage.js";
-import { CODEX_CREDIT_RETIREMENT, parseCodexCreditRetirement } from "./codex-credit-retirement.js";
+import {
+  CLAUDE_ORGANIZATION_DENIALS,
+  ClaudeOrganizationDenials,
+} from "./claude-credit-bindings.js";
+import {
+  CLAUDE_CREDIT_RETIREMENT,
+  CODEX_CREDIT_RETIREMENT,
+  parseCreditRetirement,
+} from "./credit-retirement.js";
 import { UNDATED_POLL, parseUndatedPoll } from "./undated-polls.js";
 import { POLICY_POLL, PolicyPoll } from "./account-policy-polls.js";
 
@@ -112,10 +120,15 @@ function journalFoldVerdict(record: FoldRecord): FoldVerdict {
           parseCodexIncludedUsage(record.payload)?.profileId ?? null,
           includedUsageSlot,
         );
+      case CLAUDE_ORGANIZATION_DENIALS:
+        ClaudeOrganizationDenials.parse(record.payload);
+        return { slot: "q:claude:organization-denials" };
+      case CLAUDE_CREDIT_RETIREMENT:
       case CODEX_CREDIT_RETIREMENT:
         return slotOrKeep(
-          parseCodexCreditRetirement(record.payload)?.profileId ?? null,
-          (id) => `q:codex:credit-retirement:${id}`,
+          parseCreditRetirement(record.payload)?.profileId ?? null,
+          (id) =>
+            `q:${record.type === CLAUDE_CREDIT_RETIREMENT ? "claude" : "codex"}:credit-retirement:${id}`,
         );
       case POLICY_POLL: {
         const { target } = PolicyPoll.parse(record.payload);

@@ -5,9 +5,8 @@
  * ledger's clearing contract lives HERE (profile enable/disable/create/remove
  * and secret set/delete each void exactly the verdicts about the credential
  * they touched), while the whole-ledger clear stays with the login
- * lifecycle: claudexord's setup jobs, including Cursor profile login, at each
- * opening/closing transition. Direct Claude profile login retains its
- * documented observation gap. Clearing is
+ * lifecycle: claudexord's setup jobs, including profile login, at each
+ * opening/closing transition. Clearing is
  * fail-open by contract: over-clearing costs at most one attempt rediscovering
  * a refusal. The model-substitution and pre-progress refusal ledgers clear at
  * the same sites; a secret names their subjects through the registry rows
@@ -19,8 +18,7 @@
  * binding (the Enabled toggle): it voids the same verdicts and moves the same
  * generation, but the binding's last-served facts stay. The Cursor status cache
  * and the Claude model picker cache are dropped with the Claude auth-status LKG;
- * all three are this process's caches, so a change another process makes
- * (the direct profile login above) is not observed here. The auth-status half
+ * changes outside the engine are not observed here. The auth-status half
  * is per login store: a Claude profile's change ends only its own store's reads
  * and grace, a secret or another harness's row none, and a change without a
  * known store (a login lifecycle, settings) every store's.
@@ -40,7 +38,7 @@ import type { AuthReadinessService } from "@claudexor/gateway";
 import type { CredentialProfile } from "@claudexor/schema";
 import { noProjectRepoRoot } from "@claudexor/util";
 import { forgetClaudeOauthRejections } from "./claude-oauth-usage.js";
-import { currentCodexCreditPayer } from "./credit-admission.js";
+import { currentClaudeCreditPayer, currentCodexCreditPayer } from "./credit-admission.js";
 import { invalidateStatusProjections } from "./status-projection-cache.js";
 import {
   defaultLoginScope,
@@ -190,19 +188,23 @@ export function bustLoginCredentialState(
     bustCredentialStatusCaches(quotaRegistry, accounts, undefined, loginScope);
   } finally {
     // A verified replacement must retire consent even if quota invalidation fails.
+    if (harness === "claude" && loginCompleted && profileId) {
+      const payerId = currentClaudeCreditPayer(profileId);
+      if (payerId) quotaRegistry().claudeCredits.confirm(profileId, payerId);
+    }
     if (harness === "codex" && loginCompleted && profileId) {
       const payerId = currentCodexCreditPayer(profileId);
       if (payerId) quotaRegistry().codexCredits.confirm(profileId, payerId);
     }
   }
-  if (harness === "codex") {
+  if (harness === "codex" || harness === "claude") {
     const quota = quotaRegistry();
-    for (const { target, balances } of quota.readResources()) {
+    for (const { target, balances, spending } of quota.readResources()) {
       if (
         target.harness === harness &&
         target.profile_id &&
         (!profileId || target.profile_id === profileId) &&
-        balances.value
+        (balances.value || (harness === "claude" && spending.value))
       )
         quota.invalidateAccountResources({ harness, profile_id: target.profile_id });
     }
