@@ -25,13 +25,13 @@ export function runTimeLimitTool(runner: RunnerFn): McpTool {
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       try {
         if (typeof args?.runId !== "string" || !args.runId.trim())
           throw new Error("runId is required");
         const { runId, ...rawRequest } = args;
         const request = RunTimeLimitRequest.parse(rawRequest);
-        const result = await runner({ mode: "__run_time_limit", runId, request });
+        const result = await runner({ mode: "__run_time_limit", runId, request }, ctx);
         return {
           text: formatRunResult(result),
           structured: (result && typeof result === "object" ? result : {}) as Record<

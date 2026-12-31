@@ -34,7 +34,7 @@ import { print, printJson, printUsageError, quotaRefreshLabel } from "./cli-io.j
 import { subcommandFlagScopeError } from "./command-scope.js";
 import { ensureDaemon } from "./daemon-run.js";
 import { controlApiFetch } from "./live.js";
-import { daemonGet } from "./ops-commands.js";
+import { daemonGet, daemonReader, existingAddress } from "./ops-commands.js";
 import { type ProfileLoginAttachDeps, profileLoginViaSetupJob } from "./profile-login-attach.js";
 import { nativeLoginEnv, nativeLoginSpec } from "./native-login.js";
 import { credentialProfilePolicyProblem, credentialProfilePolicyState } from "@claudexor/core";
@@ -86,7 +86,7 @@ export async function accountsCommandWithDeps(
   if (sub !== undefined && sub !== "snapshot") {
     return printUsageError(json, "usage: claudexor accounts [snapshot] [--json]");
   }
-  const get = deps.daemonGet ?? daemonGet;
+  const get = deps.daemonGet ?? (await daemonReader());
   const snapshot = ControlCredentialProfilesSnapshotResponse.parse(
     await get("/credential-profiles?snapshot=true"),
   );
@@ -143,26 +143,32 @@ export async function profilesCommandWithDeps(
   json: boolean,
   deps: ProfilesCommandDeps = {},
 ): Promise<number> {
-  const get = deps.daemonGet ?? daemonGet;
   const spawnVendor = deps.spawnSync ?? spawnSync;
   const sub = args._[1] ?? "list";
   const scopeError = subcommandFlagScopeError("profiles", sub, Object.keys(args.flags));
   if (scopeError) return printUsageError(json, scopeError);
   if (sub === "login") {
-    // INV-135 profile login: the SAME vendor login command the setup jobs run,
-    // spawned interactively in THIS terminal with the profile's scoped state.
-    // Some platforms keep the vendor credential at OS-user scope; the doctor
-    // probe after exit is the verification truth.
+    // INV-135: verify the scoped vendor login with a fresh, attach-only read.
     const harness = args._[2];
     const profileId = args._[3];
     if (!harness || !profileId) {
       return printUsageError(json, "usage: claudexor profiles login <harness> <profile-id>");
     }
-    const listing = ControlCredentialProfilesResponse.parse(await get("/credential-profiles"));
-    // The listing is the canonical registry projection. Apply the same static
-    // platform/cardinality gate as setup jobs before emitting interactive
-    // prose, spawning a vendor, or contacting any vendor surface. This closes
-    // the direct profile-login bypass without changing the valid TTY flow.
+    const connection = deps.daemonGet ? undefined : await ensureDaemon();
+    const loginDaemon = async () => connection ?? (deps.ensureDaemon ?? ensureDaemon)();
+    const path = "/credential-profiles";
+    const profiles = async (after = false) =>
+      ControlCredentialProfilesResponse.parse(
+        deps.daemonGet
+          ? await deps.daemonGet(path)
+          : await daemonGet(path, after ? await existingAddress() : connection?.addr),
+      );
+    const listing = await profiles();
+    const afterLogin = async () =>
+      (await profiles(true)).profiles.find(
+        (p) => p.profile.harness_id === harness && p.profile.profile_id === profileId,
+      );
+    // Apply setup's platform/cardinality gate before any vendor contact.
     const adapter = buildRegistry({ includeFakes: false }).get(harness);
     if (adapter) {
       const state = credentialProfilePolicyState({
@@ -172,16 +178,7 @@ export async function profilesCommandWithDeps(
       });
       if (state.ambiguous) {
         const problem = credentialProfilePolicyProblem(state, "credential_profile_ambiguous");
-        return renderCliFailure(
-          json,
-          new CliError("operational", problem.message, {
-            code: problem.code,
-            retryable: problem.retryable,
-            fieldErrors: problem.fieldErrors,
-            requiredActions: problem.requiredActions,
-            context: problem.context,
-          }),
-        );
+        return renderCliFailure(json, new CliError("operational", problem.message, problem));
       }
     }
     // Non-Codex profile login is deliberately the vendor's interactive TTY
@@ -222,7 +219,7 @@ export async function profilesCommandWithDeps(
     // display, scoped to the profile's CODEX_HOME. The daemon owns the flow and
     // its doctor-probe verification (INV-135).
     if (harness === "codex") {
-      const { addr } = await ensureDaemon();
+      const { addr } = await loginDaemon();
       const response = await controlApiFetch(addr, "/setup/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -274,16 +271,11 @@ export async function profilesCommandWithDeps(
           profileId,
           json,
           statusLine: async () => {
-            const after = ControlCredentialProfilesResponse.parse(
-              await get("/credential-profiles"),
-            ).profiles.find(
-              (p) => p.profile.harness_id === harness && p.profile.profile_id === profileId,
-            );
-            const status = after?.status;
+            const status = (await afterLogin())?.status;
             return `${harness}/${profileId}: ${status ? profileState(status) : "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`;
           },
         },
-        { ...deps, ensureDaemon: deps.ensureDaemon ?? ensureDaemon },
+        { ...deps, ensureDaemon: loginDaemon },
       );
     }
     const spec = nativeLoginSpec(harness);
@@ -306,9 +298,7 @@ export async function profilesCommandWithDeps(
     if (child.status !== 0) {
       print(`login command exited with ${child.status ?? child.signal ?? "unknown"}`);
     }
-    const after = ControlCredentialProfilesResponse.parse(
-      await get("/credential-profiles"),
-    ).profiles.find((p) => p.profile.harness_id === harness && p.profile.profile_id === profileId);
+    const after = await afterLogin();
     const status = after?.status;
     if (json) printJson({ profile: after?.profile ?? profile, status: status ?? null });
     else
@@ -466,6 +456,7 @@ export async function profilesCommandWithDeps(
       "usage: claudexor profiles [list | add <harness> <profile-id> | login <harness> <profile-id> | enable <harness> <profile-id> | disable <harness> <profile-id> | remove <harness> <profile-id> | rollback-migration [harness]]",
     );
   }
+  const get = deps.daemonGet ?? (await daemonReader());
   const result = ControlCredentialProfilesResponse.parse(await get("/credential-profiles"));
   const evidence = await readRoutingEvidence(get);
   if (json) {

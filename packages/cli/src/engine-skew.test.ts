@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
+import { CliError, controlProblemError, withAcceptedReceipt } from "./cli-error.js";
 import {
   ENGINE_STOP_REMEDY,
   consumeHandshakeIdentity,
@@ -34,7 +35,27 @@ describe("consumeHandshakeIdentity", () => {
       servingMode: "normal",
     });
     expect(identity.skewAdvisory).toContain("daemon is engine 9.9.9");
-    expect(identity.skewAdvisory).toContain(ENGINE_STOP_REMEDY);
+    expect(identity.skewAdvisory).not.toContain(ENGINE_STOP_REMEDY);
+    const problem = controlProblemError(
+      503,
+      {
+        code: "daemon_busy",
+        message: "busy",
+        retryable: true,
+        requiredActions: ["retry"],
+      },
+      "failed",
+    );
+    expect(withAcceptedReceipt(problem, { jobId: "job-1" })).toMatchObject({
+      code: "daemon_busy",
+      retryable: false,
+      context: { jobId: "job-1", engineSkew: { daemonSha: sha } },
+      requiredActions: [
+        expect.stringContaining("claudexor follow job-1"),
+        "retry",
+        ENGINE_STOP_REMEDY,
+      ],
+    });
     expect(observedEngineSkew()).toEqual({
       daemonVersion: "9.9.9",
       daemonSha: sha,
@@ -44,14 +65,15 @@ describe("consumeHandshakeIdentity", () => {
 
   it("treats a non-canonical body as no identity and clears the record", () => {
     recordEngineSkew({ daemonVersion: "9.9.9", cliVersion: CLAUDEXOR_VERSION });
-    const identity = consumeHandshakeIdentity({
-      ok: true,
-      engine: { version: "9.9.9", sha: "x", entry: "/e" },
-    });
-    expect(identity).toEqual({
-      engine: { engineVersion: null, engineBuildSha: null, servingMode: "normal" },
-      skewAdvisory: null,
-    });
+    const invalid = () => consumeHandshakeIdentity({ ok: true });
+    expect(invalid).toThrow(CliError);
+    expect(invalid).toThrow(
+      expect.objectContaining({
+        code: "daemon_handshake_invalid",
+        retryable: true,
+        message: expect.stringContaining("invalid Control API handshake"),
+      }),
+    );
     expect(observedEngineSkew()).toBeNull();
   });
 

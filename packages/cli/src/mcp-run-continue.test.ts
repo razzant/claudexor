@@ -17,13 +17,13 @@ vi.mock("./live.js", async (importOriginal) => ({
   controlApiFetch: vi.fn(),
 }));
 
-function connected(body: unknown = { jobId: "job-s", state: "queued" }) {
+function connected(body: unknown = { jobId: "job-s", state: "queued" }, status = 202) {
   vi.mocked(connectDaemonIfRunning).mockResolvedValue({
     addr: { baseUrl: "http://fixture", token: "fixture" },
   } as never);
   vi.mocked(controlApiFetch).mockResolvedValue({
-    ok: true,
-    status: 202,
+    ok: status < 400,
+    status,
     json: async () => body,
   } as never);
 }
@@ -87,6 +87,43 @@ describe("MCP sparse continuation query", () => {
       }
     },
   );
+
+  const turn = { mode: "__thread_turn", threadId: "thread-p", prompt: "continue" };
+  const continuation = { mode: "__run_continue", runId: "run-p" };
+  const refusal = {
+    code: "invalid_request",
+    message: "rejected",
+    requiredActions: ["Fix input."],
+    retryable: true,
+    context: { jobId: "job-s", state: "failed" },
+  };
+  it.each([
+    [turn, refusal, refusal],
+    [turn, {}, { message: "thread turn failed (HTTP 422)" }],
+    [continuation, {}, { message: "run continuation failed (HTTP 422)" }],
+  ] as const)("preserves MCP refusal %#", async (input, body, expected) => {
+    connected(body, 422);
+    await expect(mcpSurfaceRunner({ requireExistingDaemon: true })(input)).rejects.toMatchObject(
+      expected,
+    );
+  });
+
+  it.each(
+    [turn, continuation].flatMap((input) =>
+      ["run_observation_lost", "http_500"].map((code) => ({ input, code })),
+    ),
+  )("directs a lost $input.mode observation to the job ($code)", async ({ input, code }) => {
+    const context = { jobId: "job-s" };
+    connected({ code, message: "observation lost", retryable: true, context }, 500);
+    await expect(mcpSurfaceRunner({ requireExistingDaemon: true })(input)).rejects.toMatchObject({
+      code,
+      retryable: false,
+      context,
+      message: expect.stringContaining(code === "http_500" ? "Start unconfirmed" : "accepted work"),
+      requiredActions: [expect.stringContaining("claudexor follow job-s")],
+    });
+    expect(controlApiFetch).toHaveBeenCalledOnce();
+  });
 
   it("keeps accepted pre-run failure metadata from server context", async () => {
     connected();

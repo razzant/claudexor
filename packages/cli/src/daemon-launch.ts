@@ -61,7 +61,7 @@ export interface DetachedDaemonLaunch {
   readonly pid: number | null;
   failure(): DaemonLaunchFailure | null;
   waitForFailure(): Promise<DaemonLaunchFailure>;
-  markReady(): void;
+  closeCapture(): void;
   callerError(stage: string, timeoutMs: number): CliError;
 }
 
@@ -204,14 +204,14 @@ function failureMessage(failure: DaemonLaunchFailure): string {
 export function launchDetachedDaemon(options: LaunchDetachedDaemonOptions): DetachedDaemonLaunch {
   proveEntry(options.entryPath);
   let failure: DaemonLaunchFailure | null = null;
-  let ready = false;
+  let closed = false;
   let stderrCapture: PreAuthorityStderrCapture | undefined;
   let resolveFailure: ((value: DaemonLaunchFailure) => void) | undefined;
   const failurePromise = new Promise<DaemonLaunchFailure>((resolve) => {
     resolveFailure = resolve;
   });
   const settleFailure = (value: DaemonLaunchFailure): void => {
-    if (failure || ready) return;
+    if (failure || closed) return;
     failure = value;
     resolveFailure?.(value);
   };
@@ -287,8 +287,8 @@ export function launchDetachedDaemon(options: LaunchDetachedDaemonOptions): Deta
     pid: child?.pid ?? null,
     failure: () => failure,
     waitForFailure: () => (failure ? Promise.resolve(failure) : failurePromise),
-    markReady: () => {
-      ready = true;
+    closeCapture: () => {
+      closed = true;
       discardStderr();
     },
     callerError,

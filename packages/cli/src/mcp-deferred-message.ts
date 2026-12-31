@@ -30,7 +30,8 @@ export async function deferredMessageQuery(
   const { mode, ...raw } = input;
   const read = mode === "__next_message_read";
   const request = read ? DeferredMessageReadInput.parse(raw) : DeferredMessageCall.parse(raw);
-  const connection = await connectDaemonIfRunning();
+  const connection = await connectDaemonIfRunning(undefined, { signal });
+  signal?.throwIfAborted();
   if (!connection) throw daemonUnavailableError(false, "deferred messages do not start one");
   const path = read
     ? `/runs/next-message/${encodeURIComponent((request as { draftId: string }).draftId)}`

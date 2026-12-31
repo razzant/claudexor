@@ -19,12 +19,12 @@
  * non-run commands. The failure envelope keeps a legacy `error` alias of
  * `message` so existing consumers/tests that read `error` keep working.
  */
-import { ControlProblem } from "@claudexor/schema";
+import { acceptedReceiptMetadata, ControlProblem, type TaskGroupReceipt } from "@claudexor/schema";
 import { redactSecrets } from "@claudexor/util";
 import { printJson, printJsonLine } from "./cli-io.js";
 import { engineSkewRemedy, stampEngineSkew } from "./engine-skew.js";
-
-export type CliErrorCategory = "usage" | "operational";
+import { CliError, type CliErrorCategory, type CliProblemFields } from "./cli-problem.js";
+export { CliError, type CliErrorCategory, type CliProblemFields } from "./cli-problem.js";
 
 /** The central category -> process exit-code table (the one owner). */
 const CATEGORY_EXIT: Record<CliErrorCategory, number> = {
@@ -32,45 +32,42 @@ const CATEGORY_EXIT: Record<CliErrorCategory, number> = {
   operational: 1,
 };
 
-export interface CliProblemFields {
-  code?: string;
-  retryable?: boolean;
-  fieldErrors?: Record<string, string[]>;
-  requiredActions?: string[];
-  details?: Record<string, unknown>;
-  /** Typed route-specific recovery context (bounded). Never a duplicate of message. */
-  context?: Record<string, unknown>;
-}
+/** A local probe timeout or disconnect carries no contrary evidence from the daemon. */
+export class NoDaemonReply extends CliError {}
 
-/** A typed CLI failure: category picks the exit code, the rest survive projection. */
-export class CliError extends Error {
-  readonly category: CliErrorCategory;
-  readonly code?: string;
-  readonly retryable?: boolean;
-  readonly fieldErrors?: Record<string, string[]>;
-  readonly requiredActions?: string[];
-  readonly details?: Record<string, unknown>;
-  readonly context?: Record<string, unknown>;
-
-  constructor(category: CliErrorCategory, message: string, fields: CliProblemFields = {}) {
-    super(message);
-    this.name = "CliError";
-    this.category = category;
-    this.code = fields.code;
-    this.retryable = fields.retryable;
-    this.fieldErrors = fields.fieldErrors;
-    this.requiredActions = fields.requiredActions;
-    this.details = fields.details;
-    this.context = fields.context;
-  }
+/** Discovery failed before the operation reached its transport. */
+export function unsentAction(action: string, error: unknown) {
+  const problem = normalizeThrowable(error, "operational");
+  return new CliError(problem.category, `${action} was not sent. ${problem.message}`, problem);
 }
 
 /** A failure after the daemon accepted a job keeps that job's handle and receipt. */
-export function withAcceptedReceipt(err: unknown, receipt: Record<string, unknown>): CliError {
+export function withAcceptedReceipt(
+  err: unknown,
+  receipt: Partial<TaskGroupReceipt> & { jobId?: string; runId?: string },
+  follow = true,
+): CliError {
   const problem = normalizeThrowable(err, "operational");
-  return new CliError(problem.category, problem.message, {
+  const handle = receipt.runId || receipt.jobId;
+  const action =
+    follow && handle
+      ? `Check the accepted work with \`claudexor follow ${handle}\`. Do not start it again.`
+      : undefined;
+  const message = action
+    ? [action, problem.message, ...(problem.requiredActions ?? [])].join(" ")
+    : problem.message;
+  return new CliError(problem.category, message, {
     ...problem,
-    context: { ...problem.context, ...receipt },
+    ...(action && {
+      retryable: false,
+      requiredActions: [action, ...(problem.requiredActions ?? [])],
+    }),
+    context: {
+      ...problem.context,
+      ...acceptedReceiptMetadata(receipt),
+      ...(receipt.jobId && { jobId: receipt.jobId }),
+      ...(receipt.runId && { runId: receipt.runId }),
+    },
   });
 }
 

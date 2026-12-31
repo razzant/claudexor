@@ -82,15 +82,16 @@ async function importLocal(
   }
 }
 
-async function runningDaemon(): Promise<ControlApiAddress> {
-  const connection = await connectDaemonIfRunning();
+async function runningDaemon(signal?: AbortSignal): Promise<ControlApiAddress> {
+  const connection = await connectDaemonIfRunning(undefined, { signal });
+  signal?.throwIfAborted();
   if (!connection) throw daemonUnavailableError(false, "upload controls do not start one");
   return connection.addr;
 }
 
 /** The existing opt-in handshake is the only owner of the store UUID. */
 async function storeIdentity(_input: McpStoreIdentityInput, signal?: AbortSignal) {
-  const identity = await uploadJson(await runningDaemon(), "/handshake", {
+  const identity = await uploadJson(await runningDaemon(signal), "/handshake", {
     method: "POST",
     headers: { "content-type": "application/json", [CONTROL_STORE_IDENTITY_HEADER]: "1" },
     body: JSON.stringify({ protocolMajor: CONTROL_PROTOCOL_MAJOR, client: "claudexor-cli" }),
@@ -127,7 +128,7 @@ export async function uploadQuery(
   if (!input) throw usageError("unknown upload action", { code: "invalid_argument" });
   if (action === "import_local" || action === "import")
     requireAbsoluteDocumentPath((input as { path: string }).path);
-  const addr = await runningDaemon();
+  const addr = await runningDaemon(signal);
   if (action === "import_local")
     return importLocal(addr, input as McpUploadImportLocalInput, signal);
   if (action === "import") return importLocalDocument(addr, input as McpUploadImportInput, signal);

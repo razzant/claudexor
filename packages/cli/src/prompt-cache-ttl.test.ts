@@ -16,12 +16,6 @@ const mocks = vi.hoisted(() => ({
   ensureDaemon: vi.fn(),
   connectDaemonIfRunning: vi.fn(),
   enqueueAndAwait: vi.fn(),
-  fetchRunDetail: vi.fn(),
-  fetchPlanReadiness: vi.fn(),
-  fetchPlanQuestions: vi.fn(),
-  fetchOutcomeBanner: vi.fn(),
-  fetchApplyEligibility: vi.fn(),
-  fetchRunOutcomeFacts: vi.fn(),
   followRun: vi.fn(),
   ttyAnswer: vi.fn(),
   statusAll: vi.fn(),
@@ -36,12 +30,6 @@ vi.mock("./daemon-run.js", async (importOriginal) => {
     ensureDaemon: mocks.ensureDaemon,
     connectDaemonIfRunning: mocks.connectDaemonIfRunning,
     enqueueAndAwait: mocks.enqueueAndAwait,
-    fetchRunDetail: mocks.fetchRunDetail,
-    fetchPlanReadiness: mocks.fetchPlanReadiness,
-    fetchPlanQuestions: mocks.fetchPlanQuestions,
-    fetchOutcomeBanner: mocks.fetchOutcomeBanner,
-    fetchApplyEligibility: mocks.fetchApplyEligibility,
-    fetchRunOutcomeFacts: mocks.fetchRunOutcomeFacts,
   };
 });
 
@@ -138,15 +126,20 @@ async function cli(argv: string[]): Promise<number | undefined> {
 describe("CLI --prompt-cache-ttl", () => {
   it.each(["1h", "Default"])("sends the plan request with cache lifetime %s", async (ttl) => {
     let body: Record<string, unknown> | null = null;
-    refuseOtherRequests();
+    const reads: string[] = [];
+    mocks.controlApiFetch.mockImplementation(async (_, path, init) => {
+      reads.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === "/operations") return Response.json({ protocolMajor: 3, operations: [] });
+      return new Response(null, { status: 404 });
+    });
     mocks.ensureDaemon.mockResolvedValue({ client: {}, addr });
-    mocks.fetchRunDetail.mockResolvedValue(null);
     mocks.enqueueAndAwait.mockImplementation(async (_client, _addr, request) => {
       body = request as Record<string, unknown>;
       return accepted;
     });
     const flags = ttl === "Default" ? [] : ["--prompt-cache-ttl", ttl];
     expect(await cli(["plan", "what is cached", "--json", ...flags])).toBe(0);
+    expect(reads).toEqual(["GET /operations", "GET /runs/run-ttl"]);
     expect(body).toMatchObject({ mode: "plan" });
     if (ttl === "Default") expect(body).not.toHaveProperty("promptCacheTtl");
     else {
@@ -178,22 +171,22 @@ describe("interactive plan answers in the same command", () => {
     const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
     const requests: Record<string, unknown>[] = [];
-    refuseOtherRequests();
+    mocks.controlApiFetch.mockImplementation(async (_, path) => {
+      if (path === "/operations") return Response.json({ protocolMajor: 3, operations: [] });
+      const open = path === "/runs/run-plan";
+      if (!open && path !== "/runs/run-answer") throw Error(path);
+      const runId = open ? "run-plan" : "run-answer";
+      return Response.json({
+        summary: { jobId: `job-${runId}`, runId, state: "succeeded" },
+        planReadiness: { state: open ? "needs_answers" : "ready", questionCount: open ? 1 : 0 },
+        planQuestions: open ? [question] : [],
+      });
+    });
     mocks.ensureDaemon.mockResolvedValue({
       client: { status: async () => ({ state: "succeeded" }) },
       addr,
     });
-    mocks.fetchRunDetail.mockResolvedValue(null);
-    mocks.followRun.mockResolvedValue(undefined);
-    mocks.fetchPlanReadiness.mockImplementation(async (_addr: unknown, runId: string) =>
-      runId === "run-plan"
-        ? { state: "needs_answers", questionCount: 1 }
-        : { state: "ready", questionCount: 0 },
-    );
-    mocks.fetchPlanQuestions.mockResolvedValue([question]);
-    mocks.fetchOutcomeBanner.mockResolvedValue(null);
-    mocks.fetchApplyEligibility.mockResolvedValue(null);
-    mocks.fetchRunOutcomeFacts.mockResolvedValue(null);
+    mocks.followRun.mockResolvedValue({ status: "succeeded" });
     mocks.ttyAnswer.mockResolvedValue("1");
     mocks.enqueueAndAwait.mockImplementation(async (_client, _addr, request) => {
       requests.push(request as Record<string, unknown>);

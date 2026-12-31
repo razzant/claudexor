@@ -3,18 +3,17 @@
  * managed secret store. Thin surfaces — every action delegates to the daemon
  * client, gateway, or SecretStore; --json purity via cli-io.
  */
-import { fileURLToPath } from "node:url";
 import {
   DaemonClient,
+  DaemonTransportError,
   canonicalDefaultSocketPath,
   awaitDaemonTermination,
   defaultSocketPath,
   inspectDaemonWriterLease,
   logPath,
   readToken,
-  rotateToken,
 } from "@claudexor/daemon";
-import { atRiskNodeAdvisory, harnessRuntimeEnv } from "@claudexor/core";
+import { atRiskNodeAdvisory } from "@claudexor/core";
 import {
   ControlHarnessListResponse,
   ControlHarnessModelsResponse,
@@ -32,10 +31,17 @@ import { type ParsedArgs, flagStr } from "./args.js";
 import { gcCommand } from "./gc-command.js";
 export { gcCommand } from "./gc-command.js";
 import { harnessListPath, requestedHarnesses, unknownHarnesses } from "./ops-harness-selection.js";
-import { CliError, controlProblemError, renderCliFailure, usageError } from "./cli-error.js";
+import {
+  CliError,
+  controlProblemError,
+  renderCliFailure,
+  usageError,
+  unsentAction,
+} from "./cli-error.js";
 import { accountsCommand, profilesCommand, secretsCommand } from "./credential-commands.js";
+import { assertAbsent, rotateStoppedDaemonToken, operatorError } from "./daemon-probe.js";
 import { daemonFloorCommand } from "./daemon-floor-command.js";
-import { CLI_DAEMON_LAUNCH_SOURCES, launchDetachedDaemon } from "./daemon-launch.js";
+import { CLI_DAEMON_LAUNCH_SOURCES } from "./daemon-launch.js";
 import { reportDaemonStartReady } from "./daemon-start-report.js";
 import { daemonLoopLine, daemonStoreLine } from "./daemon-status-report.js";
 import { readRouteHealthSection, routeHealthLines } from "./doctor-route-health.js";
@@ -54,10 +60,13 @@ export { stopDaemonForOperator } from "./daemon-run.js";
 import {
   DAEMON_START_READY_TIMEOUT_MS,
   ensureDaemon,
+  exitCodeForState,
+  connectDaemonIfRunning,
+  launchDaemon,
   waitForDaemonReady,
   stopDaemonForOperator,
 } from "./daemon-run.js";
-import { controlApiFetch } from "./live.js";
+import { controlApiFetch, followRun, type ControlApiAddress } from "./live.js";
 import { streamDurableLogin } from "./setup-login-inline.js";
 import { terminalLoginFallback } from "./setup-login-fallback.js";
 import { scannerCommand } from "./scanner-command.js";
@@ -66,6 +75,7 @@ import { readDaemonRareHistory, withRareHistory } from "./daemon-rare-history.js
 import {
   assertOperatorDaemonLifecycle,
   daemonOwner,
+  daemonUnavailableMessage,
   managedDaemonUnavailable,
 } from "./daemon-owner.js";
 
@@ -100,93 +110,71 @@ export function dispatchOpsCommand(
   }
 }
 
+/** Read a previously selected daemon without authorizing a replacement. */
+async function existingConnection() {
+  const connection = await connectDaemonIfRunning();
+  if (!connection)
+    throw new CliError(
+      "operational",
+      daemonUnavailableMessage("run `claudexor daemon start` first"),
+      { code: "daemon_unavailable", retryable: true },
+    );
+  return connection;
+}
+
+export async function existingAddress() {
+  return (await existingConnection()).addr;
+}
+
+export async function followCommand(runId: string, json: boolean): Promise<number> {
+  const { addr, client } = await existingConnection().catch((error: unknown) => {
+    throw unsentAction("Follow request", error);
+  });
+  try {
+    const terminal = await followRun(runId, json, addr, client);
+    if (json && terminal.streamIncomplete)
+      process.stderr.write("claudexor follow: output may be incomplete.\n");
+    return exitCodeForState(terminal.status, terminal.facts);
+  } catch (error) {
+    if (!(error instanceof CliError) || error.code !== "run_observation_lost") throw error;
+    process.stderr.write(`claudexor follow: ${error.message}\n`);
+    return 1;
+  }
+}
+
 export async function daemonCommand(args: ParsedArgs, json: boolean): Promise<number> {
   daemonOwner();
   const sub = args._[1] ?? "status";
   if (sub === "floor") return daemonFloorCommand(json);
   if (["start", "stop", "rotate-token"].includes(sub)) assertOperatorDaemonLifecycle();
   if (sub === "start") {
-    // Probe FIRST: with a live daemon the spawned child dies on the singleton
-    // guard while readiness connects to the OLD daemon — reporting the DEAD
-    // child's pid (the duplicate-start pid lie). "Already running" holds the
-    // SAME readiness bar as a fresh start (socket health AND control API),
-    // so a socket-alive daemon with a dead control API is not reported ready.
-    const existingToken = readToken();
-    if (existingToken) {
-      try {
-        await new DaemonClient(defaultSocketPath(), existingToken).health();
-        const existingReady = await waitForDaemonReady(5_000);
-        if (existingReady) {
-          reportDaemonStartReady({
-            json,
-            socket: defaultSocketPath(),
-            servingMode: existingReady.engine.servingMode,
-            pid: null,
-            alreadyRunning: true,
-          });
-          return 0;
-        }
-        if (json)
-          printJson({ pid: null, socket: defaultSocketPath(), ready: false, alreadyRunning: true });
-        else
-          print(
-            "claudexord socket is alive but its control API is not ready; inspect `claudexor daemon logs`",
-          );
-        return 1;
-      } catch (err) {
-        // Absence starts a fresh daemon below. A TYPED handshake refusal means
-        // an incompatible daemon HOLDS the socket — a fresh spawn would only
-        // die on the singleton guard, so surface the typed problem (#93).
-        if (err instanceof CliError) throw err;
-        /* not reachable — start a fresh daemon below */
-      }
-    }
-    const daemonScript =
-      process.env["CLAUDEXOR_DAEMON_ENTRY"] ??
-      fileURLToPath(new URL("./claudexord.js", import.meta.url));
+    const deadline = Date.now() + DAEMON_START_READY_TIMEOUT_MS;
     let launch;
     try {
-      launch = launchDetachedDaemon({
-        entryPath: daemonScript,
-        launchSource: CLI_DAEMON_LAUNCH_SOURCES.explicitStart,
-        env: harnessRuntimeEnv(),
+      let ready = await connectDaemonIfRunning(deadline, { purpose: "start" });
+      if (!ready) {
+        launch = launchDaemon(CLI_DAEMON_LAUNCH_SOURCES.explicitStart);
+        ready = await waitForDaemonReady(deadline - Date.now(), launch);
+        if (!ready) throw launch.callerError("readiness_wait", DAEMON_START_READY_TIMEOUT_MS);
+      }
+      // A competing legacy writer can answer before the losing child exits.
+      // Attribute a launch only to the PID the serving socket confirmed.
+      const existing = !launch || !!launch.failure() || ready.pid !== launch.pid;
+      reportDaemonStartReady({
+        json,
+        socket: defaultSocketPath(),
+        servingMode: ready.engine.servingMode,
+        pid: existing ? null : (launch?.pid ?? null),
+        alreadyRunning: existing,
       });
-    } catch (error) {
-      return renderCliFailure(json, error);
-    }
-    // Block until the daemon (socket + control API) is actually ready, so a
-    // follow-up `status`/run can't race the spawn. Fail loudly (exit 1) if it
-    // never comes up.
-    let ready;
-    try {
-      ready = await waitForDaemonReady(DAEMON_START_READY_TIMEOUT_MS, () =>
-        launch.failure()
-          ? launch.callerError("readiness_wait", DAEMON_START_READY_TIMEOUT_MS)
-          : null,
-      );
+      return 0;
     } catch (error) {
       return renderCliFailure(json, error, {
-        extras: { pid: launch.pid, socket: defaultSocketPath(), ready: false },
+        extras: { pid: launch?.pid ?? null, socket: defaultSocketPath(), ready: false },
       });
+    } finally {
+      launch?.closeCapture();
     }
-    if (!ready) {
-      return renderCliFailure(
-        json,
-        launch.callerError("readiness_wait", DAEMON_START_READY_TIMEOUT_MS),
-        {
-          extras: { pid: launch.pid, socket: defaultSocketPath(), ready: false },
-        },
-      );
-    }
-    launch.markReady();
-    reportDaemonStartReady({
-      json,
-      socket: defaultSocketPath(),
-      servingMode: ready.engine.servingMode,
-      pid: launch.pid,
-      alreadyRunning: false,
-    });
-    return 0;
   }
   if (sub === "logs") {
     const rare = readDaemonRareHistory();
@@ -213,11 +201,17 @@ export async function daemonCommand(args: ParsedArgs, json: boolean): Promise<nu
 
   const token = readToken();
   if (!token) {
+    // A first writer holds the lease before it publishes a usable token.
+    try {
+      await assertAbsent();
+    } catch (error) {
+      return renderCliFailure(json, error);
+    }
     return renderCliFailure(
       json,
       daemonOwner() === "external"
         ? managedDaemonUnavailable()
-        : new Error("daemon not initialized — run: claudexor daemon start"),
+        : new Error("daemon not initialized and not running. Run `claudexor daemon start`."),
     );
   }
   const client = new DaemonClient(
@@ -268,16 +262,7 @@ export async function daemonCommand(args: ParsedArgs, json: boolean): Promise<nu
     if (sub === "rotate-token") {
       // Rotating under a LIVE daemon would strand it: the daemon keeps the old
       // in-memory token while stop/status would read the new one from disk.
-      try {
-        await client.health();
-        return renderCliFailure(
-          json,
-          new Error("daemon is running; stop it first (claudexor daemon stop), then rotate"),
-        );
-      } catch {
-        /* not reachable — safe to rotate */
-      }
-      rotateToken();
+      await rotateStoppedDaemonToken();
       const note = "token rotated; it takes effect on the next daemon start";
       if (json) printJson({ ok: true, rotated: true, note });
       else print(note);
@@ -288,14 +273,26 @@ export async function daemonCommand(args: ParsedArgs, json: boolean): Promise<nu
       usageError("usage: claudexor daemon start|status|stop|logs|floor|rotate-token"),
     );
   } catch (err) {
-    const message = `claudexord not reachable (${err instanceof Error ? err.message : String(err)})`;
-    return renderCliFailure(json, new Error(message));
+    const error = await operatorError(err);
+    const absent = error instanceof CliError && error.code === "daemon_unavailable";
+    return renderCliFailure(json, error, {
+      messagePrefix:
+        sub === "stop" && err instanceof DaemonTransportError && !absent
+          ? "daemon stop unconfirmed. Check `claudexor daemon status` before retrying."
+          : error instanceof DaemonTransportError
+            ? "daemon did not answer. Its state is unknown."
+            : undefined,
+    });
   }
 }
 
-export async function daemonGet(path: string): Promise<unknown> {
+export async function daemonReader() {
   const { addr } = await ensureDaemon();
-  const response = await controlApiFetch(addr, path);
+  return (path: string) => daemonGet(path, addr);
+}
+
+export async function daemonGet(path: string, addr?: ControlApiAddress): Promise<unknown> {
+  const response = await controlApiFetch(addr ?? (await ensureDaemon()).addr, path);
   if (!response.ok) {
     // The status stays typed so an additive read can tell an older daemon (404).
     throw Object.assign(
@@ -307,7 +304,8 @@ export async function daemonGet(path: string): Promise<unknown> {
 }
 
 export async function doctorCommand(args: ParsedArgs, json: boolean): Promise<number> {
-  const raw = await daemonGet(harnessListPath(args));
+  const get = await daemonReader();
+  const raw = await get(harnessListPath(args));
   const response = ControlHarnessListResponse.parse(raw);
   const unknown = unknownHarnesses(
     requestedHarnesses(args),
@@ -331,7 +329,7 @@ export async function doctorCommand(args: ParsedArgs, json: boolean): Promise<nu
   const advisory = atRiskNodeAdvisory();
   // Additive like `git`: an older engine (404) reports null, not a failure; any
   // other failure is named and never costs the sections above (#569).
-  const routeHealth = await readRouteHealthSection(daemonGet);
+  const routeHealth = await readRouteHealthSection(get);
   if (json) {
     printJson({
       harnesses: response.harnesses,
@@ -376,7 +374,8 @@ export async function doctorCommand(args: ParsedArgs, json: boolean): Promise<nu
 
 /** List the daemon's live model truth for each requested/available harness. */
 export async function modelsCommand(args: ParsedArgs, json: boolean): Promise<number> {
-  const statuses = ControlHarnessListResponse.parse(await daemonGet(harnessListPath(args)));
+  const get = await daemonReader();
+  const statuses = ControlHarnessListResponse.parse(await get(harnessListPath(args)));
   const requested = requestedHarnesses(args);
   const unknown = unknownHarnesses(
     requested,
@@ -397,9 +396,7 @@ export async function modelsCommand(args: ParsedArgs, json: boolean): Promise<nu
   const results = await Promise.all(
     ids.map(async (id) =>
       ControlHarnessModelsResponse.parse(
-        await daemonGet(
-          `/harnesses/${encodeURIComponent(id)}/models${route ? `?route=${route}` : ""}`,
-        ),
+        await get(`/harnesses/${encodeURIComponent(id)}/models${route ? `?route=${route}` : ""}`),
       ),
     ),
   );

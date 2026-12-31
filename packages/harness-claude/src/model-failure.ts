@@ -301,3 +301,42 @@ export function apiFailureProblem(
     });
   return null;
 }
+
+/** Only after refusals, capture integrity and turn limits have been settled.
+ * A CLI transport symptom says nothing about the delivery of earlier attempts
+ * or this one, even if the launch reports zero tokens and no retries. */
+export function failedResultProblem(
+  frame: Record<string, unknown>,
+  connectionCode: string | null,
+  generation: "started" | "unknown",
+  cancelled: boolean,
+): ControlProblem {
+  const apiError =
+    !cancelled &&
+    frame.is_error === true &&
+    frame.terminal_reason === "api_error" &&
+    frame.api_error_status == null &&
+    (frame.api_error === "connection_failed" || frame.api_error === "no_response")
+      ? frame.api_error
+      : null;
+  const context = {
+    ...(typeof frame.subtype === "string" ? { nativeSubtype: frame.subtype } : {}),
+    ...(typeof frame.terminal_reason === "string" ? { terminalReason: frame.terminal_reason } : {}),
+    failure: { cause: apiError ? "transport_unknown" : "unknown", scope: "unknown", generation },
+  };
+  if (cancelled)
+    return problem(
+      "cancelled",
+      "The Claude model call was cancelled; Claude Code reported a failed result.",
+      context,
+    );
+  if (!apiError)
+    return problem("provider_failed", "Claude Code reported a failed result.", context);
+  return problem(
+    "transport_unknown",
+    apiError === "connection_failed"
+      ? "Claude Code reported a connection failure."
+      : "Claude Code received no response from the API.",
+    { ...context, apiError, ...(connectionCode ? { errorCode: connectionCode } : {}) },
+  );
+}

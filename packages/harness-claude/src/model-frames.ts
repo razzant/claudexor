@@ -98,6 +98,8 @@ export interface ParsedStream {
   inits: Record<string, unknown>[];
   /** Every `result` frame, in order: the last is the terminal one. */
   results: Record<string, unknown>[];
+  /** Network code on the CLI's error notice immediately before the last result. */
+  connectionCode: string | null;
   /** Lines that were not a JSON object: a frame the parse cannot account for. */
   unreadable: number;
   messages: ProviderMessage[];
@@ -214,6 +216,44 @@ const MODEL_TOKENS = [
 const countsModelTokens = (frame: Record<string, unknown>): boolean =>
   Object.values(record(frame.modelUsage) ?? {}).some((row) => anyAboveZero(row, MODEL_TOKENS));
 
+/** Only the CLI's own notice for this session and single user turn can
+ * qualify a connection failure. Never copy arbitrary diagnostic strings. */
+function connectionCode(
+  notice: Record<string, unknown> | null,
+  result: Record<string, unknown>,
+): string | null {
+  if (
+    result.api_error !== "connection_failed" ||
+    result.parent_tool_use_id != null ||
+    result.api_error_code != null ||
+    notice?.api_error !== result.api_error ||
+    notice.api_error_status != null ||
+    notice.api_error_code != null
+  )
+    return null;
+  const user = nonBlank(result.user_message_uuid);
+  const namesUser = (ids: unknown) => Array.isArray(ids) && ids.length === 1 && ids[0] === user;
+  if (
+    !nonBlank(result.session_id) ||
+    notice.session_id !== result.session_id ||
+    !user ||
+    (notice.user_message_uuid !== undefined && notice.user_message_uuid !== user) ||
+    !namesUser(notice.user_message_uuids) ||
+    !namesUser(result.user_message_uuids)
+  )
+    return null;
+  const params = record(notice.api_error_params);
+  if (params?.connection !== "network") return null;
+  const code = params.connection_code;
+  const repeated = record(result.api_error_params);
+  if (
+    result.api_error_params != null &&
+    (repeated?.connection !== "network" || repeated.connection_code !== code)
+  )
+    return null;
+  return code === "ECONNRESET" || code === "ENOTFOUND" || code === "ECONNREFUSED" ? code : null;
+}
+
 /** A frame line must be valid UTF-8; a byte order mark stays and is not JSON. */
 const FRAME_TEXT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -228,6 +268,7 @@ export function parseStream(
   const parsed: ParsedStream = {
     inits: [],
     results: [],
+    connectionCode: null,
     unreadable: 0,
     messages: [],
     toolUses: new Map(),
@@ -245,6 +286,7 @@ export function parseStream(
   let open: ProviderMessage | null = null;
   let receipt = 0;
   let answering = false;
+  let pendingNotice: Record<string, unknown> | null = null;
   for (let start = 0; start < stdout.length;) {
     const end = stdout.indexOf(0x0a, start);
     const terminated = end >= 0;
@@ -263,6 +305,8 @@ export function parseStream(
     } catch {
       frame = null;
     }
+    const preceding = pendingNotice;
+    pendingNotice = null;
     if (!frame) {
       parsed.unreadable += 1;
       continue;
@@ -287,6 +331,7 @@ export function parseStream(
       }
     } else if (frame.type === "result") {
       parsed.results.push(frame);
+      parsed.connectionCode = connectionCode(preceding, frame);
     } else if (frame.type === "rate_limit_event") {
       const info = record(frame.rate_limit_info);
       if (info) {
@@ -312,7 +357,15 @@ export function parseStream(
         refusal.category ??= info.category;
       }
       // The CLI's own error turn, never a provider response.
-      if (model === "<synthetic>") continue;
+      if (model === "<synthetic>") {
+        if (
+          frame.parent_tool_use_id === null &&
+          frame.is_api_error_message === true &&
+          (message?.role === undefined || message.role === "assistant")
+        )
+          pendingNotice = frame;
+        continue;
+      }
       if (frame.parent_tool_use_id) continue;
       // A response's blocks arrive as consecutive frames under its id; the
       // same id after a retry or another turn is a new attempt, and a frame

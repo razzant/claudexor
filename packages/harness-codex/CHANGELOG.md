@@ -1,5 +1,22 @@
 # @claudexor/harness-codex
 
+## 6.12.1
+
+### Patch Changes
+
+- f8f1d1c: Codex defers file path checks until it can offer a complete approval question. It checks both ends of a move against the current workspace and granted roots before asking.
+- d20be77: Delayed event-loop logs report slow Codex message handling and event conversion separately, along with completed and active store maintenance work. The new timing fields omit message content, paths and IDs. Existing log entries still include paths and the process ID.
+- d879e42: When the daemon's event loop is delayed, its log now shows how much CPU time the main thread used and which measured SQLite, file and process calls took the most time. Command cleanup is broken down by phase. The new labels contain no file paths, command arguments or SQL text.
+- Updated dependencies [d20be77]
+- Updated dependencies [d879e42]
+- Updated dependencies [8e6c610]
+- Updated dependencies [30cd893]
+- Updated dependencies [fbfa755]
+  - @claudexor/util@6.12.1
+  - @claudexor/core@6.12.1
+  - @claudexor/schema@6.12.1
+  - @claudexor/secrets@6.12.1
+
 ## 6.12.0
 
 ### Minor Changes

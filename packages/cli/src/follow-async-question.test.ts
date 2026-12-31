@@ -18,9 +18,6 @@ import { InteractionRegistry, pendingInteraction } from "../../daemon/src/intera
 import type { InteractionStorePort } from "../../daemon/src/store-contracts.js";
 import { followRun } from "./live.js";
 
-vi.mock("./control-api-address.js", () => ({
-  controlApiAddress: () => ({ baseUrl: "http://fixture", token: "fixture" }),
-}));
 const tty = vi.hoisted(() => ({ prompts: [] as AbortSignal[] }));
 vi.mock("node:readline/promises", () => ({
   createInterface: () => ({
@@ -110,7 +107,7 @@ function followSession() {
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   const log = {
     emit(type: string, payload: Record<string, unknown>) {
-      const event = { seq: events.length + 1, type, payload };
+      const event = { seq: events.length + 1, run_id: "run", type, payload };
       events.push(event);
       stream.enqueue(
         new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(event)}\n\n`),
@@ -124,7 +121,6 @@ function followSession() {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) => {
-      if (url.endsWith("/handshake")) return Response.json({ compatible: true, protocolMajor: 3 });
       if (url.endsWith("/events")) return new Response(body);
       if (url.endsWith("/runs/run"))
         return Response.json({
@@ -143,7 +139,7 @@ function followSession() {
     "codex",
     true,
   )!;
-  const following = followRun("run", false);
+  const following = followRun("run", false, { baseUrl: "http://fixture", token: "fixture" });
   function finish() {
     log.emit("run.completed", { lifecycle: "succeeded" });
     stream.enqueue(new TextEncoder().encode("event: end\ndata: {}\n\n"));
@@ -239,7 +235,7 @@ it("keeps an async question as attention while work continues, asks a blocking o
   expect(tty.prompts[3]!.aborted).toBe(false);
   registry.dropForRun("run");
   await expect(later).resolves.toBeNull();
-  await expect(finish()).resolves.toBe(0);
+  await expect(finish()).resolves.toMatchObject({ status: "succeeded" });
   expect(tty.prompts[3]!.aborted).toBe(true);
 
   const text = write.mock.calls.map(([chunk]) => String(chunk)).join("");

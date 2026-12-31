@@ -147,7 +147,7 @@ export function inspectBudgetLine(budget: DecisionRecord["budget_summary"]): str
   return `budget: spend=${budget.spend_usd ?? "unknown"}${budget.estimated ? " estimated" : ""}`;
 }
 
-export function projectRunCouncil(detail: Record<string, unknown> | null): unknown {
+export function projectRunCouncil(detail: Record<string, unknown> | null) {
   const parsed = CouncilProjection.safeParse(detail?.["council"]);
   return parsed.success ? parsed.data : null;
 }

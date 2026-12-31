@@ -11,7 +11,6 @@ import { DaemonControlApiServer } from "../../control-api/src/daemon-server.js";
 const mocks = vi.hoisted(() => ({
   ensureDaemon: vi.fn(),
   enqueueAndAwait: vi.fn(),
-  fetchCouncil: vi.fn(),
   controlApiFetch: vi.fn(),
   exit: vi.fn(),
 }));
@@ -19,15 +18,10 @@ vi.mock("./daemon-run.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./daemon-run.js")>()),
   ensureDaemon: mocks.ensureDaemon,
   enqueueAndAwait: mocks.enqueueAndAwait,
-  fetchCouncil: mocks.fetchCouncil,
-  fetchRunDetail: async () => null,
-  fetchApplyEligibility: async () => null,
-  fetchPlanReadiness: async () => null,
-  fetchRunOutcomeFacts: async () => null,
 }));
 vi.mock("./live.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./live.js")>()),
-  followRun: async () => {},
+  followRun: async () => ({ status: "succeeded" }),
   controlApiFetch: mocks.controlApiFetch,
 }));
 
@@ -110,7 +104,8 @@ describe("Council human CLI terminal display", () => {
       writeFileSync(join(repo, "README.md"), "# Empty fixture repository\n");
       const addr = { baseUrl: "http://127.0.0.1:1", token: "fixture-only" };
       let fullDetail: ReturnType<typeof ControlRunDetail.parse> | undefined;
-      mocks.ensureDaemon.mockResolvedValue({ client: {}, addr });
+      const status = async (id: string) => ({ id, state: "succeeded" });
+      mocks.ensureDaemon.mockResolvedValue({ client: { status }, addr });
       const requests: string[] = [];
       mocks.controlApiFetch.mockImplementation(
         async (_addr: unknown, path: string, init: RequestInit = {}) => {
@@ -121,7 +116,7 @@ describe("Council human CLI terminal display", () => {
             return Response.json({ client: "claudexor", accounts: [] });
           }
           if (method === "GET" && path === `/runs/${fullDetail?.summary.runId}`) {
-            return new Response(null, { status: 404 }); // Council is read separately below.
+            return Response.json(fullDetail);
           }
           throw new Error(`unexpected control request: ${method} ${path}`);
         },
@@ -184,11 +179,15 @@ describe("Council human CLI terminal display", () => {
           fullDetail = detail;
           expect(detail.runFacts?.participants.planners).toBe(2);
           expect(detail.council?.members[0]).toMatchObject({ status: "failed" });
-          mocks.fetchCouncil.mockResolvedValue(detail.council);
         } finally {
           await server.stop();
         }
-        return { runId: result.runId, runDir: result.runDir, status: result.lifecycle };
+        return {
+          jobId: record.id,
+          runId: result.runId,
+          runDir: result.runDir,
+          status: result.lifecycle,
+        };
       });
       const priorArgv = process.argv;
       let output = "";
@@ -213,13 +212,14 @@ describe("Council human CLI terminal display", () => {
       process.argv = [process.execPath, "claudexor", "plan", "Prepare the plan", "--council"];
       try {
         await import("./cli.js");
-        await vi.waitFor(() => expect(mocks.exit).toHaveBeenCalledWith(0), { timeout: 2_500 });
+        await vi.waitFor(() => expect(mocks.exit).toHaveBeenCalled(), { timeout: 2_500 });
       } finally {
         process.argv = priorArgv;
         stdout.mockRestore();
         stderr.mockRestore();
       }
       expect(errors).toBe("");
+      expect(mocks.exit, output).toHaveBeenCalledWith(0);
       expect(mocks.enqueueAndAwait).toHaveBeenCalledTimes(1);
       expect(requests).toEqual([
         "GET /operations",
