@@ -155,10 +155,13 @@ it.each(["malformed", "not a file"] as const)(
     ).rejects.toMatchObject(unavailable);
     expect(invalidateCredentialProfile).not.toHaveBeenCalled();
     expect(existsSync(f.authFile)).toBe(true);
-    removeProfileFromRegistry("claude", "claude-work");
+    expect(() => removeProfileFromRegistry("claude", "claude-work")).toThrow(
+      "account-credit grant file",
+    );
+    removeProfileFromRegistry("cursor", "unsupported");
     expect(
       loadConfig(noProjectRepoRoot()).global.credential_profiles.map((p) => p.profile_id),
-    ).toEqual(["work", "unsupported"]);
+    ).toEqual(["work", "claude-work"]);
     if (kind === "malformed") expect(readFileSync(f.grantsPath, "utf8")).toBe("null\n");
   },
 );

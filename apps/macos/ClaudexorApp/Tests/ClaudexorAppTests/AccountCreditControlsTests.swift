@@ -391,7 +391,8 @@ struct AccountCreditControlsTests {
         let summary = try #require(model.task("r", at: location)?.diagnosticText)
         #expect(summary.contains("try-credit") && summary.contains("Codex / work"))
         #expect(!summary.contains("try-no-credit") && !summary.contains("opaque-payer-alpha"))
-        #expect(summary.contains("does not confirm that a request was sent or credits were charged"))
+        #expect(summary.contains("Codex / work · credits · payer …-alpha"))
+        #expect(summary.contains("does not confirm that a request was sent or that the provider charged anything"))
     }
 
     private func object(_ body: Data) throws -> [String: Any] {

@@ -1248,7 +1248,7 @@ describe("A7 per-subject unusable-ledger clearing on control-API credential muta
       "other",
     ]);
     const login = setupLoginObserver(
-      { quota: { noteCredentialChange } as never, accounts },
+      { quota: new QuotaRegistry(memoryEventLedger(new Date().toISOString())), accounts },
       { invalidate() {} },
       () => {},
     );

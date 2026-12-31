@@ -1,11 +1,8 @@
-import { interpretedCommand } from "@claudexor/core";
 /**
  * Credential surfaces: the managed secret store and INV-135 credential
- * profiles. Thin clients — the daemon owns storage and doctor probes; the
- * Cursor, Grok Build and AGY profile login use the daemon setup lifecycle in
- * this terminal; Claude retains its direct scoped vendor login. Codex uses device code.
+ * profiles. The daemon owns storage, setup and doctor probes. Codex uses
+ * device code. Other profile logins use this terminal through setup attach.
  */
-import { spawnSync } from "node:child_process";
 import { registerConfigDirProfile } from "./profile-registration.js";
 import { accountNoteLines, poolOrderLabel, readRoutingEvidence } from "./account-routing-read.js";
 import {
@@ -25,7 +22,6 @@ import { terminalLoginFallback } from "./setup-login-fallback.js";
 import { MANAGED_SECRET_NAMES, isManagedSecretName } from "@claudexor/secrets";
 import {
   CONFIG_DIR_LOGIN_HARNESSES,
-  canonicalProfileLoginDir,
   configDirLoginHarnessList,
   isConfigDirLoginHarness,
 } from "./config-dir-login-harnesses.js";
@@ -36,7 +32,6 @@ import { ensureDaemon } from "./daemon-run.js";
 import { controlApiFetch } from "./live.js";
 import { daemonGet, daemonReader, existingAddress } from "./ops-commands.js";
 import { type ProfileLoginAttachDeps, profileLoginViaSetupJob } from "./profile-login-attach.js";
-import { nativeLoginEnv, nativeLoginSpec } from "./native-login.js";
 import { credentialProfilePolicyProblem, credentialProfilePolicyState } from "@claudexor/core";
 import { buildRegistry } from "./registry.js";
 import { CliError, renderCliFailure } from "./cli-error.js";
@@ -132,7 +127,6 @@ export async function accountsCommandWithDeps(
 
 export interface ProfilesCommandDeps extends Partial<ProfileLoginAttachDeps> {
   daemonGet?: typeof daemonGet;
-  spawnSync?: typeof spawnSync;
   platform?: NodeJS.Platform;
 }
 
@@ -143,7 +137,6 @@ export async function profilesCommandWithDeps(
   json: boolean,
   deps: ProfilesCommandDeps = {},
 ): Promise<number> {
-  const spawnVendor = deps.spawnSync ?? spawnSync;
   const sub = args._[1] ?? "list";
   const scopeError = subcommandFlagScopeError("profiles", sub, Object.keys(args.flags));
   if (scopeError) return printUsageError(json, scopeError);
@@ -259,53 +252,21 @@ export async function profilesCommandWithDeps(
       print(`codex/${profileId} login was not started: ${job.message}`);
       return 1;
     }
-    // Cursor, Grok and Antigravity share the setup owner and its invalidation:
-    // the daemon observes the login's permit, start and verified completion so
-    // auth readiness updates immediately and a completed AGY sign-in triggers a
-    // fresh `/quota` measurement without presuming an account switch. Claude
-    // retains its direct vendor terminal (BACKLOG W-f).
-    if (harness === "cursor" || harness === "grok" || harness === "agy") {
-      return profileLoginViaSetupJob(
-        {
-          harness,
-          profileId,
-          json,
-          statusLine: async () => {
-            const status = (await afterLogin())?.status;
-            return `${harness}/${profileId}: ${status ? profileState(status) : "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`;
-          },
+    // All interactive profile logins run in this terminal under the
+    // daemon's mutation window. A verified replacement must retire consent
+    // even if no usage poll happens between two account switches.
+    return profileLoginViaSetupJob(
+      {
+        harness,
+        profileId,
+        json,
+        statusLine: async () => {
+          const status = (await afterLogin())?.status;
+          return `${harness}/${profileId}: ${status ? profileState(status) : "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`;
         },
-        { ...deps, ensureDaemon: loginDaemon },
-      );
-    }
-    const spec = nativeLoginSpec(harness);
-    if (!spec) {
-      return printUsageError(json, `no native login command for harness "${harness}"`);
-    }
-    const configDir = canonicalProfileLoginDir(harness, profile.isolation_locator ?? "");
-    if (spec.launchAdvisory) print(spec.launchAdvisory);
-    print(`running ${spec.displayCommand} into ${configDir}`);
-    const invocation = interpretedCommand(
-      spec.binary,
-      spec.args,
-      nativeLoginEnv(harness, process.env, configDir),
-      spec.interpreter,
+      },
+      { ...deps, ensureDaemon: loginDaemon },
     );
-    const child = spawnVendor(invocation.binary, invocation.args, {
-      stdio: "inherit",
-      env: invocation.env,
-    });
-    if (child.status !== 0) {
-      print(`login command exited with ${child.status ?? child.signal ?? "unknown"}`);
-    }
-    const after = await afterLogin();
-    const status = after?.status;
-    if (json) printJson({ profile: after?.profile ?? profile, status: status ?? null });
-    else
-      print(
-        `${harness}/${profileId}: ${status ? profileState(status) : "unknown"}${status?.detail ? ` — ${status.detail}` : ""}`,
-      );
-    return status?.verification === "passed" ? 0 : 1;
   }
   if (sub === "add") {
     // ONE registration owner shared with POST /v2/credential-profiles

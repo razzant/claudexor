@@ -64,7 +64,9 @@ A marked account remains usable as a last fallback. Catalog acquisition failure
 does not become an advisory miss. For a request with current credit approval,
 finish ordinary selection, including its selectable fallbacks, before trying
 the [native-credit tier](ARCHITECTURE.md#native-credit-admission). A pin never
-changes accounts. Catalog discovery is separate from a generation's approval.
+changes accounts. For Claude Code, included usage elsewhere in the eligible
+pool can still prevent the pinned account from spending. Catalog discovery
+is separate from a generation's approval.
 
 ## Content refusals
 

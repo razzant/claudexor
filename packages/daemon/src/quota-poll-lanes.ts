@@ -1,5 +1,6 @@
 import { QUOTA_GAP_ABSENCE_REASONS, quotaSourceTraits } from "@claudexor/schema";
 import type {
+  ClaudeCreditPoll,
   AccountResourceTarget,
   AccountResourceObservation,
   AccountResourceSnapshot,
@@ -24,6 +25,7 @@ export type QuotaResourcePoll = AccountResourceObservation & {
   /** In parsed grant order. usable_now alone cannot distinguish a paused
    * grant from one waiting for a limit. */
   claude_active_grants?: boolean[];
+  claude_credit?: ClaudeCreditPoll;
   /** May disprove a binding on failure or match it on an unchanged legacy read. */
   codex_precheck_digest?: string | null;
 };

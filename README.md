@@ -603,7 +603,7 @@ claudexor profiles                         # every account per harness + the inf
 claudexor accounts --json                  # read-only snapshot doorway for agents, with freshness/quota state
 claudexor auth login claude                # bootstrap sugar: sign into the claude-default row
 claudexor profiles add claude work         # register another account
-claudexor profiles login claude work       # direct vendor login in this terminal, scoped to the row's dir
+claudexor profiles login claude work       # daemon-managed login in this terminal for this profile
 claudexor profiles add cursor work        # a separate Cursor account row
 claudexor profiles login cursor work       # daemon-managed login in this terminal; setup cancel/reconcile can recover it
 claudexor profiles disable claude work     # Enabled toggle: a disabled account is never routable
@@ -720,9 +720,11 @@ claudexor settings set harness.claude.skip_extra_usage true
   running. Claude setup tokens support roles only.
 - **Expiring bonus resets.** Claude Code and Codex can prioritize expiring
   weekly resets. Redeeming a reset remains a separate action.
-- **Paid extra usage.** Skip Claude accounts known to have it on, even if they
-  have quota left. Unknown status still allows automatic selection.
-  A pin can use a skipped account. To prevent charges, disable extra usage at Anthropic.
+- **Paid extra usage.** With this skip on, Automatic avoids Claude accounts
+  known to have Extra usage enabled. It can use accounts with unknown status.
+  You can still pin a skipped account. A pin needs [separate permission](#continue-with-purchased-credits)
+  to use credits and still checks for included usage on other eligible accounts.
+  To prevent provider charges, disable Extra usage at Anthropic.
 
 In the current pool order, a recent refusal moves an account behind unmarked
 accounts of its own role. Even a marked ordinary account precedes a reserve.
@@ -731,10 +733,10 @@ Among unmarked accounts of one role the earliest date you asked to order by wins
 share one allowance are counted as one with no setting needed. They use the
 highest weekly reserve saved on any of them, a disabled one included, while only
 enabled ones set the role, readings and dates; `claudexor profiles` and the macOS
-row warn about it. A pin overrides roles and
-the extra-usage skip; weekly reserves, provider limits and payment permissions
-still apply. A sign-in temporarily sets aside what polls learned about the
-affected accounts (shared allowance, extra usage, bonus dates).
+row warn about it. A pin overrides roles. Weekly reserves, provider limits
+and payment permissions still apply. A sign-in temporarily sets aside what
+polls learned about the affected accounts (shared allowance, extra usage,
+bonus dates).
 
 `claudexor settings show` lists saved rules. Send `profileId` and just the fields
 you want to change. Set `role` to `auto` to clear the role or `weeklyKeepPercent`
@@ -751,39 +753,66 @@ sign-ins and `claudexor review`.
 
 ### Continue with purchased credits
 
-Codex text requests can continue after included usage runs out if you allow it
-for that sign-in and Claudexor has a fresh, positive balance for the same payer.
-A positive balance alone does not make credits available. Permission starts off.
-On macOS, open the account's **Resources** and choose
-**Allow credits…** under **After included usage**. For a standalone CLI, run:
+**Off by default.** You can let new Claude Code or Codex text requests use
+credits on a specific sign-in after included usage runs out. The standalone
+CLI and macOS app share permission on the same engine, including for background
+work. [Other clients](docs/INTEGRATIONS.md#account-credit-consent) need their own grant.
+
+- For **Claude Code**, Claudexor checks every subscription Automatic can use for
+  that model, including reserve accounts. If any has quota left or its usage
+  is unknown, even a pinned request cannot use Extra usage. Switch to Automatic
+  to use another account's quota. If a login shows no usage, verify the sign-in
+  and refresh it. Set an unused account to Manual or disable it to take it
+  out of the automatic pool.
+- **Codex** also prefers included usage in Automatic. A pin checks just the
+  named login and its shared allowance. Credits require a fresh positive balance.
+
+Automatic skips credits if a reserve holds back included usage, even when the
+protected week's usage is unknown. Credits for the selected model come before
+a configured fallback. The quota display keeps the measured usage.
+
+**On macOS**, open **Accounts**, expand the sign-in's **Resources** and choose
+**Allow Extra usage…** for Claude or **Allow credits…** for Codex under
+**After included usage**. Check the payer and confirm.
+Use **Revoke** there to withdraw permission. If the payer is missing, try **Refresh**.
+
+**In the standalone CLI**, refresh the account's usage and read its payer ID.
+Replace `claude/work` with your exact account (for example, `codex/work`) and
+`<payer-id>` with the ID from the list. Type `enable` at the confirmation prompt.
 
 ```bash
+claudexor quota --resources --refresh --profile claude/work --json
 claudexor account-credits list
-claudexor account-credits enable codex/work <payer-id>
-claudexor account-credits revoke codex/work <payer-id>
+claudexor account-credits enable claude/work '<payer-id>'
 ```
 
-Use the exact `harness/profile` and payer ID shown by `list`. Enabling asks you
-to confirm the payer in a terminal. On the same engine, the CLI and macOS app
-share the permission, including for supported background requests; other clients
-need their own grant. When another suitable account still has included usage
-for the same model, Automatic uses that account before credits. If a reserve
-holds back an otherwise eligible account, Automatic skips credits for the whole
-pool, even when the protected week's usage is unknown. You can still pin a
-different account with its own grant. A pin checks only that account and any
-limits on its shared allowance. Credits for the selected model come before a
-configured fallback. The quota display keeps measured usage.
+To revoke, run `claudexor account-credits revoke claude/work '<payer-id>'`.
+A confirmed change of payer also retires the grant.
 
-You can revoke permission in Resources or the CLI. This stops future admissions
-under that grant; an already started turn can still use credits. A confirmed
-change of payer turns the option off. Claudexor neither buys credits nor changes
-provider auto-reload. Several requests in a row can use credits. A spending
-limit above $0 for the run does not cap what the provider can charge. If the
-charge cannot be verified, a run with that limit fails budget verification even
-if its output is saved. Without a spending limit, an unreported charge still
-shows as unknown.
-For Claude Code, Resources links to [Claude usage settings](https://claude.ai/settings/usage)
-without enabling extra usage. See the [client contract](docs/INTEGRATIONS.md#account-credit-consent).
+**For Claude**, check that usage credits (Extra usage) are enabled in
+[Usage settings](https://claude.ai/settings/usage). Claudexor needs a fresh
+reading showing an exhausted window and room under the monthly spending limit.
+[Personal plans](https://support.claude.com/en/articles/12429409) also need
+a positive prepaid balance. On [Team](https://support.claude.com/en/articles/12005970),
+Claudexor can try with the member's remaining allowance if the shared balance
+is hidden. A known empty balance blocks the attempt. Anthropic can still refuse.
+Enterprise and unidentified plans cannot receive a Claude credit grant.
+For Fable on Team, Claudexor must see a [weekly window for that model](docs/ARCHITECTURE.md#native-credit-admission)
+that has started and has a future reset. If only the Fable weeks are spent,
+select Fable explicitly: `default` and `best` can mean different models on
+different accounts.
+
+**What can still cost money?** Revoking stops future use of this grant. A running
+session can cross its limit, and other apps can still spend. Some plans charge
+for [Fable](https://support.claude.com/en/articles/15424964) from the first token,
+outside this control. Neither Standard nor Fast grants this permission.
+Claudexor never buys credits or changes provider settings, including auto-reload.
+Set spending limits with the provider. A zero run budget blocks explicit
+credit use. A positive run limit cannot cap provider charges across successive
+sends. An unreported charge stays unknown. If a run uses a credit grant and
+has a positive limit, an unverified charge
+[fails budget verification](docs/ARCHITECTURE.md#native-credit-admission)
+even if the output is saved.
 
 ## Web, Budgets, And Gates
 
@@ -797,8 +826,9 @@ never blocks an otherwise useful result and remains visible as evidence or a
 warning. A harness such as Cursor that cannot guarantee `off` is refused before
 it starts, with a prompt to enable web or choose an enforceable harness. Run
 terminal state remains separate from output readiness (`outputReadyState`).
-Paid budgets are explicit (`--max-usd N`; zero is a real zero-cash cap) and
-unknown cost is never reported as `$0` — a finite run can end
+The run budget (`--max-usd N`) caps controllable cash. Zero allows only
+verified zero-cost or included work. Unknown cost is never reported as
+`$0`. A run with a finite budget can end in
 `cost_unverifiable` or `budget_overshoot`. Deterministic gates use exact
 argv (`--test '["pnpm","test"]'`), and externally-granted test commands are
 invalidated when the config, argv, executable, script bytes, project, or

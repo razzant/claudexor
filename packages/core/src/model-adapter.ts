@@ -124,7 +124,10 @@ export interface ModelAdapter {
     context: Omit<
       ModelAdapterContext,
       "onDispatch" | "typedRefusals" | "onContentRefusal" | "onCreditDepletion" | "onRateLimits"
-    >,
+    > & {
+      /** Own this picker capture and bind its managed payer at capture time. */
+      onCreditPicker?: (payerId: string | null) => void;
+    },
   ): Promise<ControlModelCatalogResponse>;
   invoke(request: ModelCallRequest, context: ModelAdapterContext): Promise<ModelCallResult>;
   /** Inline content `invoke` verifies and forwards, enforced from this same

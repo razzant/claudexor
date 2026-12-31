@@ -169,10 +169,16 @@ struct AccountResourcesRenderingTests {
              "This permission cannot be used for the current sign-in", "Revoke credits"),
             ("unknown-payer", AccountCreditFixture.unknownPayer, "The current payer has not been confirmed", nil),
             ("provider-managed", AccountCreditFixture.providerManaged, "Extra usage is managed by the provider", nil),
-        ]
+        ] + ClaudeExtraUsageFixture.renderModes
         for (name, wire, explanation, action) in modes {
             let credit = try AccountCreditFixture.row(wire)
-            let quota = credit.mode == .providerManaged ? claudeQuota : codexQuota
+            let claude = credit.harnessId == "claude"
+            // Supported Claude rows render one coherent synthetic snapshot;
+            // the old provider-managed row keeps its original fixture.
+            let claudeExtra = claude && credit.mode == .nativeCredits
+            let readback = ClaudeExtraUsageFixture.readback(name, credit)
+            let quota = claudeExtra ? try ClaudeExtraUsageFixture.quota(ClaudeExtraUsageFixture.provider(name))
+                : claude ? claudeQuota : codexQuota
             let snapshot = try #require(quota.resources?.first)
             if name == "positive-balance-unavailable" {
                 #expect(snapshot.balances.freshness == .fresh)
@@ -180,7 +186,9 @@ struct AccountResourcesRenderingTests {
                 #expect(credit.enabled && !credit.eligible && credit.reason == "credits_unavailable")
             }
             let row: AccountRowModel
-            if credit.mode == .providerManaged {
+            if claudeExtra {
+                row = try ClaudeExtraUsageFixture.row(long: name.contains("long"), quota: quota)
+            } else if claude {
                 row = try AccountResourcesFixtures.row()
             } else {
                 row = AccountRowModel(id: "fixture-credit", displayName: "Example Work Codex Subscription",
@@ -191,7 +199,8 @@ struct AccountResourcesRenderingTests {
             for (theme, appearance, scheme) in [("light", NSAppearance.Name.aqua, ColorScheme.light),
                                                 ("dark", .darkAqua, .dark)] {
                 let content = ResourceFixtureSurface(rows: [row], snapshot: snapshot,
-                    capabilities: capabilities, expanded: 0, attempts: [], scrollToBottom: false, credit: credit)
+                    capabilities: capabilities, expanded: 0, attempts: [], scrollToBottom: false, credit: credit,
+                    creditReadback: readback)
                     .environment(\.colorScheme, scheme)
                     .environment(\.locale, Locale(identifier: "en_US_POSIX"))
                 let host = NSHostingView(rootView: content)
@@ -214,9 +223,22 @@ struct AccountResourcesRenderingTests {
                 let sample = "\(name)-\(theme)"
                 #expect(labels.contains("After included usage"), "\(sample)")
                 #expect(labels.contains { $0.hasPrefix(explanation) }, "\(sample)")
-                let actions = labels.filter { $0.hasPrefix("Allow credits for ") || $0.hasPrefix("Revoke credits for ") }
+                let actions = labels.filter { label in
+                    ["Allow credits for ", "Revoke credits for ", "Allow Extra usage for ", "Revoke Extra usage for "]
+                        .contains { label.hasPrefix($0) }
+                }
                 #expect(Set(actions) == Set(action.map { ["\($0) for \(row.displayName)"] } ?? []), "\(sample)")
-                #expect(labels.contains("Open Claude usage settings") == (name == "provider-managed"), "\(sample)")
+                #expect(labels.contains("Open Claude usage settings") == claude, "\(sample)")
+                if let readback { #expect(labels.contains(readback), "\(sample)") }
+                if claude, credit.mode == .nativeCredits, let payer = credit.payerLabel {
+                    #expect(labels.contains(payer), "\(sample)")
+                }
+                if claudeExtra {
+                    // Permission vocabulary never reads as Claude's own setting,
+                    // and the synthetic snapshot has no lapsed reset.
+                    #expect(!labels.contains { $0.contains("reset time passed") }, "\(sample)")
+                    #expect(!labels.contains { $0.hasPrefix("Extra usage allowed") || $0.hasPrefix("Extra usage off") }, "\(sample)")
+                }
                 if let root = ProcessInfo.processInfo.environment["CX_RESOURCE_RENDER_OUTPUT"] {
                     let dir = URL(fileURLWithPath: root, isDirectory: true)
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -265,6 +287,7 @@ private struct ResourceFixtureSurface: View {
     let attempts: [AccountResetAttempt]
     let scrollToBottom: Bool
     var credit: ControlAccountCredit? = nil
+    var creditReadback: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -293,7 +316,8 @@ private struct ResourceFixtureSurface: View {
                                     GridRow {
                                         AccountResourceDetails(row: row, snapshot: snapshot, capabilities: capabilities,
                                             attempts: attempts,
-                                            creditSection: credit.map { AccountCreditSection(credit: $0, accountName: row.displayName, change: {}) },
+                                            creditSection: credit.map { AccountCreditSection(credit: $0, accountName: row.displayName,
+                                                readback: creditReadback, change: {}) },
                                             refresh: {}, recover: { _ in }, reset: { _, _ in })
                                         .frame(width: 400 - 2 * Theme.Spacing.lg, alignment: .leading)
                                         .gridCellColumns(4).gridCellUnsizedAxes(.horizontal)

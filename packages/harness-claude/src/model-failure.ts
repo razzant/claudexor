@@ -11,6 +11,7 @@ import {
 import { ClaudeModelError } from "./model-refusal.js";
 import {
   claudeApiRetryEvents,
+  claudeBillingEvents,
   claudeEntitlementEvents,
   isClaudeEntitlementDenial,
 } from "./retry-signals.js";
@@ -60,6 +61,10 @@ export function claudeRateLimitObservations(stream: ParsedStream, nowMs: number)
       new Date(stream.rateLimitTimes[index] ?? nowMs).toISOString(),
     ),
   );
+  const ts = new Date(nowMs).toISOString();
+  for (const frame of stream.results) events.push(...claudeBillingEvents(frame, SESSION, ts));
+  if (stream.apiRetries.includes("billing_error"))
+    events.push(...claudeApiRetryEvents({ error: "billing_error" }, SESSION, ts));
   const longest = new Map<string, HarnessEvent>();
   for (const event of events) {
     const scope = refusalScope(event);

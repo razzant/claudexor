@@ -2,6 +2,7 @@ import {
   emptyResourceFacet,
   observedResourceFacet,
   type AccountResourceObservation,
+  type ClaudeCreditPoll,
   type AccountResetOffer,
   type QuotaSubject,
 } from "@claudexor/schema";
@@ -13,6 +14,7 @@ import {
   parseClaudeAccountResources,
   parseClaudePrepaid,
 } from "./claude-account-resources.js";
+import { needsClaudePrepaid, observeClaudePrepaid } from "./claude-credit-poll.js";
 import { claudeResourceRequest } from "./claude-resource-transport.js";
 
 /** A successful HTTP response resolves a program only with its explicit null
@@ -32,10 +34,11 @@ function resolvedProgram(body: unknown, key: string, offer: AccountResetOffer | 
   );
 }
 
-/** Supplement the existing usage observation only for foreground cycles.
+/** Supplement the existing usage observation on a foreground cycle or for an opted-in payer.
  * This remains one subject pass under its existing poll owner and rate floor. */
 export async function observeClaudeAccountResources(input: {
   usage: unknown;
+  credit?: ClaudeCreditPoll;
   profileId: string;
   configDir: string;
   accessToken: string;
@@ -127,7 +130,11 @@ export async function observeClaudeAccountResources(input: {
       };
     }
   }
-  if (cycle?.foreground && (!deps.fetchUsage || deps.fetchPrepaid) && !throttled) {
+  if (
+    (cycle?.foreground || needsClaudePrepaid(profileId, input.credit)) &&
+    (!deps.fetchUsage || deps.fetchPrepaid) &&
+    !throttled
+  ) {
     const prepaidAt = now();
     try {
       const organization = await (deps.readOrganization ?? readClaudeOauthOrganization)(configDir);
@@ -141,8 +148,12 @@ export async function observeClaudeAccountResources(input: {
             { organization: org, version: await readNativeVersion() },
           ))
       )(accessToken, organization.organizationUuid);
+      if (input.credit) observeClaudePrepaid(input.credit, organization, prepaid, prepaidAt);
       observation.balances = parseClaudePrepaid(prepaid, profileId, prepaidAt).balances;
     } catch (error) {
+      const status = (error as { status?: number })?.status;
+      if (input.credit && status === 401) input.credit.spendingAllowed = false;
+      if (input.credit && status === 402) input.credit.organizationBlocked = true;
       observation.balances = {
         ...emptyResourceFacet(),
         source: "claude_prepaid",

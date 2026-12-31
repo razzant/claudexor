@@ -67,11 +67,11 @@ export interface DoctorSpec {
   abortSignal?: AbortSignal;
 }
 
-/** Model-inventory query bound to the credential identity that would run.
- * Kept separate from DoctorSpec so profile identity never enters the shared
- * doctor cache contract. */
+/** Bind inventory to the run's credentials without changing doctor cache identity. */
 export interface HarnessModelSpec extends DoctorSpec {
   credentialProfile?: CredentialProfile | null;
+  /** The caller owns this picker read. Bypass both stored answers and in-flight reads. */
+  ownedCapture?: boolean;
 }
 
 /** Why one live model-catalog read produced no catalog (INV-104: a failed read

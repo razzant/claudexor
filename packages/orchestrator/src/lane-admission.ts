@@ -1,4 +1,9 @@
-import { HarnessUnavailableError, type DiagnosticGeneration } from "@claudexor/core";
+import { claudeCreditFamily, claudeModelBase } from "@claudexor/schema";
+import {
+  HarnessUnavailableError,
+  readModelCatalog,
+  type DiagnosticGeneration,
+} from "@claudexor/core";
 import {
   allowsPaidRoute,
   eligibleHarnesses,
@@ -37,7 +42,7 @@ import type { OrchestratorCredentials } from "./orchestrator-credentials.js";
 import { laneCostEvidence } from "./orchestrator-route-ranking.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import { prepareRoutedProcessing, quotaAdmissionModel } from "./processing-routing.js";
-import type { RunCreditReader } from "./run-credit-dispatch.js";
+import { claudeCreditTarget, type RunCreditReader } from "./run-credit-dispatch.js";
 
 /** Everything a lane's admission decides about the account it will spawn on. */
 export type LaneAccountSubject = Pick<
@@ -114,6 +119,29 @@ export async function selectLaneAccount(
   );
   if (namedNativeOnly && profile?.credential_kind !== "config_dir_login")
     throw new HarnessUnavailableError(`${id} no longer has an admissible named native account`);
+  // The ordinary selector can look free even though this login's
+  // default is Fable with a spent included week. Determine funding before
+  // leasing. Only an already eligible, approved Fable window needs a read.
+  if (
+    !credit &&
+    id === "claude" &&
+    profile?.credential_kind === "config_dir_login" &&
+    (model === null || ["default", "best"].includes(claudeModelBase(model)!)) &&
+    ctx.readAccountCredits?.(profile, "fable", undefined, model)
+  ) {
+    const read = await readModelCatalog(routed.adapter, {
+      cwd: ctx.input.repoRoot,
+      credentialProfile: profile,
+      authPreference: "subscription",
+      ownedCapture: true,
+      abortSignal: ctx.input.signal,
+    });
+    if (read.status === "listed") {
+      const resolved = claudeCreditTarget(model, read.models);
+      if (claudeCreditFamily(resolved) === "fable")
+        credit = ctx.readAccountCredits(profile, resolved, undefined, model);
+    }
+  }
   return { ...routed, ...(await admitLaneAccount(ctx, routed, model, profile, credit)) };
 }
 

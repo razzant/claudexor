@@ -31,10 +31,15 @@ public extension GatewayClient {
     }
 
     private func confirmsRevision(_ row: ControlAccountCredit, for body: ControlAccountCreditsUpdateRequest) -> Bool {
-        // Revoking the old grant may reveal a different current payer, or no
-        // confirmed payer at all. Neither can confirm an enable on this binding.
+        // Revoking the old grant may reveal a different current payer, no
+        // confirmed payer at all, or on Claude an unsupported subscription.
+        // None of these can confirm an enable on this binding.
         if row.payerId == nil {
-            return !body.enabled && row.revision == nil && row.reason == "payer_unconfirmed"
+            guard !body.enabled, !row.enabled, row.revision == nil else { return false }
+            if row.reason == "payer_unconfirmed" { return true }
+            return body.harnessId == "claude" && row.harnessId == "claude"
+                && row.mode == .nativeCredits && !row.eligible
+                && row.reason == "subscription_unconfirmed"
         }
         return (!body.enabled || row.payerId == body.payerId)
             && row.revision?.isEmpty == false && row.revision != body.revision

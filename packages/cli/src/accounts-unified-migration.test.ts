@@ -456,19 +456,43 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     expect(again.map((r) => r.row_id)).toEqual(["codex-default"]);
   });
 
-  it("does not move Codex continuity or clear its registry while grant state is unreadable", () => {
-    seedCodexLogin();
-    const { stores, calls } = stubStores();
-    runAccountsUnifiedMigration(stores);
-    writeFileSync(accountCreditGrantsPath(), "null\n");
-    expect(() => rollbackAccountsUnifiedMigration(stores, "codex")).toThrow(
-      expect.objectContaining({ status: 503, code: "account_credit_store_unavailable" }),
-    );
-    expect(readAccountsMigrationFile().codex?.phase).toBe("completed");
-    expect(calls.rolledBack).toEqual([]);
-    expect(registryRows().map((p) => p.profile_id)).toEqual(["codex-default"]);
-    expect(readFileSync(accountCreditGrantsPath(), "utf8")).toBe("null\n");
-  });
+  it.each(["codex", "claude"])(
+    "checks %s grants before starting rollback and retires them on success",
+    (harness) => {
+      if (harness === "claude") seedClaudeLogin();
+      else seedCodexLogin();
+      const { stores, calls } = stubStores();
+      runAccountsUnifiedMigration(stores);
+      const row = registryRows()[0]!;
+      const removed = [...calls.removedSubjects];
+      writeFileSync(accountCreditGrantsPath(), "null\n");
+      expect(() => rollbackAccountsUnifiedMigration(stores, harness)).toThrow(
+        expect.objectContaining({ status: 503, code: "account_credit_store_unavailable" }),
+      );
+      expect(readAccountsMigrationFile()[harness]?.phase).toBe("completed");
+      expect(calls.rolledBack).toEqual([]);
+      expect(calls.removedSubjects).toEqual(removed);
+      expect(registryRows()).toEqual([row]);
+      expect(readFileSync(accountCreditGrantsPath(), "utf8")).toBe("null\n");
+
+      rmSync(accountCreditGrantsPath());
+      updateAccountCreditGrants(() => [
+        {
+          client: "claudexor",
+          harness_id: harness,
+          profile_id: row.profile_id,
+          profile_binding: creditProfileBinding(row),
+          payer_id: "synthetic-payer",
+          revision: "synthetic-revision",
+          enabled: true,
+        },
+      ]);
+      rollbackAccountsUnifiedMigration(stores, harness);
+      expect(calls.rolledBack).toEqual([{ harness, rowId: row.profile_id }]);
+      expect(readAccountCreditGrants()).toEqual([]);
+      expect(registryRows()).toEqual([]);
+    },
+  );
 
   it.each(["missing-harness", "toString", "constructor", "__proto__"])(
     "rollback ignores an absent record %s without changing migration state",

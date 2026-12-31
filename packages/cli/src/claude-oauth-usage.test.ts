@@ -4,17 +4,26 @@ import {
   parseClaudeOauthCredential,
   readClaudeOauthCredential,
 } from "./claude-oauth-credential.js";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { readAccountCreditGrants } from "@claudexor/config";
 import { CLAUDE_AUTH_REFRESH_TERMINATION_UNCONFIRMED } from "@claudexor/harness-claude";
+import { QUOTA_FRESHNESS_TTL_MS } from "@claudexor/schema";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { accountsMigrationFilePath } from "./accounts-unified-migration.js";
 import {
   forgetClaudeOauthRejections,
   parseClaudeOauthUsage,
   refreshClaudeOauthUsageQuota,
 } from "./claude-oauth-usage.js";
+import {
+  claudeCreditFixture,
+  client,
+  patch,
+  target,
+} from "./test-support/claude-credit-fixture.js";
 
 /** The EXACT response shape of the 2026-07-17 live experiment (max plan). */
 const LIVE_USAGE = {
@@ -83,6 +92,110 @@ describe("claude oauth/usage quota source (W5.3, INV-146)", () => {
       applies_to_models: ["fable"],
       applies_to_model_prefixes: ["claude-fable-"],
     });
+  });
+
+  const weeklyScoped = (display_name: string, percent: number, resets_at?: string) => ({
+    kind: "weekly_scoped",
+    percent,
+    ...(resets_at === undefined ? {} : { resets_at }),
+    scope: { model: { display_name } },
+  });
+  const idsOf = (payload: unknown) =>
+    parseClaudeOauthUsage(payload, "work", "max")?.constraints.map((c) => c.id);
+
+  it("parses top-level Opus/Sonnet windows, drops identical duplicates, keeps scoped rows", () => {
+    const opusReset = "2026-07-19T20:00:00Z";
+    const sonnetReset = "2026-07-20T12:00:00Z";
+    const snapshot = parseClaudeOauthUsage(
+      {
+        five_hour: { utilization: 12, resets_at: "2026-07-17T07:40:00Z" },
+        seven_day_opus: { utilization: 40, resets_at: opusReset },
+        seven_day_sonnet: { utilization: 65, resets_at: sonnetReset },
+        limits: [
+          weeklyScoped("Opus", 40, opusReset),
+          weeklyScoped("Sonnet", 65, sonnetReset),
+          weeklyScoped("Fable", 17, opusReset),
+        ],
+      },
+      "work",
+      "max",
+      new Date("2026-07-17T07:00:00Z"),
+    );
+    expect(snapshot?.constraints.map((c) => c.id)).toEqual([
+      "five_hour",
+      "seven_day_opus",
+      "seven_day_sonnet",
+      "weekly_scoped:Fable",
+    ]);
+    const byId = new Map(snapshot!.constraints.map((c) => [c.id, c]));
+    expect(byId.get("seven_day_opus")).toMatchObject({
+      label: "7 day (Opus)",
+      used_ratio: 0.4,
+      resets_at: opusReset,
+      window_seconds: 7 * 24 * 3600,
+      applies_to_models: ["opus"],
+      applies_to_model_prefixes: ["claude-opus-"],
+    });
+    expect(byId.get("seven_day_sonnet")).toMatchObject({
+      label: "7 day (Sonnet)",
+      used_ratio: 0.65,
+      resets_at: sonnetReset,
+      window_seconds: 7 * 24 * 3600,
+      applies_to_models: ["sonnet"],
+      applies_to_model_prefixes: ["claude-sonnet-"],
+    });
+    expect(
+      idsOf({
+        seven_day_opus: { utilization: 0, resets_at: null },
+        limits: [weeklyScoped("Opus", 0)],
+      }),
+    ).toEqual(["seven_day_opus"]);
+    expect(
+      idsOf({
+        limits: [weeklyScoped("Fable", 17, opusReset), weeklyScoped("Fable", 17, opusReset)],
+      }),
+    ).toEqual(["weekly_scoped:Fable", "weekly_scoped:Fable"]);
+  });
+
+  it.each([
+    [
+      "percent differs",
+      { seven_day_opus: { utilization: 38.5, resets_at: "2026-07-19T20:00:00Z" } },
+      weeklyScoped("Opus", 39, "2026-07-19T20:00:00Z"),
+      ["seven_day_opus", "weekly_scoped:Opus"],
+    ],
+    [
+      "raw percent differs before clamping",
+      { seven_day_opus: { utilization: 100, resets_at: "2026-07-19T20:00:00Z" } },
+      weeklyScoped("Opus", 105, "2026-07-19T20:00:00Z"),
+      ["seven_day_opus", "weekly_scoped:Opus"],
+    ],
+    [
+      "reset differs",
+      { seven_day_sonnet: { utilization: 50, resets_at: "2026-07-19T20:00:00Z" } },
+      weeklyScoped("Sonnet", 50, "2026-07-20T20:00:00Z"),
+      ["seven_day_sonnet", "weekly_scoped:Sonnet"],
+    ],
+    [
+      "dated vs undated",
+      { seven_day_opus: { utilization: 50, resets_at: "2026-07-19T20:00:00Z" } },
+      weeklyScoped("Opus", 50),
+      ["seven_day_opus", "weekly_scoped:Opus"],
+    ],
+    [
+      "undated vs dated",
+      { seven_day_sonnet: { utilization: 100, resets_at: null } },
+      weeklyScoped("Sonnet", 100, "2026-07-19T20:00:00Z"),
+      ["seven_day_sonnet", "weekly_scoped:Sonnet"],
+    ],
+    [
+      "display name casing differs",
+      { seven_day_opus: { utilization: 40, resets_at: "2026-07-19T20:00:00Z" } },
+      weeklyScoped("opus", 40, "2026-07-19T20:00:00Z"),
+      ["seven_day_opus", "weekly_scoped:opus"],
+    ],
+  ] as const)("keeps both constraints when %s", (_case, top, limit, expected) => {
+    expect(idsOf({ ...top, limits: [limit] })).toEqual(expected);
   });
 
   it.each([undefined, "", "   "])(
@@ -923,5 +1036,146 @@ describe("remembered vendor rejections (#263: a dead token is not re-presented o
     await refreshClaudeOauthUsageQuota({ ...proven, now: () => new Date(t0) });
     await refreshClaudeOauthUsageQuota({ ...proven, now: () => new Date(t0 + 60_000) });
     expect(fetches.n).toBe(3);
+  });
+});
+
+describe("claude credit poll witness immutability and serial credential reads", () => {
+  it("pushes immutable scopedDenial and keeps org denial/retirement on malformed 200", async () => {
+    const f = claudeCreditFixture(["a", "b"]);
+    f.writeLogin("b", "fictional-user-b", "fictional-org-a");
+    f.policy({ accounts: { a: { role: "manual" } } });
+    f.state.plan = "team";
+    f.state.prepaid = null;
+    await f.registry.refresh();
+    await f.set();
+    const bRow = (await f.services.accountCredits({ client })).accounts[1]!;
+    const bOn = (await f.services.updateAccountCredits(patch(bRow, true))).accounts[1]!;
+    expect(bOn).toMatchObject({ profileId: "b", enabled: true, eligible: true, reason: null });
+
+    for (const [percent, expected] of [
+      [100, true],
+      [99, false],
+    ] as const) {
+      f.state.usage.get("a")!.limits = [
+        { kind: "weekly_scoped", percent, scope: { model: { display_name: "Opus 4.6" } } },
+      ];
+      const polled = await f.poll({ foreground: true, target: target("a") });
+      const proof = polled.resources?.[0]?.claude_credit;
+      expect(Object.isFrozen(proof)).toBe(true);
+      expect(proof?.scopedDenial).toBe(expected);
+    }
+
+    f.state.now += QUOTA_FRESHNESS_TTL_MS + 1;
+    await f.registry.refresh(target("b"));
+    expect((await f.services.accountCredits({ client })).accounts[1]?.eligible).toBe(true);
+
+    f.writeLogin("a", "replacement-user", "fictional-org-a");
+    f.state.prepaid = { amount: 0 };
+    f.state.usage.get("a")!.five_hour = { utilization: 10, resets_at: "invalid" };
+    f.state.now += 1;
+    const after = await f.registry.refresh(target("a"));
+    expect(after.absences).toContainEqual(
+      expect.objectContaining({
+        subject: expect.objectContaining({ subject_id: "a" }),
+        reason: "refresh_failed",
+      }),
+    );
+    expect(readAccountCreditGrants().find((g) => g.profile_id === "a")?.enabled).toBe(false);
+    expect((await f.services.accountCredits({ client })).accounts[1]).toMatchObject({
+      profileId: "b",
+      enabled: true,
+      eligible: false,
+      reason: "provider_spending_blocked",
+    });
+  });
+
+  it("quantifies credential reads on unspent windows and catches mid-poll swaps", async () => {
+    const ids = ["ok-ident", "ok-no-ident", "not-due", "paced", "paced-alias"];
+    const f = claudeCreditFixture(ids);
+    rmSync(join(f.profiles[1]!.isolation_locator!, ".claude.json"));
+    mkdirSync(join(accountsMigrationFilePath(), ".."), { recursive: true });
+    writeFileSync(
+      accountsMigrationFilePath(),
+      JSON.stringify({
+        claude: {
+          phase: "completed",
+          row_id: ids[0],
+          legacy_aliases: [null],
+          locator: f.profiles[0]!.isolation_locator,
+          backup_ref: null,
+        },
+      }),
+    );
+    for (const usage of f.state.usage.values()) {
+      usage.five_hour = {
+        utilization: 25,
+        resets_at: new Date(f.at + 3_600_000).toISOString(),
+      };
+    }
+    const reads = new Map<string, number>();
+    const result = await refreshClaudeOauthUsageQuota(
+      {
+        now: () => new Date(f.state.now),
+        readCredential: async (dir) => {
+          const id = basename(dir);
+          reads.set(id, (reads.get(id) ?? 0) + 1);
+          return oauthCredential({
+            accessToken: id.startsWith("paced") ? "tok-429" : `tok-${id}`,
+          });
+        },
+        fetchUsage: async (tok) => {
+          if (tok === "tok-429") {
+            throw Object.assign(new Error("429"), {
+              quotaAbsenceReason: "rate_limited" as const,
+              retryAfterMs: 30_000,
+            });
+          }
+          return f.state.usage.get(tok.replace(/^tok-/, ""));
+        },
+        fetchPrepaid: async () => {
+          f.state.prepaidCalls.push("called");
+          return { amount: 10 };
+        },
+      },
+      {
+        foreground: false,
+        shouldRefresh: (subject) => subject.subject_id !== "not-due",
+      },
+    );
+    expect(Object.fromEntries(reads)).toEqual({
+      "ok-ident": 2,
+      "ok-no-ident": 1,
+      "not-due": 1,
+      paced: 1,
+      "paced-alias": 1,
+    });
+    expect(f.state.prepaidCalls).toEqual([]);
+    const byId = new Map(result.resources?.map((row) => [row.target.profile_id, row]));
+    expect(byId.get("ok-ident")?.claude_credit).toMatchObject({
+      payerId: expect.stringMatching(/^sha256:/),
+      spendingAllowed: true,
+      ordinarySpent: [],
+    });
+    expect(byId.get("ok-no-ident")?.claude_credit).toBeUndefined();
+
+    let token = "tok-before";
+    let swapReads = 0;
+    const swapped = await refreshClaudeOauthUsageQuota(
+      {
+        now: () => new Date(f.state.now + 1_000),
+        readCredential: async () => {
+          swapReads += 1;
+          return oauthCredential({ accessToken: token });
+        },
+        fetchUsage: async () => {
+          token = "tok-after";
+          return f.state.usage.get("ok-ident");
+        },
+      },
+      { foreground: false, target: target("ok-ident") },
+    );
+    expect(swapReads).toBe(2);
+    expect(swapped.snapshots).toHaveLength(1);
+    expect(swapped.resources?.[0]?.claude_credit).toBeUndefined();
   });
 });

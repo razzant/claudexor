@@ -211,6 +211,20 @@ export async function executeModelOperation(
     if ("routing" in result && result.routing && params.captureRoutingEvidence === true)
       evidence.routing = result.routing;
     evidence.usage = result.usage;
+    if (evidence.dispatch.creditAdmission?.harnessId === "claude") {
+      // Claude's list price remains a valuation, including in the response
+      // resource. The admission is metered but carries no debit receipt.
+      result.cost = {
+        ...result.cost,
+        billing: "metered",
+        processing: {
+          kind: "paid_credits",
+          source: "native-account-credits",
+          nativeMode: null,
+          debit: "unobserved",
+        },
+      };
+    }
     evidence.cost = result.cost;
     // Before publication: GET bytes, digest, receipt and detail carry one problem.
     result.problem = withRequestedModel(result.problem, requestedModel);

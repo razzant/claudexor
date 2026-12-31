@@ -1,5 +1,87 @@
 import { z } from "zod/v3";
-import { Id, NonBlankString } from "./primitives.js";
+import type { QuotaConstraint } from "./quota.js";
+import { ContentHash, Id, IsoTimestamp, NonBlankString } from "./primitives.js";
+
+/** Managed login transports with an explicit, request-scoped credit gate. */
+export const NATIVE_CREDIT_HARNESSES: readonly string[] = ["codex", "claude"];
+
+/** Only explicit provider codes extend a member's refusal to other Claude logins. */
+export function isClaudeOrganizationSpendingDenial(code: unknown): boolean {
+  return (
+    code === "org_level_disabled" ||
+    code === "org_level_disabled_until" ||
+    code === "org_spend_limit_reached" ||
+    code === "insufficient_credits"
+  );
+}
+
+/** Ordinary account-wide Claude windows, also measured in stream notifications. */
+export function ordinaryClaudeWindow(window: QuotaConstraint): boolean {
+  return (
+    ((window.id === "five_hour" && window.window_seconds === 18000) ||
+      (window.id === "seven_day" && window.window_seconds === 604800)) &&
+    !window.applies_to_models?.length &&
+    !window.applies_to_model_prefixes?.length &&
+    !window.applies_to_request_kinds?.length &&
+    !window.cooldown_until
+  );
+}
+
+/** Context suffixes do not change the model family billed by Claude. */
+export function claudeModelBase(model?: string | null): string | null {
+  return model?.replace(/\[1m\]$/i, "") || null;
+}
+
+/** Only recognized included families can be considered for paid continuation.
+ * Arbitrary selectors require the account's own catalog resolution first. */
+export function claudeCreditFamily(model?: string | null) {
+  const name = claudeModelBase(model);
+  return ["opus", "sonnet", "haiku", "fable"].find(
+    (family) => name === family || name?.startsWith("claude-" + family + "-"),
+  );
+}
+
+/** A matching Fable allowance must be dated by the provider. A Team
+ * label alone says nothing about the seat's entitlement. */
+export function includedClaudeFableWindow(
+  window: QuotaConstraint,
+  plan: string | null,
+  model?: string | null,
+) {
+  return (
+    (plan === "max" || plan === "ultra" || plan === "team") &&
+    claudeCreditFamily(model) === "fable" &&
+    window.resets_at !== null &&
+    window.id === "weekly_scoped:Fable" &&
+    window.window_seconds === 604800 &&
+    window.applies_to_models?.length === 1 &&
+    window.applies_to_models[0] === "fable" &&
+    window.applies_to_model_prefixes?.length === 1 &&
+    window.applies_to_model_prefixes[0] === "claude-fable-" &&
+    !window.applies_to_request_kinds?.length &&
+    !window.cooldown_until
+  );
+}
+
+/** Private observation carried only inside one refresh batch. Not part of
+ * quota/resource snapshots, the event journal or an external contract. */
+const digest = ContentHash.regex(/^sha256:[a-f0-9]{64}$/);
+export const ClaudeCreditPoll = z
+  .object({
+    payerId: digest,
+    organizationId: digest,
+    registration: digest,
+    observedAt: IsoTimestamp,
+    prepaidAt: IsoTimestamp.nullable(),
+    spendingAllowed: z.boolean(),
+    organizationBlocked: z.boolean(),
+    // Evidence before the display codec clamps percentages to [0, 100].
+    ordinarySpent: z.array(z.enum(["five_hour", "seven_day"])),
+    fableWeek: z.enum(["started", "spent"]).nullable(),
+    scopedDenial: z.boolean(),
+  })
+  .strict();
+export type ClaudeCreditPoll = z.infer<typeof ClaudeCreditPoll>;
 
 /** Account-credit consent is scoped per client application sharing one trusted
  * engine bearer (`claudexor`, or an installation's own slug). This separates
@@ -12,9 +94,9 @@ export const AccountCreditClient = z
   .describe("Client slug the credit consent belongs to (e.g. claudexor, ouroboros).");
 
 /** How an account can continue after its included usage is exhausted.
- * `native_credits`: the program's own login admits a purchased-credit
- * continuation. `provider_managed`: billed by the provider outside the
- * engine; information and a settings link only, never an engine admission. */
+ * `native_credits`: the program's own login admits a paid continuation
+ * (Codex credits or Claude Extra usage). `provider_managed` remains
+ * available to describe provider-only billing on older engines. */
 export const AccountCreditMode = z
   .enum(["native_credits", "provider_managed"])
   .describe("How an account may continue after included usage is exhausted.");

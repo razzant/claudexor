@@ -20,7 +20,6 @@ import {
 } from "@claudexor/harness-claude";
 import {
   emptyResourceFacet,
-  type AccountResourceObservation,
   type QuotaAbsence,
   type QuotaSnapshot,
   type QuotaSubject,
@@ -34,8 +33,12 @@ import {
   type QuotaDiagnosticSink,
   type QuotaRefreshDiagnostic,
 } from "./quota-refresh-diagnostics.js";
-
 import { claudeResourceHeaders } from "./claude-resource-transport.js";
+import {
+  beginClaudeCreditPoll,
+  claudePollEvidence,
+  unchangedClaudePoll,
+} from "./claude-credit-poll.js";
 import { observeClaudeAccountResources } from "./claude-resource-source.js";
 
 const SOURCE = "claude_oauth_usage" as const;
@@ -45,24 +48,20 @@ const SOURCE = "claude_oauth_usage" as const;
  * serial refresh cycle. Claude Code owns renewal and persistence; diagnostics contain only
  * expiry/presence and physical operation receipts, never credentials. */
 
-/** A vendor rejection remembered per PRESENTED token (INV-146: the token's
- * hash, never the token; process memory only; never persisted or logged).
- * Re-presenting a proven rejection needlessly uses endpoint capacity. Usage
- * reads have returned one-hour Retry-After pauses, whose vendor-lane floor
- * also delays healthy siblings; that is not a measured global request budget.
- * So a
- * background cycle re-states the typed `auth_revoked` absence for a
- * remembered token WITHOUT an HTTP request — the same doctrine as the codex
- * source's logged-out precheck — until the token bytes change (any re-login,
- * daemon-side or external), a daemon-side credential change clears the
- * memory (`forgetClaudeOauthRejections`), an explicit foreground refresh
- * re-asks, or the safety TTL below elapses (bounds a spurious vendor 401) —
- * and then ONE remembered token is re-verified per cycle, never all at once:
- * N dead tokens expiring together must not become an N-request burst, the
- * very storm the memory exists to prevent. The memory is bounded by recent
- * rejection churn: each cycle releases the oldest expired entry whether or
- * not its token is still presented, so an entry lives at most the TTL plus
- * one cycle per older expired sibling. */
+/** A vendor rejection remembered per PRESENTED token (INV-146: the token's hash, never the
+ * token; process memory only; never persisted or logged). Re-presenting a proven rejection
+ * needlessly uses endpoint capacity. Usage reads have returned one-hour Retry-After pauses,
+ * whose vendor-lane floor also delays healthy siblings; that is not a measured global request
+ * budget. So a background cycle re-states the typed `auth_revoked` absence for a remembered
+ * token WITHOUT an HTTP request — the same doctrine as the codex source's logged-out precheck —
+ * until the token bytes change (any re-login, daemon-side or external), a daemon-side credential
+ * change clears the memory (`forgetClaudeOauthRejections`), an explicit foreground refresh
+ * re-asks, or the safety TTL below elapses (bounds a spurious vendor 401) — and then ONE
+ * remembered token is re-verified per cycle, never all at once: N dead tokens expiring together
+ * must not become an N-request burst, the very storm the memory exists to prevent. The memory is
+ * bounded by recent rejection churn: each cycle releases the oldest expired entry whether or not
+ * its token is still presented, so an entry lives at most the TTL plus one cycle per older
+ * expired sibling. */
 const REVOKED_TOKEN_REPROBE_MS = 6 * 60 * 60_000;
 const rejectedTokens = new Map<string, number>();
 /** Bumped by every forget: a cycle that started before a credential change
@@ -166,19 +165,16 @@ function claudeOauthAbsence(
   };
 }
 
-/** One subject per logged-in config dir: the default native dir (subject null)
- * plus every enabled claude config_dir_login profile (subject = profile_id).
- * The PRIMARY claude source (release cut V11a) — it owns the claude subject
- * universe, so every candidate resolves to a snapshot OR a typed absence:
- * a null credential is not_logged_in (on macOS the keychain read cannot tell
- * a missing item from an unavailable keychain, so its detail states both; off
- * macOS a missing credential file IS the vendor's logged-out state), a store
- * read fault is the tagged reason it carries, an expired refreshable token is
- * automatically refreshed by Claude Code without inference, and a fetch
- * refusal is refresh_failed unless a known-fresh credential is explicitly rejected.
- * A remembered rejection is re-stated without re-presenting the token on
- * background cycles (see `rejectedTokens`); a foreground cycle re-asks unless
- * its poll floor remains active.
+/** One subject per logged-in config dir: the default native dir (subject null) plus every enabled
+ * claude config_dir_login profile (subject = profile_id). The PRIMARY claude source (release cut
+ * V11a) — it owns the claude subject universe, so every candidate resolves to a snapshot OR a
+ * typed absence: a null credential is not_logged_in (on macOS the keychain read cannot tell a
+ * missing item from an unavailable keychain, so its detail states both; off macOS a missing
+ * credential file IS the vendor's logged-out state), a store read fault is the tagged reason it
+ * carries, an expired refreshable token is automatically refreshed by Claude Code without
+ * inference, and a fetch refusal is refresh_failed unless a known-fresh credential is explicitly
+ * rejected. A remembered rejection is re-stated without re-presenting the token on background
+ * cycles (see `rejectedTokens`); a foreground cycle re-asks unless its poll floor remains active.
  * Absence is stated, never inferred. */
 export async function refreshClaudeOauthUsageQuota(
   deps: Partial<ClaudeOauthUsageDeps> = {},
@@ -215,12 +211,13 @@ export async function refreshClaudeOauthUsageQuota(
     platform === "darwin"
       ? "no OAuth credential in the keychain item (no login, or the keychain tool is unavailable)"
       : "no vendor credential file in the config dir (not logged in)";
-  // The retired null subject must not resurrect on refresh: a MIGRATED
-  // harness's former default store IS its auto-registered row, which the
-  // profile loop below covers — a null duplicate would re-create the retired
-  // subject every cycle and double-probe one credential (mirrors
-  // quotaSubjectUniverseFromConfig's use of the migration record).
-  const candidates: Array<{ subjectId: string | null; configDir: string }> =
+  // After migration the former default store is already a registered
+  // profile. A null subject would probe that credential twice.
+  const candidates: Array<{
+    subjectId: string | null;
+    configDir: string;
+    identity?: ReturnType<typeof beginClaudeCreditPoll>;
+  }> =
     !cycle?.target && readAccountsMigrationFile()["claude"] === undefined
       ? [{ subjectId: null, configDir: defaultNativeClaudeConfigDir() }]
       : [];
@@ -236,6 +233,7 @@ export async function refreshClaudeOauthUsageQuota(
     try {
       candidates.push({
         subjectId: profile.profile_id,
+        identity: beginClaudeCreditPoll(profile),
         configDir: canonicalProfileConfigDir(profile.isolation_locator),
       });
     } catch {
@@ -243,7 +241,7 @@ export async function refreshClaudeOauthUsageQuota(
     }
   }
   const snapshots: QuotaSnapshot[] = [];
-  const resources: AccountResourceObservation[] = [];
+  const resources: NonNullable<QuotaRefreshResult["resources"]> = [];
   const absences: QuotaAbsence[] = [];
   // Read all current identities before the serial HTTP pass so token-identical
   // aliases inherit a saved floor regardless of profile order after restart.
@@ -466,31 +464,48 @@ export async function refreshClaudeOauthUsageQuota(
       const requestStartedAt = now();
       const usage = await fetchUsage(credential.accessToken);
       rejectedTokens.delete(tokenKey);
+      const credit = claudePollEvidence(candidate.identity, usage, requestStartedAt);
+      let row: NonNullable<QuotaRefreshResult["resources"]>[number] | undefined;
+      let proof: typeof credit;
       if (candidate.subjectId !== null) {
-        resources.push(
-          await observeClaudeAccountResources({
-            usage,
-            profileId: candidate.subjectId,
-            configDir: candidate.configDir,
-            accessToken: credential.accessToken,
-            requestStartedAt,
-            deps,
-            cycle,
-            now,
-            onRateLimited: () => throttledTokens.add(tokenKey),
-            readNativeVersion,
-          }),
+        const { subjectId: profileId, configDir } = candidate;
+        row = await observeClaudeAccountResources({
+          usage,
+          credit,
+          profileId,
+          configDir,
+          accessToken: credential.accessToken,
+          requestStartedAt,
+          deps,
+          cycle,
+          now,
+          onRateLimited: () => throttledTokens.add(tokenKey),
+          readNativeVersion,
+        });
+        proof = await unchangedClaudePoll(configDir, credit, credential, () =>
+          readCredential(configDir, platform),
         );
       }
-
       const unknown: string[] = [];
-      const snapshot = parseClaudeOauthUsage(
-        usage,
-        candidate.subjectId,
-        credential.subscriptionType,
-        requestStartedAt,
-        (window) => unknown.push(unknownQuotaScopeReason(window)),
-      );
+      let scopedDenial = false;
+      let snapshot: QuotaSnapshot | null;
+      try {
+        snapshot = parseClaudeOauthUsage(
+          usage,
+          candidate.subjectId,
+          credential.subscriptionType,
+          requestStartedAt,
+          (window) => {
+            unknown.push(unknownQuotaScopeReason(window));
+            if (window.used_ratio >= 1) scopedDenial = true;
+          },
+        );
+      } finally {
+        if (row) {
+          const claude_credit = proof && Object.freeze({ ...proof, scopedDenial });
+          resources.push(claude_credit ? { ...row, claude_credit } : row);
+        }
+      }
       // An unnamed scoped limit stays observed evidence here, never an
       // account-wide window, including when no known window made a snapshot.
       report(candidate.subjectId, {
@@ -501,9 +516,7 @@ export async function refreshClaudeOauthUsageQuota(
       });
       if (snapshot) snapshots.push(snapshot);
       else
-        // BACKLOG Q-a (v3.0.3 S8): an HTTP 200 whose body parses to no quota
-        // windows must yield a typed absence, never silent nothing — the
-        // registry needs the observation to back off instead of re-polling.
+        // A 200 without windows needs a typed absence to back off polling.
         absences.push(
           claudeOauthAbsence(
             candidate.subjectId,
@@ -515,12 +528,9 @@ export async function refreshClaudeOauthUsageQuota(
           ),
         );
     } catch (error) {
-      // The fetch path carries typed reasons for a rejected presented token
-      // (auth_revoked) and a throttled poll (rate_limited, with the vendor's
-      // Retry-After floor when known). A refreshable credential whose freshness
-      // cannot be proven at rejection time waits for Claude Code's vendor-owned
-      // refresh instead of condemning the row. Anything untagged stays an
-      // undiagnosed refresh failure.
+      // Fetch carries typed reasons for a rejected token (auth_revoked) and a throttled poll
+      // (rate_limited, with Retry-After when known). A refreshable credential without proven
+      // freshness waits for Claude Code's refresh; anything untagged stays refresh_failed.
       const tagged = (error as { quotaAbsenceReason?: QuotaAbsence["reason"] })?.quotaAbsenceReason;
       const retryAfterMs = (error as { retryAfterMs?: number | null })?.retryAfterMs;
       const observedAt = now();
@@ -575,7 +585,11 @@ export async function refreshClaudeOauthUsageQuota(
       target: { harness: "claude", profile_id: id },
       spending: failed,
       resets: failed,
-      ...(cycle?.foreground ? { balances: failed } : {}),
+      ...(cycle?.foreground ||
+      absence.reason === "auth_revoked" ||
+      absence.reason === "not_logged_in"
+        ? { balances: failed }
+        : {}),
     });
   }
   return { snapshots, absences, resources };

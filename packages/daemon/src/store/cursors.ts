@@ -1,5 +1,6 @@
 import type { ControlJournalEvent } from "@claudexor/schema";
 import { POLICY_POLL } from "../account-policy-polls.js";
+import { CLAUDE_ORGANIZATION_DENIALS } from "../claude-credit-bindings.js";
 import { BlobFiles } from "./blob-files.js";
 import { StoreError } from "./errors.js";
 import { currentGeneration, type PartitionGeneration } from "./partitions.js";
@@ -160,9 +161,11 @@ export function readJournalEventPage(
       partition,
       type: row.type,
       observedAt: row.time,
-      // Keep the cursor, but the allowance binding belongs only to the
-      // internal projection. SSE clients read policy via the negotiated pool.
-      payload: row.type === POLICY_POLL ? null : readStoredEventPayload(row, blobs),
+      // Allowance and organization bindings stay private. SSE keeps the cursor.
+      payload:
+        row.type === POLICY_POLL || row.type === CLAUDE_ORGANIZATION_DENIALS
+          ? null
+          : readStoredEventPayload(row, blobs),
     })),
     position: encodeJournalCursor(partition, generation.epoch, lastSeq),
     through: encodeJournalCursor(partition, generation.epoch, throughSeq),
