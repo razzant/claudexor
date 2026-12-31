@@ -11,6 +11,7 @@ import type {
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import type { AttemptTelemetry, TransientFailureObservation } from "./attemptTelemetry.js";
 import type { ContinuityDisclosureResult } from "./continuity.js";
+import type { AccountRules } from "./account-policy.js";
 import type { ModelGovernedRoute } from "./modelGovernance.js";
 import type { RoutedAdapter } from "./orchestrator.js";
 import type { ProfilePolicy, rotateSpecOnTypedLimit } from "./credential-profile-rotation.js";
@@ -73,6 +74,8 @@ export interface InRunContinuityDeps {
    * samples it once, after its readiness probes, so a reset or replacement
    * observed after this attempt began still reaches the decision. */
   quotaSnapshots: () => readonly QuotaSnapshot[];
+  /** The owner's rules for this harness's accounts at that same moment; absent = none. */
+  accountRules?: () => AccountRules;
   retryPolicy: TransientRetryPolicy;
   pinned: boolean;
   defaultRouteWasVendorNative: boolean;

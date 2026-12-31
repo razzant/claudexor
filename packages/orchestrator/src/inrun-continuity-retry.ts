@@ -1,5 +1,11 @@
 /** Carrier-neutral retry specs. A fresh replay and a carried try use different evidence gates. */
-import { HarnessRunSpec as HarnessRunSpecSchema, type ResumableCause } from "@claudexor/schema";
+import {
+  HarnessRunSpec as HarnessRunSpecSchema,
+  type CredentialProfile,
+  type HarnessEvent,
+  type ResumableCause,
+} from "@claudexor/schema";
+import { carrySelectedLogin, type LimitedAccount } from "./account-policy.js";
 import { emitTransientRetryPlan } from "./laneStreamEvents.js";
 import { transientRetryDelayMs } from "./runSupport.js";
 import { replayed } from "./inrun-continuity-answers.js";
@@ -9,6 +15,58 @@ import { nonRotatingTypedLimitError } from "./quota-refusal-scope.js";
 import { endingRefusal, retrySignal } from "./transientClassify.js";
 import { noteRefusedBeforeProgress } from "./pre-progress-refusal.js";
 import { inRunRotationArgs } from "./rotation-predicate.js";
+
+export function rateLimitEvidence(
+  limit: NonNullable<HarnessEvent["rate_limit"]>,
+): LimitEvidenceState {
+  return {
+    resetsAt: limit.resets_at ?? null,
+    retryDelayMs: limit.retry_delay_ms ?? null,
+    constraintId: limit.constraint_id ?? null,
+    reopening: limit.reopening ?? null,
+  };
+}
+
+/** Snapshot the try's confirmed shared-limit identity at observation time, before any await. */
+export function captureTryLimit(
+  deps: Pick<InRunContinuityDeps, "accountRules">,
+  profile: CredentialProfile | null | undefined,
+  existing?: LimitedAccount | null,
+): LimitedAccount | null {
+  if (!profile) return null;
+  const rules = deps.accountRules?.();
+  if (existing) {
+    rules?.confirmLimit(existing);
+    return existing;
+  }
+  return rules?.limitSnapshot(profile) ?? { profile };
+}
+
+/** Refresh a try's pending typed-limit snapshot synchronously before afterTry awaits. */
+export function refreshTryLimit(
+  deps: Pick<InRunContinuityDeps, "accountRules">,
+  settled: TryFacts,
+  retired: boolean,
+  existing: LimitedAccount | null,
+): LimitedAccount | null {
+  return settled.sawTypedLimit && !retired
+    ? captureTryLimit(deps, settled.runSpec.credential_profile, existing)
+    : existing;
+}
+
+/** Commit a confirmed typed-limit identity into the attempt's shared-limit set before awaits. */
+export function commitTryLimit(
+  deps: Pick<InRunContinuityDeps, "accountRules">,
+  facts: TryFacts,
+  captured: LimitedAccount | null,
+): void {
+  const profile = facts.runSpec.credential_profile;
+  if (!facts.sawTypedLimit || !profile) return;
+  const limited = (facts.telemetry.limitedProfiles ??= new Set());
+  const rules = deps.accountRules?.();
+  if (rules) rules.recordLimited(limited, profile, captured);
+  else limited.add(captured ?? { profile });
+}
 
 export function noteStoppedTry(deps: InRunContinuityDeps, facts: TryFacts): void {
   if (deps.rotationEnabled && !facts.telemetry.contextExhausted)
@@ -100,6 +158,7 @@ export async function legacyTransientRetry(
     resume_session_id: facts.runSpec.resume_session_id ?? null,
     extra: { ...facts.runSpec.extra },
   });
+  carrySelectedLogin(spec.credential_profile, facts.runSpec.credential_profile);
   return { kind: "continue", spec: await replayed(deps, spec), delayMs };
 }
 
@@ -114,6 +173,7 @@ export function transportRetry(
     session_id: deps.newSessionId(),
     extra: { ...facts.runSpec.extra },
   });
+  carrySelectedLogin(spec.credential_profile, facts.runSpec.credential_profile);
   const delayMs = transientRetryDelayMs(
     retrySignal(facts.newTransients)?.retryDelayMs ?? limit?.retryDelayMs ?? null,
     deps.retryPolicy,

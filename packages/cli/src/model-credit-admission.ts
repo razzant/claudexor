@@ -5,6 +5,7 @@ import type {
   CreditAdmission,
   CreditApproval,
   GlobalConfig,
+  ModelAccountChoice,
   ModelRoute,
 } from "@claudexor/schema";
 import type { ModelAccountJudgement } from "./model-account-admission.js";
@@ -12,14 +13,17 @@ import { creditForProfile } from "./credit-admission.js";
 import { modelError } from "./model-service-refusals.js";
 
 /** Current consent and paired quota/balance evidence, scoped to this request.
- * This callback is tried only by the shared resolver's credit tier. */
+ * Only an explicit pin may use a manual profile. Auto, even with a
+ * preferred account, still goes through the shared resolver's credit tier. */
 export function modelCreditFor(
   approval: CreditApproval | undefined,
   registry: () => QuotaRegistry,
   config: () => GlobalConfig,
+  pin: Extract<ModelAccountChoice, { mode: "pin" }> | null,
 ): Parameters<typeof resolveAccountForRun>[0]["creditAdmission"] {
   return approval
-    ? (profile, model) => creditForProfile(registry(), approval, profile, model, config())
+    ? (profile, model) =>
+        creditForProfile(registry(), approval, profile, model, config(), pin?.profileId)
     : undefined;
 }
 

@@ -5,19 +5,63 @@
  * INSUFFICIENT_EVIDENCE findings) never reads as a pass.
  */
 import { readFileSync } from "node:fs";
-import { Orchestrator } from "@claudexor/orchestrator";
+import { loadConfigCached } from "@claudexor/config";
+import { reviewQuotaReader } from "@claudexor/daemon";
+import { AccountRules, Orchestrator, accountPoolRows } from "@claudexor/orchestrator";
+import { noProjectRepoRoot } from "@claudexor/util";
 import { isBlocking, type ControlReviewerPanelEntry } from "@claudexor/schema";
 import { parseReviewerPanelFlags } from "./run-options.js";
 import { type ParsedArgs, flagStr, flagValues } from "./args.js";
 import { print, printJson, printUsageError } from "./cli-io.js";
 import { renderCliFailure } from "./cli-error.js";
 import { buildRegistry } from "./registry.js";
+import { WEEKLY_ORDER_HARNESSES } from "./settings-service.js";
 
 function panelFlags(args: ParsedArgs): ControlReviewerPanelEntry[] | undefined {
   return parseReviewerPanelFlags(
     flagValues(args, "reviewer-panel"),
     flagValues(args, "reviewer-panel-json"),
   );
+}
+
+/** A rule or another Codex login can appear while the panel prepares a seat.
+ * Decide whether to read retained facts at each admission, including dispatch. */
+function currentReviewPolicy() {
+  const { harnesses, credential_profiles } = loadConfigCached(noProjectRepoRoot()).global;
+  const optedIn = new Set(
+    Object.keys(harnesses).filter((id) => {
+      const policy = harnesses[id]?.profile_policy;
+      return (
+        (policy?.accounts && Object.keys(policy.accounts).length > 0) ||
+        policy?.skip_extra_usage ||
+        policy?.prioritize_expiring_bonus ||
+        (policy?.order === "weekly_reset_first" && WEEKLY_ORDER_HARNESSES.has(id))
+      );
+    }),
+  );
+  const codex = accountPoolRows(credential_profiles, "codex");
+  return { optedIn, codex, active: optedIn.size > 0 || codex.length >= 2 };
+}
+
+export async function reviewQuota() {
+  const read = await reviewQuotaReader();
+  return {
+    accountFacts: () => (currentReviewPolicy().active ? (read()?.accountFacts ?? []) : []),
+    quotaSnapshots: () => {
+      const { optedIn, codex, active } = currentReviewPolicy();
+      if (!active) return [];
+      const admission = read();
+      if (!admission) return [];
+      const { snapshots, accountFacts = [] } = admission;
+      // Without a saved rule only a proven shared allowance needs the new gate.
+      const rules = new AccountRules({ registry: codex, harnessId: "codex", facts: accountFacts });
+      return snapshots.filter(
+        ({ subject }) =>
+          optedIn.has(subject.harness) ||
+          (subject.harness === "codex" && rules.of(subject.subject_id ?? "").sharedWith.length > 0),
+      );
+    },
+  };
 }
 
 /** The retired single-lane sealed-delta review (#257) stays a known flag only
@@ -74,6 +118,7 @@ export async function reviewCommand(args: ParsedArgs, json: boolean): Promise<nu
     const orch = new Orchestrator({
       registry: buildRegistry(),
       reviewerPanel: panelFlags(args),
+      ...(await reviewQuota()),
     });
     const result = await orch.reviewDiff({
       repoRoot: process.cwd(),

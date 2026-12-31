@@ -126,7 +126,7 @@ export class SqlEventLedger implements EventLedger {
   }
 
   records<T = unknown>(afterSeq: number, types: readonly string[]): StoreEvent<T>[] {
-    return this.readRows(afterSeq, types);
+    return readEventRows(this.store, this.blobs, this.generation, afterSeq, types);
   }
 
   /** Addressed setup history uses the stable saved group, never the log group
@@ -136,45 +136,49 @@ export class SqlEventLedger implements EventLedger {
     afterSeq: number,
     types: readonly string[],
   ): StoreEvent<T>[] {
-    return this.readRows(afterSeq, types, groupKey);
-  }
-
-  private readRows<T>(
-    afterSeq: number,
-    types: readonly string[],
-    groupKey?: string,
-  ): StoreEvent<T>[] {
-    if (types.length === 0) return [];
-    const rows = this.store
-      .prepare(
-        // Named, because the planner prefers the primary key once several types are asked for
-        // in `seq` order, and so reads the partition's whole history for a few rows.
-        `SELECT seq, time, type, payload, payload_sha FROM event INDEXED BY ${groupKey === undefined ? "event_type" : "event_group"}
-         WHERE pid = ? AND seq > ? AND type IN (${types.map(() => "?").join(",")})${groupKey === undefined ? "" : " AND group_key = ?"} ORDER BY seq`,
-      )
-      .all(
-        this.generation.pid,
-        afterSeq,
-        ...types,
-        ...(groupKey === undefined ? [] : [groupKey]),
-      ) as Array<{
-      seq: number | bigint;
-      time: string;
-      type: string;
-      payload: Uint8Array;
-      payload_sha: string | null;
-    }>;
-    return rows.map((row) => ({
-      partition: this.generation.name,
-      epoch: this.generation.epoch,
-      seq: Number(row.seq),
-      time: row.time,
-      type: row.type,
-      payload: readStoredEventPayload(row, this.blobs) as T,
-    }));
+    return readEventRows(this.store, this.blobs, this.generation, afterSeq, types, groupKey);
   }
 
   cursorFor(record: Pick<StoreEvent, "partition" | "epoch" | "seq">): string {
     return encodeJournalCursor(record.partition, record.epoch, record.seq);
   }
+}
+
+/** The same addressed decoder serves live ledgers and read-only replay. */
+export function readEventRows<T>(
+  store: Pick<EngineStore, "prepare">,
+  blobs: Pick<BlobFiles, "read">,
+  generation: SqlEventLedger["generation"],
+  afterSeq: number,
+  types: readonly string[],
+  groupKey?: string,
+): StoreEvent<T>[] {
+  if (types.length === 0) return [];
+  const rows = store
+    .prepare(
+      // Named, because the planner prefers the primary key once several types are asked for
+      // in `seq` order, and so reads the partition's whole history for a few rows.
+      `SELECT seq, time, type, payload, payload_sha FROM event INDEXED BY ${groupKey === undefined ? "event_type" : "event_group"}
+         WHERE pid = ? AND seq > ? AND type IN (${types.map(() => "?").join(",")})${groupKey === undefined ? "" : " AND group_key = ?"} ORDER BY seq`,
+    )
+    .all(
+      generation.pid,
+      afterSeq,
+      ...types,
+      ...(groupKey === undefined ? [] : [groupKey]),
+    ) as Array<{
+    seq: number | bigint;
+    time: string;
+    type: string;
+    payload: Uint8Array;
+    payload_sha: string | null;
+  }>;
+  return rows.map((row) => ({
+    partition: generation.name,
+    epoch: generation.epoch,
+    seq: Number(row.seq),
+    time: row.time,
+    type: row.type,
+    payload: readStoredEventPayload(row, blobs) as T,
+  }));
 }

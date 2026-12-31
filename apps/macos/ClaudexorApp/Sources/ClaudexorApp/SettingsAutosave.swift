@@ -131,6 +131,8 @@ enum HarnessSettingsLane: String, CaseIterable, Hashable, Sendable {
     case toolsDeny
     case fallbackModel
     case profileOrder
+    case prioritizeExpiringBonus
+    case skipExtraUsage
 }
 
 struct HarnessSettingsScopeKey: Hashable, Sendable {
@@ -158,6 +160,8 @@ enum HarnessSettingsEdit: Equatable, Sendable {
     case toolsDeny(String)
     case fallbackModel(String)
     case profileOrder(String)
+    case prioritizeExpiringBonus(Bool)
+    case skipExtraUsage(Bool)
 
     func validation(harnessID: String) -> SettingsEditValidation {
         let patch: HarnessSettingsPatch
@@ -181,6 +185,10 @@ enum HarnessSettingsEdit: Equatable, Sendable {
             patch = HarnessSettingsPatch(fallbackModel: .some(Self.trimmedOrNil(value)))
         case .profileOrder(let value):
             patch = HarnessSettingsPatch(profileOrder: value)
+        case .prioritizeExpiringBonus(let value):
+            patch = HarnessSettingsPatch(prioritizeExpiringBonus: value)
+        case .skipExtraUsage(let value):
+            patch = HarnessSettingsPatch(skipExtraUsage: value)
         }
         return .valid(SettingsUpdateRequest(harnesses: [harnessID: patch]))
     }
@@ -206,6 +214,8 @@ struct HarnessSettingsDraft: Equatable, Sendable {
     var toolsAllowDraft: String
     var toolsDenyDraft: String
     var profileOrder: String
+    var prioritizeExpiringBonus: Bool
+    var skipExtraUsage: Bool
 
     static let defaults = Self(
         enabled: true,
@@ -215,7 +225,9 @@ struct HarnessSettingsDraft: Equatable, Sendable {
         fallbackDraft: "",
         toolsAllowDraft: "",
         toolsDenyDraft: "",
-        profileOrder: "default"
+        profileOrder: "default",
+        prioritizeExpiringBonus: false,
+        skipExtraUsage: false
     )
 
     static func from(_ settings: HarnessSettings?) -> Self {
@@ -228,7 +240,9 @@ struct HarnessSettingsDraft: Equatable, Sendable {
             fallbackDraft: settings.fallbackModel ?? "",
             toolsAllowDraft: settings.toolsAllow.joined(separator: ", "),
             toolsDenyDraft: settings.toolsDeny.joined(separator: ", "),
-            profileOrder: settings.profileOrder ?? "default"
+            profileOrder: settings.profileOrder ?? "default",
+            prioritizeExpiringBonus: settings.prioritizeExpiringBonus ?? false,
+            skipExtraUsage: settings.skipExtraUsage ?? false
         )
     }
 
@@ -251,6 +265,10 @@ struct HarnessSettingsDraft: Equatable, Sendable {
                 fallbackDraft = incoming.fallbackDraft
             case .profileOrder:
                 profileOrder = incoming.profileOrder
+            case .prioritizeExpiringBonus:
+                prioritizeExpiringBonus = incoming.prioritizeExpiringBonus
+            case .skipExtraUsage:
+                skipExtraUsage = incoming.skipExtraUsage
             }
         }
     }
@@ -275,6 +293,10 @@ struct HarnessSettingsDraft: Equatable, Sendable {
             .fallbackModel(fallbackDraft)
         case .profileOrder:
             .profileOrder(profileOrder)
+        case .prioritizeExpiringBonus:
+            .prioritizeExpiringBonus(prioritizeExpiringBonus)
+        case .skipExtraUsage:
+            .skipExtraUsage(skipExtraUsage)
         }
     }
 }

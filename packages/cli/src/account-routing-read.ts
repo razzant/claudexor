@@ -96,9 +96,58 @@ export function routingEvidenceLines(
   ];
 }
 
+/** What the engine says of choosing this account by itself (INV-135): the rules in force
+ * with the facts they read, why it is skipped now, and a warning when it spends another
+ * row's allowance. An account with nothing set or known, and an engine that reports no
+ * policy, add nothing. */
+export function accountPolicyLines(
+  pools: readonly ControlHarnessAccountPool[],
+  harnessId: string,
+  profileId: string,
+): string[] {
+  const policy = pools.find((pool) => pool.harness_id === harnessId)?.policy;
+  const rule = policy?.accounts.find((account) => account.profile_id === profileId);
+  if (!policy || !rule) return [];
+  const extra = rule.extra_usage_enabled;
+  const facts = [
+    rule.role === "auto" ? "" : `${rule.role} account`,
+    rule.weekly_keep_percent > 0 ? `keeps ${rule.weekly_keep_percent}% of its week` : "",
+    rule.bonus_expires_at ? `bonus reset expires ${rule.bonus_expires_at}` : "",
+    extra ? "paid extra usage on" : "",
+    extra === null && policy.skip_extra_usage ? "paid extra usage unknown" : "",
+    rule.excluded_reason ? `skipped: ${rule.excluded_reason}` : "",
+  ].filter((fact) => fact !== "");
+  return [
+    ...(rule.shared_with.length > 0
+      ? [
+          `warning · same subscription limit as ${rule.shared_with.join(", ")}. The highest weekly reserve applies even if its account is disabled. Only enabled accounts set the role.`,
+        ]
+      : []),
+    ...(facts.length > 0 ? [`automatic choice · ${facts.join(" · ")}`] : []),
+  ];
+}
+
+/** Every note an Accounts listing prints under one account row. */
+export const accountNoteLines = (
+  read: RoutingEvidenceRead,
+  pools: readonly ControlHarnessAccountPool[],
+  { harness_id, profile_id }: { harness_id: string; profile_id: string },
+): string[] => [
+  ...accountPolicyLines(pools, harness_id, profile_id),
+  ...routingEvidenceLines(read, harness_id, profile_id),
+];
+
 /** How the text of an Accounts listing introduces a pool's `next_up`: the first
  * account for the configured default model, by the order the engine says it used
  * (INV-135). The default order and an engine that names none add nothing. */
-export function poolOrderLabel({ order }: Pick<ControlHarnessAccountPool, "order">): string {
-  return `pool order (default model${order && order !== "default" ? `, ${order}` : ""})`;
+export function poolOrderLabel({
+  order,
+  policy,
+}: Pick<ControlHarnessAccountPool, "order" | "policy">): string {
+  const applied = [
+    ...(order && order !== "default" ? [order] : []),
+    ...(policy?.prioritize_expiring_bonus ? ["prioritize_expiring_bonus"] : []),
+    ...(policy?.skip_extra_usage ? ["skip_extra_usage"] : []),
+  ];
+  return `pool order (${["default model", ...applied].join(", ")})`;
 }

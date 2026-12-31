@@ -7,6 +7,7 @@
 import {
   QUOTA_FRESHNESS_TTL_MS,
   REACTIVE_COOLDOWN_SOURCE,
+  USAGE_CONFIRMED_AT,
   isReopeningUnknownCooldownId,
   legacyV320QuotaSource,
   quotaWindowFreshness,
@@ -18,6 +19,7 @@ import {
   QuotaWindowObservation,
   type QuotaConstraint,
   type ControlQuotaFreshnessSnapshot,
+  type QuotaAdmissionSnapshot,
   type QuotaSnapshot,
   type QuotaSource,
 } from "@claudexor/schema";
@@ -36,7 +38,8 @@ export { reactiveCooldownSnapshot, type ReactiveCooldownReplacementScope };
 /** Freshness-annotated snapshots with expired (>24h) observations pruned.
  * An old observation whose constraint still EXTENDS into the future (a
  * weekly cooldown/reset seen once) is kept and stale-marked: pruning it
- * would hide a live cap from both the footer and the router's ledger.
+ * would hide a live cap from both the footer and the router's ledger. So is
+ * one whose figures the last usage poll confirmed: an unused week has no reset.
  * `age` is `staleAt` for display/demand; admission passes `observationStaleAt`
  * and judges each window's own reset at its decision (quotaWindowFreshness). */
 export function activeQuotaSnapshots(
@@ -68,9 +71,9 @@ function activeRawQuotaSnapshots(
 ): QuotaSnapshot[] {
   return snapshots
     .map((snapshot) => withoutExpiredScopedCooldowns(snapshot, now))
-    .filter((snapshot): snapshot is QuotaSnapshot => snapshot !== null)
+    .filter((snapshot): snapshot is QuotaAdmissionSnapshot => snapshot !== null)
     .filter((snapshot) => {
-      const observed = Date.parse(snapshot.observed_at);
+      const observed = Date.parse(snapshot[USAGE_CONFIRMED_AT] ?? snapshot.observed_at);
       if (!Number.isFinite(observed)) return false;
       if (now - observed <= MAX_SNAPSHOT_AGE_MS) return true;
       return snapshot.constraints.some((constraint) =>

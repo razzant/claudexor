@@ -1481,7 +1481,7 @@
                             "provider_window",
                             "provider_cooldown"
                           ],
-                          "description": "owner_reserve: usage reached the saved headroom_threshold below 100% while the provider reports quota left; provider_window: the provider reports the window spent; provider_cooldown: a provider rate-limit cooldown is in force."
+                          "description": "owner_reserve means usage reached the harness or account reserve, or a current reading could not confirm the account's weekly reserve (constraintId and usedRatio are null). provider_window means the provider reports a spent window. provider_cooldown means a provider rate-limit cooldown is in force."
                         },
                         "constraintId": {
                           "type": [
@@ -1508,7 +1508,7 @@
                             "number",
                             "null"
                           ],
-                          "description": "The headroom_threshold the decision applied, when it applied one."
+                          "description": "Usage ratio at the cutoff, or null if no threshold applied. This is the harness headroom_threshold or (100 - weekly_keep_percent) / 100 for an account's weekly reserve, even when weekly usage is unknown."
                         }
                       },
                       "required": [

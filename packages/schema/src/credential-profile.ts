@@ -2,7 +2,7 @@ import { z } from "zod/v3";
 import { namespacedSecretRefBase } from "@claudexor/util";
 import { Id, IsoTimestamp } from "./primitives.js";
 import { AuthAvailability, AuthVerification, CredentialRoute } from "./auth.js";
-import { ControlProfileOrder } from "./profile-policy.js";
+import { ControlAccountPoolPolicy, ControlProfileOrder } from "./profile-policy.js";
 
 /** Exact profile-policy problem vocabulary shared by mutation and admission
  * surfaces. ControlProblem remains open for unrelated domain errors. */
@@ -405,6 +405,7 @@ export const ControlHarnessAccountPool = z
   .object({
     harness_id: Id.describe("Harness family this pool verdict belongs to."),
     next_up: ControlPoolNextUp,
+    policy: ControlAccountPoolPolicy.optional(),
     order: ControlProfileOrder.optional().describe(
       "Account order `next_up` was picked by: the stored one, or default where this harness cannot apply it. Sent only to a request with `X-Claudexor-Account-Order: 1`; an answer without it says nothing about the order.",
     ),

@@ -23,6 +23,8 @@ public enum QuotaPresentation {
         public let usedRatio: Double?
         /// Vendor-reported reset only; an engine cooldown never fills it.
         public let resetsAt: String?
+        /// The window's length (604800 is the weekly one), nil when unreported.
+        public let windowSeconds: Double?
         /// This row's ACTIVE engine cooldown end (the engine's recheck of a
         /// model-scoped or image-only limit), nil when none, expired, equal to
         /// `resetsAt`, or account-wide text (that one is the group's badge).
@@ -168,6 +170,7 @@ public enum QuotaPresentation {
                         label: constraint.appliesToText ? constraint.label : "\(constraint.label) (images)",
                         usedRatio: constraint.usedRatio,
                         resetsAt: constraint.resetsAt,
+                        windowSeconds: constraint.windowSeconds,
                         cooldownUntil: rowCooldown,
                         appliesToModels: constraint.modelScope.isEmpty ? nil : constraint.modelScope,
                         appliesToText: constraint.appliesToText,

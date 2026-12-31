@@ -1,7 +1,19 @@
 import type { EventLedger } from "./store-contracts.js";
+import {
+  POLICY_POLL,
+  usagePollRow,
+  type AccountPolicyPolls,
+  type PolicyPoll,
+} from "./account-policy-polls.js";
+import type { CodexCreditBindings } from "./codex-credit-bindings.js";
+import type { QuotaRefreshResult, QuotaResourcePoll } from "./quota-poll-lanes.js";
 import { CODEX_INCLUDED_USAGE, type CodexIncludedUsage } from "./codex-included-usage.js";
 import { UNDATED_POLL, type UndatedPoll, type UndatedPolls } from "./undated-polls.js";
-import { RESOURCES_OBSERVED, WINDOW_SUPERSEDED } from "./quota-registry-replay.js";
+import {
+  RESOURCES_INVALIDATED,
+  RESOURCES_OBSERVED,
+  WINDOW_SUPERSEDED,
+} from "./quota-registry-replay.js";
 import { sha256 } from "@claudexor/util";
 import {
   activeQuotaSnapshots,
@@ -23,6 +35,7 @@ import {
   QuotaSnapshot as QuotaSnapshotSchema,
   emptyResourceFacet,
   observedResourceFacet,
+  withInheritedUnspecifiedModelScope,
   type AccountResourceObservation,
   type AccountResourceTarget,
   type AccountTarget,
@@ -173,6 +186,14 @@ export function resourceQuotaSnapshots(
   );
 }
 
+/** The admission read of the stored readings, with the times the weekly reserve alone reads. */
+export function quotaAdmissionRead(state: QuotaProjectionState, now: number): QuotaSnapshot[] {
+  const readings = state.policyPolls.confirm(state.snapshots.values(), now);
+  return withInheritedUnspecifiedModelScope(
+    resourceQuotaSnapshots(readings, state.resourceCutoffs, now, true),
+  );
+}
+
 /** The opt-in display read: evidence observed before an account reset is
  * historical for every window, exactly as for the aggregate snapshot. */
 export function quotaFreshnessRead(
@@ -275,9 +296,93 @@ export function writeAccountResourceSnapshot(
   journal: EventLedger,
   resources: Map<string, AccountResourceSnapshot>,
   snapshot: AccountResourceSnapshot,
+  policy: PolicyPoll[] = [],
 ): void {
-  journal.append(RESOURCES_OBSERVED, { version: 1, observation: snapshot });
+  const payload = { version: 1, observation: snapshot };
+  if (policy.length)
+    journal.appendBatch([
+      { type: RESOURCES_OBSERVED, payload },
+      ...policy.map((payload) => ({ type: POLICY_POLL, payload })),
+    ]);
+  else journal.append(RESOURCES_OBSERVED, payload);
   resources.set(resourceKey(snapshot.target), snapshot);
+}
+
+/** A late first poll can identify a reset payer. Preserve the association
+ * together with the cutoff, even if writing the historical readings fails. */
+export function fenceRefreshBatch(
+  journal: EventLedger,
+  polls: AccountPolicyPolls,
+  batch: Required<QuotaRefreshResult>,
+  now: number,
+  retire: (target: AccountTarget, at: string) => void,
+): void {
+  const aliases = polls.markHistorical(batch, now);
+  if (!aliases.length) return;
+  journal.appendBatch(
+    aliases.flatMap((mark) => [
+      { type: POLICY_POLL, payload: mark },
+      {
+        type: RESOURCES_INVALIDATED,
+        payload: { version: 1, target: mark.target, observed_at: mark.observed_at },
+      },
+    ]),
+  );
+  for (const mark of aliases) {
+    polls.set(mark);
+    retire(mark.target, mark.observed_at);
+  }
+}
+
+/** Pair facts within one validated source batch, before merging the
+ * independently aged spending and reset facets. */
+export function recordRefreshResources(
+  journal: EventLedger,
+  state: QuotaProjectionState,
+  credits: CodexCreditBindings,
+  batch: Required<QuotaRefreshResult>,
+  accepted: QuotaSnapshot[],
+  now: number,
+): void {
+  const primary = new Map<string, QuotaSnapshot>();
+  for (const poll of accepted) {
+    const row = usagePollRow(poll);
+    if (row) primary.set(resourceKey(row), poll);
+  }
+  const { resources, resourceCutoffs, policyPolls } = state;
+  const updates = (key: string, row: QuotaResourcePoll) =>
+    policyPolls.updates(
+      policyPolls.observation(
+        row,
+        primary.get(key),
+        batch.codexCreditPayers,
+        now,
+        resourceCutoffs.get(key),
+      ),
+      row.resets,
+    );
+  for (const observation of batch.resources) {
+    const key = resourceKey(observation.target);
+    const row = credits.projectBalance(observation, batch.codexCreditPayers);
+    const policy = updates(key, row);
+    writeAccountResourceSnapshot(
+      journal,
+      resources,
+      mergeResources(resources.get(key), row),
+      policy,
+    );
+    for (const mark of policy) policyPolls.set(mark);
+    credits.record(row, batch.codexCreditPayers, primary.get(key));
+    primary.delete(key);
+  }
+  // A verified poll can establish a common allowance even without a resource facet.
+  for (const [key, poll] of primary) {
+    const target = { harness: poll.subject.harness, profile_id: poll.subject.subject_id };
+    const policy = updates(key, { target });
+    if (!policy.length) continue;
+    journal.appendBatch(policy.map((payload) => ({ type: POLICY_POLL, payload })));
+    for (const mark of policy) policyPolls.set(mark);
+  }
 }
 
 export function recordAccountUsageEvent(
@@ -304,6 +409,7 @@ export function recordAccountUsageEvent(
 }
 
 export interface QuotaProjectionState {
+  policyPolls: AccountPolicyPolls;
   resources: Map<string, AccountResourceSnapshot>;
   resourceCutoffs: Map<string, string>;
   supersededWindows: Map<string, QuotaWindowSupersession>;
@@ -393,6 +499,7 @@ export function recordQuotaUpsert(
       incomingConstraintObservedAt,
     );
     undatedPolls.noteRepeat(snapshot, current, state.snapshots.values(), includedUsageDenied);
+    state.policyPolls.repeats.add(value);
     return true;
   }
   const undated = includedUsage ? undefined : undatedPolls.denial(snapshot, includedUsageDenied);
@@ -416,6 +523,7 @@ export function removeQuotaSubject(
   state: QuotaProjectionState,
 ): number {
   if (subjectId !== null) state.undatedPolls.delete({ harness, profile_id: subjectId });
+  if (subjectId !== null) state.policyPolls.delete({ harness, profile_id: subjectId });
   if (subjectId !== null && removeResources) {
     state.resources.delete(resourceKey({ harness, profile_id: subjectId }));
     state.resourceCutoffs.delete(resourceKey({ harness, profile_id: subjectId }));

@@ -32,6 +32,7 @@ import {
 } from "./claude-bridge.js";
 import { reachableFile } from "./fs-presence.js";
 import { git } from "./git.js";
+import { markedEntries } from "./git-snapshot.js";
 import { rawIgnoredAcceptedPaths } from "./raw-patch.js";
 
 export const ENVELOPE_CUSTODY_FILE = "continuation-custody.json";
@@ -283,7 +284,9 @@ export async function envelopeTreeChanged(
  * stashed or committed wrote one of its own, whatever the tree shows now. Where Git cannot compare
  * the tree with its base, because the repository it borrows from is gone, the copy answers for
  * itself: at its base commit, with no changed and no new file. A staged rename, copy or deletion
- * does not show there. Files the ignore rules hide do not count, as in the decision to keep the copy. */
+ * does not show there. Files the ignore rules hide do not count, as in the decision to keep the copy.
+ * Git never compares a file marked assume-unchanged or skip-worktree: with one that is there nobody
+ * can tell. */
 export async function envelopeUntouched(
   env: WorkspaceEnvelope,
   signal?: AbortSignal,
@@ -311,18 +314,30 @@ export async function envelopeUntouched(
   } catch {
     return null;
   }
-  if (changed === false) return true;
-  // What HEAD names is read without the objects that are gone.
-  for (const [query, expected] of [
-    [["rev-parse", "HEAD"], env.base_sha],
-    [["diff-files", "--name-only"], ""],
-    [["ls-files", "--others", "--exclude-standard", ...pathspec], ""],
-  ] as const) {
-    const answer = await git(env.worktree_path, [...query], undefined, signal);
-    if (answer.code !== 0) return null;
-    if (answer.stdout.trim() !== expected) return false;
+  if (changed === null) {
+    // What HEAD names is read without the objects that are gone.
+    for (const [query, expected] of [
+      [["rev-parse", "HEAD"], env.base_sha],
+      [["diff-files", "--name-only"], ""],
+      [["ls-files", "--others", "--exclude-standard", ...pathspec], ""],
+    ] as const) {
+      const answer = await git(env.worktree_path, [...query], undefined, signal);
+      if (answer.code !== 0) return null;
+      if (answer.stdout.trim() !== expected) return false;
+    }
   }
-  return true;
+  try {
+    const { assumed, skipped, unnamed } = await markedEntries(
+      env.worktree_path,
+      {},
+      undefined,
+      signal,
+    );
+    const there = (path: string) => reachableFile(env.worktree_path, path);
+    return unnamed > 0 || assumed.some(there) || skipped.some(there) ? null : true;
+  } catch {
+    return null;
+  }
 }
 
 /** `envelopeDiskBytes` awaited one directory listing or entry at a time, so the

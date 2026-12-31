@@ -1213,64 +1213,102 @@ binding, model, mode, paid budget or auth preference can change, and never a
 forecast for another model (see
 [Credential profiles](ARCHITECTURE.md#credential-profiles-inv-135-unified-account-model)).
 
-A harness can opt into the
-[account order](ARCHITECTURE.md#account-order-weekly-reset-first)
-`weekly_reset_first`, which prefers the account whose current seven-day quota
-window resets soonest. Without it the order is `default`.
+### Account order and rules
 
-- Set it with `claudexor settings set harness.<id>.profile_order <order>`, or with
-  `POST /v2/settings` and `{"harnesses":{"<id>":{"profileOrder":"<order>"}}}`.
-  The macOS app has **Account order** in the harness's row under Settings →
-  Harnesses. Writing `default` removes the stored key.
-- `GET` and `POST /v2/settings` answer with `harnesses.<id>.profileOrder` and with
-  `profileOrders`, the values each listed harness accepts. Only harnesses with a
-  usage poll are listed (`agy`, `claude`, `codex`); `weekly_reset_first` for
-  another one is refused with HTTP 400 `invalid_request`. These fields need no
-  opt-in header, so a client that validates answers against the JSON Schemas of
-  6.11 or earlier has to update them with the engine. An engine without the
-  setting omits both, refuses a write of `profileOrder` and refuses a config file
-  with the stored key, so write `default` before installing one.
-- Send `X-Claudexor-Account-Order: 1` on `GET /v2/account-pools` or
-  `GET /v2/credential-profiles` (with or without `snapshot=true`) to receive
-  `accountPools[].order`, the order `next_up` was picked by. Both come from one
-  calculation, so read them together instead of joining `next_up` with a separate
-  Settings read. A harness that cannot apply a stored order reports `default`.
-  Without the header a pool keeps its earlier shape, `harness_id` and `next_up`.
-  An engine without the setting ignores the header, so a missing `order` says
-  nothing. The CLI and the MCP `claudexor_accounts` tool send it. The text of
-  `claudexor accounts` and `claudexor profiles` names the order only when it is
-  not `default`, as `pool order (default model, weekly_reset_first)`.
-- Under `weekly_reset_first` the `route.account.pool_selected` event of an
-  ordinary pick adds `weekly_resets_at`, the picked account's date or null. The
-  default order adds no field, and neither does a spent account taken for approved
-  credits.
+After authentication and the v2 handshake, GET reads settings and POST writes
+them. These independent headers select response fields only.
 
-The MCP `claudexor_accounts` tool projects the structured Accounts response
-against its advertised union before returning it to the SDK. This is a
-server-owned compatibility boundary: additive fields from a newer engine are
-discarded only where the published schema does not declare them, while known
-fields and required types remain validated. The projection selects the
-matching legacy or resources branch from its required fields; it never invents
-`quota.resources`, so a resources response that omits that required field
-remains a typed validation error. Raw textual output is retained separately
-for diagnostics.
+| Response | Without either header | Add `X-Claudexor-Account-Order: 1` | Add `X-Claudexor-Account-Policy: 1` |
+|---|---|---|---|
+| GET and POST `/v2/settings` | `profileOrders` and each stored harness's `profileOrder` | No change | `profilePolicySupport` and supported fields `accountPolicies`, `prioritizeExpiringBonus`, `skipExtraUsage` |
+| GET `/v2/account-pools` and `/v2/credential-profiles` (all views) | `harness_id`, `next_up` | `accountPools[].order` | `accountPools[].policy` on supported harnesses |
 
-`GET /v2/accounts/routing-evidence` is the additive, read-only Accounts
-evidence: live pre-progress refusals and each registered account's last service
-per requested model (most recent first), strict, with no probe and no quota
-refresh. Two opt-in queries extend it: `includeCapabilities=true` adds the
-temporary per-model capability marks, and `includeCredentialUnusable=true` adds
-the model-scoped credential refusals; without them the response keeps its
-earlier shape, and the legacy listings never change. The operation catalog
-(`get:accounts.routing-evidence`) advertises the route and both queries for any
-client that negotiates up front. First-party clients use a bounded read instead:
-the macOS app checks the catalog for the route only, while the CLI and the MCP
-tool read the route directly and treat a 404 as an engine without it (no new
-data). Each asks for its queries and treats a 400 as an engine that predates one,
-reading again without the newest query, at most once per query. No other status is
-retried: a 500 or any other failure leaves the listing authoritative with one
-diagnostic. Last service is a routing observation, never a quota or authentication
-verdict.
+Without policy value `1`, GET and POST omit all four policy fields. Check
+`profilePolicySupport` on GET before offering controls. Older engines ignore
+unknown headers. Strict schemas from 6.11 or earlier need the unconditional
+settings order fields.
+
+**Saved settings.** Use `profileOrders` for the choices each harness accepts.
+`harnesses.<id>.profileOrder` takes `weekly_reset_first` on `agy`, `claude` and
+`codex`. Writing `default` removes the key. `profilePolicySupport` lists controls
+even for harnesses with no settings row.
+
+- `role` applies to `config_dir_login` subscriptions and Claude `oauth_token`
+  profiles. Positive `weeklyKeepPercent` requires both harness support and
+  `config_dir_login`.
+- The independent harness switches `prioritizeExpiringBonus` (Claude Code and
+  Codex) and `skipExtraUsage` (Claude Code) default to false.
+- Read `harnesses.<id>.accountPolicies` by profile id. Defaults are omitted,
+  so the result can be `{}`. In config, omit empty rules and the empty map.
+  Write `accountPolicy` with `profileId` and at least one of `role` (`auto`,
+  `manual`, `reserve`) and `weeklyKeepPercent` (integer 0–100).
+
+```json
+{"harnesses":{"codex":{"accountPolicy":{"profileId":"work","role":"reserve","weeklyKeepPercent":20}}}}
+```
+
+Omitted fields keep their values. Use `auto` to clear a role and 0 to clear a reserve.
+For a deferred edit, set `expectedRegistration` in `accountPolicy` from the
+displayed profile (`credential_kind`, `created_at`, `isolation_locator` and
+`secret_ref`, a slot name only). Missing nullable fields mean null. The write
+checks these values under lock, ignoring label and Enabled changes. Omitting
+the object targets the current registration by id. A mismatch, unsupported
+control, unknown profile or API-key target returns HTTP 400 `invalid_request`.
+Older engines reject unknown config keys. Before downgrading, clear both fields
+on every profile (including disabled ones) and turn off each supported switch.
+For engines predating account order, write `profileOrder: "default"` too.
+
+**Effective rules.** Read `order` and `policy` alongside the same pool's
+`next_up`. An inapplicable order reads `default`. The policy includes both
+switches in snake case and `accounts` for enabled subscriptions. Each entry gives
+`profile_id`, effective `role` and `weekly_keep_percent`, `shared_with` (other
+profile ids on the same confirmed allowance), `weekly_resets_at` (the
+[started week](ARCHITECTURE.md#account-order-weekly-reset-first) for the
+default model, null if unknown), `bonus_expires_at`,
+`extra_usage_enabled` (null for unknown) and `excluded_reason`. An enabled row
+outside a nonempty `rotation_eligible` list stays visible. Its `excluded_reason`
+names the list even if manual mode, paid extra usage or a weekly reserve also
+excludes it. An empty list excludes nobody. A null reason still leaves readiness
+and quota to check.
+
+On a confirmed Codex allowance, `weekly_keep_percent` is the highest reserve saved on any
+registered sharer, disabled ones included, so `shared_with` can name a row that
+`accounts` does not list. Role, readings and dates come from enabled sharers only.
+Login, readiness and credit consent stay separate. A sign-in can leave
+`shared_with` empty and `extra_usage_enabled` and `bonus_expires_at` null until a
+later poll; see [sign-in changes](ARCHITECTURE.md#rules-for-single-accounts).
+
+In the current pool order ordinary accounts precede reserves even if marked.
+Within each role, unmarked accounts come first, the earliest date from the
+enabled order options leading (weekly reset, bonus expiry or the sooner of
+both), then normal pool order. Accounts with a live soft mark for the model
+follow, oldest mark first. Rotation uses marks only with a date option enabled
+and compares dates within each mark group. See [account order](ARCHITECTURE.md#account-order-weekly-reset-first) and
+[single-account rules](ARCHITECTURE.md#rules-for-single-accounts). An ordinary
+`route.account.pool_selected` event includes `weekly_resets_at` under weekly
+ordering and `bonus_expires_at` under bonus priority, each null when unknown.
+
+**Clients.** The CLI and macOS app request both headers. Use
+`claudexor settings show` or `claudexor settings set harness.<id>.<key> <value>`
+with `profile_order`, `account_policy` (the inner JSON object),
+`prioritize_expiring_bonus` or `skip_extra_usage`. `claudexor profiles` reads
+the listing. `claudexor accounts` requests a fresh snapshot.
+
+MCP `claudexor_accounts` requests both headers via the same client, using the
+listing unless `fresh: true`. It is read-only. It projects structured output
+onto its advertised union by required fields, dropping undeclared additions
+from newer engines. Known fields and required types remain validated, including
+`quota.resources` on the resources branch. Raw text stays available for diagnostics.
+
+`GET /v2/accounts/routing-evidence` reads pre-progress refusal marks and last
+service per requested model without probing or refreshing quota.
+`includeCapabilities=true` adds temporary capability marks,
+`includeCredentialUnusable=true` adds model-scoped credential refusals and
+`includeObservations=true` adds `overloads` and `duplicateIdentities`. Only
+`shared_with` confirms a common allowance. The app checks the catalog for the
+route and requests credential refusals. CLI and MCP request all three directly,
+treating 404 as an older engine. On 400 each drops its newest query and retries
+once per query. Other failures leave the listing available with a diagnostic.
 
 Join `capabilities[]` by `harness_id` and `profile_id` to show a temporary
 demotion for each `requested_model`. Each row carries `account_fingerprint`,
@@ -1400,12 +1438,16 @@ attempt.
 Display the vendor code with its message. Branching on a vendor code to
 suggest a remedy would misinterpret new codes. The record quotes it in
 `safeMessage` and in the first next action for an untyped `harness_error`.
-A pinned account the vendor refused with no reopening time
-(`usage_limit_exceeded` also means a workspace out of credits, which no timer
-reopens) is therefore never `subscription_window_exhausted`, the code that means
-waiting cures it: its record has `code: null`, `category: harness_unavailable`,
-`resetsAt: null` and `quotaRefusal.basis: provider_cooldown`, and an HTTP problem
-or `resumable.limitCode` names `vendor_limit_rejected`. Do not schedule a timed
+For a pin refused with `subscription_window_exhausted`, check `quotaRefusal.basis`.
+`owner_reserve` covers the harness threshold and the account's weekly reserve.
+With 20% reserved, the weekly usage `threshold` is 0.8. If the reserve cannot be
+checked, `usedRatio`, `constraintId` and `resetsAt` are null. Check again after a
+fresh usage poll. A provider block takes precedence over the reserve.
+
+When the vendor refuses a pin without a reopening time (`usage_limit_exceeded`
+can also mean a workspace out of credits), the record has `code: null`,
+`category: harness_unavailable`, `resetsAt: null` and `quotaRefusal.basis: provider_cooldown`.
+An HTTP problem or `resumable.limitCode` names `vendor_limit_rejected`. Do not schedule a timed
 retry from it, even when another of the account's windows has a date, since that
 date belongs to that window. `credential_pool_exhausted` with `resetsAt: null`
 likewise promises no time, and one such member leaves the whole pool undated.

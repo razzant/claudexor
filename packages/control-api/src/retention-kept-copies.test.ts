@@ -55,6 +55,12 @@ const stashedEdit: Work = (tree) => {
   writeFileSync(join(tree, "a.txt"), "stashed\n");
   git(tree, "stash", "-q");
 };
+const hiddenEdit =
+  (mark: string): Work =>
+  (tree) => {
+    git(tree, "update-index", mark, "a.txt");
+    writeFileSync(join(tree, "a.txt"), "edited\n");
+  };
 const thenPacked =
   (work: Work): Work =>
   (tree) => {
@@ -157,6 +163,8 @@ describe("a working copy kept for a stopped run", () => {
 
   it.each([
     ["an edited file", (tree: string) => writeFileSync(join(tree, "a.txt"), "edited\n")],
+    ["an edit Git was told not to look at", hiddenEdit("--assume-unchanged")],
+    ["an edit of a file marked skip-worktree", hiddenEdit("--skip-worktree")],
     ["a new file", (tree: string) => writeFileSync(join(tree, "new.txt"), "new\n")],
     ["a deleted file", (tree: string) => rmSync(join(tree, "a.txt"))],
     [

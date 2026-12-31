@@ -4,6 +4,124 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.12.1** (candidate prepared 2026-12-30) — **This version deletes old data on
+  its own**, from a minute after its first start: idle conversations of Claude Code
+  and Antigravity in Claudexor's account folders, and untouched working copies of
+  interrupted runs. The limit is the run window, `retention.runs_max_age_days`, 30
+  days by default. To keep more, raise it in the global `config.yaml` before you
+  upgrade, above the age of what you want to keep. The runs themselves follow the
+  same setting. What was deleted comes back only from a backup.
+
+  **Before upgrading**, including with **Install** on macOS, stop the daemon and
+  every other writer. Back up the entire data root, caches and external stores.
+  There is no automatic backup. The store schema stays at 9, but once Claudexor
+  6.12.1 serves a data root, older engines, including 6.12.0, refuse it. To roll
+  back, stop all writers, set the newer data aside and restore the backup to its
+  original paths with the matching engine. See
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.12.1/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
+
+  1. **Old conversations (#915).** In Claudexor's account folders, disabled profiles
+     included, a Claude Code or Antigravity conversation now goes once nobody has
+     written to it for the run window, as Codex's already did. Chats, archived ones
+     too, keep the conversations they use, and so does a run that is unfinished,
+     waits for an answer or is younger than the window. A finished run past the
+     window keeps its answer, result and journal for as long as it is listed, but no
+     longer its conversation, with Codex too. If you continue it, the agent gets a
+     new conversation told from that record. Antigravity's stay for as long as their
+     run does, and deleting them needs its CLI 1.5.19 or newer.
+
+     The conversation of an earlier try or of a reviewer goes after the window, and a
+     later export of the chat names the gap. If you need complete transcripts, run
+     `claudexor thread export` before you upgrade. `claudexor thread-retire` refuses
+     such a chat from then on, even with a complete export made earlier: finish a
+     planned retirement before you upgrade.
+
+     Sign-ins, settings and Claude's memory stay. Your own Claude Code and
+     Antigravity folders are not touched. Claude Code itself still deletes
+     conversations that were idle for 30 days.
+  2. **Working copies of interrupted runs (#914).** An isolated copy is kept so that
+     its run can be continued in it. Past the run window it is now released if
+     nothing names its run and Git finds no change, no new file and no commit or
+     stash of its own in it. **Files that your ignore rules hide do not count as
+     work.** They go with the copy, and so does its private home folder. A copy with
+     work in it stays until you continue, apply or discard it, and so does one with a
+     file marked `assume-unchanged` or `skip-worktree`, which Git does not look at.
+     While the run is listed it can still be continued, and then starts from the
+     project itself. `claudexor gc` counts the released and the kept copies;
+     `claudexor gc --dry-run --json` names every copy it would release and one
+     example of those that stay.
+  3. **Space that comes back by itself (#903, #905).** Every accepted request is
+     stored once. The engine used to keep a second copy in its event stream. It now
+     compares the existing copies larger than 64 KiB with their originals in the
+     background and removes them. Conversations whose files are gone also leave
+     Codex's history index, `thread_history_1.sqlite`. On a large installation this
+     can take a day or more. If a recovery export fails meanwhile with
+     `recovery_export_incomplete`, repeat it.
+  4. **Your repository (#912).** Around a turn that works directly in your project,
+     and for an isolated run of a project with uncommitted changes, Claudexor saves
+     the state of the tree, with every untracked file that Git does not ignore. These
+     snapshots used to stay in your repository's Git database as commits without a
+     name. They now go into Claudexor's own store for the project, each content once,
+     and are cleaned up when no run or copy needs them. The diff and Revert work as
+     before.
+
+     If your project is on another disk than Claudexor's data, its uncommitted files
+     now take room there, and an isolated run is refused while that disk has no room
+     for all of them.
+
+     Still written into your repository: a result you apply or adopt, with the
+     uncommitted state it lands on; the base and the last state of a chat's own
+     worktree; a raw patch that a model proposed; and the snapshots of a turn in your
+     project when the store cannot be opened.
+
+     Snapshots of earlier versions stay in your repository. By default `git gc`
+     removes them two weeks after they were written. A clone made with
+     `git clone --shared` may still need them, so check before you run it.
+  5. **Claude chat without its conversation (#909).** Such a chat could refuse every
+     later message. When Claude Code refuses the conversation before anything is sent
+     and the account no longer holds it, Ask and Agent now go on in a new session on
+     the same account with the recorded conversation. Single-try runs, Auto without a
+     named account and a Plan with one planner leave the message unsent and say so:
+     send it again. In a pool the next planner gets the Plan, also after a missing
+     Codex chat.
+  6. **Copies of plain folders (#919).** When an isolated run takes more than five
+     seconds to copy a folder without Git, the timeline and `claudexor follow` show
+     the step and how many entries are done. Stop waits for the current file and the
+     cleanup, and a failed cleanup names the folder. Temporary working files are no
+     longer flushed to disk one by one: after a power loss a kept copy can be
+     incomplete. Continuing such a run makes a new copy.
+  7. **Sign-in (#899, #901).** Sign-in works again when Node.js reports a negative
+     inode for the harness program, as some NFS mounts do. Thanks to @Barabaika. The
+     login worker retries when an update of the sign-in link is briefly blocked, as
+     can happen on Windows.
+  8. **Codex file approvals (#917).** Before it offers a file change for approval,
+     Claudexor checks the paths against the workspace and the folders granted at that
+     moment, both ends of a move included.
+  9. **Slow daemon (#913, #918).** For stalls of a second or more,
+     `claudexor daemon logs` now shows the CPU time of the main thread, the slowest
+     measured SQLite, file, process and Codex work, and the store maintenance that
+     ran meanwhile. The new fields carry no message text, file paths or SQL.
+  10. **Clients and embedders.** The control protocol major stays at 3. In
+      `GET /v2/global/events` and `GET /v2/projects/:id/events` a new
+      `command.accepted` event names its request by `paramsSha256` and `paramsBytes`
+      instead of `params`. Accept both forms: an older event can change from one to
+      the other. A client that copied requests out of this stream has to keep the
+      ones it sends. The task and prompt of a started run are in `context/task.yaml`.
+
+      `preTurnSha` and `postTurnSha` can now name commits that your repository does
+      not have. Use the run's diff and Revert instead of Git commands with them.
+      `POST /v2/maintenance/gc` with `retention_report: true` returns two new lists,
+      `released_copies` and `kept_copies`; strict validators have to allow them. A
+      folder copy adds `harness.event` statuses with the phase
+      `workspace.directory_preparation`, which do not end a pending API retry.
+
+      In TypeScript, `@claudexor/workspace` no longer exports `diffTrees` and
+      `revertWorkingTreeTo`, `rawAwareSnapshot` takes the snapshot's custody as its
+      second argument, and a `WorkspaceManager` needs `runDir` for `turnSnapshot()`.
+      In `@claudexor/daemon`, `AcceptCommand` has no `createdAt` and
+      `stageAcceptance` resolves to nothing. In `@claudexor/core`, the `home()` of a
+      native home lifetime can return `null`.
+
 - **v6.12.0** (candidate prepared 2026-12-28) — **Before upgrading**, including
   with **Install** on macOS, stop the daemon and every other writer. Back up the
   entire data root, caches and external stores. There is no automatic backup.

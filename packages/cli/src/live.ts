@@ -294,10 +294,10 @@ export function createRunEventLineFormatter(): (ev: Record<string, unknown>) => 
   };
 }
 
-// SSOT: the negotiated major lives in the schema; the re-export keeps the
-// existing CLI/MCP/ACP import path stable.
+// Re-export the schema's protocol major at the stable CLI/MCP/ACP import path.
 import {
   CONTROL_ACCOUNT_ORDER_HEADER,
+  CONTROL_ACCOUNT_POLICY_HEADER,
   CONTROL_CAPABILITIES_HEADER,
   CONTROL_CONTINUITY_DEGRADED_HEADER,
   CONTROL_FAILURE_CODES_HEADER,
@@ -313,9 +313,8 @@ export { CONTROL_PROTOCOL_MAJOR };
 // Only the handshake of this concrete connection can expand its vocabulary.
 const failureCodesByConnection = new WeakMap<ControlApiAddress, FailureCodesVersion>();
 
-/** One control-plane transport boundary for CLI, MCP and ACP projections.
- * It owns the Authorization bearer: a caller-supplied value is overwritten, so
- * callers pass only their own headers. Standalone fetches set their own. */
+/** CLI, MCP and ACP calls leave Authorization to this transport, which overrides
+ * caller values. Standalone fetches supply their own bearer. */
 export function controlApiFetch(
   addr: ControlApiAddress,
   path: string,
@@ -339,6 +338,7 @@ export function controlApiFetch(
     headers.set(CONTROL_FAILURE_CODES_HEADER, failureCodesByConnection.get(addr) ?? "2");
     headers.set(CONTROL_PROFILE_REASONS_HEADER, "1");
     headers.set(CONTROL_ACCOUNT_ORDER_HEADER, "1");
+    headers.set(CONTROL_ACCOUNT_POLICY_HEADER, "1");
     headers.set(CONTROL_CONTINUITY_DEGRADED_HEADER, "1");
   }
   if (

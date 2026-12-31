@@ -2,9 +2,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTROL_ACCOUNT_ORDER_HEADER,
+  CONTROL_ACCOUNT_POLICY_HEADER,
   CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER,
   CONTROL_PROFILE_REASONS_HEADER,
   CONTROL_QUOTA_SOURCES_HEADER,
+  ControlSettingsSnapshot,
   ControlCredentialProfilesResourcesResponse,
   ControlCredentialProfilesSnapshotResponse,
   HarnessManifest,
@@ -17,6 +19,9 @@ import {
   ControlCredentialProfilesSnapshotResponse as ReleasedSnapshot,
 } from "../../daemon/src/store/test-support/fixtures/legacy/schema/credential-profile-snapshot.js";
 import {
+  accountPoolView,
+  credentialProfilesReadView,
+  settingsResponseSchema,
   forCredentialProfilesQuotaReader,
   forProfileReasonReader,
   handleAccountResourceRoute,
@@ -350,7 +355,7 @@ describe("typed vendor reason negotiation (#793)", () => {
       expect(response.status).toBe(200);
       const vary = method === "GET" ? [CONTROL_QUOTA_SOURCES_HEADER] : [];
       vary.push(CONTROL_PROFILE_REASONS_HEADER);
-      if (method === "GET") vary.push(CONTROL_ACCOUNT_ORDER_HEADER);
+      if (method === "GET") vary.push(CONTROL_ACCOUNT_ORDER_HEADER, CONTROL_ACCOUNT_POLICY_HEADER);
       if (path.includes("snapshot=true")) vary.push(CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER);
       expect(response.headers.get("vary")).toBe(vary.join(", "));
       return (await response.json()) as { status?: unknown; profiles?: { status: unknown }[] };
@@ -443,6 +448,7 @@ describe("typed vendor reason negotiation (#793)", () => {
           CONTROL_QUOTA_SOURCES_HEADER,
           CONTROL_PROFILE_REASONS_HEADER,
           CONTROL_ACCOUNT_ORDER_HEADER,
+          CONTROL_ACCOUNT_POLICY_HEADER,
           CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER,
         ].join(", "),
       );
@@ -513,10 +519,98 @@ describe("typed vendor reason negotiation (#793)", () => {
 });
 
 describe("account order negotiation (INV-135)", () => {
-  it("answers the order of a pool only to a reader that asks, varying on the header", async () => {
-    const pool = { harness_id: "codex", next_up: { kind: "profile", profileId: "work" } };
-    const accountPools = [{ ...pool, order: "weekly_reset_first" }];
-    const listing = { profiles: [], harnessAccounts: [], accountPools };
+  const pool = { harness_id: "codex", next_up: { kind: "profile", profileId: "work" } };
+  const ordered = { ...pool, order: "weekly_reset_first" };
+  const policy = {
+    accounts: [
+      {
+        profile_id: "work",
+        role: "reserve",
+        weekly_keep_percent: 20,
+        shared_with: [],
+        bonus_expires_at: null,
+        extra_usage_enabled: null,
+        excluded_reason: null,
+      },
+    ],
+    prioritize_expiring_bonus: true,
+    skip_extra_usage: false,
+  };
+  const accountPools = [{ ...ordered, policy }];
+  const listing = { profiles: [], harnessAccounts: [], accountPools };
+  const orderHeader = { [CONTROL_ACCOUNT_ORDER_HEADER]: "1" };
+  const policyHeader = { [CONTROL_ACCOUNT_POLICY_HEADER]: "1" };
+  it("keeps the old strict settings shape and preserves order independent of account policy", () => {
+    const legacy = ControlSettingsSnapshot.parse({
+      harnesses: { claude: { profileOrder: "weekly_reset_first", profileLimitAction: "ask" } },
+      profileOrders: { claude: ["default", "weekly_reset_first"] },
+      notes: ["fixture"],
+    });
+    const snapshot = {
+      ...legacy,
+      profilePolicySupport: { claude: ["role", "prioritizeExpiringBonus", "skipExtraUsage"] },
+      harnesses: {
+        claude: {
+          ...legacy.harnesses.claude,
+          accountPolicies: { work: { role: "manual" } },
+          prioritizeExpiringBonus: true,
+          skipExtraUsage: false,
+        },
+      },
+    };
+    const res = { appendHeader: vi.fn() } as unknown as ServerResponse;
+    const read = (headers: Record<string, string>) =>
+      settingsResponseSchema({ headers } as IncomingMessage, res).parse(snapshot);
+    expect(read({})).toStrictEqual(legacy);
+    expect(read(orderHeader)).toStrictEqual(legacy);
+    expect(read({ [CONTROL_ACCOUNT_POLICY_HEADER]: "2" })).toStrictEqual(legacy);
+    expect(read(policyHeader)).toStrictEqual(snapshot);
+    expect(res.appendHeader).toHaveBeenCalledWith("Vary", CONTROL_ACCOUNT_POLICY_HEADER);
+    for (const method of ["GET", "POST"])
+      expect(
+        OPERATION_CATALOG.operations.find((o) => o.method === method && o.path === "/v2/settings")
+          ?.parameters,
+      ).toContainEqual(
+        expect.objectContaining({
+          name: CONTROL_ACCOUNT_POLICY_HEADER,
+          location: "header",
+          enum: ["1"],
+        }),
+      );
+  });
+  const variants = [
+    [{}, pool],
+    [orderHeader, ordered],
+    [policyHeader, { ...pool, policy }],
+    [{ ...orderHeader, ...policyHeader }, accountPools[0]],
+    [{ ...orderHeader, [CONTROL_ACCOUNT_POLICY_HEADER]: "2" }, ordered],
+  ] as const;
+
+  it("negotiates account policy independently and keeps cached answers intact", () => {
+    const res = { appendHeader: vi.fn(), setHeader: vi.fn() } as unknown as ServerResponse;
+    for (const [headers, expected] of variants) {
+      const req = { headers } as IncomingMessage;
+      expect(accountPoolView(req, res)({ accountPools })).toEqual({ accountPools: [expected] });
+      for (const query of ["", "?snapshot=true", "?snapshot=true&view=resources"]) {
+        const url = new URL("http://fixture.invalid/v2/credential-profiles" + query);
+        expect(credentialProfilesReadView(req, res, url).transform(listing)).toEqual({
+          ...listing,
+          accountPools: [expected],
+        });
+      }
+    }
+    expect(accountPools).toEqual([{ ...ordered, policy }]);
+    expect(res.appendHeader).toHaveBeenCalledWith("Vary", CONTROL_ACCOUNT_POLICY_HEADER);
+    expect(res.appendHeader).toHaveBeenCalledWith("Vary", CONTROL_ACCOUNT_ORDER_HEADER);
+    for (const path of ["/v2/account-pools", "/v2/credential-profiles"])
+      for (const name of [CONTROL_ACCOUNT_ORDER_HEADER, CONTROL_ACCOUNT_POLICY_HEADER])
+        expect(
+          OPERATION_CATALOG.operations.find((o) => o.method === "GET" && o.path === path)
+            ?.parameters,
+        ).toContainEqual(expect.objectContaining({ name, location: "header", enum: ["1"] }));
+  });
+
+  it("answers only the opted-in fields of a pool, varying on both headers", async () => {
     const git = { status: "available", version: null, detail: null, remediation: null };
     const server = new DaemonControlApiServer({
       token: "fixture",
@@ -550,6 +644,7 @@ describe("account order negotiation (INV-135)", () => {
       });
       expect(response.status).toBe(200);
       expect(response.headers.get("vary")?.split(", ")).toContain(CONTROL_ACCOUNT_ORDER_HEADER);
+      expect(response.headers.get("vary")?.split(", ")).toContain(CONTROL_ACCOUNT_POLICY_HEADER);
       return ((await response.json()) as typeof listing).accountPools;
     };
     for (const path of [
@@ -558,24 +653,15 @@ describe("account order negotiation (INV-135)", () => {
       "/credential-profiles?snapshot=true",
       "/credential-profiles?snapshot=true&view=resources",
     ]) {
-      expect(await read(path, {}), path).toEqual([pool]);
-      expect(await read(path, { [CONTROL_ACCOUNT_ORDER_HEADER]: "1" }), path).toEqual(accountPools);
-      // The attachment-limits opt-in picks another response schema; the order keeps its own answer.
+      for (const [headers, expected] of variants)
+        expect(await read(path, headers), path).toEqual([expected]);
+      // The attachment-limits opt-in picks another response schema.
       const limits = { [CONTROL_ATTACHMENT_INPUT_LIMITS_HEADER]: "1" };
       expect(await read(path, limits), path).toEqual([pool]);
-      expect(await read(path, { ...limits, [CONTROL_ACCOUNT_ORDER_HEADER]: "1" }), path).toEqual(
+      expect(await read(path, { ...limits, ...orderHeader }), path).toEqual([ordered]);
+      expect(await read(path, { ...limits, ...orderHeader, ...policyHeader }), path).toEqual(
         accountPools,
       );
     }
-    for (const path of ["/v2/account-pools", "/v2/credential-profiles"])
-      expect(
-        OPERATION_CATALOG.operations.find((o) => o.method === "GET" && o.path === path)?.parameters,
-      ).toContainEqual(
-        expect.objectContaining({
-          name: CONTROL_ACCOUNT_ORDER_HEADER,
-          location: "header",
-          enum: ["1"],
-        }),
-      );
   });
 });

@@ -39,9 +39,11 @@ import {
   type ContinuityTurn,
 } from "./continuity.js";
 import { launchAdmitted } from "./auth-route-classification.js";
+import { carrySelectedLogin, preparedLogin } from "./account-policy.js";
 import { admitCurrentProfileDispatch, type ModelGovernedRoute } from "./modelGovernance.js";
 import {
   armNativeQuotaAssertion,
+  assertPendingAssignment,
   familyMemberBlock,
   type DeclaredAuthModes,
   type FamilyMemberBlock,
@@ -186,6 +188,8 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
         params.authRouteEstimate ?? null,
         params.authModes,
       );
+    const profile =
+      params.credentialProfile && preparedLogin(params.credentialProfile, quota.loginGeneration);
     if (carried) {
       const prepared = await prepareHarnessProcessing(params.adapter, {
         preference: processing?.processing_preference,
@@ -193,7 +197,7 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
         effort: params.effort ?? null,
         cwd: params.cwd,
         env: params.env,
-        credentialProfile: params.credentialProfile,
+        credentialProfile: profile,
         authPreference: params.authPreference,
         // The catalog read ends with the pass (outer cancel or its timeout).
         abortSignal: abort.signal,
@@ -219,7 +223,7 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
       );
       if (member) {
         quotaModel = member;
-        const spent = quota(params.credentialProfile, member, {
+        const spent = quota(profile, member, {
           fromFamilySelector: family,
           authPreference: params.authPreference,
         });
@@ -239,7 +243,7 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
       effort_hint: carried ? (params.effort ?? null) : null,
       max_turns: 1,
       auth_preference: params.authPreference === "auto" ? undefined : params.authPreference,
-      credential_profile: params.credentialProfile,
+      credential_profile: profile,
       // A fresh pass: never resume — this is a side computation, not a lane turn.
       resume_session_id: null,
       env_inheritance: params.envInheritance,
@@ -267,6 +271,7 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
         markPhysicalDispatchStarted: params.physicalDispatchStarted,
       },
     });
+    carrySelectedLogin(spec.credential_profile, profile);
     // Ultrafast requested, Fast submitted, no explicit native choice: Codex takes
     // that step for a named model only (#806). This pass names none, so it keeps the
     // ordinary service the request had before that step, prepared and priced for
@@ -311,6 +316,7 @@ export async function summarizeThreadPrefix(params: SummaryRunParams): Promise<s
     await admitCurrentProfileDispatch({ ...params, singleNativeDispatch: true }, spec);
     // Cancelled during that admission: unmarked (above) and never sent.
     if (abort.signal.aborted) return null;
+    assertPendingAssignment(spec, quotaModel, params.familyMemberBlock);
     for await (const raw of observeCredentialExecution(
       params.adapter.id,
       spec,

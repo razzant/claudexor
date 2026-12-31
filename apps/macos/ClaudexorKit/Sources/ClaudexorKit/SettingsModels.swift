@@ -35,6 +35,10 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
     /// harness that reports no weekly usage has no entry. Optional: an engine
     /// without the setting omits the map.
     public let profileOrders: [String: [String]]?
+    /// Account-selection settings this engine accepts, by harness id: "role",
+    /// "weeklyKeepPercent", "prioritizeExpiringBonus", "skipExtraUsage".
+    /// Optional: an engine without them omits the map.
+    public let profilePolicySupport: [String: [String]]?
 
     /// Compatibility projection for existing finite-value consumers. Disabled
     /// and old-daemon absence are both nil; new settings UI reads the typed
@@ -45,7 +49,7 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case sources, routing, budget, runtime, harnesses, interactionTimeoutMs, notes, profileOrders
+        case sources, routing, budget, runtime, harnesses, interactionTimeoutMs, notes, profileOrders, profilePolicySupport
     }
 
     public init(from decoder: Decoder) throws {
@@ -57,6 +61,7 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
         harnesses = try c.decodeIfPresent([String: HarnessSettings].self, forKey: .harnesses)
         notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
         profileOrders = try c.decodeIfPresent([String: [String]].self, forKey: .profileOrders)
+        profilePolicySupport = try c.decodeIfPresent([String: [String]].self, forKey: .profilePolicySupport)
         if !c.contains(.interactionTimeoutMs) {
             interactionTimeout = .absent
         } else if try c.decodeNil(forKey: .interactionTimeoutMs) {
@@ -75,6 +80,7 @@ public struct SettingsSnapshot: Codable, Sendable, Equatable {
         try c.encodeIfPresent(harnesses, forKey: .harnesses)
         try c.encode(notes, forKey: .notes)
         try c.encodeIfPresent(profileOrders, forKey: .profileOrders)
+        try c.encodeIfPresent(profilePolicySupport, forKey: .profilePolicySupport)
         switch interactionTimeout {
         case .absent:
             break
@@ -185,6 +191,85 @@ public struct HarnessSettings: Codable, Sendable, Equatable {
     /// The order this harness's accounts are chosen in (INV-135): "default" |
     /// "weekly_reset_first". Optional: an engine without the setting omits it.
     public let profileOrder: String?
+    /// Stored per-account selection settings by profile id; a row at the
+    /// defaults is omitted.
+    public let accountPolicies: [String: AccountPolicySettings]?
+    public let prioritizeExpiringBonus: Bool?
+    public let skipExtraUsage: Bool?
+}
+
+/// One account's stored settings. An absent role is Automatic, an absent
+/// percent keeps nothing back.
+public struct AccountPolicySettings: Codable, Sendable, Equatable {
+    public let role: String?
+    public let weeklyKeepPercent: Int?
+
+    public init(role: String? = nil, weeklyKeepPercent: Int? = nil) {
+        self.role = role
+        self.weeklyKeepPercent = weeklyKeepPercent
+    }
+}
+
+/// The non-secret registration shown to the editor. Renaming a profile
+/// or toggling Enabled keeps this identity.
+public struct AccountPolicyRegistration: Codable, Sendable, Hashable {
+    public let credentialKind: String
+    public let createdAt: String?
+    public let isolationLocator: String?
+    public let secretRef: String?
+
+    public init(credentialKind: String, createdAt: String? = nil,
+                isolationLocator: String? = nil, secretRef: String? = nil) {
+        self.credentialKind = credentialKind
+        self.createdAt = createdAt
+        self.isolationLocator = isolationLocator
+        self.secretRef = secretRef
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case credentialKind = "credential_kind"
+        case createdAt = "created_at"
+        case isolationLocator = "isolation_locator"
+        case secretRef = "secret_ref"
+    }
+}
+
+/// Omit untouched fields so another client's edits survive. Explicit "auto"
+/// and 0 clear the role and the weekly reserve independently.
+public struct AccountPolicyUpdate: Codable, Sendable, Equatable {
+    public let profileId: String
+    public let expectedRegistration: AccountPolicyRegistration?
+    /// "auto" | "manual" | "reserve".
+    public let role: String?
+    public let weeklyKeepPercent: Int?
+
+    public init(profileId: String, role: String, weeklyKeepPercent: Int? = nil,
+                expectedRegistration: AccountPolicyRegistration? = nil) {
+        self.profileId = profileId
+        self.expectedRegistration = expectedRegistration
+        self.role = role
+        self.weeklyKeepPercent = weeklyKeepPercent
+    }
+
+    public init(profileId: String, weeklyKeepPercent: Int,
+                expectedRegistration: AccountPolicyRegistration? = nil) {
+        self.profileId = profileId
+        self.expectedRegistration = expectedRegistration
+        self.role = nil
+        self.weeklyKeepPercent = weeklyKeepPercent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let body = try decoder.container(keyedBy: CodingKeys.self)
+        profileId = try body.decode(String.self, forKey: .profileId)
+        expectedRegistration = try body.decodeIfPresent(AccountPolicyRegistration.self, forKey: .expectedRegistration)
+        role = try body.decodeIfPresent(String.self, forKey: .role)
+        weeklyKeepPercent = try body.decodeIfPresent(Int.self, forKey: .weeklyKeepPercent)
+        guard role != nil || weeklyKeepPercent != nil else {
+            throw DecodingError.dataCorruptedError(forKey: .profileId, in: body,
+                debugDescription: "An account update requires a role or weekly reserve.")
+        }
+    }
 }
 
 /// Partial per-harness settings patch; absent fields keep their stored value.
@@ -208,6 +293,9 @@ public struct HarnessSettingsPatch: Codable, Sendable, Equatable {
     public var profileLimitAction: String?
     /// Account order: "default" (removes the stored setting) | "weekly_reset_first".
     public var profileOrder: String?
+    public var accountPolicy: AccountPolicyUpdate?
+    public var prioritizeExpiringBonus: Bool?
+    public var skipExtraUsage: Bool?
 
     public init(enabled: Bool? = nil,
                 nativeCredentialsEnabled: Bool? = nil,
@@ -215,7 +303,8 @@ public struct HarnessSettingsPatch: Codable, Sendable, Equatable {
                 toolsAllow: [String]? = nil, toolsDeny: [String]? = nil,
                 fallbackModel: String?? = nil, maxTurns: Int?? = nil, maxRounds: Int?? = nil,
                 authPreference: String? = nil, profileLimitAction: String? = nil,
-                profileOrder: String? = nil) {
+                profileOrder: String? = nil, accountPolicy: AccountPolicyUpdate? = nil,
+                prioritizeExpiringBonus: Bool? = nil, skipExtraUsage: Bool? = nil) {
         self.enabled = enabled
         self.nativeCredentialsEnabled = nativeCredentialsEnabled
         self.defaultModel = defaultModel
@@ -229,10 +318,13 @@ public struct HarnessSettingsPatch: Codable, Sendable, Equatable {
         self.authPreference = authPreference
         self.profileLimitAction = profileLimitAction
         self.profileOrder = profileOrder
+        self.accountPolicy = accountPolicy
+        self.prioritizeExpiringBonus = prioritizeExpiringBonus
+        self.skipExtraUsage = skipExtraUsage
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, nativeCredentialsEnabled, defaultModel, effort, web, toolsAllow, toolsDeny, fallbackModel, maxTurns, maxRounds, authPreference, profileLimitAction, profileOrder
+        case enabled, nativeCredentialsEnabled, defaultModel, effort, web, toolsAllow, toolsDeny, fallbackModel, maxTurns, maxRounds, authPreference, profileLimitAction, profileOrder, accountPolicy, prioritizeExpiringBonus, skipExtraUsage
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -250,6 +342,9 @@ public struct HarnessSettingsPatch: Codable, Sendable, Equatable {
         try c.encodeIfPresent(authPreference, forKey: .authPreference)
         try c.encodeIfPresent(profileLimitAction, forKey: .profileLimitAction)
         try c.encodeIfPresent(profileOrder, forKey: .profileOrder)
+        try c.encodeIfPresent(accountPolicy, forKey: .accountPolicy)
+        try c.encodeIfPresent(prioritizeExpiringBonus, forKey: .prioritizeExpiringBonus)
+        try c.encodeIfPresent(skipExtraUsage, forKey: .skipExtraUsage)
     }
 }
 

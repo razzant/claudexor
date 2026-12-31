@@ -2,8 +2,8 @@ import { HarnessUnavailableError } from "@claudexor/core";
 import type { CredentialProfileStatus, FallbackReason, RunFailure } from "@claudexor/schema";
 import type { AccountResolutionContext } from "./account-resolution.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
-import { profileQuotaBlock, type PoolExhaustionCandidate } from "./credential-cooldown.js";
-import { limitSubjectRoute, profileHeadroomBreach } from "./credential-profile-rotation.js";
+import { AccountRules, heldByRule } from "./account-policy.js";
+import type { PoolExhaustionCandidate } from "./credential-cooldown.js";
 import { vendorCredentialObservation } from "./credential-profiles.js";
 
 /** A decision made before dispatch, not a failed adapter process. */
@@ -103,29 +103,24 @@ export function poolExhaustionCandidates(
   ctx: AccountResolutionContext,
   ready: ReadonlySet<string>,
 ) {
-  const { harnessId, registry, policy, snapshots, model } = ctx;
+  const { harnessId, registry, policy, snapshots, model, requestKind } = ctx;
+  const rules = new AccountRules({ ...ctx, facts: ctx.quota.accountFacts });
+  const headroomThreshold = policy.headroom_threshold;
   return registry
     .filter((row) => row.harness_id === harnessId && row.credential_kind !== "api_key")
     .map((row): PoolExhaustionCandidate => {
-      const breach = profileHeadroomBreach(
+      const { breach: rawBreach, block: observed } = rules.limits({
         snapshots,
-        harnessId,
-        row.profile_id,
-        policy.headroom_threshold,
+        profile: row,
+        headroomThreshold,
         model,
-        ctx.requestKind,
-      );
-      // A breach speaks for a dated block, but never hides the row's own refusal
-      // with no reopening time (#558) from the terminal's fold.
-      const observed = profileQuotaBlock(
-        snapshots,
-        harnessId,
-        row.profile_id,
-        limitSubjectRoute(row),
-        model,
-        undefined,
-        ctx.requestKind,
-      );
+        requestKind,
+      });
+      const rule = rules.of(row.profile_id);
+      // An active provider block outranks a personal weekly reserve (quotaRefusalBasis).
+      // A collective headroom breach still speaks for a dated block, while never hiding
+      // a refusal with no reopening time (#558) from the terminal's fold.
+      const breach = observed && rawBreach?.weekly_keep_percent ? null : rawBreach;
       const block = breach && !observed?.reopening ? null : observed;
       const vendor = vendorCredentialObservation(ctx.quota, harnessId, row.profile_id);
       const dead =
@@ -153,18 +148,22 @@ export function poolExhaustionCandidates(
           ? "disabled"
           : outsidePolicy
             ? "not_in_rotation_policy"
-            : dead
-              ? "credential_unusable"
-              : !ready.has(row.profile_id)
-                ? "not_ready"
-                : breach
-                  ? "headroom_exceeded"
-                  : block
-                    ? "cooldown"
-                    : "not_selected";
+            : (rule.excluded ??
+              (dead
+                ? "credential_unusable"
+                : !ready.has(row.profile_id)
+                  ? "not_ready"
+                  : breach
+                    ? breach.used_ratio === null
+                      ? "weekly_usage_unknown"
+                      : "headroom_exceeded"
+                    : block
+                      ? "cooldown"
+                      : "not_selected"));
       return {
         profile_id: row.profile_id,
         rejected,
+        held: heldByRule(rule, breach),
         headroom: breach,
         cooldown: block,
         unusable: dead ? { code: dead.code } : null,

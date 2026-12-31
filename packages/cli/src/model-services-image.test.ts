@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ModelAdapter } from "@claudexor/core";
+import { bindCredentialMutationWindow, type ModelAdapter } from "@claudexor/core";
 import {
   AccountObservationLedger,
   CredentialUnusableLedger,
@@ -300,6 +300,42 @@ function provider() {
 }
 
 describe("image account resolution through the composed model service", () => {
+  it.each(["disabled", "replaced", "signed in again", "spent", "renamed"])(
+    "first image send after preparation: %s",
+    async (change) => {
+      const p = provider();
+      const read = vi.fn(p.deps.readAuthFile);
+      const f = await fixture({ ...p.deps, readAuthFile: read });
+      read.mockImplementationOnce(async () => {
+        const row = f.cfg.credential_profiles[0]!;
+        if (change === "disabled") row.enabled = false;
+        if (change === "renamed") row.display_name = "renamed";
+        if (change === "replaced") row.isolation_locator += "-new";
+        if (change === "signed in again") f.unusable.clearSubject("codex", "a");
+        if (change === "spent") {
+          const primary = {
+            usedPercent: 100,
+            windowDurationMins: 1440,
+            resetsAt: Math.floor(Date.now() / 1000) + 600,
+          };
+          for (const snapshot of parseCodexRateLimitsResponse(
+            { rateLimitsByLimitId: { image_gen: { primary } } },
+            new Date(),
+            "a",
+          ))
+            f.quota.upsert(snapshot);
+        }
+        return p.deps.readAuthFile();
+      });
+      const done = await f.run("image", { mode: "pin", profileId: "a" });
+      expect(read).toHaveBeenCalled();
+      expect(p.post).toHaveBeenCalledTimes(change === "renamed" ? 1 : 0);
+      expect(done.dispatch.state).toBe(change === "renamed" ? "response_received" : "not_started");
+      expect(done.dispatch).not.toHaveProperty("creditAdmission");
+      expect(f.catalog).not.toHaveBeenCalled();
+    },
+  );
+
   it("retains mixed image output and diagnostics through retrieval, replay and whole-result ACK after one POST", async () => {
     const p = provider();
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
@@ -677,4 +713,29 @@ it("does not attach a late image 429 to replacement credentials", async () => {
   expect((await f.run("image")).problem?.code).toBe("image_generation_limit_reached");
   expect(f.quota.read().snapshots).toEqual([]);
   expect(f.unusable.live()).toEqual([]);
+});
+
+it("allows image calls during an open login window and still refuses on a known login change", async () => {
+  const f = await fixture();
+  bindCredentialMutationWindow((harnessId) => harnessId === "codex");
+  try {
+    expect(Number.isNaN(f.unusable.credentials.bindingGeneration("codex", "a"))).toBe(true);
+    expect((await f.run("image", { mode: "pin", profileId: "a" })).state).toBe("succeeded");
+  } finally {
+    bindCredentialMutationWindow(null);
+  }
+  f.imageInvoke.mockImplementationOnce(async (_request, context) => {
+    f.unusable.clearSubject("codex", "a");
+    const route = {
+      source: "codex",
+      credentialProfileId: context.profile.profile_id,
+      accountFingerprint: context.profile.profile_id,
+      model: null,
+    };
+    await context.onDispatch(route);
+    throw new Error("expected auth_changed before dispatch");
+  });
+  expect((await f.run("image", { mode: "pin", profileId: "a" })).problem?.code).toBe(
+    "auth_changed",
+  );
 });

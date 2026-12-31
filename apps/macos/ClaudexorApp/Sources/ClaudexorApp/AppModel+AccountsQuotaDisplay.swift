@@ -68,11 +68,12 @@ extension AppModel {
         invalidateNextUp: Bool,
         cursor: String? = nil
     ) {
-        if invalidateNextUp { accountsNextUpAuthorityFresh[locationID] = false }
+        if invalidateNextUp { expireAccountPolicy(at: locationID) }
         guard invalidateNextUp || hasAccountsQuotaSubscribers(at: locationID) else { return }
         if let cursor, !rememberAccountsQuotaDisplayMarker(cursor, at: locationID) {
             return
         }
+        if !invalidateNextUp { expireAccountPolicy(at: locationID, displayOnly: true) }
         markAccountsQuotaDisplayStale(
             at: locationID, reason: "New quota data is available; updating…")
         guard hasAccountsQuotaSubscribers(at: locationID) else { return }
@@ -106,9 +107,10 @@ extension AppModel {
         invalidateNextUp: Bool
     ) {
         if invalidateNextUp {
-            accountsNextUpAuthorityFresh[locationID] = false
+            expireAccountPolicy(at: locationID)
         } else {
             guard hasAccountsQuotaSubscribers(at: locationID) else { return }
+            expireAccountPolicy(at: locationID, displayOnly: true)
         }
         markAccountsQuotaDisplayStale(at: locationID, reason: reason)
     }
@@ -181,13 +183,17 @@ extension AppModel {
 
     func storeAccountsQuotaSnapshot(
         _ response: ControlQuotaResponse,
-        at locationID: ExecutionLocationID
+        at locationID: ExecutionLocationID,
+        includesPool: Bool = false
     ) {
         accountsQuotaDisplayGenerations[locationID] =
             (accountsQuotaDisplayGenerations[locationID] ?? 0) &+ 1
         // A legacy read (no resources) keeps the shown rows and their key bindings.
         let previous = quotaResponse(at: locationID)
         let response = response.retainingResources(of: previous)
+        if !includesPool, let resources = previous?.resources, response.resources != resources {
+            expireAccountPolicy(at: locationID, displayOnly: true)
+        }
         for target in response.resourceBindingChanges(from: previous) {
             accountResourceBindingChanges[locationID, default: [:]][target, default: 0] &+= 1
         }
@@ -221,7 +227,7 @@ extension AppModel {
     ) {
         guard (accountsQuotaDisplayGenerations[locationID] ?? 0) == expectedGeneration
         else { return }
-        storeAccountsQuotaSnapshot(response, at: locationID)
+        storeAccountsQuotaSnapshot(response, at: locationID, includesPool: true)
     }
 
     func markAccountsQuotaDisplayStale(
@@ -248,7 +254,7 @@ extension AppModel {
     /// Backward-compatible call site name: invalidation retains display values
     /// and retires only the routing authority derived from the old quota epoch.
     func expireAccountsQuotaProjection(at locationID: ExecutionLocationID) {
-        accountsNextUpAuthorityFresh[locationID] = false
+        expireAccountPolicy(at: locationID)
         markAccountsQuotaDisplayStale(
             at: locationID, reason: "Quota changed; refresh is pending.")
     }

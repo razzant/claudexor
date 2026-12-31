@@ -19,13 +19,17 @@ import {
   credentialPoolExhausted,
   poolMemberEvidence,
   profileQuotaBlock,
-  type PoolExhaustionCandidate,
-  type QuotaBlock,
 } from "./credential-cooldown.js";
 import type { AttemptOutputMarkers } from "./attemptOutputMarkers.js";
 import { noteRefusedBeforeProgress, type PoolSoftEvidence } from "./pre-progress-refusal.js";
 import { pinnedTypedLimit } from "./quota-refusal-scope.js";
-import { applicableCredentialUnusable } from "./account-evidence.js";
+import {
+  AccountRules,
+  carrySelectedLogin,
+  creditBinding,
+  selectLogin,
+  type LimitedAccount,
+} from "./account-policy.js";
 import { selectCreditAccount, type CreditAccountReader } from "./account-credit-selection.js";
 import { ROTATED_ACCOUNT_CREDIT } from "./run-credit-dispatch.js";
 import {
@@ -35,7 +39,8 @@ import {
 } from "./rotation-predicate.js";
 
 import { nextEligibleProfile } from "./next-eligible-profile.js";
-export { nextEligibleProfile };
+import { emitRotationExhausted, rotationExhaustionCandidates } from "./rotation-exhaustion.js";
+export { emitRotationExhausted, nextEligibleProfile };
 export { rotationRetryEligible, type RotationEvidence } from "./rotation-predicate.js";
 
 export interface ProfilePolicy {
@@ -44,6 +49,12 @@ export interface ProfilePolicy {
   headroom_threshold: number;
   /** Opt-in account order; absent = the default order of each selection path. */
   order?: ProfileOrder;
+  /** The owner's rules for single accounts; `AccountRules` alone reads these three. */
+  accounts?: Readonly<
+    Record<string, { role?: "manual" | "reserve"; weekly_keep_percent?: number }>
+  >;
+  prioritize_expiring_bonus?: true;
+  skip_extra_usage?: true;
 }
 
 /** The typed auth route of the subject a limit decision is about: a pinned
@@ -82,22 +93,27 @@ export function effectiveLimitAction(
 
 /** Typed quota evidence for a profile over its headroom bound (provenance). */
 export interface HeadroomBreach {
-  constraint_id: string;
-  used_ratio: number;
+  /** Null, with `used_ratio`, only for a weekly reserve that no current reading can check. */
+  constraint_id: string | null;
+  used_ratio: number | null;
   threshold: number;
   resets_at: string | null;
+  /** The account's own weekly reserve refused it, not the collective threshold. */
+  weekly_keep_percent?: number;
 }
 
 /** Static rotation candidates, before any credential-backed readiness probe.
  * One owner applies policy order, enabled/harness scope, current identity,
- * already-tried exclusions, and the payment-kind fence. Callers then probe
- * only identities that could actually be selected. */
+ * already-tried exclusions, the owner's account rules, and the payment-kind
+ * fence. Callers then probe only identities that could actually be selected. */
 export function staticRotationCandidates(args: {
   registry: readonly CredentialProfile[];
   harnessId: string;
   policy: ProfilePolicy;
   current: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null;
   excluded?: ReadonlySet<string>;
+  /** Absent = the policy's saved rules, with no provider facts. */
+  rules?: AccountRules;
 }): CredentialProfile[] {
   const pool = args.registry.filter(
     (profile) => profile.harness_id === args.harnessId && profile.enabled,
@@ -109,9 +125,11 @@ export function staticRotationCandidates(args: {
           .filter((profile): profile is CredentialProfile => profile !== undefined)
       : pool;
   const excluded = args.excluded ?? new Set<string>();
+  const rules = args.rules ?? new AccountRules(args);
   return ordered.filter((candidate) => {
     if (candidate.profile_id === args.current?.profile_id) return false;
     if (excluded.has(candidate.profile_id)) return false;
+    if (rules.of(candidate.profile_id).excluded) return false;
     if (args.current !== null && candidate.credential_kind !== args.current.credential_kind) {
       return false;
     }
@@ -172,118 +190,6 @@ export type EmitFn = (
   payload: Record<string, unknown>,
 ) => void;
 
-/** The per-candidate rejection evidence of one exhausted rotation decision:
- * why each registered identity of the harness could not take over, with its
- * own quota evidence (headroom breach / observed block) when it has any. ONE
- * builder feeds both the `route.profile.rotation_exhausted` event and the
- * typed pool-exhausted terminal, so they can never disagree. */
-function rotationExhaustionCandidates(args: {
-  current: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null;
-  harnessId: string;
-  policy: ProfilePolicy;
-  registry: readonly CredentialProfile[];
-  snapshots: readonly QuotaSnapshot[];
-  readyProfileIds: ReadonlySet<string>;
-  excluded?: ReadonlySet<string>;
-  unusable?: readonly CredentialUnusableObservation[];
-  model?: string | null;
-}) {
-  const excluded = args.excluded ?? new Set<string>();
-  return args.registry
-    .filter((profile) => profile.harness_id === args.harnessId && profile.enabled)
-    .map((profile) => {
-      const breach = profileHeadroomBreach(
-        args.snapshots,
-        args.harnessId,
-        profile.profile_id,
-        args.policy.headroom_threshold,
-        args.model,
-      );
-      // Observed-limit evidence (A4): a candidate skipped because its own
-      // windows are cooling/spent says so machine-readably, with the earliest
-      // known release instant, instead of hiding behind "not_selected".
-      const block: QuotaBlock | null = profileQuotaBlock(
-        args.snapshots,
-        args.harnessId,
-        profile.profile_id,
-        limitSubjectRoute(profile),
-        args.model,
-      );
-      // A7: a candidate refused because ITS CREDENTIAL was observed dead says
-      // so typed, instead of hiding behind "not_ready" — a dead credential is
-      // not a readiness hiccup, and its quota evidence never carries a
-      // reopen promise.
-      const dead = applicableCredentialUnusable(
-        { harness_id: args.harnessId, profile_id: profile.profile_id },
-        {
-          unusable: args.unusable,
-          quota: { snapshots: args.snapshots, absences: [] },
-          model: args.model,
-          route: profile.credential_kind === "api_key" ? "managed_api_key" : "vendor_native",
-        },
-      );
-      const rejected =
-        profile.profile_id === args.current?.profile_id
-          ? "current"
-          : args.policy.rotation_eligible.length > 0 &&
-              !args.policy.rotation_eligible.includes(profile.profile_id)
-            ? "not_in_rotation_policy"
-            : excluded.has(profile.profile_id)
-              ? "already_tried"
-              : args.current && profile.credential_kind !== args.current.credential_kind
-                ? "credential_kind_mismatch"
-                : args.current === null && profile.credential_kind === "api_key"
-                  ? "credential_kind_mismatch"
-                  : dead
-                    ? "credential_unusable"
-                    : !args.readyProfileIds.has(profile.profile_id)
-                      ? "not_ready"
-                      : breach
-                        ? "headroom_exceeded"
-                        : block
-                          ? "cooldown"
-                          : "not_selected";
-      return {
-        profile_id: profile.profile_id,
-        credential_kind: profile.credential_kind,
-        rejected,
-        headroom: breach,
-        cooldown: block,
-        unusable: dead ? { code: dead.code, source: dead.source } : null,
-        resets_at: block?.reopening ? null : (breach?.resets_at ?? block?.resets_at ?? null),
-      };
-    });
-}
-
-export function emitRotationExhausted(args: {
-  current: Pick<CredentialProfile, "profile_id" | "credential_kind"> | null;
-  harnessId: string;
-  policy: ProfilePolicy;
-  registry: readonly CredentialProfile[];
-  snapshots: readonly QuotaSnapshot[];
-  readyProfileIds: ReadonlySet<string>;
-  excluded?: ReadonlySet<string>;
-  unusable?: readonly CredentialUnusableObservation[];
-  attemptId?: string;
-  model?: string | null;
-  reason:
-    "profile_headroom_preflight" | "vendor_limit_rejected" | "structural_pre_progress_failure";
-  emit: EmitFn;
-}): PoolExhaustionCandidate[] {
-  const candidates = rotationExhaustionCandidates(args);
-  args.emit("route.profile.rotation_exhausted", {
-    harness_id: args.harnessId,
-    attempt_id: args.attemptId,
-    from_profile_id: args.current?.profile_id ?? null,
-    reason: args.reason,
-    threshold: args.policy.headroom_threshold,
-    candidates,
-  });
-  // The same rows feed the typed pool-exhausted terminal (A5): the event and
-  // the failure must never disagree about why each candidate was rejected.
-  return candidates;
-}
-
 /**
  * Reactive failover plan (`vendor_limit_rejected` / structural, W5.4 + A2):
  * rotation fires ONLY on the typed evidence predicate under a `rotate`
@@ -304,11 +210,17 @@ export function planReactiveRotation(args: {
   snapshots: readonly QuotaSnapshot[];
   readyProfileIds: ReadonlySet<string>;
   triedProfiles: Set<string>;
+  /** The tried accounts a typed limit stopped, kept across the attempt's rotations. It
+   * spent their whole allowance, so no account proven to share it takes over, whatever
+   * the registry reads. */
+  limitedProfiles?: Set<LimitedAccount>;
   evidence: RotationEvidence;
   lastLimit: { retryDelayMs: number | null; resetsAt: string | null } | null;
   unusable?: readonly CredentialUnusableObservation[];
   model?: string | null;
   softEvidence?: () => PoolSoftEvidence;
+  /** Absent = the policy's saved account rules, with no provider facts. */
+  rules?: AccountRules;
   creditAdmission?: CreditAccountReader;
   allowsCreditRotation?: (credit: CreditAdmission) => boolean;
   onCreditSelected?: (credit: CreditAdmission) => void;
@@ -327,6 +239,13 @@ export function planReactiveRotation(args: {
   const reason = args.evidence.sawTypedLimit
     ? ("vendor_limit_rejected" as const)
     : ("structural_pre_progress_failure" as const);
+  const rules = args.rules ?? new AccountRules(args);
+  // Any failure but a typed limit is this login's own: an account sharing its allowance may
+  // still take over.
+  const limitedProfiles = args.limitedProfiles ?? new Set<LimitedAccount>();
+  if (args.currentProfile && args.evidence.sawTypedLimit)
+    rules.recordLimited(limitedProfiles, args.currentProfile);
+  const excluded = new Set([...args.triedProfiles, ...rules.sharersOf(limitedProfiles)]);
   const ordinary = nextEligibleProfile(
     args.registry,
     args.harnessId,
@@ -334,10 +253,12 @@ export function planReactiveRotation(args: {
     args.currentProfile,
     args.snapshots,
     args.readyProfileIds,
-    args.triedProfiles,
+    excluded,
     args.model,
     args.softEvidence,
+    rules,
   );
+  const binding = creditBinding(args.currentProfile);
   const creditCandidate =
     ordinary || !args.creditAdmission
       ? undefined
@@ -352,21 +273,23 @@ export function planReactiveRotation(args: {
             registry: staticRotationCandidates({
               ...args,
               current: args.currentProfile,
-              excluded: args.triedProfiles,
+              excluded,
+              rules,
             }),
             harnessId: args.harnessId,
             snapshots: args.snapshots,
             readyProfileIds: args.readyProfileIds,
             headroomThreshold: args.policy.headroom_threshold,
             model: args.model,
+            rules,
           },
+          binding,
         );
   const paid =
     creditCandidate && args.allowsCreditRotation?.(creditCandidate.admission) !== false
       ? creditCandidate
       : undefined;
   const next = ordinary ?? paid?.candidate.profile;
-  if (paid) args.onCreditSelected?.(paid.admission);
   if (!next) {
     emitRotationExhausted({
       current: args.currentProfile,
@@ -376,14 +299,18 @@ export function planReactiveRotation(args: {
       snapshots: args.snapshots,
       readyProfileIds: args.readyProfileIds,
       excluded: args.triedProfiles,
+      limited: limitedProfiles,
       unusable: args.unusable,
       attemptId: args.attemptId,
       model: args.model,
       reason,
+      rules,
       emit: args.emit,
     });
     return null;
   }
+  const selected = selectLogin(next, rules.bindingGeneration, { pool: paid?.pool, binding });
+  if (paid) args.onCreditSelected?.(paid.admission);
   args.emit("route.profile.rotated", {
     harness_id: args.harnessId,
     attempt_id: args.attemptId,
@@ -393,7 +320,7 @@ export function planReactiveRotation(args: {
     retry_delay_ms: args.lastLimit?.retryDelayMs ?? null,
     resets_at: args.lastLimit?.resetsAt ?? null,
   });
-  return next;
+  return selected;
 }
 
 /**
@@ -440,12 +367,17 @@ export async function rotateSpecOnTypedLimit(args: {
   /** #363: remember THIS row's started-then-refused try for later unpinned
    * runs (ordering evidence only; never consulted by this decision). */
   notePreProgressRefusal?: () => void;
-  /** The marks the pool ranks by, read at the decision and only under the
-   * opt-in `weekly_reset_first`; the default rotation order ignores them. */
+  /** The marks the pool ranks by, read at the decision and only under an opted-in
+   * order by date; the default rotation order ignores them. */
   softEvidence?: () => PoolSoftEvidence;
+  /** The owner's account rules as saved now, over the provider facts read now: sampled
+   * once with the quota. Absent = the rules of `policy`, with no facts. */
+  accountRules?: () => AccountRules;
   creditAdmission?: CreditAccountReader;
   allowsCreditRotation?: (credit: CreditAdmission) => boolean;
   triedProfiles: Set<string>;
+  /** As in `planReactiveRotation`; absent = this decision's own limit alone. */
+  limitedProfiles?: Set<LimitedAccount>;
   markers: AttemptOutputMarkers;
   sawTypedLimit: boolean;
   sawRetryable: boolean;
@@ -496,6 +428,9 @@ export async function rotateSpecOnTypedLimit(args: {
     rotationRetryEligible(evidence) &&
     (current !== null || args.defaultRouteWasVendorNative === true);
   if (!eligible) return null;
+  const limitedProfiles = args.limitedProfiles ?? new Set<LimitedAccount>();
+  if (current && evidence.sawTypedLimit)
+    (args.accountRules?.() ?? new AccountRules(args)).recordLimited(limitedProfiles, current);
   const readyProfileIds = await args.probeReadyProfiles();
   // A7: the differential probe of the CURRENT subject rides the same eligible
   // decision as the candidate probe — quota-spent stays A4's cooldown story,
@@ -508,6 +443,7 @@ export async function rotateSpecOnTypedLimit(args: {
     );
   }
   const snapshots = args.quotaSnapshots();
+  const rules = args.accountRules?.() ?? new AccountRules(args);
   let credit: CreditAdmission | undefined;
   const rotation = planReactiveRotation({
     currentProfile: current,
@@ -519,11 +455,13 @@ export async function rotateSpecOnTypedLimit(args: {
     snapshots,
     readyProfileIds,
     triedProfiles: args.triedProfiles,
+    limitedProfiles,
     evidence,
     lastLimit: args.lastLimit,
     unusable: args.liveUnusable,
     model: args.spec.model_hint,
     softEvidence: args.softEvidence,
+    rules,
     creditAdmission: evidence.sawTypedLimit ? args.creditAdmission : undefined,
     allowsCreditRotation: args.allowsCreditRotation,
     onCreditSelected: (selected) => {
@@ -538,6 +476,9 @@ export async function rotateSpecOnTypedLimit(args: {
     // source available: its registry block (default subject has no row), else
     // the typed limit just observed on the stream — the registry may not have
     // ingested it yet, and its unknown reset then honestly nulls the fold.
+    const reason = evidence.sawTypedLimit
+      ? ("vendor_limit_rejected" as const)
+      : ("structural_pre_progress_failure" as const);
     const candidates = rotationExhaustionCandidates({
       current,
       harnessId: args.harnessId,
@@ -546,8 +487,11 @@ export async function rotateSpecOnTypedLimit(args: {
       snapshots,
       readyProfileIds,
       excluded: args.triedProfiles,
+      limited: limitedProfiles,
       unusable: args.liveUnusable,
       model: args.spec.model_hint,
+      reason,
+      rules,
     });
     // The default subject reached here only via the vendor-native eligibility
     // gate above, so its registry row is the SUBSCRIPTION default — never the
@@ -573,9 +517,7 @@ export async function rotateSpecOnTypedLimit(args: {
         model: args.spec.model_hint,
         requestKind: "text", // Agent/Ask completion, not an image-generation operation.
         profileId: current?.profile_id ?? null,
-        reason: evidence.sawTypedLimit
-          ? "vendor_limit_rejected"
-          : "structural_pre_progress_failure",
+        reason,
         candidates,
         subjectLimit,
         subjectUnusable,
@@ -584,11 +526,16 @@ export async function rotateSpecOnTypedLimit(args: {
   }
   const rotated = HarnessRunSpecSchema.parse({
     ...args.spec,
-    extra: { ...args.spec.extra, [ROTATED_ACCOUNT_CREDIT]: credit },
+    extra: {
+      ...args.spec.extra,
+      [ROTATED_ACCOUNT_CREDIT]: credit,
+      selectedLogin: () => rotation,
+    },
     session_id: args.newSessionId(),
     credential_profile: rotation,
     resume_session_id: null,
   });
+  carrySelectedLogin(rotated.credential_profile, rotation);
   // A rotation is an unpinned choice by construction: a pin returned above.
   stampCredentialProfileSelection(rotated, { pinned: false });
   return rotated;

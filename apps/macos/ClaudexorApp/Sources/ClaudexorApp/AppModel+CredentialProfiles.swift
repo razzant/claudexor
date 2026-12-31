@@ -1,6 +1,13 @@
 import Foundation
 import ClaudexorKit
 
+/// A cached pool needs both fences. An atomic pool has its own observer
+/// replaying quota changes from its cursor, so only the first fence applies.
+struct AccountPolicyInvalidation: Equatable {
+    let authority: UUID?
+    let display = UUID()
+}
+
 struct AccountsRefreshReceipt: Sendable {
     let generation: UInt64
     let registryGeneration: UInt64
@@ -88,6 +95,7 @@ extension AppModel {
         generation: UInt64,
         registryGeneration: UInt64,
         quotaDisplayGenerationAtStart: UInt64,
+        policyInvalidation: AccountPolicyInvalidation?,
         previousQuotaCursor: String?
     ) async -> AccountsRefreshReceipt {
         let finish: ([CredentialProfileEntry]?, Bool, String?) -> AccountsRefreshReceipt = {
@@ -121,7 +129,7 @@ extension AppModel {
                !quotaEventCursor.isEmpty
             {
                 let registryCommitted = commitAccountsRegistryIfCurrent(
-                    response, at: locationID, generation: registryGeneration)
+                    response, at: locationID, generation: registryGeneration, policyInvalidation: policyInvalidation)
                 guard acceptHarnessSnapshot(
                     harnesses, git: git, lease: harnessLease)
                 else {
@@ -147,7 +155,7 @@ extension AppModel {
                 accountsReadinessAuthorityFresh[locationID] = true
                 // A later plain hydration/mutation owns the stable registry and
                 // intentionally expires the tuple's next_up authority.
-                accountsNextUpAuthorityFresh[locationID] = registryCommitted
+                accountsNextUpAuthorityFresh[locationID] = registryCommitted && accountPolicyInvalidations[locationID] == nil
                 if registryCommitted {
                     accountsRegistryLoadStates[locationID] = .loaded
                     return finish(response.profiles, true, nil)
@@ -202,13 +210,14 @@ extension AppModel {
     private func commitAccountsRegistryIfCurrent(
         _ response: CredentialProfilesResponse,
         at locationID: ExecutionLocationID,
-        generation: UInt64
+        generation: UInt64,
+        policyInvalidation: AccountPolicyInvalidation?
     ) -> Bool {
         guard accountsRegistryGenerations[locationID] == generation else { return false }
         storeCredentialProfiles(
             response.profiles,
             accountPools: response.accountPools,
-            at: locationID)
+            at: locationID, policyInvalidation: policyInvalidation, atomic: true)
         return true
     }
 
@@ -222,6 +231,7 @@ extension AppModel {
         generation: UInt64
     ) -> Bool {
         guard accountsRegistryGenerations[locationID] == generation else { return false }
+        accountPolicyEdits.retire(at: locationID, keeping: profiles)
         if locationID == .local { credentialProfiles = profiles }
         else { remoteCredentialProfiles[locationID] = profiles }
         return true
@@ -251,8 +261,15 @@ extension AppModel {
     func storeCredentialProfiles(
         _ profiles: [CredentialProfileEntry],
         accountPools pools: [HarnessAccountPool],
-        at locationID: ExecutionLocationID
+        at locationID: ExecutionLocationID,
+        policyInvalidation: AccountPolicyInvalidation? = nil,
+        atomic: Bool = false
     ) {
+        let current = accountPolicyInvalidations[locationID]
+        if atomic ? current?.authority == policyInvalidation?.authority : current == policyInvalidation {
+            accountPolicyInvalidations[locationID] = nil
+        }
+        accountPolicyEdits.retire(at: locationID, keeping: profiles)
         if locationID == .local {
             credentialProfiles = profiles
             accountPools = pools
@@ -300,6 +317,7 @@ extension AppModel {
         // older failure settling late.
         if (accountsRegistryGenerations[locationID] ?? 0) == registryGeneration {
             accountsReadinessAuthorityFresh[locationID] = false
+            expireAccountPolicy(at: locationID)
         }
         if markHarnessReadinessStale {
             if locationID == .local { harnessReadinessFresh = false }
@@ -371,6 +389,7 @@ extension AppModel {
         let generation = (accountsRefreshGenerations[locationID] ?? 0) &+ 1
         accountsRefreshGenerations[locationID] = generation
         let quotaDisplayGenerationAtStart = accountsQuotaDisplayGenerations[locationID] ?? 0
+        let policyInvalidation = accountPolicyInvalidations[locationID]
         let previousQuotaCursor = suspendAccountsQuotaObserver(at: locationID)
         accountsNextUpAuthorityFresh[locationID] = false
         if accountsRegistryLoadStates[locationID] == nil {
@@ -416,6 +435,7 @@ extension AppModel {
                 generation: generation,
                 registryGeneration: registryGeneration,
                 quotaDisplayGenerationAtStart: quotaDisplayGenerationAtStart,
+                policyInvalidation: policyInvalidation,
                 previousQuotaCursor: previousQuotaCursor)
         }
         accountsRefreshTasks[locationID] = task
@@ -433,6 +453,9 @@ extension AppModel {
 
     func retireAccountsRequests(at locationID: ExecutionLocationID) {
         accountCreditControls.retire(at: locationID)
+        accountPolicyEdits.retire(at: locationID)
+        accountPolicyInvalidations[locationID] = nil
+        autoBalanceOverrides[locationID] = nil
         accountsReadinessAuthorityFresh[locationID] = false
         accountsNextUpAuthorityFresh[locationID] = false
         accountsRegistryGenerations[locationID] =
@@ -469,20 +492,15 @@ extension AppModel {
         authoritativePool(for: harnessId)?.nextUp
     }
 
-    /// Call with each settings read: an order other than the one a held pool was
-    /// picked by (another client changed it) expires that location's verdict,
-    /// until the next full refresh. Settings never supply a verdict or its order.
-    /// An unreported order, or a harness settings lists none for, decides nothing.
-    func expireNextUpPickedByAnotherOrder(
-        _ settings: SettingsSnapshot, at locationID: ExecutionLocationID
-    ) {
-        let pools = locationID == .local ? accountPools : remoteAccountPools[locationID] ?? []
-        let outdated = pools.contains { pool in
-            guard let order = pool.order, settings.profileOrders?[pool.harnessId] != nil
-            else { return false }
-            return order != settings.harnesses?[pool.harnessId]?.profileOrder ?? "default"
-        }
-        if outdated { accountsNextUpAuthorityFresh[locationID] = false }
+    /// Resource responses and quota markers carry no replacement pool facts.
+    /// Keep the registry and stored settings, withdraw derived account details.
+    func expireAccountPolicy(at locationID: ExecutionLocationID, displayOnly: Bool = false) {
+        // General events and display GETs may describe this very snapshot.
+        // Its dedicated observer invalidates even an already-seen cursor.
+        if displayOnly, accountsNextUpAuthorityFresh[locationID] == true,
+           accountsQuotaStreamTokens[locationID] != nil { return }
+        accountsNextUpAuthorityFresh[locationID] = false
+        let authority = displayOnly ? accountPolicyInvalidations[locationID]?.authority : UUID()
+        accountPolicyInvalidations[locationID] = AccountPolicyInvalidation(authority: authority)
     }
-
 }

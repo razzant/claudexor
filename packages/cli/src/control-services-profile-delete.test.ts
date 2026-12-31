@@ -329,6 +329,27 @@ describe("deleteCredentialProfile (INV-135 delete service)", () => {
     ).toBe(true);
   });
 
+  it("keeps the last allowlisted account before cleanup if removing it widens automatic routing", async () => {
+    const { profile } = registerConfigDirProfile({ harnessId: "codex", profileId: "work" });
+    registerConfigDirProfile({ harnessId: "codex", profileId: "other" });
+    const { updateGlobalConfig } = await import("@claudexor/config");
+    const { GlobalConfig } = await import("@claudexor/schema");
+    updateGlobalConfig((cfg) =>
+      GlobalConfig.parse({
+        ...cfg,
+        harnesses: { codex: { profile_policy: { rotation_eligible: ["work"] } } },
+      }),
+    );
+    const remove = vi.fn();
+    const services = servicesWithJobs([], undefined, remove);
+    await expect(
+      services.deleteCredentialProfile({ harnessId: "codex", profileId: "work" }),
+    ).rejects.toMatchObject({ status: 409, message: expect.stringContaining("rotation_eligible") });
+    expect(remove).not.toHaveBeenCalled();
+    expect(existsSync(profile.isolation_locator!)).toBe(true);
+    expect(loadConfig(noProjectRepoRoot()).global.credential_profiles).toHaveLength(2);
+  });
+
   it("clears any harness's rotation_eligible entry at the deleted profile (INV-135; F1: Active removed)", async () => {
     registerConfigDirProfile({ harnessId: "claude", profileId: "work" });
     const { updateGlobalConfig } = await import("@claudexor/config");

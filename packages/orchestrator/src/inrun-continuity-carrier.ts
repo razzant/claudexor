@@ -42,6 +42,7 @@ import { rebriefedPrompt, type ToldThread } from "./inrun-continuity-thread.js";
 import type { AfterTryVerdict, InRunContinuityDeps, TryFacts } from "./inrun-continuity-types.js";
 import { routeListsModel } from "./modelGovernance.js";
 import { rotateSpecOnTypedLimit, type EmitFn } from "./credential-profile-rotation.js";
+import type { LimitedAccount } from "./account-policy.js";
 import {
   inRunRotationArgs,
   reactiveRotationEvidence,
@@ -543,18 +544,17 @@ export function pinnedPreProgressLimitApplies(
   );
 }
 
-/** Select the next ready profile when rotation is enabled; attach per-try
- * account failures if the pool is exhausted. */
+/** The next ready profile when rotation is on; an exhausted pool names each account's own tries. */
 export async function rotateAttemptProfile(input: {
   deps: InRunContinuityDeps;
   facts: TryFacts;
-  triedProfiles: Set<string>;
+  accounts: { triedProfiles: Set<string>; limitedProfiles: Set<LimitedAccount> };
   limit: LimitEvidenceState | null;
   poolEvidence: PoolAttemptEvidence;
   forceEligible: boolean;
   onClaudeRotation?: (payload: Record<string, unknown>) => void;
 }): Promise<Awaited<ReturnType<typeof rotateSpecOnTypedLimit>>> {
-  const { deps, facts, triedProfiles, limit, poolEvidence, forceEligible } = input;
+  const { deps, facts, accounts, limit, poolEvidence, forceEligible } = input;
   if (!deps.rotationEnabled) return null;
   const { runSpec } = facts;
   const observed = deps.rotationObservations(runSpec, facts.newTransients, facts.refusal);
@@ -568,7 +568,8 @@ export async function rotateAttemptProfile(input: {
     policy: deps.policy,
     registry: deps.registry,
     quotaSnapshots: deps.quotaSnapshots,
-    probeReadyProfiles: () => deps.probeReadyProfiles(runSpec, triedProfiles),
+    accountRules: deps.accountRules,
+    probeReadyProfiles: () => deps.probeReadyProfiles(runSpec, accounts.triedProfiles),
     ...observed,
     softEvidence: () => ({ ...observed.softEvidence?.(), continuesOn }),
     creditAdmission:
@@ -576,7 +577,7 @@ export async function rotateAttemptProfile(input: {
         ? deps.route?.readAccountCredits
         : undefined,
     allowsCreditRotation: (credit) => deps.route?.checkCreditPolicy?.(credit) === undefined,
-    triedProfiles,
+    ...accounts,
     ...inRunRotationArgs(facts, forceEligible),
     // This try's own limit (with the window it named) when it saw one.
     lastLimit: limit ?? (facts.sawTypedLimit ? facts.lastLimit : null),

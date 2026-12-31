@@ -20,16 +20,7 @@ import {
   type LimitEvidenceState,
 } from "./inrun-continuity-carrier.js";
 import { TYPED_REFUSALS, refusedBeforeOwnWork } from "./rotation-predicate.js";
-import {
-  agyActionableLimit,
-  legacyTransientRetry,
-  nonRotatingTryLimit,
-  noteRefusedLogin,
-  noteStoppedTry,
-  preProgressCause,
-  resolveTryLimit,
-  transportRetry,
-} from "./inrun-continuity-retry.js";
+import * as retry from "./inrun-continuity-retry.js";
 import { rotatedSpecInLaneHome } from "./orchestrator-credentials.js";
 import { readSessionCapsule, startedCapsule, writeSessionCapsule } from "./session-capsule.js";
 import { consentedResumeReceipt, emitContinuedReceipt } from "./inrun-continuity-receipt.js";
@@ -69,6 +60,7 @@ export class InRunContinuity {
   private sameAccountTries = 0;
   private lastCause: ResumableCause | null = null;
   private limit: LimitEvidenceState | null = null;
+  private tryLimit: ReturnType<typeof retry.captureTryLimit> = null;
   private limitRetired = false;
   private terminalCode: string | null = null;
   private permissionDenied = false;
@@ -117,6 +109,7 @@ export class InRunContinuity {
     const { runId, attemptId } = this.deps;
     this.refusal = this.deps.bindRefusal(runSpec, { runId, attemptId, tryIndex: nativeTry });
     this.limit = null;
+    this.tryLimit = null;
     this.limitRetired = false;
     this.lastCause = null;
     this.terminalCode = null;
@@ -148,15 +141,12 @@ export class InRunContinuity {
     if (ev.permission_denial) this.permissionDenied = true;
     this.refusal?.observe(ev, markers);
     if (ev.rate_limit) {
-      this.limit = {
-        resetsAt: ev.rate_limit.resets_at ?? null,
-        retryDelayMs: ev.rate_limit.retry_delay_ms ?? null,
-        constraintId: ev.rate_limit.constraint_id ?? null,
-        reopening: ev.rate_limit.reopening ?? null,
-      };
+      this.limit = retry.rateLimitEvidence(ev.rate_limit);
+      this.tryLimit = retry.captureTryLimit(this.deps, runSpec.credential_profile);
       this.limitRetired = false;
     } else if (endsPendingLimit(ev)) {
       this.limit = null;
+      this.tryLimit = null;
       this.limitRetired = true;
     }
     const move = this.continued?.pendingMove;
@@ -263,20 +253,22 @@ export class InRunContinuity {
 
   async afterTry(settled: TryFacts & { singleNativeTry?: true }): Promise<AfterTryVerdict> {
     this.poolEvidence.settle(settled);
+    this.tryLimit = retry.refreshTryLimit(this.deps, settled, this.limitRetired, this.tryLimit);
     const move = this.continued?.pendingMove;
     const moveOutcome = await this.settleMove(settled);
     const facts =
       this.limitRetired || (move && !this.nativeTry.terminalQuota)
         ? { ...settled, sawTypedLimit: false, lastLimit: null }
         : settled;
-    if (!facts.sawTypedLimit) this.limit = null;
+    if (!facts.sawTypedLimit) this.limit = this.tryLimit = null;
+    else retry.commitTryLimit(this.deps, facts, this.tryLimit);
     this.retainedOutput.add(facts.runSpec.session_id, facts.answer, this.nativeTry.identity);
     const accepted = acceptedTryOutput(facts.answer, facts.harnessErrored);
     const { sawAgentProgress, fileChanges } = facts.markers;
     const worked = accepted.length > 0 || sawAgentProgress || fileChanges > 0;
     this.worked ||= worked;
     this.acted ||= this.worked || facts.workspaceDiffNonEmpty === true;
-    noteRefusedLogin(this.deps, facts);
+    retry.noteRefusedLogin(this.deps, facts);
     await this.relocate(facts.runSpec);
     this.settledCarrier = this.continued?.carrier ?? null;
     const hopRefused = refusedBeforeOwnWork(facts, this.continued, this.workspaceBefore);
@@ -298,13 +290,12 @@ export class InRunContinuity {
     const stopRecovery = settleRecoverySend(facts, accepted);
     if (!facts.harnessErrored) return { kind: "break" };
     if (facts.stopped) {
-      if (!this.acted) noteStoppedTry(this.deps, facts);
+      if (!this.acted) retry.noteStoppedTry(this.deps, facts);
       return { kind: "break" };
     }
     if (stopUncertainPaidContinuation(facts)) return this.breakWith("other");
     if (facts.requestRefused || facts.telemetry.billingRefused) return this.breakWith("other");
-    // The exact-mode refusal can wrap the refused resume. The new process must
-    // prove the same mode on its own server before it can send the turn.
+    // A mode refusal can mask a resume miss. Re-prove the exact mode on the new server before send.
     const missing = facts.telemetry.missingResume && !this.deps.seed && this.deps.thread;
     if (missing && !move && !this.historyRefused && !this.permissionDenied && facts.nativeTry === 0)
       return recoverMissingThread(this.deps, facts);
@@ -335,7 +326,7 @@ export class InRunContinuity {
     if (facts.singleNativeTry || stopRecovery) {
       if (
         facts.sawTypedLimit &&
-        (this.deps.pinned || agyActionableLimit(this.deps, this.limit, facts))
+        (this.deps.pinned || retry.agyActionableLimit(this.deps, this.limit, facts))
       ) {
         const stopped = this.nonRotatingTerminal(facts, this.acted);
         if (stopped) return stopped;
@@ -430,8 +421,8 @@ export class InRunContinuity {
 
   /** Null permits rotation; pinned and AGY terminals keep their typed cause. */
   private nonRotatingTerminal(facts: TryFacts, afterProgress: boolean): AfterTryVerdict | null {
-    this.limit ??= resolveTryLimit(this.limit, facts);
-    const stopped = nonRotatingTryLimit(this.deps, facts, this.limit, afterProgress);
+    this.limit ??= retry.resolveTryLimit(this.limit, facts);
+    const stopped = retry.nonRotatingTryLimit(this.deps, facts, this.limit, afterProgress);
     if (!stopped) return null;
     this.lastCause = stopped.cause;
     if (!stopped.error) return { kind: "break" };
@@ -448,10 +439,10 @@ export class InRunContinuity {
     if (rotated && "poolExhausted" in rotated) return this.poolTerminal(rotated.poolExhausted);
     if (rotated) return rotatedTry(this.deps, facts, this.inLaneHome(facts.runSpec, rotated));
     // AGY fail/ask stops on a vendor window, including unknown reopening.
-    if (facts.sawTypedLimit && agyActionableLimit(this.deps, this.limit, facts))
+    if (facts.sawTypedLimit && retry.agyActionableLimit(this.deps, this.limit, facts))
       return this.nonRotatingTerminal(facts, false) ?? this.breakWith("vendor_limit");
-    this.lastCause = preProgressCause(facts);
-    return legacyTransientRetry(this.deps, facts, this.limit);
+    this.lastCause = retry.preProgressCause(facts);
+    return retry.legacyTransientRetry(this.deps, facts, this.limit);
   }
 
   private async afterLimit(facts: TryFacts, reversedMove?: PendingMove): Promise<AfterTryVerdict> {
@@ -481,10 +472,9 @@ export class InRunContinuity {
     return verdict;
   }
 
-  /** Same-account retry via native state or a packet, under the same bound. */
+  /** Bound same-account retries; an unused packet may hop without repeating an effect. */
   private async afterTransport(facts: TryFacts): Promise<AfterTryVerdict> {
     this.lastCause = "transport";
-    // An unused packet may hop without repeating an effect.
     const packetDiedUnused =
       this.capsule === null &&
       this.settledCarrier === "packet" &&
@@ -493,7 +483,12 @@ export class InRunContinuity {
       facts.markers.fileChanges === 0;
     if (packetDiedUnused) return this.hopWithWork(facts, "transport");
     if (this.sameAccountTries >= this.deps.retryPolicy.maxRetries) return { kind: "break" };
-    const { spec, delayMs } = transportRetry(this.deps, facts, this.limit, this.sameAccountTries);
+    const { spec, delayMs } = retry.transportRetry(
+      this.deps,
+      facts,
+      this.limit,
+      this.sameAccountTries,
+    );
     this.sameAccountTries += 1;
     return this.prepareContinuedTry(facts, spec, "transport", delayMs);
   }
@@ -511,7 +506,10 @@ export class InRunContinuity {
     return rotateAttemptProfile({
       deps: this.deps,
       facts,
-      triedProfiles: this.triedProfiles,
+      accounts: {
+        triedProfiles: this.triedProfiles,
+        limitedProfiles: (facts.telemetry.limitedProfiles ??= new Set()),
+      },
       limit: this.limit,
       poolEvidence: this.poolEvidence,
       forceEligible,
@@ -541,7 +539,7 @@ export class InRunContinuity {
       cause === "vendor_limit" &&
       this.deps.adapter.id === "claude" &&
       this.capsule?.holderProfileId === (facts.runSpec.credential_profile?.profile_id ?? null)
-        ? (vendorReset(resolveTryLimit(this.limit, facts)) ?? this.holderLimit)
+        ? (vendorReset(retry.resolveTryLimit(this.limit, facts)) ?? this.holderLimit)
         : this.holderLimit;
     const composed = await composeContinuedTry(
       {

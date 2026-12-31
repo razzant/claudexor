@@ -22,6 +22,7 @@ import type {
 import { AdmissionProfileProbes } from "./account-admission-probes.js";
 import { AskReadinessRefusal, unknownAskReadiness } from "./account-admission-refusal.js";
 import { applicableCredentialUnusable } from "./account-evidence.js";
+import { AccountRules } from "./account-policy.js";
 import {
   carriesAudio,
   pinnedNativeAdmission,
@@ -56,7 +57,8 @@ export interface LaneAdmissionContext {
     | "assertRecentAskDispatch"
     | "poolApiKeyRoute"
     | "preflightProfile"
-  >;
+  > &
+    Partial<Pick<OrchestratorCredentials, "accountRules">>;
   probes: AdmissionProfileProbes;
   diagnosticGeneration: DiagnosticGeneration;
   noPaidBudget?: boolean;
@@ -170,7 +172,6 @@ function creditLeasePolicyRefusal(
   const unusable = args.unusable();
   const pollerRefusals = pollerCredentialRejections(quota);
   const now = Date.now();
-  const at = new Date(now);
   const alternatives: RouterCandidate[] = args.alternatives.flatMap((lane) => {
     const id = lane.adapter.id;
     const settings = config.harnesses[id];
@@ -214,17 +215,28 @@ function creditLeasePolicyRefusal(
     )
       return [];
     const { headroom_threshold: threshold } = credentials.profilePolicy(input.repoRoot, id);
-    if (
-      profileQuotaBlock(quota.snapshots, id, subjectId, "local_session", model, at) ||
-      profileHeadroomBreach(
-        quota.snapshots.filter((snapshot) => snapshot.subject.credential_route === credentialRoute),
-        id,
-        subjectId,
-        threshold,
+    const snapshots = quota.snapshots.filter((s) => s.subject.credential_route === credentialRoute);
+    if (profile) {
+      const rules = new AccountRules({
+        registry: config.credential_profiles,
+        harnessId: id,
+        policy: settings?.profile_policy,
+        facts: quota.accountFacts,
+      });
+      if (input.credentialProfileId !== subjectId && rules.of(profile.profile_id).excluded)
+        return [];
+      const { block, breach } = rules.limits({
+        snapshots,
+        profile,
         model,
-        "text",
+        headroomThreshold: threshold,
+        requestKind: "text",
         now,
-      )
+      });
+      if (block || breach) return [];
+    } else if (
+      profileQuotaBlock(snapshots, id, null, "local_session", model, new Date(now)) ||
+      profileHeadroomBreach(snapshots, id, null, threshold, model, "text", now)
     )
       return [];
     return [
@@ -391,12 +403,18 @@ export async function admitLaneAccount(
   // sends on a native Codex lane to its login. A missing source receipt proves no price.
   const hold = audio || (defaultAuto && ctx.noPaidBudget && route === "vendor_native");
   const recent = ctx.probes.recentSelection(profile);
+  const sharedWith =
+    profile && route === "vendor_native"
+      ? ctx.credentials.accountRules?.(ctx.input.repoRoot, harnessId).of(profile.profile_id)
+          .sharedWith
+      : undefined;
   return {
     quotaAdmission: {
       model,
       profile,
       route,
       profileVerification,
+      ...(sharedWith?.length ? { sharedWith } : {}),
       ...(credit ? { credit } : {}),
       ...pin,
       ...(hold
