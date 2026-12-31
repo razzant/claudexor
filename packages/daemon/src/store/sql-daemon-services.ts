@@ -178,6 +178,7 @@ export function createSqlDaemonServices(store: EngineStore, options: SqlDaemonSe
       accounts.retire();
       await maintenance.stop();
       try {
+        await store.drainPublications();
         await store.flushed();
         // That proof clears its obligations one turn later, and they hand files to the drain.
         await nextTurn();

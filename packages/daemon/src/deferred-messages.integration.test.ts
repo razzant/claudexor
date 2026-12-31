@@ -1017,7 +1017,19 @@ describe("public Stop of a predecessor with a next message", () => {
         if (failure !== "none") throw new Error("child status unavailable");
         return { ...child, state: "cancelled" };
       };
-      const result = await stop(f.initial.id);
+      const joining = barrier();
+      const waitForJob = client.waitForJob.bind(client);
+      vi.spyOn(client, "waitForJob").mockImplementation((job) => {
+        joining.release();
+        return waitForJob(job);
+      });
+      const stopping = stop(f.initial.id);
+      await joining.promise;
+      expect.soft(atDrain).toBe(failHold ? "waiting" : "held");
+      expect.soft(hold.mock.calls).toEqual([[f.initial.id]]);
+      if (failHold) expect(stopFence(f).has(draft.draftId)).toBe(true);
+      resume.release();
+      const result = await stopping;
       expect(cancel.mock.calls.map(([id]) => id)).toEqual([child.id]);
       if (failure === "none")
         expect(result).toMatchObject({ status: 200, body: { status: "applied" } });
@@ -1038,12 +1050,8 @@ describe("public Stop of a predecessor with a next message", () => {
           },
           requiredActions: ["Check the run and draft state before deciding whether to stop again."],
         });
-        expect(stopFence(f).has(draft.draftId)).toBe(true);
       }
-      expect.soft(atDrain).toBe(failHold ? "waiting" : "held");
-      expect.soft(hold.mock.calls).toEqual([[f.initial.id]]);
-      resume.release();
-      await vi.waitFor(() => expect(f.daemon.admission(f.initial.id)).toBeNull());
+      expect(f.daemon.admission(f.initial.id)).toBeNull();
       await f.daemon.deferred.drained();
       expect(f.read(draft.draftId)).toMatchObject({
         state: "held",

@@ -80,6 +80,7 @@ export class EngineStore {
   private readonly statements = new Map<string, StatementSync>();
   private readonly flusher: FlusherController;
   private readonly syncedListeners = new Set<SyncedListener>();
+  private readonly publishing = new Map<string, Promise<void>>();
   /** Clock for rows the store itself stamps (obligations, meta); injectable. */
   readonly now: () => Date;
   private readonly monotonicNow: () => number;
@@ -364,9 +365,29 @@ export class EngineStore {
     return this.closed;
   }
 
+  /** All partition views and repairs of a run share one file writer. Keep
+   * its final mutation inside the lifetime of this connection and flusher. */
+  publishTerminal(runId: string, write: () => Promise<void>): Promise<void> {
+    const current = this.publishing.get(runId);
+    if (current) return current;
+    this.assertOpen();
+    const work = Promise.resolve()
+      .then(write)
+      .finally(() => this.publishing.delete(runId));
+    this.publishing.set(runId, work);
+    return work;
+  }
+
+  /** Admission stops first. A failed write belongs to its caller and leaves
+   * a pending obligation for recovery. Closing never repeats the write. */
+  async drainPublications(): Promise<void> {
+    while (this.publishing.size) await Promise.allSettled(this.publishing.values());
+  }
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     if (this.closed) return Promise.resolve();
+    if (this.publishing.size) return this.drainPublications().then(() => this.close());
     this.syncedListeners.clear();
     this.closing = this.closeConnections().finally(() => {
       this.closed = !this.connection.isOpen;

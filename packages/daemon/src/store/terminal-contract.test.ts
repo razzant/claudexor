@@ -57,6 +57,7 @@ import { applyTerminalInTx } from "./run-events.js";
 import { applyCommandInTx, commandRow, commandSummary, prepareCommandRow } from "./command-rows.js";
 import { runMutation } from "./mutation.js";
 import { readThreadClosure, readThreadClosureDocument } from "./thread-closure.js";
+import { acceptRetirement } from "./thread-retirement.js";
 import { SqlThreadStore } from "./threads.js";
 import { sqlFixture } from "./test-support/sql-fixture.js";
 import { afterEachClosed } from "../../../cli/src/test-support/after-each-closed.js";
@@ -169,7 +170,7 @@ async function runtime(root: string, io: ConstructorParameters<typeof SqlTermina
   files.registerRecovery(() => commands);
   return { store, generation, blobs, obligations, files, commands };
 }
-async function fixture(bindThread = false, params = {}) {
+async function fixture(bindThread = false, params = {}, beforeWrite?: () => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), "cx-sql-terminal-"));
   removals.push(() => rmSync(root, { recursive: true, force: true }));
   const runDir = join(root, "run");
@@ -177,7 +178,8 @@ async function fixture(bindThread = false, params = {}) {
   let fault: string | null = null;
   const writes: string[] = [];
   const f = await runtime(root, {
-    write: (target, input) => {
+    write: async (target, input) => {
+      if (beforeWrite) await beforeWrite();
       writes.push(input.name);
       if (fault === "twice" && writes.length <= 2) throw new Error("EIO");
       if (fault === "ENOSPC") throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
@@ -227,6 +229,7 @@ async function fixture(bindThread = false, params = {}) {
   log.emit("run.created", { mode: "agent", prompt: "fixture" });
   return {
     ...f,
+    threads,
     threadId: thread?.id,
     root,
     runDir,
@@ -846,7 +849,55 @@ describe("two terminal commits", () => {
     },
   );
 
-  it("retains a private verdict through an unrelated update and both open obligation states", async () => {
+  it("rejects a stale export after publication even with the flusher parked", async () => {
+    const f = await fixture(true);
+    const id = f.threadId!;
+    const stale = readThreadClosure(f.store, id)!.digest;
+    await f.log.emitTerminal("run.failed", terminal().payload);
+    expect(f.commands.get("job")?.state).toBe("failed");
+    expect(f.obligations.get("terminal_files", "run")?.state).toBe("materialized");
+    const closure = readThreadClosure(f.store, id)!;
+    expect(closure.digest).not.toBe(stale);
+    const request = {
+      operationId: "stale",
+      exportId: `sha256:${"e".repeat(64)}`,
+      closureDigest: stale,
+      contentDigest: `sha256:${"c".repeat(64)}`,
+      laneDigest: `sha256:${"f".repeat(64)}`,
+    };
+    let refusal;
+    try {
+      acceptRetirement(f.threads, f.obligations, id, request, []);
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toMatchObject({ code: "thread_export_stale", status: 409 });
+    expect(closure.holds).toEqual([]);
+    expect(f.threads.getThread(id)?.state).toBe("active");
+    expect(f.obligations.get("terminal_files", "run")?.state).toBe("materialized");
+    await pass(f.store);
+    expect(readThreadClosure(f.store, id)!.digest).toBe(closure.digest);
+  });
+
+  it("keeps the writer open for a terminal publication already in flight at close", async () => {
+    let enter!: () => void, release!: () => void;
+    const started = new Promise<void>((resolve) => (enter = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const f = await fixture(false, {}, () => {
+      enter();
+      return gate;
+    });
+    const publication = f.log.emitTerminal("run.failed", terminal().payload);
+    await started;
+    const closing = f.store.close();
+    release();
+    const [, event] = await Promise.all([closing, publication]);
+    expect(readEvents(f.runDir).at(-1)).toEqual(event);
+    const reopened = await runtime(f.root);
+    expect(reopened.commands.get("job")?.state).toBe("failed");
+  });
+
+  it("holds the thread until publication and protects the verdict through both obligation states", async () => {
     const f = await fixture(true);
     const notices = vi.fn();
     const saved = f.commands.persistTerminal("job", terminal(), null, notices);
@@ -859,14 +910,22 @@ describe("two terminal commits", () => {
     expect(f.commands.get("job")?.result).toBeUndefined();
     f.commands.prune(["job"]);
     expect(f.commands.get("job")?.state).toBe("running");
+    expect(readThreadClosure(f.store, f.threadId!)!.holds).toContainEqual(
+      expect.objectContaining({
+        code: "closure_not_quiescent",
+        subject: "run",
+        message: expect.stringContaining("awaits publication"),
+      }),
+    );
     if (saved.state !== "publishing") throw new Error("missing publication");
     await saved.completion;
     f.commands.prune(["job"]);
     expect(f.commands.get("job")?.state).toBe("failed");
-    expect(readThreadClosure(f.store, f.threadId!)!.holds).toContainEqual(
-      expect.objectContaining({ code: "closure_not_quiescent" }),
-    );
+    expect(storedTerminal(f.store, "run")).toEqual(terminal());
+    expect(f.obligations.get("terminal_files", "run")?.state).toBe("materialized");
+    expect(readThreadClosure(f.store, f.threadId!)!.holds).toEqual([]);
     await pass(f.store);
+    expect(f.obligations.get("terminal_files", "run")).toBeUndefined();
     expect(readThreadClosure(f.store, f.threadId!)!.holds).toEqual([]);
   });
 
@@ -1025,7 +1084,7 @@ describe("two terminal commits", () => {
 });
 
 it("keeps a published result intact when restart repair fails and later succeeds", async () => {
-  const f = await fixture();
+  const f = await fixture(true);
   await f.log.emitTerminal("run.failed", terminal().payload);
   f.commands.update("job", {
     result: { summary: "runner detail", winner: "a01", usage: { tokens: 42 } },
@@ -1048,12 +1107,16 @@ it("keeps a published result intact when restart repair fails and later succeeds
   await next.commands.recoverAfterStartup();
   expect(next.files.pending("run")).toBe(true);
   expect(next.commands.get("job")).toEqual(published);
+  expect(readThreadClosure(next.store, f.threadId!)!.holds).toEqual([
+    expect.objectContaining({ code: "run_tree_unreadable", subject: "run" }),
+  ]);
   expect(next.store.prepare(stream).all()).toEqual(before);
   await next.store.close();
   const fixed = await runtime(f.root);
   expect((await fixed.obligations.completeOpen()).failed).toEqual([]);
   await fixed.commands.recoverAfterStartup();
   expect(fixed.commands.get("job")).toEqual(published);
+  expect(readThreadClosure(fixed.store, f.threadId!)!.holds).toEqual([]);
   expect(fixed.store.prepare(stream).all()).toEqual(before);
   expect(JSON.parse(readFileSync(join(f.runDir, "final/run_facts.yaml"), "utf8"))).toEqual(facts());
   expect(readEvents(f.runDir).map((row) => row.type)).toEqual(["run.created", "run.failed"]);

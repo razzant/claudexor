@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Thread } from "@claudexor/schema";
+import { isTerminalLifecycle, type Thread } from "@claudexor/schema";
 import { commandRow, hydrateCommand, type CommandRow } from "./command-rows.js";
 import type { BlobFiles } from "./blob-files.js";
 import { isServedPid } from "./generations.js";
@@ -12,6 +12,7 @@ export interface ThreadClosureHold {
     | "closure_not_quiescent"
     | "closure_awaiting_decision"
     | "closure_partition_unavailable"
+    | "run_tree_unreadable"
     | "command_record_not_retained";
   subject: string;
   message: string;
@@ -212,8 +213,10 @@ export function readThreadClosure(store: ClosureReader, threadId: string): Threa
   const drafts = store.prepare(
     "SELECT * FROM deferred_message WHERE predecessor_job_id=?1 OR successor_job_id=?1",
   );
+  // The public result and materialized state commit together. Only pruning and
+  // retention need to keep protecting those files until the flusher catches up.
   const pendingFiles = store.prepare(
-    "SELECT 1 FROM effect_obligation WHERE kind='terminal_files' AND key=?",
+    "SELECT 1 FROM effect_obligation WHERE kind='terminal_files' AND key=? AND state='pending'",
   );
   const seenDrafts = new Set<string>();
   for (const row of ordered) {
@@ -283,12 +286,19 @@ export function readThreadClosure(store: ClosureReader, threadId: string): Threa
         });
     }
     if (!row.run_id) continue;
-    if (pendingFiles.get(row.run_id))
+    const terminal = terminals.get(row.run_id) as { event: Uint8Array } | undefined;
+    if (pendingFiles.get(row.run_id)) {
+      // Restart can lose the durability proof after publication. Failed repair
+      // still prevents an exact export, even though the run has already ended.
+      const repair = terminal && isTerminalLifecycle(row.state);
       holds.push({
-        code: "closure_not_quiescent",
+        code: repair ? "run_tree_unreadable" : "closure_not_quiescent",
         subject: row.run_id,
-        message: `run ${row.run_id} still awaits publication or sync of its final files`,
+        message: repair
+          ? `run ${row.run_id} needs repair of its final files`
+          : `run ${row.run_id} still awaits publication of its final files`,
       });
+    }
     const decision = decisions.get(row.run_id) as { body: Uint8Array } | undefined;
     if (decision) {
       note("decision", row.run_id, bytesHex(decision.body));
@@ -297,7 +307,6 @@ export function readThreadClosure(store: ClosureReader, threadId: string): Threa
         path: `sql/decisions/${segment(row.run_id)}.json`,
       });
     }
-    const terminal = terminals.get(row.run_id) as { event: Uint8Array } | undefined;
     if (terminal) {
       note("terminal", row.run_id, bytesHex(terminal.event));
       documents.push({

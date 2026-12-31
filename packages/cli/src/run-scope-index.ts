@@ -1,8 +1,6 @@
 /**
- * The daemon's durable run-scope index (`daemon/run-scopes.json`): the
- * discovery record a crashed daemon's next life needs to end what its runs
- * left running, and the live-capture store the directive's second membership
- * source writes to.
+ * The daemon's durable run-scope index (`daemon/run-scopes.json`) records
+ * live captures and identifies processes to settle after a crash.
  *
  * One entry per run, and per thread turn's worktree preparation (which has no
  * run: `thread-preparation:<jobId>`): the marker, the id, the daemon identity that opened
@@ -19,11 +17,8 @@
  * daemon stays live, its finished runs' unresolved entries get separately bounded
  * later attempts. Compact, coalesced writes still wait for each change's publication.
  *
- * Capture rides the daemon's existing 2 s pids tick (no new timer): one
- * asynchronous process-table snapshot per tick, each live harness root's
- * descendants walked by PPID while the chain is intact (Cursor `setsid`s its
- * shells, so a shell and its `find` are captured within one tick of being
- * spawned), new rows appended to that run's entry and persisted.
+ * Each 2 s pids tick takes one async snapshot and records descendants by
+ * PPID while the chain is intact, even across a shell's setsid.
  */
 import { join } from "node:path";
 import {
@@ -96,6 +91,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Rows this engine cannot parse, kept verbatim in the file (unknown obligations). */
   private unrecognized: Array<{ index: number; value: unknown }> = [];
   private readonly publisher: RunScopeIndexPublisher;
+  private readonly rechecks = new Set<Promise<unknown>>();
   private readonly late: LateScopeSettlement;
   private readonly owner: RunScopeOwner;
   private capturing: Promise<void> | null = null;
@@ -191,10 +187,12 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return () => this.retiredListeners.delete(listener);
   }
 
-  /** Stop observing registrations (tests; the daemon's index lives as long as the daemon). */
-  dispose(): void {
+  /** A stopped start can return before its recheck records the last observations. */
+  async dispose(): Promise<void> {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    await Promise.allSettled(this.rechecks);
+    await this.publisher.close();
   }
 
   /**
@@ -547,7 +545,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
 
   /** Another agent is about to get `folder`: end what a dead daemon's runs left in it. */
   recheckFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
-    return recheckRows(this.owner.earlier(), folder, {
+    const work = recheckRows(this.owner.earlier(), folder, {
       signal,
       deadlineMs: this.deadlineMs,
       place,
@@ -562,6 +560,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       publish: this.persistQuietly,
       log: this.log,
     });
+    this.rechecks.add(work);
+    return work.finally(() => this.rechecks.delete(work));
   }
 
   /** Retire or keep the entry (`retireOrKeepRow`); returns the disclosure. */

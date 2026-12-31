@@ -40,7 +40,7 @@ interface LifecycleDeps {
    * parent chain is intact, so a `setsid` shell and its tools can be ended at
    * the run's barrier even where the kernel hides their environment.
    */
-  scopeCapture?: { captureTick(): Promise<void> };
+  scopeCapture?: { captureTick(): Promise<void>; dispose?(): Promise<void> };
 }
 
 export { logLine } from "./log-line.js";
@@ -203,6 +203,7 @@ export function armDaemonLifecycle(deps: LifecycleDeps): {
       signals.off("SIGTERM", onSigterm);
       signals.off("SIGINT", onSigint);
       stopLoopFacts();
+      await deps.scopeCapture?.dispose?.();
       // Graceful stop aborted all children; one final snapshot records any
       // that survived the grace window (SIGKILL escalation may be in flight).
       // Without armed snapshots there were no children to record, and the

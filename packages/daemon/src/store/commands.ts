@@ -413,7 +413,7 @@ export class SqlCommandStore implements CommandStorePort {
     return { state: "publishing", completion: this.publishTerminal(id, event.run_id) };
   }
 
-  private async publishTerminal(id: string, runId: string): Promise<void> {
+  private publishTerminal(id: string, runId: string): Promise<void> {
     const files = this.options.terminalFiles;
     const finish = (generation: number, event: RunEvent) => {
       // Re-read after the await. Prepare bodies and commit without yielding.
@@ -430,15 +430,7 @@ export class SqlCommandStore implements CommandStorePort {
       }
       this.writeUpdate(row, terminalRecord(current, event), { event, generation });
     };
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await files.materialize(runId, finish);
-      } catch (error) {
-        // A cleanup error after readiness cannot justify another event.
-        if (!files.pending(runId)) return;
-        if (attempt === 3) throw error;
-      }
-    }
+    return files.publish(runId, finish);
   }
 
   async recoverDurableTerminal(id: string, caller?: "runner"): Promise<JobRecord | null> {

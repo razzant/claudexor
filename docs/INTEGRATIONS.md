@@ -2735,7 +2735,8 @@ run stopped. For this or `delegation_cancel_incomplete`, read
 still needs a hold, retry Stop to save it.
 
 If the parent finishes during a cascade, Stop attempts the hold before
-waiting for descendants. A successful cascade lists cancellation requests
+waiting for descendants. The response waits for observed publishers, including
+their immediate repairs. A successful cascade lists cancellation requests
 in `cascadeRunIds` (under `context` on hold failure). HTTP 200 can name
 an accepted successor in `deferredMessage`. Stop it separately.
 On HTTP 503 `delegation_cancel_incomplete`, a failed hold adds `holdCode`

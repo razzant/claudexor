@@ -176,7 +176,7 @@ describe("terminal staging through the production daemon wiring", () => {
 vi.mock("./daemon-run.js", () => ({ connectDaemonIfRunning: vi.fn() }));
 
 it.each(["rename", "append", "ENOSPC"])(
-  "answers Stop of the publishing run during terminal %s and reports the outcome",
+  "holds before waiting for terminal %s and answers Stop when the runner settles",
   async (site) => {
     const root = temp("cx-io-");
     process.env.CLAUDEXOR_CONFIG_DIR = temp("cx-io-config-");
@@ -189,13 +189,16 @@ it.each(["rename", "append", "ENOSPC"])(
     const graph = createSqlDaemonServices(store, { purgeFiles: async () => [] });
     cleanups.push(() => graph.close());
     let signal!: AbortSignal;
+    let returned = false;
     const runtime = createSqlDaemonRuntime(graph, {
       server: { socketPath: join(root, "unused.sock"), token: "fixture", maxConcurrent: 1 },
       agent: (deps) => {
         const runner = createDaemonAgentRunner(deps);
         return (params, ctx) => {
           signal = ctx.signal;
-          return runner(params, ctx);
+          return runner(params, ctx).finally(() => {
+            returned = true;
+          });
         };
       },
       authReadiness: () => ({ invalidate: () => {} }),
@@ -321,12 +324,31 @@ it.each(["rename", "append", "ENOSPC"])(
             ).draft
           : null;
       if (draft) expect(draft.state).toBe("waiting");
-      const stop = await controlApiFetch(addr, `/runs/${id}/control`, {
+      let joining!: () => void;
+      const joined = new Promise<void>((resolve) => (joining = resolve));
+      const waitForJob = client.waitForJob.bind(client);
+      vi.spyOn(client, "waitForJob").mockImplementation((job) => {
+        joining();
+        return waitForJob(job);
+      });
+      const stopping = controlApiFetch(addr, `/runs/${id}/control`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ control: { kind: "cancel" } }),
-      });
-      const stopped = { status: stop.status, body: await stop.json(), aborted: signal.aborted };
+      }).then(async (stop) => ({
+        returned,
+        status: stop.status,
+        body: await stop.json(),
+        aborted: signal.aborted,
+      }));
+      await joined;
+      expect(returned).toBe(false);
+      if (draft)
+        expect(await client.deferredMessageRead(draft.draftId)).toMatchObject({
+          state: "held",
+          hold: { code: "stop_requested" },
+          successorJobId: null,
+        });
       expect(runtime.terminalFilesPending(id)).toBe(true);
       const before = await detail();
       expect(before).toMatchObject({
@@ -374,6 +396,8 @@ it.each(["rename", "append", "ENOSPC"])(
         }
         finish();
       }
+      const stopped = await stopping;
+      expect(stopped.returned).toBe(true);
       const frames = await stream.text();
       if (site === "ENOSPC") {
         expect(stopped).toMatchObject({ status: 409, aborted: false });

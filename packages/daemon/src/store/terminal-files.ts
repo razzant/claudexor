@@ -48,8 +48,6 @@ async function appendTerminal(path: string, line: string) {
 
 /** One publisher per run, shared across all partition views and recovery. */
 export class SqlTerminalFiles {
-  private readonly publishing = new Map<string, Promise<void>>();
-
   constructor(
     private readonly store: EngineStore,
     private readonly obligations: Obligations,
@@ -99,22 +97,28 @@ export class SqlTerminalFiles {
       .get(runIdOrCommandId);
   }
 
-  materialize(runId: string, commit: (generation: number, event: RunEvent) => void): Promise<void> {
-    const current = this.publishing.get(runId);
-    if (current) return current;
-    const work = Promise.resolve()
-      .then(async () => {
-        const row = this.obligations.get("terminal_files", runId);
-        if (row?.state !== "pending") return;
-        const { event, dirs } = await this.writeFiles(row);
-        let generation: number | undefined;
-        for (const dir of dirs)
-          generation = this.obligations.registerEffect("terminal_files", runId, dir);
-        commit(generation ?? this.store.mark(), event);
-      })
-      .finally(() => this.publishing.delete(runId));
-    this.publishing.set(runId, work);
-    return work;
+  publish(runId: string, commit: (generation: number, event: RunEvent) => void): Promise<void> {
+    return this.store.publishTerminal(runId, async () => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await this.materialize(runId, commit);
+        } catch (error) {
+          // A cleanup error after readiness cannot justify another event.
+          if (!this.pending(runId)) return;
+          if (attempt === 3) throw error;
+        }
+      }
+    });
+  }
+
+  async materialize(runId: string, commit: (generation: number, event: RunEvent) => void) {
+    const row = this.obligations.get("terminal_files", runId);
+    if (row?.state !== "pending") return;
+    const { event, dirs } = await this.writeFiles(row);
+    let generation: number | undefined;
+    for (const dir of dirs)
+      generation = this.obligations.registerEffect("terminal_files", runId, dir);
+    commit(generation ?? this.store.mark(), event);
   }
 
   private async writeFiles(row: ObligationRow) {

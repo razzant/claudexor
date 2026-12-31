@@ -44,8 +44,16 @@ export async function handleRunControlRoute(
     ctx.json(res, 404, { error: "no such run" });
     return true;
   }
-  const audit = (type: RunEventType, reason?: string) =>
-    appendRunAuditEvent(rec, type, { control: body.control, reason }, ctx.terminalFilesPending);
+  const publishers = new Set<string>();
+  const pending = (id: string) => {
+    if (!ctx.terminalFilesPending?.(id)) return false;
+    publishers.add(id);
+    return true;
+  };
+  const audit = (type: RunEventType, reason?: string) => {
+    if (!publishers.has(rec.id))
+      appendRunAuditEvent(rec, type, { control: body.control, reason }, pending);
+  };
   audit("control.requested");
   const kind = body.control.kind;
   // Stop holds a next message that is not accepted yet, whatever the run's
@@ -64,7 +72,14 @@ export async function handleRunControlRoute(
     }
   };
   // A terminal run has no process to stop, so claiming "applied" would invent an effect.
-  let settled = settledForStop(rec, ctx.terminalFilesPending);
+  let settled = settledForStop(rec, pending);
+  // A publisher no longer needs a signal. Only join it after the hold and
+  // cascade, even on error. Never poll a failed obligation left for restart.
+  const joinPublishers = async () => {
+    if (!ctx.daemon.waitForJob) return;
+    if (settled === null) pending(rec.id); // may have finished during the child drain
+    await Promise.allSettled([...publishers].map((id) => ctx.daemon.waitForJob!(id)));
+  };
   const cascadeRunIds: string[] = [];
   if (settled !== null) await holdNextMessage();
   else {
@@ -72,7 +87,7 @@ export async function handleRunControlRoute(
       await cancelDelegationFamily({
         daemon: {
           status: (id) => ctx.daemon.status(id),
-          terminalFilesPending: ctx.terminalFilesPending,
+          terminalFilesPending: pending,
           fenceDelegationParent: ctx.daemon.fenceDelegationParent?.bind(ctx.daemon),
           // The run's own daemon cancel reports its next message after the
           // ordinary stop, a typed hold failure included: that is this Stop's
@@ -82,7 +97,7 @@ export async function handleRunControlRoute(
               // Fencing, the family snapshot and each earlier cancel can
               // finish a run. Recheck compact state at the signal itself.
               const fresh = await currentCommand(ctx.daemon, id);
-              const ended = settledForStop(fresh, ctx.terminalFilesPending);
+              const ended = settledForStop(fresh, pending);
               if (ended !== null) {
                 if (id === rec.id) {
                   settled = ended;
@@ -113,6 +128,7 @@ export async function handleRunControlRoute(
       // actually made, in the original family order.
       cascadeRunIds.reverse();
     } catch (error) {
+      await joinPublishers();
       const code = errorCode(error);
       if (unsaved && code === "delegation_cancel_incomplete") {
         const hold = stopHoldProblem(unsaved, text(error), {
@@ -132,6 +148,7 @@ export async function handleRunControlRoute(
       return true;
     }
   }
+  await joinPublishers();
   const count = cascadeRunIds.length;
   const requested =
     settled !== null

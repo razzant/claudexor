@@ -5,6 +5,58 @@ import { cancelDelegationFamily } from "./delegation-control.js";
 const parent = { id: "job-parent", runId: "run-parent", state: "running" };
 const child = { id: "job-child", runId: "run-child", state: "running" };
 
+it("holds the draft before joining both publishers and answers only after both finish", async () => {
+  const order: string[] = [];
+  const releases = new Map<string, () => void>();
+  let publishing = false;
+  const daemon = {
+    enqueue: async () => parent,
+    list: async () => [parent],
+    status: async () => child,
+    fenceDelegationParent: async () => {
+      publishing = true;
+    },
+    cancel: async () => {
+      throw new Error("already publishing");
+    },
+    deferredMessageStop: async () => {
+      order.push("hold");
+      return { held: false, draft: null };
+    },
+    waitForJob: (id: string) =>
+      new Promise<void>((resolve) => {
+        order.push(id);
+        releases.set(id, resolve);
+      }),
+  };
+  const stop = handleRunControlRoute(
+    {
+      daemon,
+      terminalFilesPending: () => publishing,
+      findRun: async () => parent,
+      delegatedDescendants: async () => [child],
+      readBody: async () => ({ control: { kind: "cancel" } }),
+      json: (_res, status) => order.push(String(status)),
+      requestError: (_res, error) => {
+        throw error;
+      },
+    },
+    "POST",
+    "/runs/run-parent/control",
+    {} as never,
+    {} as never,
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(order[0]).toBe("hold");
+  expect(order.slice(1).sort()).toEqual([child.id, parent.id]);
+  releases.get(child.id)!();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(order).not.toContain("409");
+  releases.get(parent.id)!();
+  await stop;
+  expect(order.at(-1)).toBe("409");
+});
+
 it("reads the current run after a slow Stop body outlives publication", async () => {
   let current = parent;
   let publishing = true;

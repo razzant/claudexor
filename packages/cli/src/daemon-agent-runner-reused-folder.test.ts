@@ -33,7 +33,23 @@ const stubs = vi.hoisted(() => ({
   /** Told each tree that is prepared: the first thing the start changes. */
   prepares: vi.fn(),
   index: undefined as unknown as DaemonRunScopeIndex,
+  beforeWrite: vi.fn<(text: string) => Promise<void>>(),
+  renamed: vi.fn<() => void>(),
 }));
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async writeFile(...args: Parameters<typeof fs.writeFile>) {
+      if (String(args[0]).endsWith("run-scopes.json.tmp")) await stubs.beforeWrite(String(args[1]));
+      return fs.writeFile(...args);
+    },
+    async rename(...args: Parameters<typeof fs.rename>) {
+      await fs.rename(...args);
+      if (String(args[1]).endsWith("run-scopes.json")) stubs.renamed();
+    },
+  };
+});
 vi.mock("./run-orchestrator.js", () => ({ buildRunOrchestrator: () => ({ run: stubs.engine }) }));
 vi.mock("./request-preflight.js", () => ({ preflightRunGitRequirement: async () => {} }));
 vi.mock("./run-scope-index.js", async (original) => ({
@@ -53,6 +69,7 @@ type Command = NonNullable<ReturnType<Commands["getByRunId"]>>;
 type BeforeUse = (tree: string) => Promise<void>;
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-reused-")));
+const indexes: DaemonRunScopeIndex[] = [];
 afterAll(() => rmSync(root, { recursive: true, force: true }), 0);
 let nth = 0;
 /** The address of the tree a writing turn of an isolated thread gets, by where the project's
@@ -119,6 +136,7 @@ function daemonOf() {
         reap: (opts) => pc.reap({ ...opts, census: pc.census }),
         roots: () => [],
       });
+      indexes.push(stubs.index);
     },
     rows: () => (JSON.parse(readFileSync(file, "utf8")) as { entries: RunScopeEntry[] }).entries,
     recorded(runId: string, params: object, over: Partial<Command> = {}) {
@@ -266,7 +284,8 @@ beforeEach(() => {
     },
   );
 });
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(indexes.splice(0).map((index) => index.dispose()));
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -307,6 +326,50 @@ it("changes nothing where the host's processes cannot be looked through (#888)",
 });
 
 describe.skipIf(process.platform === "win32")("a start in a reused folder (#888)", () => {
+  it.each(["refused", "stopped"])(
+    "drains the last index write before disposal of a %s plan start",
+    async (how) => {
+      const at = daemonOf();
+      const here = row("run-old", { folders: [at.project] });
+      const pc = machine({ 300: { marker: here.marker, on: "EPERM" } });
+      const stop = new AbortController();
+      const census = async (markers: readonly string[]) => {
+        if (how === "stopped") stop.abort("user_cancelled");
+        return pc.census.census(markers);
+      };
+      at.restart([here], { ...pc, census: { ...pc.census, census } });
+      let enter!: () => void, release!: () => void, landed!: () => void;
+      const writing = new Promise<void>((resolve) => (enter = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const renamed = new Promise<void>((resolve) => (landed = resolve));
+      const order: string[] = [];
+      stubs.beforeWrite.mockImplementation(async (text) => {
+        // A refused start also writes proof *before* signalling. Gate only the outcome.
+        if (how === "refused" && !JSON.parse(text).entries[0].outcome) return;
+        stubs.renamed.mockImplementationOnce(() => {
+          order.push("renamed");
+          landed();
+        });
+        enter();
+        await gate;
+      });
+      try {
+        await expect(at.start({ ...message, mode: "plan" }, stop.signal)).rejects.toMatchObject({
+          code: how === "stopped" ? "user_cancelled" : "workspace_still_in_use",
+        });
+        await writing;
+        expect(stubs.engine).not.toHaveBeenCalled();
+        const disposed = Promise.resolve(stubs.index.dispose()).then(() => order.push("disposed"));
+        release();
+        await Promise.all([renamed, disposed]);
+        expect(order).toEqual(["renamed", "disposed"]);
+      } finally {
+        release();
+        stubs.beforeWrite.mockReset();
+      }
+    },
+  );
+
   describe.each(Object.entries(routes))("%s", (_name, route) => {
     it("ends what an earlier run left there, then goes on and records the folder", async () => {
       const at = daemonOf();
