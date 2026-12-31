@@ -35,6 +35,7 @@ import { refreshCodexQuota } from "./codex-quota-source.js";
 import { createModelAccountAdmission } from "./model-account-admission.js";
 import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { quotaControlServices } from "./quota-services.js";
+import { claudeCreditFixture, patch } from "./test-support/claude-credit-fixture.js";
 import { setup } from "./test-support/credit-consent-fixture.js";
 
 function quotaRpc(result: unknown, beforeReply?: () => void): typeof spawn {
@@ -89,6 +90,47 @@ function legacyQuotaReply(usedPercent: number) {
 }
 
 describe("account credit consent", () => {
+  it("shows the Claude paid-policy veto before consent and still permits revocation", async () => {
+    const f = claudeCreditFixture(["a"]);
+    await f.registry.refresh();
+    const grant = await f.set();
+    f.change((config) => {
+      config.routing.paid_fallback = "never";
+    });
+    const disabled = { eligible: false, reason: "paid_fallback_disabled" };
+    expect(await f.row()).toMatchObject({ ...disabled, enabled: true });
+    const off = (await f.services.updateAccountCredits(patch(grant, false))).accounts[0]!;
+    expect(off).toMatchObject({ ...disabled, enabled: false });
+    expect(await f.row()).toEqual(off);
+    await expect(f.services.updateAccountCredits(patch(off, true))).rejects.toMatchObject({
+      code: "credits_not_allowed",
+    });
+  });
+
+  it("distinguishes remaining Claude quota from partial or undated spent polls", async () => {
+    const f = claudeCreditFixture(["a"]);
+    const usage = f.state.usage.get("a")!;
+    usage.five_hour = { utilization: 10, resets_at: new Date(f.at + 60000).toISOString() };
+    await f.registry.refresh();
+    const enabled = await f.set();
+    expect(await f.row()).toMatchObject({
+      enabled: true,
+      eligible: false,
+      reason: "included_usage_remaining",
+    });
+    for (const window of [undefined, { utilization: 100 }]) {
+      usage.five_hour = window;
+      f.state.now++;
+      await f.registry.refresh();
+      expect(await f.row()).toMatchObject({
+        enabled: true,
+        eligible: false,
+        reason: "included_usage_unconfirmed",
+      });
+      expect(f.read(enabled)).toBeUndefined();
+    }
+  });
+
   it("stamps only the exact unchanged managed payer across the app-server RPC", async () => {
     const f = setup();
     const codex = {
@@ -439,7 +481,7 @@ describe("account credit consent", () => {
     expect(JSON.stringify(await f.read())).not.toContain("private-test");
     expect((await f.read()).accounts.map((r) => r.mode)).toEqual([
       "native_credits",
-      "provider_managed",
+      "native_credits",
     ]);
     await f.set(true);
     const approval = creditApprovalForClient(f.registry, "claudexor")!;
@@ -1006,7 +1048,7 @@ describe("account credit consent", () => {
       expect(
         (await patch({ ...f.input(provider, true), payerId: "fictional", revision: "fictional" }))
           .status,
-      ).toBe(501);
+      ).toBe(409);
     } finally {
       await server.stop();
     }

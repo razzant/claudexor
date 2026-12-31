@@ -33,10 +33,9 @@ import { admissionLabel, readlessWorkOrder } from "./continuation-evidence.js";
 import {
   diffStatFromPatch,
   recordedFolderNote,
-  steeringFromRunLog,
   workOrderFile,
 } from "./continuation-evidence-io.js";
-import { completeInputPath, type UncertainInput } from "./continuation-input.js";
+import { completeInputPath, uncertainSteering, type UncertainInput } from "./continuation-input.js";
 import { continuationNotice } from "./continuity-notice.js";
 import { outsideCarrier, replayed } from "./inrun-continuity-answers.js";
 import { rebriefedPrompt, type ToldThread } from "./inrun-continuity-thread.js";
@@ -102,7 +101,7 @@ export async function retireMovedSource(
 
 /** Attempts of this run whose work this attempt carries: itself and the earlier
  * serial attempts its seed re-briefs (a fallback or checkpoint continuation). */
-export function carriedRunAttempts(deps: InRunContinuityDeps): ReadonlySet<string> {
+function carriedRunAttempts(deps: InRunContinuityDeps): ReadonlySet<string> {
   const earlier = (deps.seed?.evidenceSources ?? [])
     .filter((source) => source.runDir === deps.runDir)
     .flatMap((source) => source.attemptIds ?? [source.attemptId]);
@@ -125,7 +124,8 @@ export interface ContinuedTryContext {
   nativeRejected: boolean;
   /** Index of the try that just settled; the successor is `tryIndex + 1`. */
   tryIndex: number;
-  uncertainInput: string | null;
+  /** Null once a process accepted the first notice. */
+  unstartedInputs: UncertainInput[] | null;
   /** The attempt's retained assistant output, read only when a packet needs it. */
   retainedOutput: () => string;
   /** History quality of the capsule's session (a packet-born session stays partial). */
@@ -349,7 +349,7 @@ export async function composeContinuedTry(
     }
     // Until a process of this run has started here, the one continued is still the seeded
     // predecessor, wherever that one worked and whatever its session does not hold.
-    const { previousFolder, outside } = deps.seed ?? {};
+    const { previousFolder, outside, ownInputUnread } = deps.seed ?? {};
     const seeded = (previousFolder || outside) && !startedHere(deps.runDir);
     const resumed = prepared.carrier === "packet" ? null : prepared.resumeRef.nativeSessionId;
     const folderNote = recordedFolderNote(
@@ -358,13 +358,17 @@ export async function composeContinuedTry(
       seeded ? previousFolder : undefined,
       resumed !== null,
     );
+    const { runDir } = deps;
     const carried = carriedRunAttempts(deps);
-    const unheld = await outsideCarrier(deps, carried, resumed, ctx.uncertainInput !== null);
+    const pending = ctx.unstartedInputs;
+    const order = resumed && pending && ownInputUnread ? deps.workOrder : undefined;
+    const uncertainInput = uncertainInputFor(runDir, pending ?? [], carried, runDir, order);
+    const unheld = await outsideCarrier(deps, carried, resumed, uncertainInput !== null);
     const notice = continuationNotice({
       cause,
       completed,
       otherFolder: folderNote !== "",
-      uncertainInput: ctx.uncertainInput,
+      uncertainInput,
       callerText: [folderNote, seeded && resumed && outside, unheld].filter(Boolean).join("\n\n"),
     });
     // A null hint must not re-resolve to another default on any continued try:
@@ -383,7 +387,7 @@ export async function composeContinuedTry(
       fromProfileId: move ? move.source.holderProfileId : from,
       toProfileId: to,
       memory: prepared.carrier === "packet" ? "partial" : ctx.sessionMemory,
-      inputDelivery: ctx.uncertainInput === null ? "confirmed" : "uncertain",
+      inputDelivery: uncertainInput === null ? "confirmed" : "uncertain",
       ...(move ? { pendingMove: move } : {}),
       ...("moveNote" in prepared
         ? { moveNote: prepared.moveNote, moveCode: prepared.moveCode }
@@ -430,15 +434,13 @@ export function uncertainInputFor(
   previousInputs: readonly UncertainInput[],
   attempts: ReadonlySet<string> | undefined,
   currentRunDir = runDir,
+  unreadWorkOrder?: string,
 ): string | null {
-  const sameRun = previousInputs.findIndex((input) => input.runDir === runDir);
-  const steering = steeringFromRunLog(runDir, attempts, true)
-    .filter((message) => message.delivery === "uncertain")
-    .reverse()
-    .map(({ text, admission }) => ({ text, runDir, admission }));
+  // The complete order already holds every caller's text. Only steering still needs quotes.
+  const inputs = unreadWorkOrder ? previousInputs.filter((i) => i.steering) : [...previousInputs];
+  const sameRun = inputs.findIndex((input) => input.runDir === runDir);
   // The chain already includes each stopped run's admission facts, newest first.
-  const inputs = [...previousInputs];
-  const extra = steering.filter(
+  const extra = uncertainSteering(runDir, attempts).filter(
     (m) => !inputs.some((i) => i.runDir === runDir && i.text === m.text),
   );
   inputs.splice(sameRun < 0 ? inputs.length : sameRun, 0, ...extra);
@@ -452,6 +454,7 @@ export function uncertainInputFor(
         : `${quote}\n[cut: ${quote.length} of ${input.text.length} characters; the complete text is in ${completeInputPath(input, currentRunDir)}]`;
     return input.admission ? `${admissionLabel(input.admission)}\n${body}` : body;
   });
+  if (unreadWorkOrder) parts.unshift(unreadWorkOrder);
   return parts.length ? parts.join("\n\n") : null;
 }
 

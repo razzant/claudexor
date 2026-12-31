@@ -4162,21 +4162,25 @@ describe("Claude catalog reads in flight", () => {
     const signal = new AbortController().signal;
     const known = { profile, signal, credentialGeneration: 3 };
     const joined = [h.adapter.catalog(known), h.adapter.catalog(known)];
-    // An unknown generation, another generation or an unknown program reads alone.
+    // A credit picker cannot join either an ordinary read or another credit picker.
+    const credit = { ...known, onCreditPicker: vi.fn() };
     const alone = [
       h.adapter.catalog({ profile, signal }),
       h.adapter.catalog({ ...known, credentialGeneration: 4 }),
+      h.adapter.catalog(credit),
+      h.adapter.catalog(credit),
     ];
-    await vi.waitFor(() => expect(probeModels).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(probeModels).toHaveBeenCalledTimes(5));
+    expect(credit.onCreditPicker).toHaveBeenCalledTimes(2);
     version = null;
     alone.push(h.adapter.catalog(known));
-    await vi.waitFor(() => expect(probeModels).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(probeModels).toHaveBeenCalledTimes(6));
     release();
     const [first, second] = await Promise.all(joined);
     await Promise.all(alone);
     expect(second).toEqual(first);
     expect(second).not.toBe(first);
-    expect(h.probeAuthStatus).toHaveBeenCalledTimes(4);
+    expect(h.probeAuthStatus).toHaveBeenCalledTimes(6);
   });
 
   it("ends a shared read with its last waiter, and on a program change", async () => {

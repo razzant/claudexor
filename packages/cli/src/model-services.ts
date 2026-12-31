@@ -55,11 +55,8 @@ import type { Dependencies, ModelSource } from "./model-service-dependencies.js"
 
 const SOURCE_ON = new Set(["on", "1", "true", "yes"]);
 
-/** The raw model transports a host offers when the caller names none: Codex,
- * and Claude Code only when the operator turned it on with
- * `CLAUDEXOR_CLAUDE_MODEL_SOURCE=on`. That source launches the user's own
- * Claude Code once per model step, and the CLI may repeat its request inside
- * that launch. It submits no processing preference. */
+/** Codex plus opt-in Claude Code. A single Claude launch may issue several
+ * requests internally. It submits no processing preference. */
 export function defaultModelSources(env: NodeJS.ProcessEnv = process.env): ModelSource[] {
   const sources: ModelSource[] = [
     { adapter: createCodexModelAdapter(), label: "Codex", credentialHarness: "codex" },
@@ -84,32 +81,14 @@ export function createModelServices(deps: Dependencies) {
   const capabilities = deps.capabilities ?? new ModelCapabilityLedger(unusable.credentials);
   const lifetime = new AbortController();
   const readiness = new ModelLoginReadiness(capabilities.credentials);
-  const { admitAccount, recheck, pickAccount, admissionEvidence } = createModelAccountAdmission({
-    deps,
-    capabilities,
-    config,
-    registry,
-    readiness,
-  });
-  /** The picked account's live facts for the caller's selector and, when the
-   * selected read resolved it, for that exact model too: a `default` that is
-   * Opus meets a weekly Opus window. An unresolved selector names no model;
-   * requests, routes and marks keep the caller's selector. */
-  const judgeModel = async (
-    source: ModelSource,
-    admitted: Parameters<typeof recheck>[0],
-    model: string | null,
-    catalogRead: object | undefined,
-    profileId: string,
-    credit: Parameters<typeof recheck>[4],
-  ) => {
-    const asked = await recheck(admitted, model, "text", profileId, credit);
-    const exact =
-      model !== null && catalogRead ? source.adapter.resolvedModel?.(catalogRead, model) : null;
-    if (asked.refusal || !exact || exact === model) return asked;
-    const resolved = await recheck(admitted, exact, "text", profileId, credit);
-    return resolved.refusal ? resolved : asked;
-  };
+  const { admitAccount, recheck, pickAccount, admissionEvidence, judgeModel } =
+    createModelAccountAdmission({
+      deps,
+      capabilities,
+      config,
+      registry,
+      readiness,
+    });
   const readSignal = (signal?: AbortSignal) =>
     signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
   const getSource = (id: string): ModelSource => {
@@ -143,14 +122,16 @@ export function createModelServices(deps: Dependencies) {
   ) => {
     signal = readSignal(signal);
     return measureModelPreparation("selection", async () => {
-      const admitted = await measureModelPreparation("admission", () =>
-        admitAccount(source, account, model, signal),
-      );
       const creditFor = modelCreditFor(
         options.creditApproval,
         deps.quota,
         config,
         account.mode === "pin" ? account : null,
+        source.credentialHarness === "claude" ? deps : undefined,
+        model,
+      );
+      const admitted = await measureModelPreparation("admission", () =>
+        admitAccount(source, account, model, signal),
       );
       if (account.mode === "auto")
         seedProfileFingerprints(observations, admitted.profiles, source.credentialHarness);
@@ -176,7 +157,7 @@ export function createModelServices(deps: Dependencies) {
             admitted,
             model,
             catalogRead,
-            profile.profile_id,
+            profile,
             useCredits ? creditFor : undefined,
           ),
         ...options,
@@ -314,14 +295,23 @@ export function createModelServices(deps: Dependencies) {
         profile,
         creditGate: modelCreditGate({
           catalog,
+          pickerPayer: selected.pickerPayer,
           credentialChanged: () => capabilities.changed(binding),
+          planned: creditAdmission,
+          recheckFunding: () =>
+            creditFor?.(
+              profile,
+              (catalogRead && source.adapter.resolvedModel?.(catalogRead, request.model)) ??
+                request.model,
+            ),
+          requestedModel: request.model,
           judge: () =>
             judgeModel(
               source,
               admitted,
               request.model,
               catalogRead,
-              profile.profile_id,
+              profile,
               // This send cannot turn into a paid selection during preparation.
               creditAdmission ? creditFor : undefined,
             ),
@@ -339,8 +329,7 @@ export function createModelServices(deps: Dependencies) {
             });
             let dispatched = false;
             let creditDepletion: ReturnType<typeof bindModelCreditDepletion>;
-            // Once invoke starts, its finally block owns releasing the probe
-            // after refusal settlement so abort cannot defer a content refusal.
+            // From here finally releases the probe after refusal settlement.
             signal.removeEventListener("abort", release);
             try {
               const served = await source.adapter.invoke(input, {
@@ -501,9 +490,7 @@ export function createModelServices(deps: Dependencies) {
         if (creditClient !== undefined && !requestedModel)
           throw modelError("invalid_request", "creditClient requires requestedModel", 400);
         const source = getSource(sourceId);
-        // Read-only discovery: the client's enabled consents let the same
-        // selection name an account whose subscriptions are spent. It admits a
-        // catalog read, never a generation.
+        // Read-only discovery may use consent to name a spent account.
         const approval = creditClient
           ? creditApprovalForClient(deps.quota(), creditClient, config())
           : undefined;

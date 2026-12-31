@@ -1487,6 +1487,40 @@ describe("native credits and the rules", () => {
   };
   const bothSpent = [spent("a"), spent("b")];
 
+  it("keeps the off-list Claude binding through an ordinary hop and a paid hop", () => {
+    const bound = row("b");
+    const triedProfiles = new Set<string>();
+    const hop = (currentProfile: CredentialProfile) =>
+      planReactiveRotation({
+        harnessId: "claude",
+        registry: [bound, row("a"), row("c")],
+        currentProfile,
+        policy: policyOf({ rotation_eligible: ["a", "c"] }),
+        snapshots: [usage("c", [week(1)])],
+        readyProfileIds: new Set(["a", "c"]),
+        triedProfiles,
+        attemptId: "one",
+        lastLimit: null,
+        evidence: {
+          sawTypedLimit: true,
+          terminalNonTransientDeath: true,
+          deliverableEmpty: true,
+          mutationObserved: false,
+          sawAgentProgress: false,
+        },
+        creditAdmission: (candidate) => {
+          expect(AccountRules.creditBinding(candidate)).toBe(bound);
+          return { client: "test", harnessId: "claude", profileId: "c", payerId: "payer" };
+        },
+        emit: () => {},
+      });
+    const ordinary = hop(selectLogin(bound, undefined, { binding: bound }));
+    expect(ordinary?.profile_id).toBe("a");
+    const paid = hop(ordinary!);
+    expect(paid?.profile_id).toBe("c");
+    expect(AccountRules.creditBinding(paid)).toBe(bound);
+  });
+
   it("a typed limit excludes the same allowance even from a separately approved paid hop", () => {
     const registry = [codex("a"), codex("b")];
     const pick = (facts: AccountPolicyFact[]) =>

@@ -34,7 +34,10 @@ import type {
   AccountsUnifiedMigrationFile,
   CredentialProfile,
 } from "@claudexor/schema";
-import { AccountsUnifiedMigrationFile as MigrationFileSchema } from "@claudexor/schema";
+import {
+  AccountsUnifiedMigrationFile as MigrationFileSchema,
+  NATIVE_CREDIT_HARNESSES,
+} from "@claudexor/schema";
 import { migrateDefaultLanes, rollbackProfileLanes } from "@claudexor/workspace";
 import { EXTERNAL_DAEMON_REMEDY } from "./daemon-owner.js";
 import { invalidateStatusProjections } from "./status-projection-cache.js";
@@ -483,7 +486,7 @@ export function rollbackAccountsUnifiedMigration(
         { status: 409, code: "config_error" },
       );
     if (registered) assertRemovalKeepsPool(current, target, rowId);
-    if (target === "codex") readAccountCreditGrants();
+    if (NATIVE_CREDIT_HARNESSES.includes(target)) readAccountCreditGrants();
     // Phase ROLLING_BACK persists BEFORE the first reverse step: a crash
     // mid-rollback must not leave a record whose phase claims a completed
     // forward migration while continuity is half-reversed. The startup

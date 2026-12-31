@@ -62,6 +62,7 @@ import type { AuthVerification, EffortResolution, PaidFallback } from "@claudexo
 import type {
   DiagnosticGeneration,
   HarnessAdapter,
+  HarnessModelSpec,
   ModelCatalogFailure,
   ModelCatalogObservation,
   RawRequestCapacity,
@@ -107,6 +108,7 @@ import { stampObservedModelCatalogMatch, type ModelHandoff } from "./observed-mo
 import * as familyAccount from "./family-account-admission.js";
 import {
   admitRunCreditDispatch,
+  claudeCreditTarget,
   selectedRunCredit,
   type RunCreditReader,
 } from "./run-credit-dispatch.js";
@@ -188,8 +190,7 @@ type ModelTruth = {
   /** That typed read itself, rows with their metadata or its failure; absent
    * for a manifest list or a fail-soft producer. */
   observation?: ModelCatalogObservation;
-  /** Live listed rows kept for alias comparison even when the read is fail-soft;
-   * they grant no admission authority (catalogRead/observation stay unchanged). */
+  /** A fail-soft picker can still report live alias resolutions for quota checks. */
   aliasRows?: Extract<ModelCatalogObservation, { status: "listed" }>["models"];
   /** This read failed and the route's earlier successful read at the same
    * identity answers instead: the failure, and when that earlier read was. */
@@ -208,14 +209,10 @@ function authRouteForProfile(
 
 async function modelTruthForRoute(
   routed: ModelGovernedRoute,
-  query: {
-    cwd: string;
-    env?: HarnessRunSpec["env"];
-    authPreference?: HarnessRunSpec["auth_preference"];
-    profile: CredentialProfile | null;
-    /** The run's Stop: it ends this catalog read, which then proves nothing. */
-    abortSignal?: AbortSignal | undefined;
-  },
+  query: Pick<
+    HarnessModelSpec,
+    "cwd" | "env" | "authPreference" | "abortSignal" | "ownedCapture"
+  > & { profile: CredentialProfile | null },
 ): Promise<ModelTruth> {
   const route = authRouteForProfile(query.profile, routed.authRouteEstimate);
   // Every catalog read of this route carries the mode it was admitted under.
@@ -228,6 +225,7 @@ async function modelTruthForRoute(
       ...(query.env ? { env: query.env } : {}),
       ...(query.authPreference ? { authPreference: query.authPreference } : {}),
       ...(query.profile ? { credentialProfile: query.profile } : {}),
+      ...(query.ownedCapture ? { ownedCapture: true } : {}),
       ...(forbidden ? { diagnosticGeneration: "forbidden" as const } : {}),
       ...(query.abortSignal ? { abortSignal: query.abortSignal } : {}),
     });
@@ -271,8 +269,6 @@ async function modelTruthForRoute(
       ...(read.status === "listed" && !read.failSoft
         ? { observation: { status: "listed" as const, models: read.models, credential } }
         : {}),
-      // Fail-soft live rows stay usable for alias comparison only; they grant no
-      // admission authority (catalogRead/observation above are unchanged).
       ...(read.status === "listed" ? { aliasRows: read.models } : {}),
     };
   }
@@ -426,8 +422,7 @@ export async function* runModelGovernedRoute(
   let nativeModel: string | null = null;
   let preparedEffort: EffortResolution | undefined;
   let catalog: readonly HarnessModel[] = [];
-  // A read Stop ended proves nothing: the stopped spawn is not dispatched, with
-  // no model fault (the same silent return as every stop check below).
+  // Stop during a read ends dispatch silently, without a model fault.
   const stop = abortSignalFromSpec(spec);
   if (spec.processing_preference || routed.adapter.prepareProcessing) {
     // The lane's own intent (an Exact Retry original included); a copied
@@ -465,19 +460,23 @@ export async function* runModelGovernedRoute(
       routed.familyMemberBlock,
       dispatch.telemetry?.limitedProfiles,
     );
-  const model = spec.model_hint?.trim();
+  const model = spec.model_hint?.trim() ?? null;
   const unverified: string[] = [];
   const instanceChoice = routed.adapter.modelRequirement?.instanceChoice;
   if (instanceChoice && instanceChoice.model === spec.model_hint)
     unverified.push(`model "${instanceChoice.model}" is set by ${instanceChoice.source}`);
   const profile = spec.credential_profile ?? null;
+  const claudePicker =
+    routed.adapter.id === "claude" &&
+    (model !== null || profile?.credential_kind === "config_dir_login");
   const truth =
-    model || dispatch.rawContext
+    model || dispatch.rawContext || claudePicker
       ? await modelTruthForRoute(routed, {
           cwd: spec.cwd,
           env: spec.env,
           authPreference: spec.auth_preference,
           profile,
+          ownedCapture: credit?.harnessId === "claude",
           abortSignal: stop,
         })
       : null;
@@ -517,13 +516,23 @@ export async function* runModelGovernedRoute(
   const rows =
     truth?.aliasRows ??
     (truth?.observation?.status === "listed" ? truth.observation.models : catalog);
+  const quotaRows = claudePicker ? (truth?.aliasRows ?? []) : rows;
+  // A late alias block on an ordinary lane cannot upgrade the lease to paid.
+  if (!credit && claudePicker) {
+    const resolved = claudeCreditTarget(model, quotaRows);
+    if (resolved && resolved !== model)
+      spec = familyAccount.admitFamilyMember(
+        spec,
+        resolved,
+        routed.familyMemberBlock,
+        dispatch.telemetry?.limitedProfiles,
+      );
+  }
   const assertCurrentAsk = routed.assertCurrentAskReadiness;
   if (credit) {
-    // The credit path validates all independent live quota/credential facts
-    // via the same authority that selects it; ordinary member admission cannot
-    // consume a spent window. Keep the prepared spec's metadata local to this try.
+    // Credit coverage is checked again on this try's private spec.
     spec = { ...spec, extra: { ...spec.extra } };
-    await admitRunCreditDispatch(routed, spec, credit, dispatch.telemetry, rows);
+    await admitRunCreditDispatch(routed, spec, credit, dispatch.telemetry, quotaRows);
   } else await admitCurrentProfileDispatch(routed, spec, assertCurrentAsk !== undefined);
   if (spec.processing?.reason === "processing_control_unavailable") {
     yield {
@@ -534,9 +543,7 @@ export async function* runModelGovernedRoute(
       text: "Processing preference is unavailable; using ordinary native execution.",
     };
   }
-  // A model this gate could not verify is DISCLOSED once, here, instead of
-  // refused: the run log and the receipt say the vendor, not the gate, decided.
-  // Preflight stays silent so one spawn speaks once.
+  // Disclose unverified models once per spawn, after preflight.
   if (unverified.length > 0) {
     yield {
       type: "status",

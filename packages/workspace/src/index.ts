@@ -51,7 +51,16 @@ export {
   type LocatedCapsule,
 } from "./continuation-evidence.js";
 export * from "./git-observed.js";
-export * from "./git-result.js";
+export {
+  gitResultDescriptor,
+  gitResultDigest,
+  makeGitObjectResult,
+  repositoryObjectFormat,
+  repositoryObjectFormatOrNull,
+  storeBoundaryCommit,
+  treeOf,
+  verifiedGitObjectResult,
+} from "./git-result.js";
 export * from "./object-store.js";
 export { overProjectStore, type StoreOver } from "./object-store-snapshot.js";
 export * from "./object-compose.js";

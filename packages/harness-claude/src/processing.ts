@@ -148,7 +148,10 @@ export function claudeProcessingObserver(initial: ProcessingReceipt, basis: Proc
                   source: "claude_observed_ordinary_subscription_service",
                 }
               : basis;
-        event.processing_cost_basis = event.type === "usage" ? observedBasis : basis;
+        // Standard can spend Extra usage. A speed observation cannot
+        // reverse the gate's explicit, separately billed credit admission.
+        event.processing_cost_basis =
+          event.type === "usage" && basis.debit !== "unobserved" ? observedBasis : basis;
         if (event.type === "usage" && event.usage?.cost_usd !== undefined) {
           const cost_basis = claudeCostBasis(obj);
           Object.assign(event.usage, { cost_basis });

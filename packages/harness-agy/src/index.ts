@@ -55,6 +55,7 @@ import { AGY_KNOWN_MODELS } from "./known-models.js";
 import { applyAgyRunProcessing, prepareAgyProcessing } from "./processing.js";
 import { prepareAgyRunInput } from "./run-input.js";
 import { agyAttachmentInputs, watchAgyAttachments } from "./attachments.js";
+import { readsForTry, watchAgyOwnInput } from "./own-input.js";
 import { withAgyTurnSessionPolicy, type AgyTurnSessionPolicyHandle } from "./session-policy.js";
 import {
   confirmAgyWorkspaceWriteProgram,
@@ -285,7 +286,7 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): HarnessAdapte
       // OS-user-scoped and HOME scopes state only.
       const platformProof = agyPlatformIsolationDetail();
       // The readonly (1.4.10) and workspace_write (1.5.7 strict, 1.5.8 terminal
-      // and admin controls) minimums are separate from the fixture pin.
+      // and admin controls, 1.5.22 folder rule) minimums are separate from the fixture pin.
       const readonly = agyReadonlyDoctorCheck(installedSemver);
       const workspaceWrite = agyWorkspaceWriteDoctorCheck(installedSemver);
       const requestedSource = spec.authSource;
@@ -425,9 +426,7 @@ async function* runAgy(
     return;
   }
   const profile = spec.credential_profile;
-  // Л-4: no engine-default credential — an unpinned agy run has nothing to
-  // route. Typed stream refusal (error then completed), the one refusal
-  // mechanism every adapter's profile gate uses.
+  // Л-4: no default login. Use the standard error + completed refusal for an unpinned run.
   if (!profile) {
     yield {
       type: "error",
@@ -465,11 +464,8 @@ async function* runAgy(
     // The vendor probe/run remains the final transport authority.
   }
 
-  // ONE prepared result: the id sent is the processing receipt's
-  // submittedNative (the effort-selected family variant); spec.model_hint
-  // stays the caller's requested id. It is chosen first: an effort may ask
-  // the account's `agy models` list, and the access decisions below are taken
-  // after that wait, as close to the launch as they can be.
+  // Use submittedNative, the effort-selected variant. Keep spec.model_hint as requested.
+  // Resolve it before checking access: `agy models` can delay launch.
   const prepared = await applyAgyRunProcessing(spec, listModels);
   spec = prepared.spec;
   if (call.cancel.aborted || abortSignalFromSpec(spec)?.aborted) {
@@ -494,7 +490,8 @@ async function* runAgy(
   if (versioned && !cli) return;
 
   // Read grant, session policy (readonly or workspace_write), and inline or file input (#653).
-  const access = yield* prepareAgyRunInput(spec, route.home, cli?.facts);
+  const reads = readsForTry(spec);
+  const access = yield* prepareAgyRunInput(spec, route.home, cli?.facts, reads);
   if (!access) return;
   const { settings } = access;
 
@@ -515,10 +512,21 @@ async function* runAgy(
   // parent snapshot (Turn 0's file is removed on exit; continuations verify the
   // profile settings revision before spawning, #818).
   const resumeId = spec.resume_session_id?.trim() || null;
-  // What the launched agy did with offered copies, read from its own frames.
+  // Track attachment and input reads from native frames.
   const watch = watchAgyAttachments(access.attachments);
   const run = async function* (policy: AgyTurnSessionPolicyHandle) {
     const launch = access.forLaunch(policy.settingsWritten);
+    const ownInput = watchAgyOwnInput(
+      access.inputParts,
+      {
+        profileId: profile.profile_id,
+        access: spec.access,
+        oldCli: spec.access === "workspace_write" && !cli?.facts.folderRule,
+        ruleWritten: policy.settingsWritten && access.carried.ownInputRules.length > 0,
+        settingsFailed: !policy.settingsWritten && access.carried.ownInputRules.length > 0,
+      },
+      reads,
+    );
     if (launch.accessNote) yield launch.accessNote;
     yield* runAgyWithPermissionContinuation({
       spec,
@@ -529,7 +537,7 @@ async function* runAgy(
       initialUsageBaseline: resumeId ? call.usageStore.get(profile.profile_id, resumeId) : null,
       onConfirmedUsage: (id, usage) => call.usageStore.set(profile.profile_id, id, usage),
       confirmPolicy: () => policy.confirmContinuationPolicy(),
-      // A copy that may have been read leaves this call one native dispatch.
+      ownInput,
       singleNativeDispatch: watch.exposed,
       ...(cli
         ? {
@@ -554,7 +562,14 @@ async function* runAgy(
                 observeStderr: vendor.observeStderr,
                 parseStderrFailure: vendor.parseStderrFailure,
                 parseEvent: watch.parser(vendor.parseEvent),
-                ...(vendor.beforeSpawn ? { beforeSpawn: vendor.beforeSpawn } : {}),
+                beforeSpawn: () => {
+                  vendor.beforeSpawn?.();
+                  if (policy.settingsWritten && access.confirmAllow) {
+                    // In-call continuations also require the same regular-file revision.
+                    if (vendor.beforeSpawn) policy.assertContinuationPolicy();
+                    else access.confirmAllow();
+                  }
+                },
                 onLaunched: watch.started,
               }),
             );
@@ -571,6 +586,7 @@ async function* runAgy(
       access: spec.access === "workspace_write" ? "workspace_write" : "readonly",
       required: access.settingsRequired,
       terminalRequested: access.terminalRequested,
+      carried: access.carried,
       profileHome: route.home,
       policyRevision: access.policyRevision,
     },

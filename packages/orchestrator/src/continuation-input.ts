@@ -15,6 +15,18 @@ import { steeringFromRunLog } from "./continuation-evidence-io.js";
 
 export interface UncertainInput extends Pick<EvidenceSteering, "text" | "admission"> {
   runDir: string;
+  /** Steering is separate from the chain's work order, even when the words coincide. */
+  steering?: true;
+}
+
+export function uncertainSteering(
+  runDir: string,
+  attempts?: ReadonlySet<string>,
+): UncertainInput[] {
+  return steeringFromRunLog(runDir, attempts, true)
+    .filter((message) => message.delivery === "uncertain")
+    .reverse()
+    .map<UncertainInput>(({ text, admission }) => ({ text, runDir, admission, steering: true }));
 }
 
 /** Reuse complete durable context; only missing text needs a new context file. */
@@ -45,18 +57,8 @@ export function unconfirmedContinuationInputs(sources: ContinuationSources): Unc
     const startedHere = continuedTryStarted(facts);
     // A stopped run's admitted steering without delivery proof is newer than its caller text.
     // The live run's own steering is read per attempt by `uncertainInputFor`.
-    if (!newerStarted && source.state !== "running") {
-      uncertain.push(
-        ...steeringFromRunLog(source.runDir, undefined, true)
-          .filter((message) => message.delivery === "uncertain")
-          .reverse()
-          .map(({ text, admission }) => ({
-            text,
-            runDir: source.runDir,
-            ...(admission && { admission }),
-          })),
-      );
-    }
+    if (!newerStarted && source.state !== "running")
+      uncertain.push(...uncertainSteering(source.runDir));
     newerStarted ||= startedHere;
     if (index === sources.length - 1 && readContinuationSources(source.runDir).length === 0)
       continue;
@@ -73,7 +75,8 @@ export function unconfirmedContinuationInputs(sources: ContinuationSources): Unc
 /** What a first try that delivered nothing (it never started, or its handshake
  * named another session) leaves to reconcile: a successor's individual
  * undelivered callers newest first, this run's own correction included, else
- * the run's own work order. Further undelivered tries keep these references. */
+ * the run's own work order. Further undelivered tries keep these references.
+ * An empty list still means no accepted start, even with empty caller text. */
 export function undeliveredInputs(run: {
   runDir: string;
   runId: string;

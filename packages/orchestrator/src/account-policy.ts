@@ -153,6 +153,8 @@ export function carrySelectedLogin(
 }
 
 export class AccountRules {
+  /** Only the resolver's ready binding, carried on this choice through rotation. */
+  static readonly creditBinding = creditBinding;
   private readonly creditEvidence?: () => CredentialProfileEvidence;
   private readonly rows = new Map<string, AccountRule>();
   private readonly facts: ReadonlyMap<string, AccountPolicyFact>;

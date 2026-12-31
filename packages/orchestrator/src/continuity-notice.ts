@@ -1,12 +1,15 @@
 /**
  * The continuation notice (B1): what a continued vendor process is told.
  *
- * On a NATIVE carrier the original prompt is never resent — the transcript
- * already holds it — so the engine sends one constant notice as the user
- * prompt, followed by the caller's text when any. Every new fact travels in
- * the prompt, never in `instructions`: Claude Code records the system prompt on
- * the first request and resends that record on resume, so instructions are not
- * a continuation channel.
+ * A NATIVE carrier normally holds the original prompt and gets a notice
+ * followed by the caller's text. After agy_own_input_unread it may hold only
+ * a pointer outside the new run's read grant. Explicit Continue carries the
+ * full work order as uncertain input. If a crash follows the capsule copy
+ * but precedes startup and the first continuity receipt, the next native
+ * Continue may omit the original task.
+ * Every new fact travels in the prompt. Claude Code records the system prompt
+ * on the first request and resends it on resume, so `instructions` cannot
+ * carry a continuation.
  *
  * On a PACKET carrier the successor is a fresh session: it receives the
  * original prompt (engine constraints included), the notice and the bounded

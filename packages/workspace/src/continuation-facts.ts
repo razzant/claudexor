@@ -31,6 +31,8 @@ export interface RecordedStart {
   /** The registry row it recorded; null names no credential. */
   profileId: string | null;
   credential: RecordedCredential;
+  /** AGY reported unread task files for this process. */
+  ownInputUnread?: true;
 }
 
 export interface RecordedReceipt {
@@ -159,8 +161,20 @@ export function addExecutionEvent(
     (type === "message" && text && payload["final"] === true)
   )
     fold.progressed.add(attemptId);
-  if (type !== "started") return;
   const nested = payload["payload"] as Record<string, unknown> | null | undefined;
+  if (
+    type === "error" &&
+    sessionId &&
+    payload["harness_id"] === "agy" &&
+    nested?.["code"] === "agy_own_input_unread"
+  ) {
+    const i = fold.starts.findLastIndex(
+      (start) => start.attemptId === attemptId && start.sessionId === sessionId,
+    );
+    // copyExecutionFold shares earlier starts with the saved prefix.
+    if (i >= 0) fold.starts[i] = { ...fold.starts[i]!, ownInputUnread: true };
+  }
+  if (type !== "started") return;
   const native = nested?.["native_session_id"];
   const profile = payload["credential_profile_id"];
   fold.starts.push({

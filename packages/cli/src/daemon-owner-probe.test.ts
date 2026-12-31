@@ -1089,7 +1089,6 @@ it.each([
 it("a post-login check cannot undo Stop", async () => {
   publish(1234);
   const health = mockHealth();
-  vi.stubEnv("CLAUDEXOR_CLAUDE_BIN", process.execPath); // Resolve locally. Spawn is stubbed below.
   const id = { profile_id: "work", harness_id: "claude" };
   const profile = {
     ...id,
@@ -1098,19 +1097,60 @@ it("a post-login check cannot undo Stop", async () => {
     isolation_locator: join(root, "profiles", "claude-work"),
   };
   const status = { ...id, availability: "unknown", verification: "not_run" };
-  attachedControl().mockResolvedValueOnce(Response.json({ profiles: [{ profile, status }] }));
-  const spawnVendor = vi.fn(() => {
-    health.mockRejectedValue(missingSocket());
-    return { status: 0 };
+  const job = (state: "waiting_for_input" | "succeeded") => ({
+    jobId: "setup-1",
+    harness: "claude",
+    action: "login",
+    transport: "client_pty",
+    profileId: "work",
+    state,
+    phase: state === "succeeded" ? "completed" : "launching",
+    command: "claude auth login",
+    guideUrl: null,
+    message: state,
+    createdAt: "2026-09-30T00:00:00.000Z",
+    startedAt: "2026-09-30T00:00:00.000Z",
+    finishedAt: state === "succeeded" ? "2026-09-30T00:00:01.000Z" : null,
+    authCapability: {
+      attemptId: "attempt-1",
+      challengeDigest: "d".repeat(64),
+      requestDigest: "e".repeat(64),
+      disclosure: {
+        schemaVersion: 1,
+        protocolVersion: 1,
+        harness: "claude",
+        requested: "subscription",
+        requiredRoute: "vendor_native",
+        requiredSource: "native_session",
+        networkScope: "selected_harness_only",
+        billingKnowledge: "unknown",
+        incrementalCostKnowledge: "unknown",
+        mayConsumeQuota: true,
+        generatedAt: "2026-09-30T00:00:00.000Z",
+      },
+      state: "disclosed",
+    },
+    ...(state === "succeeded" ? { outcome: { reason: "completed" } } : {}),
   });
+  attachedControl()
+    .mockResolvedValueOnce(Response.json({ profiles: [{ profile, status }] }))
+    .mockResolvedValueOnce(Response.json(job("waiting_for_input")))
+    .mockImplementationOnce(async () => {
+      health.mockRejectedValue(missingSocket());
+      return Response.json(job("succeeded"));
+    })
+    .mockRejectedValue(new TypeError("stopped"));
+  const attachLogin = vi.fn(async () => 0);
   await expect(
     captureText(() =>
       profilesCommandWithDeps(parseArgs(["profiles", "login", "claude", "work"]), false, {
-        spawnSync: spawnVendor as never,
+        attach: attachLogin,
+        receiptExists: () => true,
       }),
     ),
   ).rejects.toMatchObject({ code: "daemon_unavailable" });
-  expect(spawnVendor).toHaveBeenCalledOnce();
+  expect(attachLogin).toHaveBeenCalledOnce();
+  expect(launcher()).not.toHaveBeenCalled();
 });
 
 it.each([

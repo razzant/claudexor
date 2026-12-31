@@ -403,7 +403,11 @@ describe("the work a held session never received", () => {
 });
 
 describe("the carrying session of a predecessor", () => {
-  function runDir(events: RunEvent[], capsules: Record<string, [string, number]>) {
+  function runDir(
+    events: RunEvent[],
+    capsules: Record<string, [string, number]>,
+    harness = "fake",
+  ) {
     const dir = mkdtempSync(join(tmpdir(), "cx-carrier-"));
     roots.push(dir);
     writeFileSync(
@@ -415,7 +419,7 @@ describe("the carrying session of a predecessor", () => {
       writeFileSync(
         join(dir, "attempts", attempt, "session-capsule.json"),
         JSON.stringify({
-          harness: "fake",
+          harness,
           nativeSessionId: sid,
           holderProfileId: "a",
           file: null,
@@ -428,6 +432,36 @@ describe("the carrying session of a predecessor", () => {
     }
     return dir;
   }
+
+  it("attributes unread AGY input only to the selected session's last accepted process", () => {
+    const unread = (attempt: string, session: string) =>
+      row("harness.event", {
+        harness_id: "agy",
+        attempt_id: attempt,
+        session_id: session,
+        type: "error",
+        payload: { code: "agy_own_input_unread", own_input_unread: true },
+      });
+    const events = [
+      started("a01", "earlier", "sid-A"),
+      unread("a01", "earlier"),
+      started("a01", "current", "sid-A"),
+      unread("a02", "current"),
+      unread("a01", "other"),
+    ];
+    const read = (sid: string, harness = "agy") =>
+      readContinuationEvidence(runDir(events, { a01: [sid, 1] }, harness)).ownInputUnread;
+    expect(read("sid-A")).toBe(false);
+    events.push(unread("a01", "current"));
+    expect(read("sid-A")).toBe(true);
+    expect(read("sid-B")).toBe(false);
+    expect(read("sid-A", "fake")).toBe(false);
+    events.push(
+      receipt("a01", "earlier", { identityCheck: "mismatch_before_effects" }),
+      receipt("a01", "current", { identityCheck: "mismatch_before_effects" }),
+    );
+    expect(read("sid-A")).toBe(false);
+  });
 
   it.each([
     ["a01", "a01-fb"],
