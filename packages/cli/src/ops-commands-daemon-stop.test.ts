@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -6,6 +6,7 @@ import {
   acquireRootAuthority,
   awaitDaemonTermination,
   inspectDaemonWriterLease,
+  writerLeaseTombstonePath,
   type DaemonWriterLeaseStatus,
 } from "@claudexor/daemon";
 import { stopDaemonForOperator } from "./ops-commands.js";
@@ -74,6 +75,146 @@ describe("ordinary daemon stop writer-owner pin", () => {
       } finally {
         grant.release();
         rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "waits for lock release after an accepted Stop when owner.json is zeroed or missing, without signal authority",
+    async () => {
+      for (const damage of ["zeroed", "missing"] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "writer-stop-corrupt-"));
+        const socket = join(dir, "daemon");
+        const grant = acquireRootAuthority({
+          socketPath: socket,
+          canonicalSocketPath: socket,
+          version: "6.12.1",
+        });
+        const ownerFile = join(grant.lease.path, "owner.json");
+        const kill = vi.fn();
+        try {
+          if (damage === "zeroed") writeFileSync(ownerFile, Buffer.alloc(149));
+          else rmSync(ownerFile);
+
+          // While the daemon still holds root-writer-lock.sqlite past the deadline,
+          // Stop stays still_alive and never derives a signal target from the tag.
+          let heldClock = 0;
+          const held = await stopDaemonForOperator(socket, {
+            inspectLease: (path) => inspectDaemonWriterLease(path),
+            shutdown: async () => undefined,
+            awaitTermination: (path, options) =>
+              awaitDaemonTermination(
+                path,
+                { ...options, deadlineMs: 2, killAfterMs: 0, pollMs: 1 },
+                {
+                  kill,
+                  now: () => heldClock,
+                  sleep: async () => {
+                    heldClock += 1;
+                  },
+                },
+              ),
+          });
+          expect(held.outcome).toBe("still_alive");
+          expect(kill).not.toHaveBeenCalled();
+
+          // Once the daemon finishes shutdown and closes the root lock on tick 2,
+          // passive confirmation observes the released lock and reports exited.
+          let releaseClock = 0;
+          const exited = await stopDaemonForOperator(socket, {
+            inspectLease: (path) => inspectDaemonWriterLease(path),
+            shutdown: async () => undefined,
+            awaitTermination: (path, options) =>
+              awaitDaemonTermination(
+                path,
+                { ...options, deadlineMs: 5, killAfterMs: 0, pollMs: 1 },
+                {
+                  kill,
+                  now: () => releaseClock,
+                  sleep: async () => {
+                    releaseClock += 1;
+                    if (releaseClock === 2) grant.release();
+                  },
+                },
+              ),
+          });
+          expect(exited).toEqual({
+            outcome: "exited",
+            detail: "daemon released its Windows writer lock",
+          });
+          expect(releaseClock).toBe(2);
+          expect(kill).not.toHaveBeenCalled();
+        } finally {
+          grant.release();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "refuses passive Stop completion on conflicting keys, ambiguous tags, or tombstone coincidence under a held lock",
+    async () => {
+      for (const variant of [
+        "single_pid",
+        "single_token",
+        "ambiguous_tag",
+        "occupied_tombstone_held_lock",
+      ] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "writer-stop-conflict-"));
+        const socket = join(dir, "daemon");
+        const grant = acquireRootAuthority({
+          socketPath: socket,
+          canonicalSocketPath: socket,
+          version: "6.12.1",
+        });
+        const ownerFile = join(grant.lease.path, "owner.json");
+        const kill = vi.fn();
+        let clock = 0;
+        try {
+          if (variant === "single_pid") {
+            writeFileSync(ownerFile, JSON.stringify({ pid: grant.lease.owner.pid + 1 }));
+          } else if (variant === "single_token") {
+            writeFileSync(ownerFile, JSON.stringify({ token: "conflicting-token" }));
+          } else {
+            rmSync(ownerFile);
+            if (variant === "occupied_tombstone_held_lock") {
+              mkdirSync(writerLeaseTombstonePath(grant.lease.path, grant.lease.owner));
+            }
+            writeFileSync(
+              join(
+                grant.lease.path,
+                `win32-lock-v1.${grant.lease.owner.pid}.00000000-0000-4000-8000-000000000000`,
+              ),
+              "",
+            );
+          }
+          const shutdown =
+            variant === "occupied_tombstone_held_lock"
+              ? async () => undefined
+              : async () => grant.release();
+          const result = await stopDaemonForOperator(socket, {
+            inspectLease: (path) => inspectDaemonWriterLease(path),
+            shutdown,
+            awaitTermination: (path, options) =>
+              awaitDaemonTermination(
+                path,
+                { ...options, deadlineMs: 2, killAfterMs: 0, pollMs: 1 },
+                {
+                  kill,
+                  now: () => clock,
+                  sleep: async () => {
+                    clock += 1;
+                  },
+                },
+              ),
+          });
+          expect(result.outcome).toBe("still_alive");
+          expect(kill).not.toHaveBeenCalled();
+        } finally {
+          grant.release();
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     },
   );

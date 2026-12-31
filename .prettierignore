@@ -21,3 +21,4 @@ packages/schema/fixtures/route-health-6.6.4.schema.json
 
 # Hash-sealed baseline evidence; only import rewrites are permitted.
 packages/daemon/src/store/test-support/fixtures/legacy
+packages/daemon/src/test-support/fixtures/legacy-v6.12.1

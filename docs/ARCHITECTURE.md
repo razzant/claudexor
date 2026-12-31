@@ -7210,33 +7210,40 @@ following additional proof applies to generations published under the new lock.
 **Windows root writer lock.**
 
 Before reading or installing the barrier, the Windows daemon takes an OS file
-lock in its private daemon directory. Like the installer it uses Node's built-in
-SQLite as the locking provider. `BEGIN EXCLUSIVE` on `root-writer-lock.sqlite`
-holds Windows byte-range locks; the file stays empty and the rollback journal
-stays in memory. This is not the engine store. Never remove, move or replace
-it. A contender fails immediately; a lock
-error does not authorize a PID-only fallback. The connection stays alive until
-the last claim is released, or until process death if shutdown cannot finish.
-The system can take time to release the locks after a crash. A still-busy
-response is not permission to remove anything. A read-only probe prevents a
-missing or stale slot from establishing absence while the lock is held.
+lock in its private daemon directory via Node's built-in SQLite.
+`BEGIN EXCLUSIVE` on `root-writer-lock.sqlite` holds Windows byte-range locks;
+the file stays 0 bytes and singly linked with an in-memory rollback journal. It
+is not the engine store: never remove, move or replace it. Contenders fail
+immediately, unsafe lock files or junction directories fail closed without a
+PID-only fallback, and a missing lock file is never created over an existing
+damaged tagged slot. The handle stays open until the last claim releases or the
+process dies. A read-only probe prevents a missing or stale slot from
+establishing absence while the lock is held.
 
-For compatibility a daemon still occupies the legacy address. On Windows it
-publishes each nested or same-directory custom slot with one directory rename. An empty file named
-`win32-lock-v1.<pid>.<token>` identifies the generation created under this
-protocol, independently of `owner.json`. Once a successor holds the same
-exclusive lock, the prior tagged claim can no longer be writing under it. The
-successor preserves the whole slot under its original deterministic tombstone,
-even for a missing or malformed owner. Conflicting readable owner keys refuse
-takeover and cannot authorize a Stop signal. Reclaimers using the deterministic
-quarantine protocol share the same tombstone. As before, a pre-barrier claimant
-already past its stale check cannot be revoked. On Windows,
-when a long custom name would exceed the Windows component limit of 255,
-the tombstone uses only the generation suffix in the same directory. An untagged slot
-still requires the legacy proof below. A tag never authorizes a signal, raises
-the serving floor, repairs a broken root marker or proves child processes gone.
-Earlier binaries cannot honor a lock they do not know: do not move a live
-slot or alter its contents. Use a single local, canonical data directory.
+For compatibility a daemon still occupies the legacy address, publishing each
+nested or same-directory custom slot with one directory rename and an empty
+`win32-lock-v1.<pid>.<token>` tag. Only a successor holding an already-existing
+`root-writer-lock.sqlite` may recover a damaged (`owner_missing` or
+`owner_malformed`) slot carrying one unambiguous tag: it preserves the whole
+slot at its deterministic tombstone (`writerLeaseTombstonePath`, shortening only
+when a custom basename exceeds 255 characters), failing with stale-replacement
+refusal if that tombstone is already occupied and propagating foreign I/O
+errors. Disagreement of even one surviving readable key (`pid`, `token` or
+`identity.pid`), a live `identity_match` owner, untagged legacy slots, ambiguous
+tags, junctions and damaged barriers all refuse takeover. While a live writer's
+endpoint still answers, CLI callers (`daemon start`, `ensureDaemon`, `status`)
+attach to that endpoint while any second writer is refused. Once the endpoint no
+longer answers, `daemon start` and standalone `ensureDaemon` may launch through
+`recoverableWindowsWriterLease` (raw filesystem check under a free existing lock,
+valid barrier and unambiguous tag) and re-verify under `acquireRootAuthority`,
+whereas passive `connectDaemonIfRunning`, `rotate-token`, `status`, unaccepted
+`stop` and external ownership stay `daemon_busy`. After an accepted
+`claudexor.shutdown` RPC, operator `Stop` passively waits for affirmative proof
+of lock release or lease absence; a tag never grants signal authority, raises
+the floor, repairs a broken marker or proves child processes gone. 6.x runtimes
+contend on the same `owner.json` and deterministic tombstones when admitted by
+the serving floor, failing closed on damaged owners. Use one local, canonical
+data directory.
 
 Windows daemon leases opt into the kernel birth reader and record FILETIME at
 acquisition, so a reused PID is rejected by exact identity comparison rather

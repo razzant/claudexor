@@ -1,3 +1,4 @@
+import { dirname, relative } from "node:path";
 import {
   compareProcessIdentity,
   defaultProcessIdentityService,
@@ -5,10 +6,13 @@ import {
   type ProcessIdentityReader,
   type ProcessObservation,
 } from "@claudexor/core";
+import { recoverableWindowsWriterLease } from "./windows-writer-recovery.js";
+import { canonicalDefaultSocketPath } from "./token.js";
 import {
   classifyDaemonLeaseOwner,
   inspectDaemonWriterLease,
   processIsAlive,
+  writerLeaseAnchorPath,
   type DaemonLeaseOwner,
   type DaemonLeaseOwnerCapability,
   type DaemonWriterLeaseStatus,
@@ -271,10 +275,52 @@ export async function awaitDaemonTermination(
       return { outcome: "exited", detail: "no daemon owns the writer lease" };
     }
     if (current.status === "unknown") {
-      return {
-        outcome: "still_alive",
-        detail: `daemon activity is unknown (${current.reason})`,
-      };
+      if (options.requireNoSuccessor !== false) {
+        return {
+          outcome: "still_alive",
+          detail: `daemon activity is unknown (${current.reason})`,
+        };
+      }
+      // Accepted operator Stop with damaged/missing owner: never derive signal
+      // authority from a tag; passively wait for affirmative proof of release
+      // or absence within the confirmation budget.
+      const defaultCanonical = canonicalDefaultSocketPath();
+      const canonical =
+        relative(
+          dirname(writerLeaseAnchorPath(defaultCanonical)),
+          dirname(writerLeaseAnchorPath(socketPath)),
+        ) === ""
+          ? defaultCanonical
+          : socketPath;
+      for (;;) {
+        if (current.status === "absent") {
+          return { outcome: "exited", detail: "daemon released its lease" };
+        }
+        if (current.status === "owned" && current.capability.status === "proven_stale") {
+          return {
+            outcome: "exited",
+            detail: staleOwnerDetail(current.owner, current.capability),
+          };
+        }
+        if (
+          !leaseAuthority &&
+          current.status === "unknown" &&
+          recoverableWindowsWriterLease(socketPath, canonical)
+        ) {
+          return { outcome: "exited", detail: "daemon released its Windows writer lock" };
+        }
+        if (now() - start >= deadlineMs) {
+          return {
+            outcome: "still_alive",
+            detail:
+              current.status === "unknown"
+                ? `daemon activity is unknown (${current.reason})`
+                : `daemon pid ${current.owner.pid} is still alive after ${deadlineMs}ms`,
+          };
+        }
+        await sleep(pollMs);
+        current = authority.inspect(socketPath);
+      }
     }
     if (current.capability.status === "proven_stale") {
       return { outcome: "exited", detail: staleOwnerDetail(current.owner, current.capability) };

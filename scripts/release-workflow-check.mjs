@@ -771,6 +771,10 @@ for (const [label, mutated] of [
     ci.replace("          packages/daemon/src/windows-writer-lock.test.ts\n", ""),
   ],
   [
+    "deleted Windows writer probe tests",
+    ci.replace("          packages/cli/src/windows-writer-probe.test.ts\n", ""),
+  ],
+  [
     "deleted Windows operator stop tests",
     ci.replace("          packages/cli/src/ops-commands-daemon-stop.test.ts\n", ""),
   ],
@@ -1330,8 +1334,8 @@ function windowsPrLegFindings(workflow) {
     /packages\/cli\/src\/sql-daemon-storage-owner\.test\.ts/,
   );
   requirePattern(
-    "Windows PR legs must run the native writer lock, birth, stop and built daemon lifecycle tests",
-    /packages\/daemon\/src\/writer-lease-pid-reuse\.test\.ts\s+packages\/daemon\/src\/windows-writer-lock\.test\.ts\s+packages\/cli\/src\/ops-commands-daemon-stop\.test\.ts\s+packages\/cli\/src\/claudexord-writer-birth\.test\.ts/,
+    "Windows PR legs must run the native writer lock, probe, birth, stop and built daemon lifecycle tests",
+    /packages\/daemon\/src\/writer-lease-pid-reuse\.test\.ts\s+packages\/daemon\/src\/windows-writer-lock\.test\.ts\s+packages\/cli\/src\/windows-writer-probe\.test\.ts\s+packages\/cli\/src\/ops-commands-daemon-stop\.test\.ts\s+packages\/cli\/src\/claudexord-writer-birth\.test\.ts/,
     stepBody(
       windows,
       "Writer birth identity and built daemon lifecycle (credential-free native processes)",

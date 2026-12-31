@@ -445,6 +445,7 @@ jobs:
         run: >
           pnpm vitest run packages/daemon/src/writer-lease-pid-reuse.test.ts
           packages/daemon/src/windows-writer-lock.test.ts
+          packages/cli/src/windows-writer-probe.test.ts
           packages/cli/src/ops-commands-daemon-stop.test.ts
           packages/cli/src/claudexord-writer-birth.test.ts
 

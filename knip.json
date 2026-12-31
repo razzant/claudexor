@@ -55,5 +55,8 @@
     "nsExports": "off",
     "nsTypes": "off"
   },
-  "ignore": ["packages/daemon/src/store/test-support/fixtures/legacy/**"]
+  "ignore": [
+    "packages/daemon/src/store/test-support/fixtures/legacy/**",
+    "packages/daemon/src/test-support/fixtures/legacy-v6.12.1/**"
+  ]
 }

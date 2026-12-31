@@ -22,8 +22,14 @@ import {
   type ProcessObservation,
   type ProcessObservationReader,
 } from "@claudexor/core";
+import {
+  hasUsableRootAuthorityBarrier,
+  ROOT_AUTHORITY_MARKER_FILE,
+} from "./root-authority-reader.js";
+export { ROOT_AUTHORITY_MARKER_FILE } from "./root-authority-reader.js";
 import { canonicalDefaultSocketPath, daemonDir, isWindowsPipePath } from "./token.js";
 import {
+  hasConflictingWindowsTagKey,
   windowsWriterMayBeActive,
   windowsWriterTag,
   WindowsWriterLock,
@@ -34,22 +40,10 @@ const daemonIdentity =
     ? new ProcessIdentityService({ runWin32Reader: executeWin32ProcessTimes })
     : defaultProcessIdentityService;
 
-/** Marker file whose presence turns a lease directory into the permanent
- * root-authority barrier (issue #165 D1). The barrier directory deliberately
- * carries NO top-level owner.json: a pre-fix claimant's lease parse fails
- * closed on it forever, so it can never quarantine the barrier and take over
- * a data root last served by a fixed runtime. */
-export const ROOT_AUTHORITY_MARKER_FILE = "root-authority-v2.json";
-/** Nested slot the fixed daemon's ACTIVE writer claim occupies under a barrier. */
 const ROOT_AUTHORITY_ACTIVE_SLOT = "active";
 
-/**
- * Filesystem anchor of the single-writer lease for a control endpoint. A Unix
- * socket FILE anchors its lease right next to itself; a named pipe is not a
- * filesystem entry (nothing can be created in `\\.\pipe\`), so its lease lives
- * in the daemon dir under the pipe's own final segment — which already carries
- * the config-dir digest, keeping concurrent daemons' leases distinct.
- */
+/** Filesystem anchor of the single-writer lease for a control endpoint; named
+ * pipes anchor in the daemon dir under the pipe's config-dir-digested segment. */
 export function writerLeaseAnchorPath(socketPath: string): string {
   if (isWindowsPipePath(socketPath)) {
     const pipeName = socketPath.split(/[\\/]/).pop() || "claudexord-pipe";
@@ -58,19 +52,17 @@ export function writerLeaseAnchorPath(socketPath: string): string {
   return `${socketPath}.writer`;
 }
 
-/**
- * Effective single-writer lease address. Once the anchor directory carries the
- * permanent root-authority barrier marker (issue #165 D1/D4), the live claim
- * for every FIXED runtime moves to the nested `active.writer` slot inside the
- * barrier, so inspection, acquisition, termination and operator stop all keep
- * following one canonical address. Pre-fix runtimes never resolve the nested
- * slot — they contend on the anchor itself, where the opaque barrier refuses
- * them. Without a marker the anchor stays the (legacy-compatible) address.
- */
+/** Effective single-writer lease address: nested `active.writer` when a regular
+ * barrier marker sits in a real anchor directory, else the flat anchor itself. */
 export function writerLeasePath(socketPath: string): string {
   const anchor = writerLeaseAnchorPath(socketPath);
   try {
-    if (lstatSync(join(anchor, ROOT_AUTHORITY_MARKER_FILE)).isFile()) {
+    const dir = lstatSync(anchor);
+    if (
+      !dir.isSymbolicLink() &&
+      dir.isDirectory() &&
+      lstatSync(join(anchor, ROOT_AUTHORITY_MARKER_FILE)).isFile()
+    ) {
       return join(anchor, `${ROOT_AUTHORITY_ACTIVE_SLOT}.writer`);
     }
   } catch {
@@ -81,9 +73,7 @@ export function writerLeasePath(socketPath: string): string {
 
 export interface DaemonWriterLease {
   readonly path: string;
-  /** Exact owner written into the lease. Runtime replacement binds its
-   * admission and termination proof to this process instance, not just the
-   * closure version shared by successive daemon processes. */
+  /** Exact process-instance owner written into the lease. */
   readonly owner: DaemonLeaseOwner;
   release(): void;
 }
@@ -91,9 +81,7 @@ export interface DaemonWriterLease {
 export interface DaemonLeaseOwner {
   pid: number;
   token: string;
-  /** Birth identity of the owning daemon, recorded at acquisition so a later
-   * terminator can verify it never signals a recycled pid (W3.5/sol #5).
-   * Absent on legacy leases or when the platform cannot observe identity. */
+  /** Birth identity recorded at acquisition so recycled PIDs are never signalled. */
   identity?: KnownProcessIdentity;
 }
 
@@ -263,6 +251,8 @@ function inspectWriterLeasePath(
   if (lease.isSymbolicLink() || !lease.isDirectory()) {
     return { status: "unknown", path, reason: "invalid_lease_path" };
   }
+  const tag = windowsWriterTag(path);
+  if (tag === null) return { status: "unknown", path, reason: "lease_unstable" };
 
   const ownerPath = join(path, "owner.json");
   let ownerStat: Stats;
@@ -286,14 +276,11 @@ function inspectWriterLeasePath(
   const malformed = { status: "unknown", path, reason: "owner_malformed" } as const;
   const record = parseOwnerRecord(raw);
   if (!record) return malformed;
-  const { pid, token, identity } = record;
-  if (!validPositiveInteger(pid) || typeof token !== "string" || !token) return malformed;
-  // A readable key disagreement vetoes even malformed-birth recovery. The tag
-  // can disprove a signal target but can never supply one.
-  const tag = windowsWriterTag(path);
-  if (tag === null || (tag && !sameOwner(tag, { pid, token }))) {
+  if (tag && hasConflictingWindowsTagKey(record, tag)) {
     return { status: "unknown", path, reason: "lease_unstable" };
   }
+  const { pid, token, identity } = record;
+  if (!validPositiveInteger(pid) || typeof token !== "string" || !token) return malformed;
   if (!Object.hasOwn(record, "identity")) return { status: "owned", path, owner: { pid, token } };
   if (!isKnownProcessIdentity(identity) || identity.pid !== pid) return malformed;
   return { status: "owned", path, owner: { pid, token, identity } };
@@ -359,6 +346,11 @@ export function classifyDaemonLeaseOwner(
   return { status: "unknown", reason: "presence_unknown", observation };
 }
 
+/** Filesystem-only writer-lease read without PID classification or PowerShell. */
+export function inspectRawDaemonWriterLease(socketPath: string): RawDaemonWriterLeaseStatus {
+  return inspectWriterLeasePath(writerLeasePath(socketPath), DEFAULT_FILESYSTEM);
+}
+
 /** Strict authority read: only a physically missing lease path is `absent`. */
 export function inspectDaemonWriterLease(
   socketPath: string,
@@ -421,9 +413,16 @@ function quarantineDaemonWriterLeaseGeneration(
     if (code === "ENOENT" || code === "EEXIST" || code === "ENOTEMPTY") {
       return { status: "contended", path: tombstone };
     }
-    if (code === "EPERM") {
+    if (code === "EPERM" || (process.platform === "win32" && code === "EACCES")) {
       const occupied = inspectWriterLeasePath(tombstone, fs);
-      if (occupied.status === "owned" && sameOwner(occupied.owner, lease.owner)) {
+      const tag = windowsWriterTag(tombstone);
+      if (
+        (occupied.status === "owned" && sameOwner(occupied.owner, lease.owner)) ||
+        (!!tag &&
+          sameOwner(tag, lease.owner) &&
+          occupied.status === "unknown" &&
+          (occupied.reason === "owner_missing" || occupied.reason === "owner_malformed"))
+      ) {
         return { status: "contended", path: tombstone };
       }
     }
@@ -451,6 +450,10 @@ export function acquireDaemonWriterLease(
 ): DaemonWriterLease {
   const anchor = writerLeaseAnchorPath(socketPath);
   const path = writerLeasePath(socketPath);
+  const win32Direct = process.platform === "win32" && !guard;
+  if (win32Direct && path !== anchor && !hasUsableRootAuthorityBarrier(anchor)) {
+    throw writerBusy(path);
+  }
   // Flat Unix-style standalone test/legacy endpoints do not share a root.
   // A direct caller on a real pipe or a root slot also participates.
   const own =
@@ -474,9 +477,7 @@ function claimGeneration(
   guard: WindowsWriterLock | undefined,
   anchor: string,
 ): DaemonWriterLease {
-  // The second argument is a published compatibility boundary. Read only its
-  // original `identity` field: downstream objects may already use any newer
-  // dependency name for unrelated private/runtime state.
+  // The second argument is a published compatibility boundary: read only `identity`.
   const identity = deps.identity;
   const effectiveDeps: DaemonWriterLeaseDependencies = {
     identity,
@@ -495,6 +496,14 @@ function claimGeneration(
     ...(self.status === "known" ? { identity: self } : {}),
   };
   let acquired = false;
+  const quarantineTagged = (previous: DaemonLeaseOwner, attempt: number): void => {
+    if (attempt === 1) throw staleReplacementFailed(path);
+    const q = quarantineDaemonWriterLeaseGeneration({ path, owner: previous }, effectiveDeps);
+    if (q.status !== "quarantined") {
+      const still = locked?.previous(path);
+      if (still && sameOwner(still, previous)) throw staleReplacementFailed(path);
+    }
+  };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -510,30 +519,29 @@ function claimGeneration(
       const existing = inspectWriterLeasePath(path, fs);
       if (existing.status === "absent") continue;
       const previous = locked?.previous(path);
-      if (previous) {
-        // A legacy reclaimer must target the very same nonempty tombstone.
+      if (existing.status === "unknown") {
         if (
-          existing.status === "unknown" &&
-          existing.reason !== "owner_malformed" &&
-          existing.reason !== "owner_missing"
-        )
+          !previous ||
+          (existing.reason !== "owner_malformed" && existing.reason !== "owner_missing")
+        ) {
           throw writerBusy(path);
-        if (existing.status === "owned" && !sameOwner(previous, existing.owner))
-          throw writerBusy(path);
-        if (attempt === 1) throw writerBusy(path);
-        quarantineDaemonWriterLeaseGeneration({ path, owner: previous }, effectiveDeps);
+        }
+        quarantineTagged(previous, attempt);
         continue;
       }
-      if (existing.status === "unknown") throw writerBusy(path);
 
       const capability = classifyDaemonLeaseOwner(existing.owner, effectiveDeps);
-      if (capability.status !== "proven_stale") throw writerBusy(path);
+      if (capability.status === "capable" && capability.reason === "identity_match") {
+        throw writerBusy(path);
+      }
+      if (capability.status !== "proven_stale") {
+        if (!previous || !sameOwner(previous, existing.owner)) throw writerBusy(path);
+        quarantineTagged(previous, attempt);
+        continue;
+      }
 
-      // Classification may have spanned an orderly release. Re-read the main
-      // generation before mutation: once the observed owner is positively
-      // missing/recycled/Z it cannot itself release after this point, while a
-      // concurrent stale takeover leaves the occupied tombstone below as the
-      // generation fence.
+      // Recheck before mutation in case classification spanned an orderly release;
+      // a concurrent stale takeover leaves the occupied tombstone below as the fence.
       const confirmed = inspectWriterLeasePath(path, fs);
       if (confirmed.status === "absent") continue;
       if (confirmed.status === "unknown") throw writerBusy(path);
@@ -551,8 +559,7 @@ function claimGeneration(
       if (current.status === "owned" && sameOwner(current.owner, existing.owner)) {
         throw staleReplacementFailed(path);
       }
-      // Another contender changed or removed the main generation. The single
-      // remaining creation attempt re-observes it without another quarantine.
+      // Another contender changed or removed the main generation; attempt 2 re-observes.
     }
   }
   if (!acquired) throw staleReplacementFailed(path);
@@ -575,10 +582,7 @@ function claimGeneration(
   };
 }
 
-/**
- * Lossy patch-compatible projection. `null` does not prove the lease path is
- * physically absent; authority-sensitive callers must use strict inspection.
- */
+/** Lossy patch-compatible projection; authority callers use strict inspection. */
 export function daemonLeaseOwner(socketPath: string): DaemonLeaseOwner | null {
   return readLegacyLeaseOwner(join(writerLeasePath(socketPath), "owner.json"));
 }

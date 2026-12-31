@@ -861,4 +861,41 @@ describe("awaitDaemonTermination", () => {
       classifyCollisionCalls: 0,
     });
   });
+
+  it("passively waits across unknown authority after an accepted stop", async () => {
+    const kill = vi.fn();
+    const exited = sequenceAuthority([unknownLease(), unknownLease(), absent()]);
+    await expect(
+      awaitDaemonTermination(
+        SOCKET_PATH,
+        { allowSigkill: false, requireNoSuccessor: false, deadlineMs: 500, pollMs: 100 },
+        deterministicDeps(kill),
+        exited.authority,
+      ),
+    ).resolves.toMatchObject({ outcome: "exited", detail: "daemon released its lease" });
+    expect(exited.inspectCalls()).toBe(3);
+    expect(exited.classified).toEqual([]);
+    expect(kill).not.toHaveBeenCalled();
+
+    const superseded = sequenceAuthority([
+      unknownLease(),
+      owned(SUCCESSOR, identityMatch(SUCCESSOR)),
+    ]);
+    await expect(
+      awaitDaemonTermination(
+        SOCKET_PATH,
+        {
+          allowSigkill: false,
+          requireNoSuccessor: false,
+          deadlineMs: 300,
+          killAfterMs: 0,
+          pollMs: 100,
+        },
+        deterministicDeps(kill),
+        superseded.authority,
+      ),
+    ).resolves.toMatchObject({ outcome: "still_alive" });
+    expect(superseded.classified).toEqual([]);
+    expect(kill).not.toHaveBeenCalled();
+  });
 });

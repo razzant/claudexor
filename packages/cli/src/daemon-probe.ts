@@ -7,6 +7,7 @@ import {
   defaultSocketPath,
   inspectDaemonWriterLease,
   interruptedRootMigration,
+  recoverableWindowsWriterLease,
   rotateToken,
   writerLeaseAnchorPath,
   type DaemonWriterLeaseStatus,
@@ -123,7 +124,10 @@ export async function assertAbsent(
   signal = AbortSignal.timeout(DAEMON_RPC_TIMEOUT_MS),
   purpose?: ProbeOptions["purpose"],
   onLease?: LeaseObserver,
+  launching = false,
 ) {
+  const mayRecover =
+    daemonOwner() !== "external" && (purpose === "start" || purpose === "ensure" || launching);
   const canonical = canonicalDefaultSocketPath();
   const paths = new Set([canonical]);
   if (daemonOwner() !== "external") paths.add(defaultSocketPath());
@@ -135,12 +139,15 @@ export async function assertAbsent(
       (lease.status === "owned" && lease.capability.status === "proven_stale")
     )
       continue;
-    // Only startup can finish a flat migration under root authority.
+    // Only startup or autostart may finish a flat migration or attempt lock-proven
+    // Windows slot recovery; actual takeover re-verifies under the root lock.
     if (
-      purpose &&
+      mayRecover &&
       lease.status === "unknown" &&
-      lease.path === writerLeaseAnchorPath(canonical) &&
-      interruptedRootMigration(lease.path, lease.reason)
+      ((lease.path === writerLeaseAnchorPath(canonical) &&
+        interruptedRootMigration(lease.path, lease.reason)) ||
+        ((lease.reason === "owner_missing" || lease.reason === "owner_malformed") &&
+          recoverableWindowsWriterLease(path, canonical)))
     )
       continue;
     throw daemonBusy(NoDaemonReply);
@@ -167,13 +174,14 @@ async function socketProbe(
   onLease?: LeaseObserver,
   expectedToken?: string,
 ) {
-  const { purpose, signal: host } = opts ?? {};
+  const { purpose, launch, signal: host } = opts ?? {};
+  const launching = !!launch;
   const token = readToken();
   if (expectedToken && token !== expectedToken) throw daemonBusy();
   const expired = () => Date.now() >= deadline || signal.aborted;
   if (expired()) throw daemonBusy(NoDaemonReply);
   if (!token) {
-    await assertAbsent(signal, purpose, onLease);
+    await assertAbsent(signal, purpose, onLease, launching);
     return null;
   }
   const path = daemonOwner() === "external" ? canonicalDefaultSocketPath() : defaultSocketPath();
@@ -194,12 +202,12 @@ async function socketProbe(
     if (readToken() !== token) throw daemonBusy(expectedToken ? CliError : NoDaemonReply);
     if (expired()) throw daemonBusy(NoDaemonReply);
     if (refused(error.cause)) {
-      await assertAbsent(signal, purpose, onLease);
+      await assertAbsent(signal, purpose, onLease, launching);
       return null;
     }
     if (purpose) throw daemonBusy(NoDaemonReply);
     // Only read-only discovery rechecks a closed socket.
-    if (!opts || !closed(error)) await assertAbsent(signal, purpose, onLease);
+    if (!opts || !closed(error)) await assertAbsent(signal, purpose, onLease, launching);
     throw error;
   }
 }
