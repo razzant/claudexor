@@ -260,7 +260,7 @@ export async function otherCleanAccountsAvailable(args: {
       policy,
       profiles,
       rules: new AccountRules({
-        registry: profiles,
+        registry: cfg.credential_profiles,
         harnessId: args.harnessId,
         policy,
         facts: quota.accountFacts,

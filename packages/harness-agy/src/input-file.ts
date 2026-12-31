@@ -1,9 +1,17 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promptWithInstructions } from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
 import { nowIso, redactSecrets } from "@claudexor/util";
+
+/** Parts of the original input, in reading order. */
+export type AgyInputParts = {
+  directory: string;
+  names: readonly string[];
+  /** The directory digest also covers the task, which changes on a native retry. */
+  instructionDigests?: ReadonlyMap<string, string>;
+};
 
 /**
  * Claudexor's conservative inline limit, not the vendor's cut. agy keeps only
@@ -23,6 +31,7 @@ export type AgyInputDelivery =
   | {
       kind: "files";
       input: string;
+      parts: AgyInputParts;
       status: HarnessEvent;
       /** Rebuild the short bootstrap with replacement engine notes without re-splitting, re-hashing, or touching disk. */
       withNotes: (notes: readonly string[]) => string | null;
@@ -111,7 +120,7 @@ export function agyInputDelivery(args: {
   const carrierNote = [
     `ENGINE NOTE (input delivered as files): This run's input is ${size} bytes, over the engine's conservative ${AGY_INLINE_INPUT_MAX_BYTES}-byte limit for standard input, so the engine saved it unchanged as ${files.length} files in this directory:`,
     directory,
-    "Together they are this run's complete instructions and task. Before you do anything else, read every file completely, in this order:",
+    "Together they are this run's complete instructions and task. Before doing anything else, use read_file or view_file to read every file completely, in this order:",
     ...ranges,
     "Each range is numbered without gaps, and the parts of one section follow each other directly: a part that does not end with a line break continues in the next part. Your file tool shows a limited number of lines per call and tells you how many lines a file has, so keep reading the following lines until the last line of each file.",
   ].join("\n");
@@ -152,6 +161,15 @@ export function agyInputDelivery(args: {
   return {
     kind: "files",
     input: bootstrap,
+    parts: {
+      directory,
+      names: files.map((file) => file.name),
+      instructionDigests: new Map(
+        files
+          .filter((file) => file.section.role === "instructions")
+          .map(({ name, bytes }) => [name, createHash("sha256").update(bytes).digest("hex")]),
+      ),
+    },
     withNotes: composeBootstrap,
     status: {
       type: "status",
@@ -172,6 +190,35 @@ export function agyInputDelivery(args: {
       },
     },
   };
+}
+
+export function remainingInputNote(missing: readonly string[]): string {
+  if (!missing.length) return "";
+  const lines = [
+    "Other reads may have been interrupted. Before answering, use read_file or view_file to read the remaining input files below. Skip any explicitly refused action and report any files you could not read.",
+  ];
+  let directory = "";
+  for (let i = 0; i < missing.length; i++) {
+    const path = missing[i]!;
+    if (dirname(path) !== directory) {
+      directory = dirname(path);
+      lines.push(directory);
+    }
+    const first = basename(path);
+    const range = /^(instructions|task)-(\d+)\.txt$/.exec(first);
+    if (range) {
+      const [, role, digits] = range;
+      let n = Number(digits);
+      const next = () =>
+        join(directory, `${role}-${String(n + 1).padStart(digits!.length, "0")}.txt`);
+      while (missing[i + 1] === next()) {
+        i++;
+        n++;
+      }
+    }
+    lines.push(path === missing[i] ? first : `${first} to ${basename(missing[i]!)}`);
+  }
+  return "\n" + lines.join("\n");
 }
 
 /** Consecutive parts of at most `max` bytes whose concatenation is exactly

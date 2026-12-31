@@ -48,16 +48,27 @@ function creditLine(row: ControlAccountCredit): string {
       ? "conditions for using credits are not met right now"
       : row.reason && JSON.stringify(row.reason);
   const availability = row.eligible ? "eligible" : `not eligible${reason ? ` (${reason})` : ""}`;
-  return `${profile}: payer ${payer}; permission ${row.enabled ? "on" : "off"}; credit reserve ${availability}.`;
+  const permission = row.enabled ? "on" : "off";
+  if (row.harnessId === "claude")
+    return `${profile}: payer ${payer}. Extra usage permission ${permission}. Paid reserve ${availability}. Provider settings: ${CLAUDE_USAGE_URL}`;
+  return `${profile}: payer ${payer}; permission ${permission}; credit reserve ${availability}.`;
 }
 
 async function confirmPayer(row: ControlAccountCredit): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: true });
   try {
+    const claude = row.harnessId === "claude";
     process.stderr.write(
-      `Allow purchased credits for ${profileName(row)}, payer ${payerName(row)} (${JSON.stringify(row.payerId)})?\n` +
+      `Allow ${claude ? "paid Claude Extra usage" : "purchased credits"} for ${profileName(row)}, payer ${payerName(row)} (${JSON.stringify(row.payerId)})?\n` +
         "This stays on for Claudexor CLI and macOS, including background requests, until revoked.\n" +
-        "The provider may charge credits after included usage runs out. Several requests in a row can use credits.\n" +
+        (claude
+          ? "Included usage for the requested model must run out across the automatic Claude pool, including reserves. A pin still checks the pool.\n" +
+            "On Team, a remaining monthly allowance permits an attempt even if the shared balance is unknown.\n" +
+            "Several requests can use Extra usage. Anthropic can charge during an ongoing session.\n" +
+            "This permission does not change Claude spend limits, auto-reload, Extra usage or Fast settings at " +
+            CLAUDE_USAGE_URL +
+            ".\n"
+          : "The provider may charge credits after included usage runs out. Several requests in a row can use credits.\n") +
         "A spending limit above $0 for the run does not cap what the provider can charge.\n" +
         "If the charge cannot be verified, a run with that limit fails budget verification, even if its output is saved.\n" +
         "Without a spending limit, an unreported charge still shows as unknown.\n" +

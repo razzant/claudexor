@@ -1,6 +1,6 @@
 import type { CredentialProfile, CreditAdmission, QuotaRequestKind } from "@claudexor/schema";
 import { liveSoftObservationMarks } from "./account-observations-ordering.js";
-import { AccountRules } from "./account-policy.js";
+import { AccountRules, selectLogin } from "./account-policy.js";
 import type { AccountResolutionContext } from "./account-resolution.js";
 import { rankAccountPool } from "./account-pool.js";
 
@@ -52,6 +52,7 @@ export function selectCreditAccount(
   ctx: Pick<
     AccountResolutionContext,
     | "creditAdmission"
+    | "creditPool"
     | "diagnosticGeneration"
     | "model"
     | "boundProfileId"
@@ -102,7 +103,8 @@ export function selectCreditAccount(
       continue;
     const admission = creditForSpentAccount(
       ctx.creditAdmission,
-      profile,
+      // Ask about the same pool at selection as at dispatch, including on a paid hop.
+      selectLogin(profile, undefined, { binding: outsideBinding ?? ctx.creditPool?.binding }),
       ctx.model,
       rules.creditThreshold(profile.profile_id, args.headroomThreshold),
       verdict.basis,

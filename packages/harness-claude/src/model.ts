@@ -16,7 +16,6 @@ import {
 } from "@claudexor/core";
 import type {
   ControlModelCatalogResponse,
-  CredentialProfile,
   EffortResolution,
   HarnessProgramIdentity,
   ModelCallOptions,
@@ -37,6 +36,7 @@ import {
   resolveClaudeBin,
 } from "./effort-probe.js";
 import { probeAuthStatus } from "./index.js";
+import { claudeCreditIdentity, claudeModelCreditEvents } from "./credit-identity.js";
 import {
   catalogEntry,
   resolutionDigest,
@@ -188,12 +188,13 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
    * cached or shared answer), then the installed `--effort` ladder. The
    * picker is that program's answer: its path and remembered version. */
   const readCatalog = async (
-    profile: CredentialProfile,
+    { profile, onCreditPicker }: Parameters<ModelAdapter["catalog"]>[0],
     signal: AbortSignal,
     sourceProgram: HarnessProgramIdentity | null,
     askVersion: () => Promise<string | null>,
   ): Promise<ClaudeCatalogRead> => {
     await checkModelLogin(profile, signal, "catalog", probeStatus);
+    onCreditPicker?.(claudeCreditIdentity(profile.isolation_locator)?.payerId ?? null);
     const observation = await probeModels({
       cwd: scratchRoot(),
       credentialProfile: profile,
@@ -244,12 +245,10 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
       resolvedSelector(selected.get(catalogRead)?.resolutions, model) ?? null,
     close: stopWatching,
     async catalog(context): Promise<ControlModelCatalogResponse> {
-      const { profile, signal } = context;
+      const { profile, signal, credentialGeneration, onCreditPicker } = context;
       refuseUnadmitted(profile);
-      // No dated reuse (INV-135): no owned file version proves a remembered
-      // answer of this login current. Identical reads in flight (profile,
-      // known credential generation, observed program) share one physical
-      // read; each caller still selects on its own copy.
+      // No dated reuse (INV-135). An external sign-in can change the payer
+      // without advancing the generation, so a credit picker never joins.
       const env = modelStepEnv(profile);
       const bin = resolveBin();
       const identity = launcherIdentity(bin, env);
@@ -258,16 +257,15 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
       // epoch can start a fresh read; a change across that read cannot publish.
       const begun = revision;
       const key =
-        Number.isFinite(context.credentialGeneration) && program.program?.version
-          ? JSON.stringify(["claude", profile, context.credentialGeneration, program.key, identity])
+        !onCreditPicker && Number.isFinite(credentialGeneration) && program.program?.version
+          ? JSON.stringify(["claude", profile, credentialGeneration, program.key, identity])
           : null;
       const read = await reads.read(profile.profile_id, key, signal, (owned) =>
-        readCatalog(profile, owned, program.program, () => installedVersion(env, bin)),
+        readCatalog(context, owned, program.program, () => installedVersion(env, bin)),
       );
       if (begun !== revision || launcherIdentity(resolveBin(), env) !== identity)
         throw programChanged("during catalog discovery");
       const catalog = structuredClone(read.catalog);
-      const { credentialGeneration } = context;
       const own = { ...read, revision: begun, identity, credentialGeneration };
       observed.apply(catalog, own);
       selected.set(catalog, own);
@@ -511,6 +509,7 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
           return notLaunched("The operation ended before launch; nothing was sent.", false);
         if (launchChanged())
           return notLaunched("Claude Code changed before launch; nothing was sent.");
+        const onRateLimits = claudeModelCreditEvents(context, env.CLAUDE_CONFIG_DIR);
         let exit: ClaudeModelSpawnResult;
         try {
           exit = await spawn({
@@ -546,7 +545,7 @@ export function createClaudeModelAdapter(deps: ClaudeModelAdapterDeps = {}): Mod
         // complete result: provider completion and cancellation are separate facts.
         const result = mapClaudeRun({
           request,
-          context,
+          context: { ...context, onRateLimits },
           route,
           appliedOptions,
           exit,

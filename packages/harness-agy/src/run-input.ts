@@ -1,8 +1,9 @@
-import { promptWithInstructions } from "@claudexor/core";
+import { promptWithInstructions, RunPreparationError } from "@claudexor/core";
 import type { HarnessEvent, HarnessRunSpec } from "@claudexor/schema";
 import { nowIso } from "@claudexor/util";
 import { offerAgyAttachments, type AgyOfferedAttachment } from "./attachments.js";
-import { agyInputDelivery } from "./input-file.js";
+import { agyInputDelivery, remainingInputNote, type AgyInputParts } from "./input-file.js";
+import { agyOwnInputRules, withAllowRules, type AgyInputReads } from "./own-input.js";
 import {
   agyReadsHeldBySettings,
   ensureAgyReadGrant,
@@ -19,6 +20,7 @@ import {
   agyWorkspaceWriteSessionSettings,
   agyWorkspaceWriteStrictRefusal,
   agyWorkspaceWriteTerminalPlan,
+  type AgyCarriedLists,
   type AgySessionSettings,
 } from "./session-policy.js";
 import {
@@ -32,6 +34,9 @@ export type AgyPreparedInput = {
   settings: AgySessionSettings | null;
   /** The run must not start without its session file (`withAgySessionSettings`). */
   settingsRequired: boolean;
+  confirmAllow?: () => void;
+  /** Why the file carries the profile's lists (`withAgySessionSettings`). */
+  carried: AgyCarriedLists;
   /** The file requests the terminal mode: disclosed once it is in place, at launch. */
   terminalRequested: boolean;
   /** Profile settings content revision after grant preparation, verified before each continuation. */
@@ -41,14 +46,24 @@ export type AgyPreparedInput = {
   forLaunch: (settingsWritten: boolean) => { input: string; accessNote: HarnessEvent | null };
   /** The attachment copies this run offers (attachments.ts); empty without attachments. */
   attachments: AgyOfferedAttachment[];
+  /** The files an oversized input went to; null when it went inline. */
+  inputParts: AgyInputParts | null;
 };
 
+/** A prompt may name the directory itself, or a file below it. Do not
+ * treat another directory with the same prefix as a reference. */
+function namesContext(text: string, dir: string): boolean {
+  for (let start = text.indexOf(dir); start >= 0; start = text.indexOf(dir, start + dir.length)) {
+    const next = text[start + dir.length];
+    if (!next || /[\/\s"'\x60)\],.:;]/.test(next)) return true;
+  }
+  return false;
+}
+
 /**
- * What the profile settings decide before an agy child starts, all from ONE
- * snapshot of them, read and checked once: a workspace_write refusal, the read
- * grant, a readonly run's session policy and engine note or a workspace_write
- * run's session file, and the child's stdin (inline, or the bootstrap of a
- * file delivery). A readonly run always carries its policy: when it cannot be
+ * One snapshot determines admission, the grant, session settings and stdin.
+ * The last check before spawn can only refuse a prepared launch.
+ * A readonly run always carries its policy. When it cannot be
  * composed safely, or the input cannot be delivered whole, this yields a typed
  * error and `completed` and returns null: nothing is sent. A workspace_write
  * run whose strict setting its accept-edits mode might loosen, or whose saved
@@ -57,7 +72,9 @@ export type AgyPreparedInput = {
  * settings file changed before its grant was saved. When only saving the
  * read grant failed, a workspace_write run on an agy known to keep strict edits
  * asking (1.5.7) carries the lists as read with the grant in its session file,
- * as a readonly run does; on an older or undetermined agy it cannot. Input that
+ * as a readonly run does; on an older or undetermined agy it cannot. Both also
+ * can add a POSIX folder rule (own-input.ts). In workspace_write this needs
+ * agy 1.5.22+ and input, copies or a reference to the folder. Input that
  * must be read as files is refused when no grant reaches the run or the
  * snapshot declares an ask or denial of every read (only the declarations
  * `agyReadsHeldBySettings` knows): a check of known declarations, not a
@@ -69,6 +86,7 @@ export function* prepareAgyRunInput(
   profileHome: string,
   /** What the agy this run launches supports (workspace-write-cli.ts). */
   workspaceWriteCli: AgyWorkspaceWriteCli = agyWorkspaceWriteCliFacts(null),
+  prior?: AgyInputReads,
 ): Generator<HarnessEvent, AgyPreparedInput | null> {
   const status = (text: string, payload: Record<string, unknown>): HarnessEvent => ({
     type: "status",
@@ -124,16 +142,15 @@ export function* prepareAgyRunInput(
       { code: "agy_readonly_session_policy_unavailable" },
     );
   const sessionPolicy = readonlyPolicy?.state === "composed" ? readonlyPolicy.settings : null;
-  const carried =
+  const unsavedGrant =
     writing && workspaceWriteCli.strictKept && readGrant.state === "unavailable"
       ? (readGrant.rules ?? null)
       : null;
   const terminal = writing
     ? agyWorkspaceWriteTerminalPlan(spec.session_id, profile, workspaceWriteCli)
     : null;
-  const sessionGrantsReads = sessionPolicy !== null || carried !== null;
-  // Full access auto-approves every read, so only the other profiles can lose
-  // one; a session file that carries the lists carries the read grant too.
+  const sessionGrantsReads = sessionPolicy !== null || unsavedGrant !== null;
+  // Full access relies on native approval. Administrator restrictions can still apply.
   if (readGrant.state === "unavailable" && spec.access !== "full")
     yield status(
       sessionGrantsReads
@@ -180,17 +197,19 @@ export function* prepareAgyRunInput(
     return null;
   }
   // Inline beside the access note, also when the input itself goes to files.
-  const attachmentNotes = offer.kind === "offered" ? [offer.note] : [];
+  const notes = offer.kind === "offered" ? [offer.note] : [];
+  const priorTasks = prior?.tasks ?? [];
+  const reminder = remainingInputNote(
+    priorTasks.filter((file) => !file.read).map((file) => file.path),
+  );
+  if (reminder) notes.push(reminder.trim());
   const delivery = agyInputDelivery({
     prompt: spec.prompt,
     instructions: spec.instructions,
-    notes: [
-      ...(sessionPolicy ? [AGY_READONLY_NOTE] : writeNote ? [writeNote] : []),
-      ...attachmentNotes,
-    ],
+    notes: [...(sessionPolicy ? [AGY_READONLY_NOTE] : writeNote ? [writeNote] : []), ...notes],
     dir: spec.input_file_dir,
     // A grant does not make files readable where the snapshot itself declares
-    // an ask or denial of every read; full access approves the asking itself.
+    // an ask or denial of every read. Full access can still face admin restrictions.
     // Only those known declarations are checked: no other rule is interpreted.
     unreadable,
     sessionId: spec.session_id,
@@ -213,28 +232,67 @@ export function* prepareAgyRunInput(
       return {
         input: promptWithInstructions({
           prompt: spec.prompt,
-          instructions: [callerInstructions, fallbackNote, ...attachmentNotes]
-            .filter(Boolean)
-            .join("\n\n"),
+          instructions: [callerInstructions, fallbackNote, ...notes].filter(Boolean).join("\n\n"),
         }),
         accessNote: writeNoteEvent(fallbackNote),
       };
     }
-    const rebuilt = delivery.withNotes([fallbackNote, ...attachmentNotes]);
+    const rebuilt = delivery.withNotes([fallbackNote, ...notes]);
     return rebuilt !== null
       ? { input: rebuilt, accessNote: writeNoteEvent(fallbackNote) }
       : { input: delivery.input, accessNote: writeNote ? writeNoteEvent(writeNote) : null };
   };
+  // Only the engine's directory can receive the rule. An inline work order
+  // may point into it even though this adapter itself saved nothing there.
+  const dir = spec.input_file_dir;
+  const needsFolder =
+    priorTasks.length ||
+    delivery.kind === "files" ||
+    offer.kind === "offered" ||
+    (dir && (namesContext(spec.prompt, dir) || namesContext(callerInstructions, dir)));
+  const canName =
+    sessionPolicy !== null || (writing && workspaceWriteCli.folderRule && needsFolder);
+  const ownInputRules = readGrant.rules && canName ? agyOwnInputRules(dir) : [];
+  const lists = sessionPolicy?.permissions ?? unsavedGrant;
+  const permissions = lists
+    ? withAllowRules(lists, ownInputRules)
+    : readGrant.rules && ownInputRules.length
+      ? { allow: withAllowRules(readGrant.rules, ownInputRules).allow }
+      : null;
+  // Adding just the folder rule copies allow and leaves deny and ask live.
+  // Verify membership at spawn without rebuilding policy from a second snapshot.
+  const borrowed = !lists && permissions ? readGrant.rules?.allow : undefined;
+  const confirmAllow = () => {
+    const current = readAgyProfileSettings(profileHome);
+    if (
+      current.state === "read" &&
+      (current.revision?.state === "file" || current.symlink) &&
+      current.rules.state === "valid"
+    ) {
+      const allowed = new Set(current.rules.lists.allow);
+      if (borrowed?.every((rule) => allowed.has(rule))) return;
+    }
+    throw new RunPreparationError(
+      "agy workspace_write did not start. A profile allow rule was removed or could not be verified. Check the profile's permissions before starting a new run.",
+    );
+  };
   return {
-    settings: sessionPolicy ?? agyWorkspaceWriteSessionSettings(carried, terminalRequested),
-    // Files the carried grant alone lets agy read need their session file.
+    ...(borrowed && { confirmAllow }),
+    settings:
+      sessionPolicy && permissions
+        ? { permissions }
+        : agyWorkspaceWriteSessionSettings(permissions, terminalRequested),
+    // Files the unsaved grant alone lets agy read need their session file.
     settingsRequired:
       sessionPolicy !== null ||
-      (carried !== null && (delivery.kind === "files" || offer.kind === "offered")),
+      (unsavedGrant !== null &&
+        (delivery.kind === "files" || offer.kind === "offered" || priorTasks.length > 0)),
+    carried: { unsavedGrant: unsavedGrant !== null, ownInputRules },
     terminalRequested,
     policyRevision,
     input: delivery.input,
     forLaunch,
     attachments: offer.kind === "offered" ? offer.offered : [],
+    inputParts: delivery.kind === "files" ? delivery.parts : null,
   };
 }

@@ -4,7 +4,11 @@ import type {
   QuotaSnapshot,
   CreditAdmission,
 } from "@claudexor/schema";
-import { quotaConstraintAppliesToRequestKind } from "@claudexor/schema";
+import {
+  includedClaudeFableWindow,
+  ordinaryClaudeWindow,
+  quotaConstraintAppliesToRequestKind,
+} from "@claudexor/schema";
 import { quotaConstraintAppliesToModel } from "./quota-model-scope.js";
 
 /** Live rate-limit refusals stay independent of the snapshot window they may accompany. */
@@ -56,19 +60,24 @@ export function quotaCooldownActive(
     credentialRoute === "vendor_native" &&
     credit?.harnessId === harnessId &&
     credit.profileId === credentialSubjectId &&
-    ["codex_app_server", "codex_app_server_event", "codex_rollout"].includes(snapshot.source) &&
-    [
-      "codex:primary",
-      "codex:secondary",
-      "default:primary",
-      "default:secondary",
-      "primary",
-      "secondary",
-    ].includes(constraint.id) &&
-    !constraint.applies_to_models?.length &&
-    !constraint.applies_to_model_prefixes?.length &&
-    constraint.applies_to_request_kinds?.length === 1 &&
-    constraint.applies_to_request_kinds[0] === "text";
+    (harnessId === "claude"
+      ? (snapshot.source === "claude_oauth_usage" ||
+          snapshot.source === "claude_rate_limit_event") &&
+        (ordinaryClaudeWindow(constraint) ||
+          includedClaudeFableWindow(constraint, snapshot.subject.plan_label, model))
+      : ["codex_app_server", "codex_app_server_event", "codex_rollout"].includes(snapshot.source) &&
+        [
+          "codex:primary",
+          "codex:secondary",
+          "default:primary",
+          "default:secondary",
+          "primary",
+          "secondary",
+        ].includes(constraint.id) &&
+        !constraint.applies_to_models?.length &&
+        !constraint.applies_to_model_prefixes?.length &&
+        constraint.applies_to_request_kinds?.length === 1 &&
+        constraint.applies_to_request_kinds[0] === "text");
   return snapshots.some((snapshot) =>
     snapshot.constraints.some((constraint) => {
       if (

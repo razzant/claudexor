@@ -17,6 +17,7 @@ import {
 } from "@claudexor/core";
 import type { HarnessEvent } from "@claudexor/schema";
 import { HarnessEvent as EventSchema, HarnessRunSpec } from "@claudexor/schema";
+import { watchAgyOwnInput } from "./own-input.js";
 import {
   AGY_MAX_PERMISSION_CONTINUATIONS,
   agyPermissionContinuationNote,
@@ -641,6 +642,31 @@ describe("agy permission continuation (#818)", () => {
     expect(
       outMatch.find((event) => event.type === "message" && event.final === true)?.text,
     ).toContain("DONE. I created both files");
+  });
+
+  it("credits a resumed input read only after the conversation is confirmed", async () => {
+    const directory = join("context", "agy-input-" + "a".repeat(64));
+    const name = "task-001.txt";
+    const Path = join(directory, name);
+    const ownInput = watchAgyOwnInput({ directory, names: [name] }, { access: "workspace_write" })!;
+    const spec = { ...specOf("ses-resume"), resume_session_id: CONVERSATION };
+    const init = { event: "init", conversation_id: CONVERSATION };
+    const read = {
+      event: "step_update",
+      conversation_id: CONVERSATION,
+      step_update: {
+        step_type: "tool",
+        state: "DONE",
+        tool_info: { name: "read_file", parameters: { Path }, output: "task" },
+      },
+    };
+    const done = { event: "result", result: { status: "SUCCESS", response: "done" } };
+    const early = await harness([{ frames: [read, init, done] }], { spec, ownInput }).collect();
+    expect(codes(early)).toContain("agy_resume_conversation_unconfirmed");
+    expect(ownInput.missingPaths()).toEqual([Path]);
+    const confirmed = await harness([{ frames: [init, read, done] }], { spec, ownInput }).collect();
+    expect(confirmed.some((event) => event.final)).toBe(true);
+    expect(ownInput.missingPaths()).toEqual([]);
   });
 
   it("accounts for separate-resume usage from confirmed baseline or current-turn steps, and never bills unbaselined cumulative usage as new", async () => {

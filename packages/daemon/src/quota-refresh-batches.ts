@@ -1,5 +1,6 @@
 import {
   AccountResourceObservation,
+  ClaudeCreditPoll,
   AccountResetGrant,
   ContentHash,
   QuotaSnapshot as QuotaSnapshotSchema,
@@ -11,6 +12,7 @@ import type { QuotaRefreshResult } from "./quota-poll-lanes.js";
 import { resourceKey } from "./quota-resources.js";
 
 const resourcePoll = AccountResourceObservation.extend({
+  claude_credit: ClaudeCreditPoll.optional(),
   claude_active_grants: AccountResetGrant.shape.usable_now.unwrap().array().optional(),
   codex_precheck_digest: ContentHash.regex(/^sha256:[a-f0-9]{64}$/).nullish(),
 });

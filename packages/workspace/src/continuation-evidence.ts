@@ -299,6 +299,11 @@ export function readContinuationEvidence(runDir: string) {
     () => facts,
   );
   const attemptId = source ?? carryingAttempt(facts) ?? "a01";
+  // Only the selected attempt's last accepted process speaks for the held conversation.
+  const agyStart =
+    held?.capsule.harness === "agy"
+      ? facts.accepted.findLast((start) => start.attemptId === attemptId)
+      : undefined;
   const files = sourceFiles(runDir, attemptId);
   const { patch, answer, retained } = files;
   const hasEvidence = hasOwnWork(files, () => facts);
@@ -325,6 +330,9 @@ export function readContinuationEvidence(runDir: string) {
   return {
     resumable,
     held,
+    ownInputUnread:
+      agyStart?.ownInputUnread === true &&
+      agyStart.nativeSessionId === held?.capsule.nativeSessionId,
     sessionMemory,
     // Null profile ids alone do not name the account that started the session.
     credential: held

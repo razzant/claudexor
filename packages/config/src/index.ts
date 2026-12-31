@@ -26,7 +26,7 @@ import {
 } from "@claudexor/util";
 import {
   readAccountCreditGrants,
-  retireRemovedCodexCreditGrants,
+  retireRemovedCreditGrants,
   writeAccountCreditGrants,
 } from "./account-credit-store.js";
 import { withConfigLock } from "./config-lock.js";
@@ -509,7 +509,7 @@ export function updateGlobalConfig(mutator: (config: GlobalConfig) => GlobalConf
   return withGlobalConfigDocument((current, path, raw) => {
     const priorProfiles = structuredClone(current.credential_profiles);
     const next = GlobalConfig.parse(mutator(current));
-    retireRemovedCodexCreditGrants(priorProfiles, next.credential_profiles);
+    retireRemovedCreditGrants(priorProfiles, next.credential_profiles);
     const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
     writeText(tmp, yamlStringify(omitImplicitConcurrency(stripAutoLimitActions(next), raw)));
     renameSync(tmp, path);

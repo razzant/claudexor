@@ -332,12 +332,9 @@ deferred; they are recorded here now.
 - W-d: redaction straddle — a secret split exactly at the 4096/4000 tail
   boundaries escapes prefix-anchored rules; consider redacting pre-slice or
   overlap-aware slicing.
-- W-f: Claude `profiles login` retains its direct scoped vendor terminal
-  path. It does not notify the daemon of credential changes, so old readiness,
-  quota absence, refusal evidence and the cached Claude model picker can survive
-  a successful or interrupted login. A future migration must preserve their
-  input and vendor-window behavior through the existing setup owner; Cursor,
-  Grok Build and AGY already use that owner.
+- W-f (RESOLVED): Claude `profiles login` used to bypass the daemon, leaving
+  stale account observations after sign-in. The [setup job](ARCHITECTURE.md#design-constraints)
+  now tracks the login in the same terminal.
 - W-e: Bible INV-137 note wording — the a-b-a continuity proof lives in a
   pnpm-test suite, not the canary golden-story home the note implies.
 - Q-b: quota sources (`claude-oauth-usage.ts`, `codex-quota-source.ts`) live in

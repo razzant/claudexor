@@ -11,6 +11,9 @@ export interface UnknownQuotaScope {
   resets_at: string | null;
 }
 
+const TOP_SCOPED_FAMILIES = ["Opus", "Sonnet"] as const;
+type TopScopedReading = { percent: number; reset: unknown };
+
 /** Pure mapping of the oauth/usage response onto QuotaSnapshot (testable). A
  * weekly_scoped limit without a recognizable family is reported to
  * `onUnknownScope` and never becomes an account-wide constraint. */
@@ -23,10 +26,24 @@ export function parseClaudeOauthUsage(
 ): QuotaSnapshot | null {
   const root = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
   if (!root) return null;
+  const topScoped = new Map<string, TopScopedReading>();
+  const topScopedConstraints = TOP_SCOPED_FAMILIES.map((family) => {
+    const id = "seven_day_" + family.toLowerCase();
+    const raw = root[id];
+    const scoped = windowConstraint(raw, id, `7 day (${family})`, 7 * 24 * 60 * 60);
+    if (!scoped) return null;
+    const record = raw as Record<string, unknown>;
+    topScoped.set(family, {
+      percent: record["utilization"] as number,
+      reset: record["resets_at"] ?? null,
+    });
+    return { ...scoped, ...claudeQuotaFamilyScope(family) };
+  });
   const constraints = [
     windowConstraint(root["five_hour"], "five_hour", "5 hour", 5 * 60 * 60),
     windowConstraint(root["seven_day"], "seven_day", "7 day", 7 * 24 * 60 * 60),
-    ...scopedConstraints(root["limits"], onUnknownScope),
+    ...topScopedConstraints,
+    ...scopedConstraints(root["limits"], topScoped, onUnknownScope),
   ].filter((item) => item !== null);
   if (constraints.length === 0) return null;
   return QuotaSnapshotSchema.parse({
@@ -66,6 +83,7 @@ function windowConstraint(
 /** Per-model scoped weekly limits ride as extra constraints (label carries the model). */
 function scopedConstraints(
   value: unknown,
+  topScoped: ReadonlyMap<string, TopScopedReading>,
   onUnknownScope?: (window: UnknownQuotaScope) => void,
 ): Array<Record<string, unknown> | null> {
   if (!Array.isArray(value)) return [];
@@ -89,6 +107,8 @@ function scopedConstraints(
       onUnknownScope?.(window);
       return null;
     }
+    const top = topScoped.get(name);
+    if (top?.percent === percent && top.reset === (limit["resets_at"] ?? null)) return null;
     return {
       ...window,
       label: `7 day (${name})`,

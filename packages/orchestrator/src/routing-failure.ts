@@ -19,7 +19,7 @@ import { harnessFailureNextActions } from "./harnessFailure.js";
 import type { RoutedAdapter, RunInput } from "./orchestrator.js";
 import { declaredFailure, writeFailure } from "./runTerminalResults.js";
 import { exactRoundIdentity, hasCandidateChanges } from "./secretDiff.js";
-import { loginRefused } from "./transientClassify.js";
+import { loginRefused, tryFailures } from "./transientClassify.js";
 
 /**
  * Classify typed routing refusal separately from provider availability.
@@ -170,7 +170,7 @@ export async function writeReviewerPreflightFailure(
  * refused before the task was sent: no configured fallback model or later
  * harness stands in for the chosen selection (a runtime failure keeps its fallback). */
 export function familySelectionRefused(
-  failure: { code: string | null } | undefined,
+  failure: { code: string | null; preparationRefused?: true } | undefined,
   routingModels: Record<string, string | null | undefined>,
   routed: {
     adapter: { id: string } & Partial<Pick<HarnessAdapter, "modelContexts">>;
@@ -182,12 +182,13 @@ export function familySelectionRefused(
   return failure?.code === "model_selection_required" && (isModelFamilySelector(model) || context);
 }
 
-/** Replaying a native resume on a different lane cannot repair a local journal refusal. */
+/** A new dispatch cannot repair a local journal refusal or restore a revoked agy grant. */
 export function dispatchFallbackStopped(
   ...args: Parameters<typeof familySelectionRefused>
 ): boolean {
   const code = args[0]?.code;
   return (
+    (args[2].adapter.id === "agy" && args[0]?.preparationRefused === true) ||
     code === CLAUDE_RESUME_JOURNAL_UNAVAILABLE ||
     code === "native_attachment_unavailable" ||
     code === "delivery_unknown" ||
@@ -196,16 +197,22 @@ export function dispatchFallbackStopped(
   );
 }
 
-/** Whether the vendor's final refusal of the login also rules out `fallback_model`, which sends
- * the same prompt again: once the attempt did work of its own (unknown counts as work), and where
- * only a refused login is left to choose: a pin, an account without a row, every row refused.
- * Another enabled row is only a candidate: its admission may still refuse it. */
+/** The vendor kept the model from the run's own input: no other model on that account could read it. */
+const inputUnread = (telemetry: CandidateRun["telemetry"]): boolean =>
+  tryFailures(telemetry).some((failure) => failure.ownInputUnread);
+
+/** Whether the login rules out `fallback_model`, which sends the same prompt again. It does when
+ * the vendor would not let the model open the run's own input: another model could not either. The
+ * vendor's final refusal of the login does once the attempt did work of its own (unknown counts as
+ * work), and where only a refused login is left to choose: a pin, an account without a row, every
+ * row refused. Another enabled row is only a candidate: its admission may still refuse it. */
 export function loginEndsFallback(
   last: Pick<ContinuityTerminalFacts, "worked"> & { telemetry: CandidateRun["telemetry"] },
   lane: Pick<RoutedAdapter, "adapter" | "refusedLogins">,
   input: Pick<RunInput, "credentialProfileId">,
   config: Pick<GlobalConfig, "credential_profiles">,
 ): boolean {
+  if (inputUnread(last.telemetry)) return true;
   if (!loginRefused(last.telemetry)) return false;
   const refused = lane.refusedLogins;
   if (last.worked !== false || input.credentialProfileId != null || !refused?.size) return true;
@@ -221,6 +228,8 @@ export function loginEndsRepair(
   previous: CandidateRun | undefined,
   denied: Set<string>,
 ): boolean {
+  // Even an unchanged tree cannot rule out a command with external effects.
+  if (inputUnread(run.telemetry)) return true;
   if (!loginRefused(run.telemetry)) return false;
   denied.add(run.harnessId);
   const left = exactRoundIdentity(run);

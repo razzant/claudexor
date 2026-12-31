@@ -10,18 +10,23 @@ import {
 import {
   codexCreditCoverageProblem,
   codexCreditPayerId,
+  type AccountObservationLedger,
   type CreditRetirement,
   type QuotaRegistry,
 } from "@claudexor/daemon";
+import { claudeCreditIdentity } from "@claudexor/harness-claude";
+import { claudeCreditView } from "./claude-credit-coverage.js";
 import { codexAccountFingerprint } from "@claudexor/harness-codex";
 import {
   AccountRules,
   applicableCredentialUnusable,
+  liveSoftObservationMarks,
   profileHeadroomBreach,
 } from "@claudexor/orchestrator";
 import { hashJson, noProjectRepoRoot } from "@claudexor/util";
 import {
   AccountCreditClient,
+  NATIVE_CREDIT_HARNESSES,
   type AccountCreditGrant,
   type AccountPolicyFact,
   type ControlAccountCredit,
@@ -34,13 +39,7 @@ import {
 } from "@claudexor/schema";
 
 const globalConfig = () => loadConfigCached(noProjectRepoRoot()).global;
-const modes = new Map<string, ControlAccountCredit["mode"]>([
-  ["codex", "native_credits"],
-  ["claude", "provider_managed"],
-]);
-export const nativeCreditHarnesses: readonly string[] = [...modes]
-  .filter(([, mode]) => mode === "native_credits")
-  .map(([harnessId]) => harnessId);
+export const nativeCreditHarnesses = NATIVE_CREDIT_HARNESSES;
 
 function eligibleReadGrants(): AccountCreditGrant[] | undefined {
   try {
@@ -55,11 +54,13 @@ function eligibleReadGrants(): AccountCreditGrant[] | undefined {
 
 function currentPayerId(profile: CredentialProfile): string | null {
   if (credentialMutationWindowOpen(profile.harness_id, profile.profile_id)) return null;
+  if (profile.harness_id === "claude")
+    return claudeCreditIdentity(profile.isolation_locator)?.payerId ?? null;
   const fingerprint = codexAccountFingerprint(profile.isolation_locator);
   return fingerprint === null ? null : codexCreditPayerId(fingerprint);
 }
 
-function creditRules(config: GlobalConfig, facts: readonly AccountPolicyFact[]) {
+function codexCreditRules(config: GlobalConfig, facts: readonly AccountPolicyFact[]) {
   return new AccountRules({
     registry: config.credential_profiles,
     harnessId: "codex",
@@ -68,13 +69,13 @@ function creditRules(config: GlobalConfig, facts: readonly AccountPolicyFact[]) 
   });
 }
 
-function creditPolicyProblem(config?: GlobalConfig, rule?: ReturnType<AccountRules["of"]>) {
+function codexPolicyProblem(config?: GlobalConfig, rule?: ReturnType<AccountRules["of"]>) {
   if (config?.routing.paid_fallback === "never") return "paid_fallback_disabled";
   const threshold = config?.harnesses.codex?.profile_policy?.headroom_threshold ?? 1;
   return threshold < 1 || rule?.weeklyKeepPercent ? "owner_reserve" : null;
 }
 
-function currentCoverage(
+function codexCoverage(
   registry: QuotaRegistry,
   profile: CredentialProfile,
   payerId: string,
@@ -139,24 +140,18 @@ export function creditForProfile(
   model: string | null,
   config?: GlobalConfig,
   pinnedProfileId?: string | null,
+  requestedModel = model,
+  observations?: AccountObservationLedger,
 ): CreditAdmission | undefined {
   if (
     !approval ||
-    profile.harness_id !== "codex" ||
+    !nativeCreditHarnesses.includes(profile.harness_id) ||
     profile.credential_kind !== "config_dir_login" ||
     !profile.enabled
   )
     return undefined;
-  const facts = registry.readAccountPolicyFacts();
-  if (config && creditPolicyProblem(config, creditRules(config, facts).of(profile.profile_id)))
-    return undefined;
   const current = globalConfig();
-  const rule = creditRules(current, facts).of(profile.profile_id);
-  if (
-    creditPolicyProblem(current, rule) ||
-    (pinnedProfileId !== profile.profile_id && rule.excluded)
-  )
-    return undefined;
+  const pinned = pinnedProfileId === profile.profile_id;
   const registered = current.credential_profiles.find(
     (p) =>
       p.harness_id === profile.harness_id &&
@@ -178,13 +173,50 @@ export function creditForProfile(
       approval.revisions.includes(grant.revision),
   );
   if (!grant) return undefined;
-  const payerId = currentPayerId(registered);
-  if (
-    !payerId ||
-    grant.payer_id !== payerId ||
-    currentCoverage(registry, registered, payerId, model, rule.sharedWith)
-  )
-    return undefined;
+  const view =
+    profile.harness_id === "claude"
+      ? claudeCreditView(
+          registry,
+          model,
+          current,
+          config,
+          requestedModel,
+          pinned ? undefined : AccountRules.creditBinding(profile),
+        )
+      : null;
+  const payerId = view ? view.payer(registered) : currentPayerId(registered);
+  if (!payerId || grant.payer_id !== payerId) return undefined;
+  if (view) {
+    if (view.problem(registered, pinned)) return undefined;
+  } else {
+    const facts = registry.readAccountPolicyFacts();
+    if (
+      config &&
+      codexPolicyProblem(config, codexCreditRules(config, facts).of(profile.profile_id))
+    )
+      return undefined;
+    const rule = codexCreditRules(current, facts).of(profile.profile_id);
+    if (
+      codexPolicyProblem(current, rule) ||
+      (!pinned && rule.excluded) ||
+      codexCoverage(registry, registered, payerId, model, rule.sharedWith)
+    )
+      return undefined;
+  }
+  if (observations) {
+    const evidence = {
+      harnessId: profile.harness_id,
+      now: Date.now(),
+      observations: observations.live().filter((row) => row.kind === "substituted"),
+      fingerprints: observations.fingerprintsFor(profile.harness_id),
+    };
+    const substituted = (model: string | null) =>
+      liveSoftObservationMarks({ ...evidence, model }).isMarked(profile.profile_id);
+    // Substitutions are recorded under the requested selector, even when
+    // only its resolution has a spent window.
+    const selector = profile.harness_id === "claude" ? (requestedModel ?? "default") : model;
+    if (substituted(model) || (selector !== model && substituted(selector))) return undefined;
+  }
   return {
     client: approval.client,
     harnessId: profile.harness_id,
@@ -200,24 +232,26 @@ export function creditApprovalForClient(
   client: string,
   config?: GlobalConfig,
 ): CreditApproval | undefined {
-  if (!AccountCreditClient.safeParse(client).success || creditPolicyProblem(config))
+  if (!AccountCreditClient.safeParse(client).success || config?.routing.paid_fallback === "never")
     return undefined;
   const current = globalConfig();
-  if (creditPolicyProblem(current)) return undefined;
-  const profiles = new Map(
-    current.credential_profiles
-      .filter(
-        (p) => p.harness_id === "codex" && p.credential_kind === "config_dir_login" && p.enabled,
-      )
-      .map((profile) => [profile.profile_id, creditProfileBinding(profile)]),
-  );
+  if (current.routing.paid_fallback === "never") return undefined;
   const revisions = eligibleReadGrants()
     ?.filter(
       (grant) =>
         grant.client === client &&
         grant.enabled &&
-        grant.harness_id === "codex" &&
-        profiles.get(grant.profile_id) === grant.profile_binding,
+        nativeCreditHarnesses.includes(grant.harness_id) &&
+        (grant.harness_id !== "codex" ||
+          (!codexPolicyProblem(current) && !codexPolicyProblem(config))) &&
+        current.credential_profiles.some(
+          (p) =>
+            p.harness_id === grant.harness_id &&
+            p.profile_id === grant.profile_id &&
+            p.credential_kind === "config_dir_login" &&
+            p.enabled &&
+            creditProfileBinding(p) === grant.profile_binding,
+        ),
     )
     .map((grant) => grant.revision);
   return revisions?.length ? { client, revisions } : undefined;
@@ -244,9 +278,23 @@ function offRevision(
   ]);
 }
 
-function livePayer(registry: QuotaRegistry, profile: CredentialProfile) {
+function livePayer(registry: QuotaRegistry, profile: CredentialProfile, payer = currentPayerId) {
+  if (profile.harness_id === "claude") {
+    const proof = registry.claudeCredits.read(profile.profile_id);
+    return proof &&
+      proof.registration === creditProfileBinding(profile) &&
+      payer(profile) === proof.payerId
+      ? {
+          payerId: proof.payerId,
+          revisionScope: proof.revisionScope,
+          supportsGrants: !!proof.creditPlan,
+        }
+      : null;
+  }
   const binding = registry.codexCredits.read(profile.profile_id);
-  return binding && currentPayerId(profile) === binding.payerId ? binding : null;
+  return binding && currentPayerId(profile) === binding.payerId
+    ? { payerId: binding.payerId, revisionScope: binding.revisionScope, supportsGrants: true }
+    : null;
 }
 
 function accountCredits(
@@ -256,17 +304,21 @@ function accountCredits(
 ): ControlAccountCreditsResponse {
   const { client, model } = query;
   const rows: ControlAccountCredit[] = [];
-  const rules = creditRules(config, registry.readAccountPolicyFacts());
+  let claude: ReturnType<typeof claudeCreditView> | undefined;
+  const rules = codexCreditRules(config, registry.readAccountPolicyFacts());
   const stored = config.credential_profiles.some(
-    (p) => p.harness_id === "codex" && p.credential_kind === "config_dir_login",
+    (p) => nativeCreditHarnesses.includes(p.harness_id) && p.credential_kind === "config_dir_login",
   )
     ? readAccountCreditGrants()
     : [];
   for (const profile of config.credential_profiles) {
     const { harness_id: harnessId, profile_id: profileId } = profile;
-    const mode = modes.get(harnessId);
-    if (profile.credential_kind !== "config_dir_login" || !mode) continue;
-    const base = { harnessId, profileId, mode };
+    if (
+      profile.credential_kind !== "config_dir_login" ||
+      !nativeCreditHarnesses.includes(harnessId)
+    )
+      continue;
+    const base = { harnessId, profileId, mode: "native_credits" as const };
     const unavailable = {
       enabled: false,
       eligible: false,
@@ -274,11 +326,8 @@ function accountCredits(
       payerLabel: null,
       revision: null,
     };
-    if (mode === "provider_managed") {
-      rows.push({ ...base, ...unavailable, reason: "provider_managed" });
-      continue;
-    }
-    const binding = livePayer(registry, profile);
+    if (harnessId === "claude") claude ??= claudeCreditView(registry, model ?? null, config);
+    const binding = livePayer(registry, profile, claude?.payer);
     const payerId = binding?.payerId;
     const registration = creditProfileBinding(profile);
     const grants = stored.filter(
@@ -304,22 +353,29 @@ function accountCredits(
     if (binding && payerId) {
       const grant = grants.find((entry) => entry.payer_id === payerId);
       const enabled = grant?.enabled ?? false;
-      const reason = !profile.enabled
+      if (!enabled && !binding.supportsGrants) {
+        rows.push({ ...base, ...unavailable, reason: "subscription_unconfirmed" });
+        continue;
+      }
+      const rule = rules.of(profileId);
+      const policy = !profile.enabled
         ? "profile_disabled"
-        : (creditPolicyProblem(config, rules.of(profileId)) ??
-          (enabled
-            ? currentCoverage(
-                registry,
-                profile,
-                payerId,
-                model ?? null,
-                rules.of(profileId).sharedWith,
-              )
-            : "consent_disabled"));
+        : harnessId === "codex"
+          ? codexPolicyProblem(config, rule)
+          : config.routing.paid_fallback === "never"
+            ? "paid_fallback_disabled"
+            : null;
+      const reason =
+        policy ??
+        (!enabled
+          ? "consent_disabled"
+          : harnessId === "claude"
+            ? claude!.problem(profile)
+            : codexCoverage(registry, profile, payerId, model ?? null, rule.sharedWith));
       rows.push({
         ...base,
         payerId,
-        payerLabel: `Codex payer (…${payerId.slice(-6)})`,
+        payerLabel: `${harnessId === "claude" ? "Claude" : "Codex"} payer (…${payerId.slice(-6)})`,
         enabled,
         revision: grant?.enabled
           ? grant.revision
@@ -337,17 +393,22 @@ function accountCredits(
 const creditError = (status: number, code: string, message: string) =>
   Object.assign(new Error(message), { status, code });
 
-function codexCreditProfile(profileId: string, config: GlobalConfig) {
+function creditProfile(profileId: string, config: GlobalConfig, harnessId: string) {
   return config.credential_profiles.find(
     (row) =>
-      row.harness_id === "codex" &&
+      row.harness_id === harnessId &&
       row.profile_id === profileId &&
       row.credential_kind === "config_dir_login",
   );
 }
 
 export function currentCodexCreditPayer(profileId: string, config = globalConfig()): string | null {
-  const profile = codexCreditProfile(profileId, config);
+  const profile = creditProfile(profileId, config, "codex");
+  return profile ? currentPayerId(profile) : null;
+}
+
+export function currentClaudeCreditPayer(profileId: string) {
+  const profile = creditProfile(profileId, globalConfig(), "claude");
   return profile ? currentPayerId(profile) : null;
 }
 
@@ -360,7 +421,16 @@ export function retireChangedCodexCreditGrants(
   payerId: string,
   retirement?: CreditRetirement,
 ): boolean {
-  const registered = codexCreditProfile(profileId, globalConfig());
+  return retireChangedGrants("codex", profileId, payerId, retirement);
+}
+
+function retireChangedGrants(
+  harnessId: string,
+  profileId: string,
+  payerId: string,
+  retirement?: CreditRetirement,
+) {
+  const registered = creditProfile(profileId, globalConfig(), harnessId);
   if (!registered || currentPayerId(registered) !== payerId) return false;
   const registration = creditProfileBinding(registered);
   const prior = retirement?.pending;
@@ -368,7 +438,7 @@ export function retireChangedCodexCreditGrants(
     prior?.registration === registration && prior.payerId !== payerId ? null : payerId;
   const prepare = () => retirement?.prepare({ registration, payerId: keptPayer });
   const oldGrant = (grant: AccountCreditGrant) =>
-    grant.harness_id === "codex" &&
+    grant.harness_id === harnessId &&
     grant.profile_id === profileId &&
     grant.profile_binding === registration &&
     grant.enabled &&
@@ -383,7 +453,7 @@ export function retireChangedCodexCreditGrants(
   prepare();
   let confirmed = false;
   updateAccountCreditGrants((grants, locked) => {
-    const current = codexCreditProfile(profileId, locked);
+    const current = creditProfile(profileId, locked, harnessId);
     if (
       !current ||
       creditProfileBinding(current) !== registration ||
@@ -401,6 +471,7 @@ export function retireChangedCodexCreditGrants(
 export const codexCreditBindings = {
   currentPayer: currentCodexCreditPayer,
   onBinding: retireChangedCodexCreditGrants,
+  onClaudeBinding: retireChangedGrants.bind(null, "claude"),
 };
 
 export function accountCreditsControlServices(quotaRegistry: () => QuotaRegistry) {
@@ -417,14 +488,8 @@ export function accountCreditsControlServices(quotaRegistry: () => QuotaRegistry
             row.profile_id === profileId &&
             row.credential_kind === "config_dir_login",
         );
-        if (!profile || !modes.has(harnessId))
+        if (!profile || !nativeCreditHarnesses.includes(harnessId))
           throw creditError(404, "credential_profile_not_found", "No such account-credit profile");
-        if (modes.get(harnessId) !== "native_credits")
-          throw creditError(
-            501,
-            "credits_provider_managed",
-            "Credit spending is managed by the provider",
-          );
         const registration = creditProfileBinding(profile);
         const sameSlot = (grant: AccountCreditGrant) =>
           grant.client === client &&
@@ -458,11 +523,14 @@ export function accountCreditsControlServices(quotaRegistry: () => QuotaRegistry
             "credits_prior_payer_enabled",
             "Revoke the previous payer's consent before enabling this payer",
           );
-        if (enabled && (config.routing.paid_fallback === "never" || !profile.enabled))
+        if (
+          (!canRevoke && !current?.supportsGrants) ||
+          (enabled && (config.routing.paid_fallback === "never" || !profile.enabled))
+        )
           throw creditError(
             403,
             "credits_not_allowed",
-            "Credit spending is disabled by account or routing policy",
+            "The subscription, account or routing policy does not allow this credit permission",
           );
         if (prior?.enabled === enabled) return grants;
         return [

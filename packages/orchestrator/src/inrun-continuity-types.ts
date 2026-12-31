@@ -138,6 +138,8 @@ export interface InRunContinuityDeps {
   seed?: {
     acted: boolean;
     completed?: boolean;
+    /** Native AGY Continue must carry the work order until a try accepts it. */
+    ownInputUnread?: boolean;
     continued: ContinuedTry;
     /** The route the inherited session started on; this attempt's own start replaces it. */
     holderRoute?: HarnessEvent["credential_route"];

@@ -96,46 +96,62 @@ describe("human account-credit CLI", () => {
     expect(fetchFixture).not.toHaveBeenCalled();
   });
 
-  it("shows the exact payer and enables only after its TTY acknowledgement", async () => {
-    const input = Object.assign(new PassThrough(), { isTTY: true });
-    const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });
-    const messages: string[] = [];
-    output.on("data", (data: Buffer) => {
-      messages.push(data.toString());
-      if (data.includes('Type "enable"')) setImmediate(() => input.write("enable\n"));
-    });
-    vi.spyOn(process, "stdin", "get").mockReturnValue(input as unknown as typeof process.stdin);
-    vi.spyOn(process, "stderr", "get").mockReturnValue(output as unknown as typeof process.stderr);
-    fetchFixture
-      .mockResolvedValueOnce(catalog())
-      .mockResolvedValueOnce(ledger([row]))
-      .mockResolvedValueOnce(ledger([{ ...row, enabled: true, revision: "new-revision" }]));
-    expect(await command("enable")).toBe(0);
-    expect(messages.join("")).toContain('payer "Example chat plan" ("example-original-payer")');
-    expect(messages.join("")).toContain("including background requests");
-    expect(messages.join("")).toContain("Several requests in a row can use credits.");
-    expect(messages.join("")).toContain(
-      "A spending limit above $0 for the run does not cap what the provider can charge.",
-    );
-    expect(messages.join("")).toContain(
-      "If the charge cannot be verified, a run with that limit fails budget verification, even if its output is saved.",
-    );
-    expect(messages.join("")).toContain(
-      "Without a spending limit, an unreported charge still shows as unknown.",
-    );
-    expect(messages.join("")).toContain("does not stop work already started");
-    expect(messages.join("")).toContain("Manage credit auto-reload with the provider");
-    expect(JSON.parse(String(fetchFixture.mock.calls[2][1]?.body))).toEqual({
-      client: cliClient,
-      harnessId: row.harnessId,
-      profileId: row.profileId,
-      payerId: payer,
-      revision: row.revision,
-      enabled: true,
-    });
-    input.end();
-    output.end();
-  });
+  it.each(["codex", "claude"])(
+    "shows the exact payer and enables %s only after its TTY acknowledgement",
+    async (harnessId) => {
+      const account = { ...row, harnessId };
+      const input = Object.assign(new PassThrough(), { isTTY: true });
+      const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });
+      const messages: string[] = [];
+      output.on("data", (data: Buffer) => {
+        messages.push(data.toString());
+        if (data.includes('Type "enable"')) setImmediate(() => input.write("enable\n"));
+      });
+      vi.spyOn(process, "stdin", "get").mockReturnValue(input as unknown as typeof process.stdin);
+      vi.spyOn(process, "stderr", "get").mockReturnValue(
+        output as unknown as typeof process.stderr,
+      );
+      fetchFixture
+        .mockResolvedValueOnce(catalog())
+        .mockResolvedValueOnce(ledger([account]))
+        .mockResolvedValueOnce(ledger([{ ...account, enabled: true, revision: "new-revision" }]));
+      expect(
+        await accountCreditsCommand(
+          parseArgs(["account-credits", "enable", harnessId + "/test-account", payer]),
+          true,
+        ),
+      ).toBe(0);
+      expect(messages.join("")).toContain('payer "Example chat plan" ("example-original-payer")');
+      expect(messages.join("")).toContain("including background requests");
+      if (harnessId === "claude") {
+        expect(messages.join("")).toContain("paid Claude Extra usage");
+        expect(messages.join("")).toContain("including reserves");
+        expect(messages.join("")).toContain("shared balance is unknown");
+        expect(messages.join("")).toContain("https://claude.ai/settings/usage");
+      } else expect(messages.join("")).toContain("Several requests in a row can use credits.");
+      expect(messages.join("")).toContain(
+        "A spending limit above $0 for the run does not cap what the provider can charge.",
+      );
+      expect(messages.join("")).toContain(
+        "If the charge cannot be verified, a run with that limit fails budget verification, even if its output is saved.",
+      );
+      expect(messages.join("")).toContain(
+        "Without a spending limit, an unreported charge still shows as unknown.",
+      );
+      expect(messages.join("")).toContain("does not stop work already started");
+      expect(messages.join("")).toContain("Manage credit auto-reload with the provider");
+      expect(JSON.parse(String(fetchFixture.mock.calls[2][1]?.body))).toEqual({
+        client: cliClient,
+        harnessId,
+        profileId: row.profileId,
+        payerId: payer,
+        revision: row.revision,
+        enabled: true,
+      });
+      input.end();
+      output.end();
+    },
+  );
 
   it("revokes the former payer but accepts readback showing a different payer off", async () => {
     fetchFixture
@@ -194,7 +210,7 @@ describe("account-credit readback", () => {
     expect(fetchFixture).toHaveBeenCalledTimes(2);
   });
 
-  it("lists an unresolved older grant as revoke-only and Claude as provider-managed", async () => {
+  it("lists an unresolved older grant as revoke-only and the provider-managed mode from an older engine", async () => {
     fetchFixture.mockResolvedValueOnce(catalog()).mockResolvedValueOnce(
       ledger([
         { ...row, enabled: true, reason: "payer_unconfirmed" },

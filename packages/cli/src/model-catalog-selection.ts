@@ -49,24 +49,25 @@ export function describeCatalogClient(
   })`;
 }
 
-export interface ModelCatalogSelection {
-  profile: CredentialProfile;
+interface CatalogRead {
   catalog: ControlModelCatalogResponse;
   /** The adapter's own object for that read (`ModelAdapterContext.catalogRead`). */
   catalogRead?: object;
+  /** Absent without a Claude credit approval, null for an unidentified payer. */
+  pickerPayer?: string | null;
+  /** Bound at this read for a named model, even without an account fingerprint. */
+  binding?: ReturnType<ModelCapabilityLedger["bind"]>;
+}
+
+export interface ModelCatalogSelection extends CatalogRead {
+  profile: CredentialProfile;
   reason: ModelRoutingEvidence["selectionReason"];
   /** The selected account needed credits during that account's live recheck. */
   creditAdmission?: CreditAdmission;
   /** A shared-endpoint outage PROVEN while selecting. The operation carries
    * it, so no later catalog read may follow a proven shared outage. */
   catalogOutage?: Error;
-  /** For a read that names a model: bound at that read (its credential
-   * generation and catalog revision, with or without an account fingerprint),
-   * never rebuilt later, so a read that changed since is a proven change. */
-  binding?: ReturnType<ModelCapabilityLedger["bind"]>;
 }
-
-type CatalogRead = Pick<ModelCatalogSelection, "catalog" | "catalogRead" | "binding">;
 
 /** Whether the clean-alternative scan passed an account that may still serve:
  * its read (`seen`) is not proven stale now. A catalog that changed during the
@@ -179,7 +180,7 @@ export async function selectModelCatalog(args: {
     );
     args.signal.throwIfAborted();
     if (
-      (creditAdmission && !modelCreditMatchesRoute(creditAdmission, catalog)) ||
+      (!refusal && !modelCreditMatchesRoute(creditAdmission, catalog, read.pickerPayer)) ||
       (useCredits &&
         ordinaryCatalogs.get(id) &&
         read.binding &&
@@ -274,7 +275,11 @@ export async function selectModelCatalog(args: {
             const read = ordinaryCatalogs.get(id);
             if (
               refusal.context.refusal_basis === "provider_window" &&
-              (read === undefined || read?.catalog.accountFingerprint) &&
+              (read === undefined ||
+                read?.catalog.accountFingerprint ||
+                (args.harnessId === "claude" &&
+                  read?.binding &&
+                  !args.capabilities.changed(read.binding))) &&
               !args.excluded?.has(id)
             ) {
               reconsidered = excluded.delete(id) || reconsidered;
@@ -344,7 +349,7 @@ export async function selectModelCatalog(args: {
       args.signal.throwIfAborted();
       throw sharedCatalogOutage(outage, refusals, args.admissionCauses);
     }
-    const { catalog, catalogRead, binding } = read;
+    const { catalog, binding } = read;
     const { refusal, creditAdmission, reserve: standby } = await judge(profile, read);
     if (refusal || (args.unmarkedOnly && stale(read))) continue;
     if (args.excludedFingerprint && catalog.accountFingerprint === args.excludedFingerprint)
@@ -385,7 +390,7 @@ export async function selectModelCatalog(args: {
       continue;
     }
     if (args.account.mode === "pin")
-      return fresh({ profile, catalog, catalogRead, binding, creditAdmission, reason: "pinned" });
+      return fresh({ profile, ...read, creditAdmission, reason: "pinned" });
     const state = args.capabilities.state(args.harnessId, profile.profile_id, args.model);
     const now = Date.now();
     const obsRows = args.observations?.();
@@ -432,14 +437,7 @@ export async function selectModelCatalog(args: {
       args.account.preferredProfileId === profile.profile_id &&
       args.boundHistory?.(profile.profile_id, catalog.accountFingerprint)
     ) {
-      const preferred = {
-        profile,
-        catalog,
-        catalogRead,
-        binding,
-        creditAdmission,
-        reason: "preferred",
-      } as const;
+      const preferred = { profile, ...read, creditAdmission, reason: "preferred" } as const;
       if (reserve(preferred)) return preferred;
       continue;
     }
@@ -465,14 +463,7 @@ export async function selectModelCatalog(args: {
           : args.account.preferredProfileId === profile.profile_id
             ? "preferred"
             : "listed";
-    const selected: ModelCatalogSelection = {
-      profile,
-      catalog,
-      catalogRead,
-      binding,
-      creditAdmission,
-      reason,
-    };
+    const selected: ModelCatalogSelection = { profile, ...read, creditAdmission, reason };
     if (listed && !marked && !deferred) {
       if (reserve(selected)) return selected;
       continue;
@@ -510,6 +501,12 @@ async function readCatalog(
       quota: args.quota,
     });
   let evidence = bind();
+  let pickerPayer: string | null = null;
+  // Auto can retain this first read for the later credit pass.
+  const ownPicker = args.allowCredits && args.harnessId === "claude";
+  const onCreditPicker = (payer: string | null) => {
+    pickerPayer = payer;
+  };
   try {
     const { value, generation } = await modelCredentialRead(
       args.capabilities.credentials,
@@ -522,10 +519,12 @@ async function readCatalog(
           evidence.finish();
           evidence = bind();
         }
+        pickerPayer = null;
         return args.adapter.catalog({
           profile,
           signal,
           credentialGeneration,
+          ...(ownPicker ? { onCreditPicker } : {}),
           // A requirement is proved only by a catalog read for this operation.
           reuseCatalog: args.inputRequirements ? false : args.reuseCatalog,
         });
@@ -551,7 +550,7 @@ async function readCatalog(
         : args.capabilities.bindSuperseded(args.harnessId, catalog, generation, args.model)
       : undefined;
     // The adapter's own object stays beside the validated copy (catalogRead).
-    return binding ? { catalog, catalogRead: value, binding } : { catalog, catalogRead: value };
+    return { catalog, catalogRead: value, binding, ...(ownPicker ? { pickerPayer } : {}) };
   } catch (error) {
     const parsed = ControlProblem.safeParse(
       error && typeof error === "object" && "problem" in error ? error.problem : null,

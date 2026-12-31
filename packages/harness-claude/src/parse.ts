@@ -15,7 +15,11 @@ import { createClaudeQuestionTracker, type ClaudeQuestionInput } from "./questio
 import { summarizeToolResultContent, toolResultText } from "./tool-output.js";
 import { createClaudeCommandEnds } from "./command-end.js";
 import { EDIT_TOOLS, toolKindFor, toolTarget } from "./tool-identity.js";
-import { claudeApiRetryEvents, claudeEntitlementEvents } from "./retry-signals.js";
+import {
+  claudeApiRetryEvents,
+  claudeBillingEvents,
+  claudeEntitlementEvents,
+} from "./retry-signals.js";
 import {
   claudeModelRefusalEvents,
   claudeRefusalRetryEvents,
@@ -511,14 +515,11 @@ function parseClaudeEventStateful(
         payload: { code: "usage_cost_delta_negative", total_cost_usd: total, previous },
       });
     }
-    // Finality is claimed ONLY for a SUCCESS result (review sol #1); an
-    // `is_error:true` result (e.g. terminal_reason:"prompt_too_long", still
-    // labeled subtype:"success") carries error prose, not a deliverable — it
-    // rides as a `status` event (A3 deliverable hygiene) and the context event
-    // below marks it. The final-message emission (structured_output / result /
-    // side_tool) lives in context-signals.ts.
+    // Even a subtype:"success" result can carry an API or context failure.
+    // Its text stays a diagnostic status (A3). Only success emits a final answer.
     const successResult = isSuccessResultFrame(obj);
     for (const ev of claudeResultMessageEvents(obj, successResult, sessionId, ts)) out.push(ev);
+    out.push(...claudeBillingEvents(obj, sessionId, ts));
     // A1: type org-disabled entitlement prose on non-success results (skipping content refusals).
     if (obj.stop_reason !== "refusal") {
       for (const ev of claudeEntitlementEvents(obj.result, successResult, sessionId, ts))

@@ -15,6 +15,7 @@ import { quotaControlServices } from "./quota-services.js";
 import { mutationOpen, observedUpdate } from "./setup-credential-window.js";
 import { resolveLoginProfileBinding } from "./setup-job-support.js";
 import { setup } from "./test-support/credit-consent-fixture.js";
+import { claudeCreditFixture } from "./test-support/claude-credit-fixture.js";
 
 vi.mock("@claudexor/config", async (original) => {
   const actual = await original<typeof import("@claudexor/config")>();
@@ -26,6 +27,14 @@ vi.mock("@claudexor/config", async (original) => {
 });
 
 function unnamedLogin(f: ReturnType<typeof setup>) {
+  return loginWindow(f, "codex", null);
+}
+
+function loginWindow(
+  f: Pick<ReturnType<typeof setup>, "registry" | "accounts" | "time">,
+  harness: "codex" | "claude",
+  profileId: string | null,
+) {
   const at = new Date(f.time()).toISOString();
   const evidence = {
     executionId: "execution-fixture",
@@ -34,11 +43,11 @@ function unnamedLogin(f: ReturnType<typeof setup>) {
     permitIssuedAt: at,
   };
   let current: ControlSetupJob = {
-    jobId: "setup-codex",
-    harness: "codex",
+    jobId: `setup-${harness}`,
+    harness,
     action: "login",
-    transport: "daemon",
-    profileId: null,
+    transport: harness === "claude" ? "client_pty" : "daemon",
+    profileId,
     state: "queued",
     phase: "preparing",
     command: null,
@@ -94,10 +103,33 @@ function unnamedLogin(f: ReturnType<typeof setup>) {
         finishedAt,
         nativeCommand: { ...evidence, commandStarted: true, exitCode: 0, signal: null, finishedAt },
       }).profileId,
-    ).toBeNull();
+    ).toBe(profileId);
     expect(errors).toEqual([]);
   };
 }
+
+it("retires a managed Claude grant on verified client_pty login before the next poll", async () => {
+  const f = claudeCreditFixture(["a"]);
+  await f.registry.refresh();
+  const on = await f.set();
+  const login = () => loginWindow({ ...f, time: () => f.state.now }, "claude", "a");
+  try {
+    const closeB = login();
+    expect(f.read(on)).toBeUndefined();
+    f.writeLogin("a", "another-member");
+    closeB();
+    expect(readAccountCreditGrants().some((grant) => grant.enabled)).toBe(false);
+    const closeA = login();
+    f.writeLogin("a");
+    closeA();
+    f.state.now++;
+    await f.registry.refresh();
+    expect(await f.row()).toMatchObject({ enabled: false, payerId: on.payerId });
+    expect(f.read(on)).toBeUndefined();
+  } finally {
+    bindCredentialMutationWindow(null);
+  }
+});
 
 const RETIREMENT = "quota.codex.credit_retirement";
 

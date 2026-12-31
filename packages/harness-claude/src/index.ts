@@ -1,3 +1,4 @@
+import { claudeCreditSend } from "./credit-identity.js";
 import { CLAUDE_PROGRAM } from "./program.js";
 import { randomUUID } from "node:crypto";
 import { claudeMcpArgs } from "./mcp-args.js";
@@ -8,15 +9,15 @@ import {
   claudeProcessingObserver,
 } from "./processing.js";
 import { claudePromptCacheObserver, withClaudePromptCacheTtl } from "./prompt-cache.js";
-import type {
-  CredentialProfile,
-  CredentialProfileStatus,
-  EffortHint,
-  HarnessEvent,
-  HarnessManifest,
-  HarnessRunSpec,
+import {
+  type CredentialProfile,
+  type CredentialProfileStatus,
+  type EffortHint,
+  type HarnessEvent,
+  type HarnessManifest,
+  type HarnessRunSpec,
+  HarnessManifest as HarnessManifestSchema,
 } from "@claudexor/schema";
-import { HarnessManifest as HarnessManifestSchema } from "@claudexor/schema";
 import type { HarnessAdapter, InteractionChannel } from "@claudexor/core";
 import {
   abortSignalFromSpec,
@@ -62,6 +63,11 @@ import { createClaudeParser } from "./parse.js";
 import { withClaudeApiFailureParser, withClaudeVendorFailure } from "./vendor-failure.js";
 import { probeClaudeCredentialProfile, resolveClaudeProfileRoute } from "./profile.js";
 export { canonicalProfileConfigDir } from "./profile.js";
+export {
+  claudeCreditIdentity,
+  claudeCreditOrigin,
+  claudeCreditPrincipal,
+} from "./credit-identity.js";
 import {
   claudeAuthRefusal,
   probeClaudeAuthStatus,
@@ -151,10 +157,7 @@ export async function probeAuthStatus(
       runCapture: options.runCapture,
     });
   } catch (err) {
-    // Config/home normalization is part of the probe boundary too.  A bad
-    // locator or keychain bridge must remain a typed probe failure, rather
-    // than escaping and making callers mistake a transient status problem for
-    // a harness crash or a logged-out account.
+    // A bad locator or Keychain bridge is a probe failure, not a logout.
     const detail = err instanceof Error ? err.message : String(err);
     return {
       loggedIn: false,
@@ -250,9 +253,7 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
       // The ladder belongs to the INSTALLED CLI: read it there, not from one version's list.
       const efforts = await runtime.probeEffortLevels();
       const native = await runtime.probeAuthStatus(resolveClaudeBin(), { env: claudeNativeEnv() });
-      // A stale result is only bounded last-known-good evidence for an
-      // already selected profile.  Discovery must not advertise it as a
-      // currently authenticated default route.
+      // Stale grace belongs only to an already selected profile.
       const authed = native.authed && native.stale !== true;
       const oauthTokenAvailable = runtime.claudeOAuthToken() !== null;
       const authModes = [
@@ -280,10 +281,8 @@ export function createClaudeAdapter(deps: Partial<ClaudeRuntimeDeps> = {}): Harn
           browser_tool: true,
           // LIVE-VERIFIED (claude 2.1.165): `--json-schema <schema>` (inline JSON).
           json_schema_output: true,
-          // D-16: `--json-schema` materializes a StructuredOutput TOOL, so a
-          // WorkReport envelope rides the tool while the prose final stays
-          // markdown (side_tool). Interactive stream-json lanes disclose
-          // unsupported at spec build, not here.
+          // WorkReport uses StructuredOutput, leaving the markdown final intact.
+          // Interactive lanes disclose lack of support at spec build.
           work_report_transport: "constrained",
           structured_output_channel: "side_tool",
           web_policy: "tools",
@@ -469,7 +468,13 @@ async function* runClaude(
   let staleAuthStatus: { ageMs?: number } | null = null;
 
   if (profile) {
-    const resolved = await resolveClaudeProfileRoute(profile, spec.env, runtime, abortSignal);
+    const resolved = await resolveClaudeProfileRoute(
+      profile,
+      spec.env,
+      runtime,
+      abortSignal,
+      typeof spec.extra?.beforeAccountCreditSend === "function",
+    );
     if (resolved.refusal !== null) {
       yield { type: "error", session_id: spec.session_id, ts: nowIso(), error: resolved.refusal };
       yield { type: "completed", session_id: spec.session_id, ts: nowIso() };
@@ -479,8 +484,7 @@ async function* runClaude(
     route = resolved.route;
     if (resolved.authStatusStale) staleAuthStatus = { ageMs: resolved.authStatusStaleAgeMs };
   } else {
-    // An engine launch names the source its admission chose: the lane's store and session are that
-    // credential's, so Auto may elect no other. A direct call names none and keeps Auto's order.
+    // Auto may choose freely only when no source is already admitted.
     const admitted = context?.admittedAuthSource;
     const admits = (source: typeof admitted) => admitted === undefined || admitted === source;
     const native: ClaudeAuthStatusProbe =
@@ -495,9 +499,7 @@ async function* runClaude(
     // back to API-key auth. Preserve the exact selected subscription source so a
     // native session can never be silently replaced by an OAuth-token env route.
     const trySub = (): boolean => {
-      // The process-local LKG grace belongs to explicit profile routes.  The
-      // unprofiled/default ladder must not let a stale native verdict mask the
-      // OAuth/API fallback or claim that the default session is live.
+      // Only an explicit profile may use stale-login grace.
       if (native.authed && native.stale !== true) {
         subscriptionSource = "native_session";
         return true;
@@ -522,8 +524,7 @@ async function* runClaude(
     if (staleAuthStatus !== null)
       yield staleClaudeAuthStatusEvent(spec.session_id, staleAuthStatus.ageMs);
 
-    // Auto selecting its API-key fallback is a paid-route switch and must remain
-    // typed/visible; explicit routes never fall back.
+    // Disclose Auto's paid switch. Explicit routes never fall back.
     if (authPreference === "auto" && route === "api_key") {
       yield {
         type: "message",
@@ -578,11 +579,6 @@ async function* runClaude(
   else if (subscriptionSource === "oauth_token_env" && oauthToken)
     env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
 
-  // Disclose the actual auth route on every normalized event.
-  const credentialRoute = useSubscription
-    ? ("vendor_native" as const)
-    : ("managed_api_key" as const);
-  const credentialSource = useSubscription ? subscriptionSource! : ("api_key_env" as const);
   const observeProcessing =
     processing && claudeProcessingObserver(processing, spec.processing_cost_basis!);
   const observePromptCache = claudePromptCacheObserver(spec);
@@ -613,11 +609,14 @@ async function* runClaude(
       // The store this child runs with, paid route included; it grants no move into it.
       claudeOAuthConfigDir(env),
     );
+    const credit = claudeCreditSend(spec, env, subscriptionSource, staleAuthStatus !== null);
     return runtime.runCliHarness({
       program: CLAUDE_PROGRAM,
       programVersion: claudeStartupVersion,
       bin: resolveClaudeBin(),
       ...launch,
+      admitSend: credit.admitSend,
+      beforeSpawn: credit.beforeSpawn(launch.beforeSpawn),
       onLaunched: input.launchHook(launch.onLaunched),
       spec,
       env,
@@ -636,11 +635,7 @@ async function* runClaude(
           ),
         );
         const out = input.observe(obj, owned, promptUuid);
-        for (const ev of out ?? []) {
-          ev.credential_route = credentialRoute;
-          ev.credential_source = credentialSource;
-          if (profile) ev.credential_profile_id = profile.profile_id;
-        }
+        for (const ev of out ?? []) credit.stamp(ev);
         return out;
       },
       stopAfterEvent: (event) => event.payload?.["code"] === "required_mcp_startup_failed",

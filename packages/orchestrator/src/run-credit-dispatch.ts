@@ -2,6 +2,8 @@ import { RoutingPreflightError } from "@claudexor/budget";
 import { abortSignalFromSpec, type DiagnosticGeneration } from "@claudexor/core";
 import {
   CreditAdmission,
+  claudeCreditFamily,
+  claudeModelBase,
   type CostEvidence,
   type CredentialProfile,
   type GlobalConfig,
@@ -20,6 +22,7 @@ export type RunCreditReader = (
   profile: CredentialProfile,
   model: string | null,
   actualAccountFingerprint?: string | null,
+  requestedModel?: string | null,
 ) => CreditAdmission | undefined;
 
 export type ConfiguredRunCreditReader = (
@@ -27,6 +30,7 @@ export type ConfiguredRunCreditReader = (
   model: string | null,
   config: GlobalConfig,
   actualAccountFingerprint?: string | null,
+  requestedModel?: string | null,
 ) => CreditAdmission | undefined;
 
 export function runCreditReader(
@@ -41,11 +45,14 @@ export function runCreditReader(
   const budget = effectivePaidBudget(input, deps, config);
   if (config.routing.paid_fallback === "never" || (budget.kind === "finite" && budget.maxUsd === 0))
     return undefined;
-  return (profile, model, fingerprint) => {
+  return (profile, model, fingerprint, requestedModel) => {
     const current = readConfig();
     // Late monetary admission belongs to the real lease, including after rotation.
     if (current.routing.paid_fallback === "never") return undefined;
-    return reader(profile, model, current, fingerprint);
+    // Claude checks the pool we started with as well as live global policy.
+    return profile.harness_id === "claude"
+      ? reader(profile, model, config, fingerprint, requestedModel)
+      : reader(profile, model, current, fingerprint);
   };
 }
 
@@ -98,6 +105,16 @@ export function selectedRunCredit(
   return undefined;
 }
 
+/** An alias can name a different quota family. Only this login's live
+ * picker can supply its resolution. Never rewrite the submitted selector. */
+export function claudeCreditTarget(model: string | null, rows: readonly HarnessModel[]) {
+  const resolve = (selector: string | null) =>
+    rows.find((row) => row.origin !== "hint" && row.id === selector)?.resolved_model;
+  // With no --model, only the login's default row can identify the family.
+  if (model === null) return resolve("default") ?? null;
+  return resolve(model) ?? resolve(claudeModelBase(model)) ?? model;
+}
+
 /** Bind a paid mode to its selected model, login and consent. The final callback
  * is synchronous at the actual native send, after local adapter preparation. */
 export async function admitRunCreditDispatch(
@@ -132,7 +149,10 @@ export async function admitRunCreditDispatch(
     }
     let current: CreditAdmission | undefined;
     try {
-      current = route.readAccountCredits?.(profile, modelToCheck, fingerprint);
+      current =
+        plan.harnessId === "claude"
+          ? route.readAccountCredits?.(profile, modelToCheck, fingerprint, model)
+          : route.readAccountCredits?.(profile, modelToCheck, fingerprint);
     } catch {
       return deny();
     }
@@ -149,7 +169,11 @@ export async function admitRunCreditDispatch(
   const stop = abortSignalFromSpec(spec);
   if (stop?.aborted) return;
   if (status !== "passed") return deny();
-  verify(model);
+  const claude = plan.harnessId === "claude";
+  const target = claude ? claudeCreditTarget(model, catalog) : model;
+  if (claude && !claudeCreditFamily(target))
+    return deny("The Claude picker did not confirm a model with included usage.");
+  verify(target);
   const reserve = spec.extra["reserveAccountCredit"];
   const started = spec.extra["markPhysicalDispatchStarted"];
   if (typeof reserve !== "function" || typeof started !== "function") return deny();
@@ -168,10 +192,13 @@ export async function admitRunCreditDispatch(
       catalogModelsDiffer(model, actual, catalog, profile.profile_id)
     )
       return deny();
-    const current = verify(actual, fingerprint);
-    // A vendor alias or unexplained spelling does not retire limits on the request's id.
-    const models = model !== null && actual !== model ? [actual, model] : [actual];
-    if (models.length > 1) verify(model, fingerprint);
+    if (claude && actual !== model) return deny();
+    const billed = claude ? target : actual;
+    const current = verify(billed, fingerprint);
+    // The submitted selector remains subject to its own limits. For
+    // default/best only the resolution identifies an included allowance.
+    const models = model !== null && billed !== model ? [billed, model] : [billed];
+    if (models.length > 1 && (!claude || claudeCreditFamily(model))) verify(model, fingerprint);
     const refusal = route.checkCreditPolicy?.(current);
     if (refusal) return deny(refusal.message);
     try {
@@ -203,7 +230,12 @@ export function stopUncertainPaidContinuation(facts: {
   runSpec: HarnessRunSpec;
   sawTypedLimit: boolean;
 }): boolean {
-  if (facts.telemetry.lastCreditSessionId !== facts.runSpec.session_id || facts.sawTypedLimit)
+  // A Claude launch can contain several provider requests. A late limit
+  // cannot prove that earlier requests in the same launch did not spend.
+  if (
+    facts.telemetry.lastCreditSessionId !== facts.runSpec.session_id ||
+    (facts.sawTypedLimit && facts.runSpec.credential_profile?.harness_id !== "claude")
+  )
     return false;
   facts.telemetry.creditContinuationStopped = true;
   return true;

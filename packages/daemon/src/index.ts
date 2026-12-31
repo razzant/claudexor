@@ -68,7 +68,7 @@ export type { JournalEventPage, JournalEventPageRequest } from "./store/cursors.
 export * from "./quota-registry.js";
 export { reviewQuotaReader } from "./store/review-quota.js";
 export { codexCreditCoverageProblem, codexCreditPayerId } from "./codex-credit-admission.js";
-export type { CreditRetirement } from "./codex-credit-retirement.js";
+export type { CreditRetirement } from "./credit-retirement.js";
 export * from "./quota-poll-lanes.js";
 export { quotaPacerFileStore } from "./quota-poll-pacer.js";
 export * from "./credential-unusable-ledger.js";

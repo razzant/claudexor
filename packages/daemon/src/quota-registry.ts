@@ -1,3 +1,4 @@
+import { ClaudeCreditBindings, type ClaudeCreditLaunch } from "./claude-credit-bindings.js";
 import { CodexCreditBindings, type CodexCreditBindingsOptions } from "./codex-credit-bindings.js";
 import { AccountPolicyPolls } from "./account-policy-polls.js";
 import {
@@ -82,12 +83,12 @@ export class QuotaRegistry {
   private readonly resourceCutoffs = new Map<string, string>();
   private readonly resources = new Map<string, AccountResourceSnapshot>();
   readonly codexCredits: CodexCreditBindings;
+  readonly claudeCredits: ClaudeCreditBindings;
   private readonly undatedPolls: UndatedPolls;
   private refreshSerial = 0;
   private readonly snapshots = new Map<string, QuotaSnapshot>();
   private readonly cooldownObservedAt = new Map<string, Map<string, number>>();
   private readonly supersededWindows = new Map<string, QuotaWindowSupersession>();
-  /** Absences describe this cycle only, so the journal never replays them. */
   private absences: QuotaAbsence[] = [];
   private lastPublishedProjectionSignature: string | null = null;
   private readonly refreshCoordinator = new QuotaRefreshCoordinator<
@@ -106,6 +107,7 @@ export class QuotaRegistry {
     credits?: CodexCreditBindingsOptions,
   ) {
     this.policyPolls = new AccountPolicyPolls(credits?.log);
+    this.claudeCredits = new ClaudeCreditBindings(() => this.now().getTime(), credits, journal);
     this.codexCredits = new CodexCreditBindings(
       () => this.quotaState(),
       () => this.now().getTime(),
@@ -121,7 +123,11 @@ export class QuotaRegistry {
       invalidateResources: (target, at) => this.retireResourceEvidence(target, at),
       remove: (harness, id, resources) => this.remove(harness, id, resources),
       restoreIncludedUsage: (value) => this.codexCredits.restoreIncludedUsage(value),
-      restoreCreditRetirement: (value) => this.codexCredits.restorePendingRetirement(value),
+      restoreClaudeDenials: (rows) => this.claudeCredits.restoreDenials(rows),
+      restoreCreditRetirement: (value, claude) =>
+        (claude ? this.claudeCredits.retirements : this.codexCredits).restorePendingRetirement(
+          value,
+        ),
       restoreUndatedPoll: (value) => this.undatedPolls.set(value),
       restorePolicyPoll: (value) => this.policyPolls.set(value),
     });
@@ -148,7 +154,6 @@ export class QuotaRegistry {
     });
   }
 
-  /** Admission read: windows age individually at the deciding reader (quotaWindowFreshness). */
   readAdmissionSnapshots(now = this.now().getTime()) {
     const snapshots = quotaAdmissionRead(this.quotaState(), now);
     return this.undatedPolls.project(this.codexCredits.projectAdmission(snapshots, now), now);
@@ -177,7 +182,6 @@ export class QuotaRegistry {
     );
   }
 
-  /** A reset makes prior usage/inventory historical, not a fabricated new count. */
   invalidateAccountResources(target: AccountTarget): void {
     const observed_at = this.now().toISOString();
     const group = this.policyPolls.group(target);
@@ -193,6 +197,7 @@ export class QuotaRegistry {
 
   private retireResourceEvidence(target: AccountTarget, at: string): void {
     this.policyPolls.reset(target, at);
+    this.claudeCredits.invalidate(target);
     this.codexCredits.invalidate(target);
     retireAccountResourceEvidence(target, at, this.resourceCutoffs, this.snapshots, this.resources);
   }
@@ -205,10 +210,7 @@ export class QuotaRegistry {
     return (await this.refreshCycle(true, undefined, target, afterCurrent)).response;
   }
 
-  /** Fresh quota plus the exact global-journal fence for snapshot-then-SSE.
-   * The cursor is captured inside refreshCycle, synchronously with `response`,
-   * so a later append can never be skipped by a client resuming from it.
-   * `admission` is the same state's per-window routing read (readAdmission). */
+  /** Capture the read, admission and event cursor atomically for snapshot-then-SSE. */
   async refreshWithCursor(
     target?: AccountResourceTarget,
     afterCurrent = false,
@@ -237,8 +239,7 @@ export class QuotaRegistry {
     return { ...response, resources };
   }
 
-  /** Polls may join a full refresh. Full callers joining a poll must then run
-   * a full cycle. After a reset the cycle must also cover the new boundary. */
+  /** Join only a cycle covering the target, foreground reads and reset boundary. */
   private async refreshCycle(
     followCredentialChanges = true,
     scope?: PacingLane,
@@ -250,8 +251,7 @@ export class QuotaRegistry {
     for (;;) {
       const cycle = await this.refreshCoordinator
         .run((credentialGeneration) => {
-          // Drain the previous cycle before moving the reset cutoff. Even an old
-          // source stamped at delivery cannot renew history after this boundary.
+          // Drain prior work before the cutoff, including sources stamped on delivery.
           if (target?.profile_id && invalidateBeforeRead)
             this.invalidateAccountResources({ ...target, profile_id: target.profile_id });
           return this.performRefreshCycle(credentialGeneration, scope ?? null, target);
@@ -279,8 +279,6 @@ export class QuotaRegistry {
         status: 503,
       });
     }
-    // Foreground cycles honor each vendor lane's rate-limit cooldown; the
-    // skips serve last-known registry data and are disclosed additively.
     const { running, skipped } = selectCycleEntries(
       this.refresherLanes,
       scope,
@@ -291,6 +289,7 @@ export class QuotaRegistry {
       target,
       this.readResources(),
     );
+    const unchanged = this.claudeCredits.options?.unusable?.credentials.bindingFence("claude");
     const settled = await Promise.allSettled(running.map(async ({ refresh }) => refresh()));
     const batches = validatedRefreshBatches(settled, target);
     // Fence the synchronous commit before writing any retired credential evidence.
@@ -311,6 +310,7 @@ export class QuotaRegistry {
       });
       const state = this.quotaState();
       recordRefreshResources(this.journal, state, this.codexCredits, batch, accepted, at);
+      this.claudeCredits.record(batch, accepted, unchanged);
       claims.push(...batch.absences);
     }
     const now = this.now().getTime();
@@ -333,7 +333,6 @@ export class QuotaRegistry {
     // Publish even absence-only and identical refreshes, synchronously with the response.
     const resources = this.readResources(now);
     const cursor = this.appendProjectionMarker("refresh", refreshedAt, response, resources);
-    // scoped: an unscoped joiner re-runs a full cycle on it (join semantics).
     return {
       response,
       quotaEventCursor: cursor,
@@ -388,9 +387,7 @@ export class QuotaRegistry {
     });
   }
 
-  /** Refresh gaps coexist with stale snapshots and are silenced by fresh ones.
-   * Other absences require no active snapshot. Floor-suppressed subjects gain
-   * derived `poll_paced` rows (see derivePollPacedRows). */
+  /** A fresh snapshot silences refresh gaps. Pacing rows are derived. */
   private activeAbsences(now: number): QuotaAbsence[] {
     const { covered, freshCovered } = subjectCoverSets(this.activeSnapshots(now));
     const rows = this.absences.filter(
@@ -411,6 +408,11 @@ export class QuotaRegistry {
     for (const lane of this.refresherLanes.lanes) lane.pacer.noteCredentialChange();
     if (login) this.undatedPolls.noteLogin(login, this.snapshots.values());
     const scope = login ?? replaced;
+    if (scope)
+      this.claudeCredits.invalidate({
+        harness: scope.harnessId,
+        profile_id: scope.profileId ?? null,
+      });
     if (scope) this.policyPolls.login(this.journal, scope, this.now().toISOString());
     if (!replaced) return;
     const at = this.now().toISOString();
@@ -419,7 +421,6 @@ export class QuotaRegistry {
     }
   }
 
-  /** One sweep in vendor order, independent lane backoff. True if any lane refreshed. */
   pollStale(): Promise<boolean> {
     if (this.pollSweepInFlight) return this.pollSweepInFlight;
     const sweep = performPollSweep(this.refresherLanes.lanes, {
@@ -446,35 +447,36 @@ export class QuotaRegistry {
     return sweep;
   }
 
-  ingest(harnessId: string, value: unknown, codexPayerId?: string): void {
-    const event = HarnessEvent.safeParse(value);
-    if (!event.success) return;
-    const credentialRoute = event.data.credential_route;
+  ingest(harnessId: string, value: unknown, payer?: string | ClaudeCreditLaunch): void {
+    const parsed = HarnessEvent.safeParse(value);
+    if (!parsed.success) return;
+    const event = parsed.data;
+    const route = event.credential_route;
+    if (harnessId === "claude") {
+      const launch = typeof payer === "string" ? undefined : payer;
+      if (!this.claudeCredits.observe(event, launch)) return;
+    }
     const depleted =
       harnessId === "codex" &&
-      codexPayerId &&
-      this.codexCredits.observeDepletion(event.data, codexPayerId);
+      typeof payer === "string" &&
+      payer &&
+      this.codexCredits.observeDepletion(event, payer);
     const resourcesChanged =
-      recordAccountUsageEvent(this.journal, this.resources, harnessId, event.data) || depleted;
-    const eventSnapshot = credentialRoute
-      ? quotaEventSnapshot(
-          harnessId,
-          credentialRoute,
-          event.data,
-          this.snapshots,
-          this.now().getTime(),
-        )
+      recordAccountUsageEvent(this.journal, this.resources, harnessId, event) || depleted;
+    const eventSnapshot = route
+      ? quotaEventSnapshot(harnessId, route, event, this.snapshots, this.now().getTime())
       : null;
     if (eventSnapshot) this.upsert(eventSnapshot);
     else if (resourcesChanged)
       this.appendProjectionMarker("direct_mutation", this.now().toISOString());
-    if (event.data.rate_limit && credentialRoute && harnessId in REACTIVE_COOLDOWN_SOURCE) {
-      this.upsertCooldown(harnessId, credentialRoute, event.data);
+    if (event.rate_limit && route && harnessId in REACTIVE_COOLDOWN_SOURCE) {
+      this.upsertCooldown(harnessId, route, event);
     }
   }
 
   upsert(value: QuotaSnapshot): void {
     const snapshot = QuotaSnapshotSchema.parse(value);
+    this.claudeCredits.observeWindow(snapshot);
     if (quotaSourceTraits(snapshot.source).snapshotMode === "window") {
       for (const constraint of snapshot.constraints) {
         this.recordUpsert({ ...snapshot, constraints: [constraint] });
@@ -589,6 +591,7 @@ export class QuotaRegistry {
   }
 
   private remove(harness: string, subjectId: string | null, removeResources = true): number {
+    this.claudeCredits.invalidate({ harness, profile_id: subjectId });
     this.codexCredits.invalidate({ harness, profile_id: subjectId }, removeResources);
     return removeQuotaSubject(harness, subjectId, removeResources, this.quotaState());
   }

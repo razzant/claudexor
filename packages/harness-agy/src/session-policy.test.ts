@@ -262,14 +262,18 @@ describe("agy readonly session policy (#653)", () => {
         });
 
         const starts: unknown[] = [];
-        const terminalOnly = await drain(
+        const optional = await drain(
           withAgyTurnSessionPolicy(
             {
-              settings: { ...AGY_WORKSPACE_WRITE_TERMINAL },
+              settings: {
+                permissions: policy.settings.permissions,
+                ...AGY_WORKSPACE_WRITE_TERMINAL,
+              },
               sessionId: "s",
               access: "workspace_write",
               required: false,
               terminalRequested: true,
+              carried: { unsavedGrant: false, ownInputRules: ["read_file(/runs/1/context)"] },
               profileHome: blocked,
               policyRevision: { state: "absent" },
             },
@@ -293,10 +297,13 @@ describe("agy readonly session policy (#653)", () => {
             },
           },
         ]);
-        expect(terminalOnly.map((event) => event.payload?.["code"])).toEqual([
+        // It names what this run goes without, and claims no rule it could not deliver.
+        expect(optional.map((event) => event.payload?.["code"])).toEqual([
           "agy_workspace_write_session_policy_unwritable",
         ]);
-        expect(terminalOnly[0]!.text).toContain("it requests no terminal sandbox");
+        expect(optional[0]!.text).toContain("it requests no terminal sandbox");
+        expect(optional[0]!.text).toContain("it does not name the run's own engine folder");
+        expect(optional[0]!.text).not.toContain("it carries no read grant");
       } finally {
         if (previous === undefined) delete process.env.TMPDIR;
         else process.env.TMPDIR = previous;
