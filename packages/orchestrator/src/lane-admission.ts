@@ -292,6 +292,19 @@ export function creditPolicyCheck(args: NativeCreditPolicy): CreditPolicyCheck {
   return (credit) => creditLeasePolicyRefusal(args, credit);
 }
 
+/** Claude reads a login through a child process, and a check without an answer would end the
+ * run. A run that may not spend keeps its account while nothing the engine already knows
+ * refuses the next send: its usage, the account rules, a changed or a rejected login. */
+function keepsClaudeAccount({ routed, creditPolicy }: NativeLaneReadmission): boolean {
+  const { profile } = routed.quotaAdmission;
+  if (routed.adapter.id !== "claude" || routed.readAccountCredits || !profile) return false;
+  const model = quotaAdmissionModel(routed);
+  if (routed.familyMemberBlock?.(profile, model, { nativeSend: true }) !== null) return false;
+  const quota = creditPolicy.credentials.vendorQuotaObservations();
+  const unusable = [...creditPolicy.unusable(), ...pollerCredentialRejections(quota)];
+  return !applicableCredentialUnusable(profile, { quota, unusable, model, route: "vendor_native" });
+}
+
 /** Re-admit just the named account and its costs for a separately scheduled
  * attempt. Harness capability was already admitted in the original route
  * context; running another doctor here can itself send a billable generation.
@@ -308,6 +321,7 @@ export async function readmitNamedNativeLane(args: NativeLaneReadmission): Promi
   if (config.harnesses[id]?.enabled === false)
     throw new HarnessUnavailableError(`${id} is disabled in settings`);
   ledger.replacePoolQuotaSnapshots(id, "vendor_native", args.snapshots());
+  if (keepsClaudeAccount(args)) return routed;
   const probes = new AdmissionProfileProbes();
   const diagnosticGeneration = routed.diagnosticGeneration ?? "allowed";
   // The shared account selector probes the pool itself. A strict pin returns

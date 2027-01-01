@@ -4014,9 +4014,10 @@ and strategy inputs. Auto prefers recovered included usage. Before keeping an
 unpinned thread's bound account, the engine checks current local quota, reserve,
 and credential refusals after its login probe. If selection opens the pool, it
 reuses that probe result. A pin stays on its named row.
-A named Claude lane does this only when the request carries an enabled Claude
-grant. Otherwise it keeps its account for the later lease: the login probe is a
-child process, and one that gives no answer would end the run.
+A named Claude lane goes through the same selection. Without a permission to spend it
+first keeps its account while current usage, the account rules, the login generation and
+the known credential refusals allow the next send: the login probe is a child process,
+and one that gives no answer would end the run.
 
 The engine compares alternatives under the current paid policy, including after
 re-admission's login probe. Under `when_unavailable`, a verified included

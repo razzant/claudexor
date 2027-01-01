@@ -225,22 +225,6 @@ export function creditForProfile(
   };
 }
 
-/** Harnesses whose lanes choose their account again before every later launch. Codex reads its
- * login from a file. Claude has to start a child process for it, and a check that gives no
- * answer ends the run, so its lanes do that only when this request may spend on Claude. */
-export function creditReadmissionHarnesses(approval?: CreditApproval): readonly string[] {
-  const claude = approval
-    ? eligibleReadGrants()?.some(
-        (grant) =>
-          grant.harness_id === "claude" &&
-          grant.enabled &&
-          grant.client === approval.client &&
-          approval.revisions.includes(grant.revision),
-      )
-    : false;
-  return claude ? nativeCreditHarnesses : nativeCreditHarnesses.filter((id) => id !== "claude");
-}
-
 /** Synthesizes admission input only for the read-only catalog. It is not
  * attached to a subsequent run or dispatch; the caller must supply approval. */
 export function creditApprovalForClient(

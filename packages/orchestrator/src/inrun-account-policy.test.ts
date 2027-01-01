@@ -6,7 +6,13 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { CredentialProfile, type AccountPolicyFact, type QuotaSnapshot } from "@claudexor/schema";
+import {
+  CredentialProfile,
+  CredentialProfileStatus,
+  CredentialUnusableObservation,
+  type AccountPolicyFact,
+  type QuotaSnapshot,
+} from "@claudexor/schema";
 import { poolExhaustionCandidates } from "./account-admission-refusal.js";
 import { AccountRules, heldByRule } from "./account-policy.js";
 import { credentialPoolExhausted } from "./credential-cooldown.js";
@@ -278,6 +284,86 @@ it.each(["manual", "disabled"])(
     expect(result.summary).not.toContain('"a" needs sign-in');
   },
 );
+
+it.each([
+  { change: "no sign-in check answers any more", spawned: ["a", "a"] },
+  { change: "the week of a is spent", spawned: ["a", "b"] },
+  { change: "a is made manual", spawned: ["a", "b"] },
+  { change: "a is disabled", spawned: ["a", "b"] },
+  { change: "the vendor rejects the login of a", spawned: ["a", "b"] },
+])("repairs on $spawned after changed files when $change", async ({ change, spawned }) => {
+  // Without a permission to spend. The first attempt leaves changed files, so the rotation
+  // inside an attempt cannot move the work any more: only the next attempt's choice can.
+  let launched = 0;
+  const { result, spawns } = await run({
+    mode: "agent",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: tempStoreRoot(),
+    deps: {
+      accountCreditHarnesses: ["codex", "claude"],
+      quotaSnapshots: () => [
+        weekSnapshot("a", 24, launched && change.includes("week") ? 1 : 0.2),
+        weekSnapshot("b", 24, 0.3),
+      ],
+      credentialUnusable: () =>
+        launched && change.includes("rejects")
+          ? [
+              CredentialUnusableObservation.parse({
+                harness_id: "claude",
+                profile_id: "a",
+                model: null,
+                code: "auth_revoked",
+                source: "attempt_stream",
+                detail: null,
+                observed_at: new Date().toISOString(),
+                expires_at: inHours(1),
+              }),
+            ]
+          : [],
+      runStartProbe: () => async (profile) =>
+        CredentialProfileStatus.parse({
+          profile_id: profile.profile_id,
+          harness_id: "claude",
+          verification_source: "local_store",
+          ...(launched && change.includes("check")
+            ? { availability: "unknown", verification: "not_run", stale: true, stale_age_ms: 1000 }
+            : {
+                availability: "available",
+                verification: "passed",
+                last_verified_at: new Date().toISOString(),
+              }),
+        }),
+    },
+    input: {
+      attempts: 2,
+      paidBudget: { kind: "unlimited" },
+      tests: [
+        {
+          program: process.execPath,
+          args: ["-e", "process.exit(require('node:fs').existsSync('ready.txt') ? 0 : 3)"],
+          envAllowlist: [],
+        },
+      ],
+    },
+    *script({ spec, emit }) {
+      launched += 1;
+      yield emit({ type: "started" });
+      writeFileSync(join(spec.cwd, launched === 1 ? "begun.txt" : "ready.txt"), "work");
+      if (change.includes("manual")) saveAccountRules("claude", { a: { role: "manual" } });
+      if (change.includes("disabled")) {
+        const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+        const cfg = JSON.parse(readFileSync(file, "utf8"));
+        cfg.credential_profiles[0].enabled = false;
+        writeFileSync(file, JSON.stringify(cfg));
+      }
+      yield emit({ type: "message", text: `Attempt ${launched}`, final: true });
+      yield emit({ type: "completed" });
+    },
+  });
+  expect(result.lifecycle, result.summary).toBe("succeeded");
+  expect(spawns.map((spawn) => spawn.profile)).toEqual(spawned);
+});
 
 it("reads both live rotation priorities from one rules snapshot when saved mid-run", async () => {
   const facts: AccountPolicyFact[] = [

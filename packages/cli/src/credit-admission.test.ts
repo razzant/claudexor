@@ -28,7 +28,6 @@ import {
   accountCreditsControlServices,
   creditApprovalForClient,
   creditForProfile,
-  creditReadmissionHarnesses,
   retireChangedCodexCreditGrants,
 } from "./credit-admission.js";
 import { bustLoginCredentialState } from "./credential-status-invalidation.js";
@@ -36,7 +35,7 @@ import { refreshCodexQuota } from "./codex-quota-source.js";
 import { createModelAccountAdmission } from "./model-account-admission.js";
 import { ModelLoginReadiness } from "./model-login-readiness.js";
 import { quotaControlServices } from "./quota-services.js";
-import { approval, claudeCreditFixture, patch } from "./test-support/claude-credit-fixture.js";
+import { claudeCreditFixture, patch } from "./test-support/claude-credit-fixture.js";
 import { setup } from "./test-support/credit-consent-fixture.js";
 
 function quotaRpc(result: unknown, beforeReply?: () => void): typeof spawn {
@@ -91,22 +90,6 @@ function legacyQuotaReply(usedPercent: number) {
 }
 
 describe("account credit consent", () => {
-  it("checks a Claude login again before later launches only for a request that may spend there", async () => {
-    // That check is a child process, and one that stays silent ends the run.
-    expect(creditReadmissionHarnesses()).toEqual(["codex"]);
-    const f = claudeCreditFixture(["a"]);
-    await f.registry.refresh();
-    const granted = approval(await f.set());
-    expect(creditReadmissionHarnesses(granted)).toEqual(["codex", "claude"]);
-    // A host that approves only Codex credits, another client, a permission taken back.
-    expect(creditReadmissionHarnesses({ ...granted, revisions: ["codex-only"] })).toEqual([
-      "codex",
-    ]);
-    expect(creditReadmissionHarnesses({ ...granted, client: "other" })).toEqual(["codex"]);
-    await f.set(false);
-    expect(creditReadmissionHarnesses(granted)).toEqual(["codex"]);
-  });
-
   it("shows the Claude paid-policy veto before consent and still permits revocation", async () => {
     const f = claudeCreditFixture(["a"]);
     await f.registry.refresh();
