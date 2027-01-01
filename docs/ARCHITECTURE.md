@@ -8277,10 +8277,10 @@ not reaped either; a daemon that ended and was never collected runs no more.
 
 One settlement deadline covers records, names, owner reads, reaps and the writes of
 newly discovered folders and processes. Stop or expiry ends new reads and signals.
-Shutdown blocks new checks and drains POSIX folder checks, later reaps, live captures
-and queued index writes within 15 seconds. Windows ticket and path reads can outlast
-shutdown. Only a clean stop arms the two-second leaked-handle timer. A crash can
-leave the previous index on disk.
+Shutdown blocks new checks and waits for POSIX folder checks, later reaps, live
+captures and queued index writes. After 15 seconds the daemon can force an exit.
+Windows ticket and path reads can outlast shutdown. Only a clean stop arms the
+two-second leaked-handle timer. A crash can leave the previous index on disk.
 
 Concurrent starts share each entry's check. Once its owner is known dead, a peer's
 list can supply matching individual births and contradict group ownership. At its own

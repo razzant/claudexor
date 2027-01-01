@@ -12,7 +12,8 @@ export interface DelegationControlRecord {
 
 export interface DelegationControlDaemon {
   status(id: string): Promise<DelegationControlRecord>;
-  cancel(id: string, reasonCode?: CancelReasonCode): Promise<unknown>;
+  /** A fresh pre-signal read can already prove that execution ended. */
+  cancel(id: string, reasonCode?: CancelReasonCode): Promise<"settled" | void>;
   fenceDelegationParent?(runId: string): Promise<unknown>;
   terminalFilesPending?(id: string): boolean;
 }
@@ -99,14 +100,16 @@ export async function cancelDelegationFamily(input: {
   const settled = (record: DelegationControlRecord) =>
     settledForStop(record, input.daemon.terminalFilesPending) !== null;
   const active = descendants.filter((record) => !settled(record)).reverse();
+  const toDrain: DelegationControlRecord[] = [];
   for (const child of active) {
     try {
-      await input.daemon.cancel(child.id, input.reasonCode);
+      if ((await input.daemon.cancel(child.id, input.reasonCode)) === "settled") continue;
     } catch (error) {
       failures.push(
         `child ${child.runId ?? child.id}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    toDrain.push(child);
   }
   if (!parentSignalled) {
     try {
@@ -120,7 +123,7 @@ export async function cancelDelegationFamily(input: {
   }
 
   const pollMs = input.pollMs ?? 25;
-  for (const child of active) {
+  for (const child of toDrain) {
     for (;;) {
       if (performance.now() >= deadline) {
         failures.push(`child ${child.runId ?? child.id}: terminal drain timed out`);

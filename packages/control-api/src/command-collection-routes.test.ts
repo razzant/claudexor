@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommandListQuery } from "@claudexor/schema";
 import { publicCommandList } from "../../daemon/src/store/test-support/fixtures/legacy/daemon/command-list-projection.js";
 import { publicJobRecord, type JobRecord } from "../../daemon/src/job-record.js";
@@ -225,6 +225,91 @@ describe("[INV-142:addressed-reads] collection routes with 1600 unrelated record
     const lines = readFileSync(join(f.source.runDir!, "events.jsonl"), "utf8").trim().split("\n");
     expect(lines.map((line) => JSON.parse(line).type)).toEqual(["control.requested"]);
   });
+
+  it.each(["confirmed", "unconfirmed"])(
+    "still cancels the fenced family when a child publication check throws (drain %s)",
+    async (drain) => {
+      const f = fixture();
+      f.source.state = f.child.state = "running";
+      const grandchild = record("grandchild", { delegatedFromRunId: f.child.runId });
+      grandchild.state = "running";
+      f.rows.push(grandchild);
+      const order: string[] = [];
+      f.daemon.fenceDelegationParent = async () => {
+        order.push("fence");
+      };
+      const cancel = f.daemon.cancel;
+      f.daemon.cancel = async (id) => {
+        order.push(id);
+        return cancel(id);
+      };
+      if (drain === "unconfirmed")
+        f.daemon.status = async () => {
+          throw new Error("child status unavailable");
+        };
+      await withApi(
+        f,
+        async (request) => {
+          const response = await request("/runs/run-source/control", {
+            control: { kind: "cancel" },
+          });
+          expect.soft(order).toEqual(["fence", grandchild.id, f.child.id, f.source.id]);
+          expect.soft(response.status).toBe(503);
+          expect(await response.json()).toMatchObject({
+            code:
+              drain === "confirmed"
+                ? "terminal_publication_incomplete"
+                : "delegation_cancel_incomplete",
+            retryable: false,
+            context: {
+              publicationReason: "check_failed",
+              publicationCode: "terminal_publication_incomplete",
+              cascadeRunIds: [f.child.runId, grandchild.runId],
+            },
+          });
+        },
+        (id) => {
+          if (id === f.child.id) throw new Error("child publication check unavailable");
+          return false;
+        },
+      );
+    },
+  );
+
+  it.each([0, 10_000])(
+    "keeps a child's confirmed finish before signalling even when parent cancellation takes %i ms",
+    async (elapsed) => {
+      const f = fixture();
+      f.source.state = f.child.state = "running";
+      const list = f.daemon.list;
+      f.daemon.list = async (query) => {
+        const snapshot = await list(query);
+        if ("delegatedDescendantsOf" in query) f.child.state = "succeeded";
+        return snapshot;
+      };
+      f.daemon.status = vi.fn(f.daemon.status);
+      const cancelled: string[] = [];
+      f.daemon.cancel = async (id) => {
+        cancelled.push(id);
+        if (id === f.source.id) vi.advanceTimersByTime(elapsed);
+      };
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        await withApi(f, async (request) => {
+          const response = await request("/runs/run-source/control", {
+            control: { kind: "cancel" },
+          });
+          expect(cancelled).toEqual([f.source.id]);
+          expect(f.queries.filter((q) => "ids" in q && q.ids.includes(f.child.id))).toHaveLength(1);
+          expect(f.daemon.status).not.toHaveBeenCalled();
+          expect(response.status).toBe(200);
+          expect(await response.json()).toMatchObject({ accepted: true, cascadeRunIds: [] });
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["status", "publication check"])(
     "audits both Stop failures when the hold and child %s fail",

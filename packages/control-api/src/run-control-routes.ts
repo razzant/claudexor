@@ -51,8 +51,17 @@ export async function handleRunControlRoute(
     return true;
   }
   const publishers = new Set<string>();
+  const childCheckFailures = new Map<string, string>();
   const pending = (id: string) => {
-    if (!ctx.terminalFilesPending?.(id)) return false;
+    try {
+      if (!ctx.terminalFilesPending?.(id)) return false;
+    } catch (error) {
+      if (id === rec.id) throw error;
+      // An unreadable publication cannot prove the child stopped. Keep
+      // checking its lifecycle and report the failed check even if it ends.
+      childCheckFailures.set(id, `child ${id}: ${text(error)}`);
+      return false;
+    }
     publishers.add(id);
     return true;
   };
@@ -105,12 +114,11 @@ export async function handleRunControlRoute(
                   // Publication can finish even if that wait fails.
                   await holdNextMessage();
                 }
-                return;
+                return "settled";
               }
               const result = await ctx.daemon.cancel(id, reasonCode);
               if (id === rec.id) followUp = stopReport(result);
               else cascadeRunIds.push(fresh.runId ?? id);
-              return result;
             } catch (error) {
               if (id !== rec.id || errorCode(error) !== "next_message_hold_failed") throw error;
               unsaved = error;
@@ -134,7 +142,8 @@ export async function handleRunControlRoute(
 
   // Hold and signal first. A failed extra read must neither lose known
   // publishers nor replace the outcome of the cancellation.
-  let publicationReason: "check_failed" | "timeout" | "join_failed" | undefined;
+  let publicationReason: "check_failed" | "timeout" | "join_failed" | undefined =
+    childCheckFailures.size ? "check_failed" : undefined;
   if (ctx.daemon.waitForJob) {
     if (settled === null) {
       try {
@@ -173,7 +182,7 @@ export async function handleRunControlRoute(
     ].join("; ");
     const hold = unsaved ? stopHoldProblem(unsaved, reason) : undefined;
     const error = hold?.error ?? reason;
-    audit("control.rejected", error);
+    audit("control.rejected", [error, ...childCheckFailures.values()].join("; "));
     ctx.json(res, 503, {
       code: cascadeFailed ? "delegation_cancel_incomplete" : (hold?.code ?? publicationCode),
       error,
