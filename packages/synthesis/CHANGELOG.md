@@ -1,5 +1,11 @@
 # @claudexor/synthesis
 
+## 6.13.0
+
+### Patch Changes
+
+- @claudexor/arbitration@6.13.0
+
 ## 6.12.1
 
 ### Patch Changes

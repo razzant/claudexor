@@ -1,6 +1,6 @@
 {
   "name": "@claudexor/harness-agy",
-  "version": "6.12.1",
+  "version": "6.13.0",
   "license": "MIT",
   "description": "Google Antigravity CLI adapter (agy --output-format stream-json).",
   "type": "module",

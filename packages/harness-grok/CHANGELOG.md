@@ -1,5 +1,17 @@
 # @claudexor/harness-grok
 
+## 6.13.0
+
+### Patch Changes
+
+- 62bce38: When one account reaches its limit and another needs sign-in, Claudexor now names the login and keeps the known quota reset. Model calls in Auto return `auth_required` when every eligible account is confirmed signed out. Empty or disabled pools still return `credential_pool_exhausted`. A 100% weekly reserve stays visible without promising a reset.
+- Updated dependencies [0c8fbc5]
+- Updated dependencies [5037739]
+- Updated dependencies [25ce410]
+  - @claudexor/core@6.13.0
+  - @claudexor/schema@6.13.0
+  - @claudexor/util@6.13.0
+
 ## 6.12.1
 
 ### Patch Changes

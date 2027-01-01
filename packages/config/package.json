@@ -1,6 +1,6 @@
 {
   "name": "@claudexor/config",
-  "version": "6.12.1",
+  "version": "6.13.0",
   "license": "MIT",
   "description": "Layered config loader (precedence + trust). Sensitive settings never from versioned repo config.",
   "type": "module",

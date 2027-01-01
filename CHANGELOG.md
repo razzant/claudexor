@@ -4,6 +4,183 @@ Release and candidate history for Claudexor. The current version is declared
 in the root `package.json` (the version SSOT); published versions are available
 on GitHub Releases.
 
+- **v6.13.0** (candidate prepared 2027-01-01) — **Rules for individual subscriptions,
+  paid continuation for Claude Code, and long tasks for Antigravity on managed
+  accounts.** The new rules and the permission to spend start off. This version still
+  changes how Claudexor picks an account, starts and follows jobs, and reports
+  failures, even if you leave the new settings off. Read items 1 and 10 before you
+  update a script or an application that uses Claudexor.
+
+  **Before upgrading**, including with **Install** on macOS, stop the daemon and
+  every other writer. Back up the entire data root, caches and external stores.
+  There is no automatic backup. From 6.8.0 or later the store schema stays at 9;
+  from 6.7.0 or older it moves to 9 for good. The first start of 6.13.0 can already
+  close the data root to older engines, including 6.12.1, before it accepts any
+  work. A question an agent is waiting on does not survive the change of the daemon.
+  To roll back, stop all writers, set the newer data aside and restore the backup to
+  its original paths with the matching engine. Changing settings cannot reopen newer
+  data for an older engine. See
+  [Upgrade backup and restore](https://github.com/razzant/claudexor/blob/v6.13.0/docs/ARCHITECTURE.md#upgrade-backup-and-restore).
+
+  **If you come from 6.12.0 or older**, read the
+  [notes of 6.12.1](https://github.com/razzant/claudexor/releases/tag/v6.12.1) first.
+  From a minute after its first start the engine deletes old conversations and
+  untouched working copies on its own. To keep more, raise
+  `retention.runs_max_age_days` in the global `config.yaml` before you start it.
+
+  1. **What changes even if you use none of the new controls.**
+     - **Usage limit.** Before it sends new subscription work, also for a retry or a
+       fallback model, Claudexor compares the latest usage it knows with the limit set
+       for that tool (`headroom_threshold`). A retry can then move to another account or
+       stop. One case is not covered: when Antigravity continues the same request after
+       a refused permission.
+     - **Shared allowance.** Codex logins for which Codex confirms the same user and
+       workspace count as one allowance. After a usage limit, Claudexor skips the
+       others. Matching email addresses prove nothing. Each login keeps its own sign-in
+       and its own permission to spend.
+     - **Claude's weekly limits for Opus and Sonnet** now take part in the choice of an
+       account, also when a default or an alias resolves to one of them.
+     - **Signing in during a run.** If the account of a run is signed in again, disabled
+       or removed, its next attempt does not start on that account. With no other
+       account the run ends there and keeps the work it has. A sign-in, even a
+       cancelled one, also hides what Claudexor knew about shared allowances, Extra
+       usage and bonus dates of the accounts it can change. It learns them again with
+       the next check, which can take five minutes or longer.
+     - **Removing accounts.** An empty `rotation_eligible` list lets Claudexor choose
+       from every subscription it may pick on its own. Removing the last account on the
+       list, or undoing its migration, is therefore refused with HTTP 409 `config_error`
+       while another subscription would join the pool. Change the list or disable those
+       accounts first. Removing a managed Claude login also needs the file of spending
+       permissions to be readable, if there is one.
+     - **`claudexor review`** without a daemon now reads the usage the daemon saved when
+       several Codex subscriptions are enabled or an account rule or order is set. If
+       that record exists but cannot be read, the review stops.
+     - **Exit codes.** A run command can exit 1 after it has shown success, when the
+       final record of the same run says otherwise or contradicts itself
+       (`invalid_service_response`). Go by the exit code, and look at the job before
+       you repeat it.
+     - **Continue.** When the record of a saved working copy cannot be read, Continue
+       now answers HTTP 409 `continuation_evidence_unavailable`. It used to start on a
+       fresh copy without a word.
+  2. **Antigravity on managed subscriptions (#928).** Some organizations drop read
+     permissions that cover all files. Antigravity could then read the project, but not
+     a long task that Claudexor hands over as a file, and an answer that said so still
+     counted as a success. On macOS and Linux Claudexor now allows the run's own input
+     folder by name. In `workspace_write` that needs `agy` 1.5.22 or newer; older
+     versions work as before, without the fix. If a permission of the profile changes
+     while it is copied, the launch stops.
+     An answer is rejected with `agy_own_input_unread` when Antigravity failed to read a
+     part of the task. Agent then stops, so that no action is repeated: check what has
+     already changed before you choose Continue, which hands the full task over again. A
+     part it never tried to open can go unnoticed.
+  3. **Rules for individual subscriptions (#932).** On macOS under **Selection** in the
+     account row, or in a terminal, for example
+     `claudexor settings set harness.codex.account_policy '{"profileId":"work","role":"reserve","weeklyKeepPercent":20}'`.
+     Fields you leave out stay as they are.
+     - With the role `manual` an account works only when you choose it by name, for each
+       new turn. With `reserve` the ordinary accounts go first; a chat that already uses
+       the account can stay on it.
+     - `weeklyKeepPercent` sets a part of the week aside on a managed Claude Code, Codex
+       or Antigravity login. New work stops, also by name, when that share or less is
+       left or no current reading exists. Allow a margin for work already running and for
+       late readings. While only such a reserve holds back included usage, Automatic does
+       not spend purchased credits, not even on another account. On a shared allowance
+       the highest reserve counts, even one saved on a disabled account.
+     - `harness.<id>.prioritize_expiring_bonus` (Claude Code and Codex) prefers, among
+       accounts of the same role, the one whose unused weekly reset expires sooner. It
+       never redeems one.
+     - `harness.claude.skip_extra_usage` leaves accounts known to have paid Extra usage
+       enabled to a choice by name. It changes no billing setting.
+
+     If you reuse the configuration with an older engine, clear the roles with `auto`,
+     the reserves with `0` and both switches with `false` first, for disabled accounts
+     too, and for engines before 6.12.0 set `profile_order` back to `default`: an engine
+     refuses config keys it does not know. See
+     [Rules for single accounts](https://github.com/razzant/claudexor/blob/v6.13.0/docs/ARCHITECTURE.md#rules-for-single-accounts).
+  4. **Extra usage for Claude Code (#939).** New text requests can continue on paid
+     Extra usage after every eligible Claude subscription has run out for that model,
+     reserve accounts included, also when you choose the paying account by name. It
+     covers managed logins on confirmed Pro, Max, Ultra and Team plans. An account whose
+     usage cannot be read, a weekly reserve on the paying account or a usage limit below
+     100% keep it closed. Permission starts off: see `claudexor account-credits list`,
+     then `claudexor account-credits enable claude/<profile-id> <payer-id>` in a
+     terminal, or the account's Resources on macOS, and `revoke` to take it back. Update
+     the app together with the engine before you manage it there. Another application
+     needs its own permission and has to send it with each request. Revoking it stops new
+     paid launches, not a running session. A run budget cannot cap what the provider
+     charges, and a charge it does not report stays unknown. Anthropic can still refuse.
+     This path was tested with a stand-in for Claude, never with a real charge.
+
+     `claudexor profiles login claude <profile-id>` still uses your terminal, but the
+     daemon now runs the sign-in. If the terminal disconnects, check the job before you
+     try again.
+  5. **When no account is left (#942).** An account that needs sign-in no longer hides
+     a quota reset that is already known, and the message names the account. Model calls
+     in Auto answer `auth_required` when every eligible account is confirmed signed out.
+  6. **A busy daemon is not a stopped one (#929).** Run and catalog commands now tell a
+     busy daemon (`daemon_busy`), one that is shutting down (`daemon_stopping`) and an
+     unavailable one (`daemon_unavailable`) apart. `daemon rotate-token` refuses unless
+     the daemon is proven to be gone. Once the CLI has a job ID it keeps it when the
+     connection is lost: `claudexor follow <job-id>` picks the job up without starting it
+     again.
+  7. **Saved results and failing Git reads (#922, #930).** The cleanup of Claudexor's
+     own Git store could delete saved results that were still in use when Git skipped an
+     object, or when Git could not say which hash format a project uses. It now deletes
+     nothing in such a store and says so in the result of `claudexor gc`. A damaged
+     object repeats this on every pass. Thanks to @tiktokmanagerhere889-coder.
+  8. **Claude connection failures (#931).** A direct model call through a managed Claude
+     Code login now tells a lost connection (`connection_failed`) from an answer the
+     provider never gave (`no_response`), when Claude Code reports either. It keeps the
+     usage that was reported. Claudexor does not repeat such a call.
+  9. **Windows (#933, #934).** The daemon now groups every command of a run with its
+     child processes in a Windows Job. Processes an agent leaves running, such as a dev
+     server, are stopped when the run ends, as on macOS and Linux. If that happens, files
+     they were writing may be partial: text `claudexor inspect` and the timeline warn
+     about it, `--json`, MCP and ACP do not.
+     Runs and the Git checks before them now need the helper program
+     `claudexor-conpty-helper.exe`. It is not signed. If an antivirus or an application
+     policy blocks it, allow it there: reinstalling brings the same file back.
+     After a shutdown or a crash during a run, a start in the same folder can be refused
+     with `workspace_still_in_use`. Choose **Restart** in Windows, because **Shut down**
+     may not be enough, and start the daemon again.
+     The daemon also locks its data against a second daemon, and `claudexor daemon start`
+     can recover some owner records that an unclean exit damaged. Thanks to
+     @josephsteuerjr.
+  10. **Clients and embedders.** The control protocol major stays at 3.
+      - **Settings and accounts.** Send `X-Claudexor-Account-Policy: 1` with both GET and
+        POST `/v2/settings` to see `profilePolicySupport`, `accountPolicies` and the new
+        switches; without it both leave them out, even when POST saves a rule. To write a
+        rule, send `accountPolicy` with `profileId` and `role` or `weeklyKeepPercent`. The
+        same header adds `accountPools[].policy` to account reads. The CLI and the MCP
+        tool `claudexor_accounts` ask for it themselves, so a client that checks their
+        output against the schema of 6.12.1 has to update it.
+      - **Account credits.** Managed Claude logins now report the mode `native_credits`
+        instead of `provider_managed`. The mode alone permits nothing: read `enabled` and
+        `eligible`.
+      - **Refused model calls.** A limit together with a confirmed missing sign-in gives
+        `credential_pool_exhausted` with `poolCause: mixed`, and `resetsAt` when it is
+        known. With `poolCause: unavailable`, `resetsAt` is null and a confirmed limit can
+        have its date in `quotaResetsAt`. `signInAccounts` and `heldAccounts` name the
+        accounts. These dates say when to ask again, not when an account is free.
+      - **Accepted runs.** HTTP 500 `run_observation_lost` means the job was accepted:
+        follow `context.jobId` instead of starting it again. A 500 with only a job ID does
+        not confirm that, so look the job up first.
+      - **Output.** `follow --json` prints one JSON object per line, but an error before
+        the stream can span several. Results can carry `outcomeFacts`, and `--json-stream`
+        can end with `streamIncomplete: true`. A failed `daemon start --json` can carry
+        `ready: false` and `daemon_start_failed`.
+      - **MCP** checks for cancellation before it sends work. After a partial Stop or a
+        lost reply, read `claudexor_run_status` or `claudexor_run_wait` before you repeat
+        it.
+      - **TypeScript.** `GlobalConfig` in `@claudexor/schema` no longer has the object
+        methods of Zod, such as `pick`.
+
+  **Known limits.** Automatic can still use approved Codex credits although another
+  account got included usage back seconds earlier, as in 6.12.1 (#945). Antigravity can
+  go on past the usage limit after a refused permission (#946). On Windows, a permission
+  to spend that is taken back while the helper starts can come too late for that launch
+  (#947). Extra usage can stay closed because of one account that the message does not
+  name (#948).
 - **v6.12.1** (candidate prepared 2026-12-30) — **This version deletes old data on
   its own**, from a minute after its first start: idle conversations of Claude Code
   and Antigravity in Claudexor's account folders, and untouched working copies of
