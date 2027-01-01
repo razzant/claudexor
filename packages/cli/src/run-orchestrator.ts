@@ -1,4 +1,4 @@
-import { creditForProfile, nativeCreditHarnesses } from "./credit-admission.js";
+import { creditForProfile, creditReadmissionHarnesses } from "./credit-admission.js";
 /**
  * ONE construction owner for the daemon's per-run Orchestrator, hoisted from
  * `claudexord` so the credential-evidence wiring (A7) lives beside the quota
@@ -135,7 +135,7 @@ export function buildRunOrchestrator(args: {
     // Admission ages each window at the deciding reader (#457); display keeps read().
     quotaSnapshots: () => quotaStore().readAdmissionSnapshots(),
     accountFacts: () => quotaStore().readAccountPolicyFacts(),
-    accountCreditHarnesses: nativeCreditHarnesses,
+    accountCreditHarnesses: creditReadmissionHarnesses(p.creditApproval),
     ...(p.creditApproval
       ? {
           accountCredits: (profile, model, config, fingerprint, requestedModel = model) => {
