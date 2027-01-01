@@ -140,6 +140,7 @@ describe("portable Agent Skill, Copilot plugin, and MCP distribution", () => {
         "HTTP429/willRetry",
         "Held edits do not rearm",
         "503 `delegation_cancel_incomplete`",
+        "`terminal_publication_incomplete`",
         "`context.holdCode`",
         "HTTP 400 without `holdCode`",
         "200 with `deferredMessage`",

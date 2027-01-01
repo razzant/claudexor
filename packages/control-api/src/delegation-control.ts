@@ -17,6 +17,32 @@ export interface DelegationControlDaemon {
   terminalFilesPending?(id: string): boolean;
 }
 
+/** One monotonic deadline for the family drain and the local publisher join. */
+export const stopDeadline = (timeoutMs = 10_000) => performance.now() + timeoutMs;
+
+/** Timed out requests leave the running jobs with their original owner. */
+export async function joinStopPublishers(
+  ids: ReadonlySet<string>,
+  waitForJob: (id: string) => Promise<void>,
+  deadline: number,
+): Promise<"timeout" | "join_failed" | undefined> {
+  if (!ids.size) return;
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) return "timeout";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.ceil(remaining));
+  });
+  try {
+    const joins = Promise.allSettled([...ids].map(async (id) => waitForJob(id)));
+    const results = await Promise.race([joins, expired]);
+    if (!results || performance.now() >= deadline) return "timeout";
+    if (results.some((result) => result.status === "rejected")) return "join_failed";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Stop waits for execution to end. Publishing files keeps the command active
  * for readers, but its process and delegated budget have already settled. */
 export function settledForStop(
@@ -36,11 +62,13 @@ export async function cancelDelegationFamily(input: {
   parent: DelegationControlRecord;
   descendantsAfterFence: () => Promise<DelegationControlRecord[]>;
   timeoutMs?: number;
+  deadline?: number;
   pollMs?: number;
   /** Typed cancellation class, forwarded to every family member's abort so
    * the terminal writers stop coercing host cancels into user_cancelled. */
   reasonCode?: CancelReasonCode;
 }): Promise<{ descendants: DelegationControlRecord[] }> {
+  const deadline = input.deadline ?? stopDeadline(input.timeoutMs);
   const parentRunId = input.parent.runId ?? input.parent.id;
   const failures: string[] = [];
   let parentSignalled = false;
@@ -91,7 +119,6 @@ export async function cancelDelegationFamily(input: {
     }
   }
 
-  const deadline = Date.now() + (input.timeoutMs ?? 10_000);
   const pollMs = input.pollMs ?? 25;
   for (const child of active) {
     for (;;) {
@@ -104,11 +131,12 @@ export async function cancelDelegationFamily(input: {
         );
         break;
       }
-      if (Date.now() >= deadline) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
         failures.push(`child ${child.runId ?? child.id}: terminal drain timed out`);
         break;
       }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
     }
   }
   if (failures.length > 0) {

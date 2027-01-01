@@ -405,9 +405,9 @@ export class DaemonServer {
     return queued ? queuedAdmission(queued, ahead, this.concurrency, this.stopping) : null;
   }
 
-  /** Local Stop can join a publishing runner, including immediate recovery. */
+  /** Join settlement only. taskFailures owns errors, including a failed draft hold. */
   async waitForJob(id: string): Promise<void> {
-    await this.activeTasks.get(id);
+    await this.activeTasks.get(id)?.catch(() => {});
   }
 
   /** Daemon-owned cancel for RPC and the Delegate drain barrier. Safe to repeat: a durable terminal

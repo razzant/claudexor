@@ -88,6 +88,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   private readonly publisher: RunScopeIndexPublisher;
   private readonly rechecks = new Set<Promise<unknown>>();
   private readonly late: LateScopeSettlement;
+  private later?: Promise<void>;
+  private disposing?: Promise<void>;
   private readonly owner: RunScopeOwner;
   private capturing: Promise<void> | null = null;
   private readonly identity: AsyncProcessIdentityReader;
@@ -192,12 +194,15 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return () => this.retiredListeners.delete(listener);
   }
 
-  /** A stopped start can return before its recheck records the last observations. */
-  async dispose(): Promise<void> {
+  /** Stop intake first. Even a cancelled check can still publish observations. */
+  dispose(): Promise<void> {
+    if (this.disposing) return this.disposing;
     this.unsubscribe?.();
     this.unsubscribe = null;
-    await Promise.allSettled(this.rechecks);
-    await this.publisher.close();
+    this.disposing = Promise.allSettled([this.capturing, this.later, ...this.rechecks]).then(() =>
+      this.publisher.close(),
+    );
+    return this.disposing;
   }
 
   /** Remove an emptied root group basis from this entry and in-flight captures. */
@@ -382,14 +387,10 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return outcome;
   }
 
-  /**
-   * One capture pass (the daemon's pids tick calls it): record every live
-   * harness root's descendants into its run's entry. Coalesced: a tick that
-   * arrives while one runs is skipped, never queued.
-   */
+  /** Each tick joins the current capture. Later attempts coalesce independently. */
   captureTick(): Promise<void> {
-    // A later settlement attempt rides the same tick but is never waited for here.
-    if (this.options.laterAttempts) void this.late.tick();
+    if (this.disposing) return Promise.resolve();
+    if (this.options.laterAttempts) this.later = this.late.tick();
     this.publisher.repeat();
     if (this.capturing) return this.capturing;
     // A group proven empty after this pass's snapshot began is no basis for what
@@ -510,7 +511,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Windows only: recheck and record an uninitialized root before auto-init mutates it. */
   async beforeAutoInit(marker: string, folder: string, signal?: AbortSignal): Promise<void> {
     if (!this.winJobs) return;
-    await this.winJobs.recheck(folder, signal ?? new AbortController().signal);
+    await this.recheckFolder(folder, signal ?? new AbortController().signal);
     await this.recordFolder(marker, folder);
   }
 
@@ -533,8 +534,15 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
 
   /** Another agent is about to get `folder`: end what a dead daemon's runs left in it. */
   recheckFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
+    if (this.disposing) return Promise.reject(new Error("run-scope index is closed"));
+    const work = this.checkFolder(folder, signal, place);
+    this.rechecks.add(work);
+    return work.finally(() => this.rechecks.delete(work));
+  }
+
+  private checkFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
     if (this.winJobs) return this.winJobs.recheck(folder, signal);
-    const work = recheckRows(this.owner.earlier(), folder, {
+    return recheckRows(this.owner.earlier(), folder, {
       signal,
       deadlineMs: this.deadlineMs,
       place,
@@ -549,8 +557,6 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       publish: this.persistQuietly,
       log: this.log,
     });
-    this.rechecks.add(work);
-    return work.finally(() => this.rechecks.delete(work));
   }
 
   /** Retire or keep the entry (`retireOrKeepRow`); returns the disclosure. */

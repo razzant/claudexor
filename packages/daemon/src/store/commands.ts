@@ -410,7 +410,13 @@ export class SqlCommandStore implements CommandStorePort {
       if (error instanceof MutationPostCommitError) return { state: "pending", error };
       throw error;
     }
-    return { state: "publishing", completion: this.publishTerminal(id, event.run_id) };
+    // onCommitted may have started close. A synchronous admission failure
+    // here is repair debt, just like an asynchronous file failure.
+    try {
+      return { state: "publishing", completion: this.publishTerminal(id, event.run_id) };
+    } catch (error) {
+      return { state: "pending", error };
+    }
   }
 
   private publishTerminal(id: string, runId: string): Promise<void> {

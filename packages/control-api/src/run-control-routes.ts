@@ -6,7 +6,12 @@ import {
   type RunEventType,
 } from "@claudexor/schema";
 import { errorCode } from "@claudexor/util";
-import { cancelDelegationFamily, settledForStop } from "./delegation-control.js";
+import {
+  cancelDelegationFamily,
+  joinStopPublishers,
+  settledForStop,
+  stopDeadline,
+} from "./delegation-control.js";
 import { currentCommand } from "./command-reads.js";
 import { appendRunAuditEvent } from "./run-audit.js";
 import type { DaemonFacadeClient, DaemonRunRecord } from "./run-record.js";
@@ -31,6 +36,7 @@ export async function handleRunControlRoute(
 ): Promise<boolean> {
   const controlMatch = /^\/runs\/([^/]+)\/control$/.exec(path);
   if (!(method === "POST" && controlMatch)) return false;
+  const deadline = stopDeadline();
   let body: ControlRunControlRequest;
   try {
     const raw = await ctx.readBody(req);
@@ -61,7 +67,7 @@ export async function handleRunControlRoute(
   // after its ordinary stop. A successor that was already accepted is named,
   // never cancelled. A hold that cannot be saved is reported, never claimed,
   // and never blocks the ordinary stop.
-  let followUp: DeferredMessageStopReport = { held: false, draft: null };
+  let followUp: DeferredMessageStopReport | undefined;
   let unsaved: unknown = null;
   const holdNextMessage = async () => {
     try {
@@ -73,13 +79,7 @@ export async function handleRunControlRoute(
   };
   // A terminal run has no process to stop, so claiming "applied" would invent an effect.
   let settled = settledForStop(rec, pending);
-  // A publisher no longer needs a signal. Only join it after the hold and
-  // cascade, even on error. Never poll a failed obligation left for restart.
-  const joinPublishers = async () => {
-    if (!ctx.daemon.waitForJob) return;
-    if (settled === null) pending(rec.id); // may have finished during the child drain
-    await Promise.allSettled([...publishers].map((id) => ctx.daemon.waitForJob!(id)));
-  };
+  let cascadeError: unknown;
   const cascadeRunIds: string[] = [];
   if (settled !== null) await holdNextMessage();
   else {
@@ -120,35 +120,78 @@ export async function handleRunControlRoute(
         parent: rec,
         descendantsAfterFence: () => ctx.delegatedDescendants(rec.runId ?? rec.id),
         pollMs: ctx.pollMs,
+        deadline,
         // The typed class rides the abort into the terminal writers; the
         // free-text reason stays audit-only.
         reasonCode: body.control.reason_code,
       });
-      // Cancellation visits the snapshot in reverse. Report only the calls
-      // actually made, in the original family order.
-      cascadeRunIds.reverse();
     } catch (error) {
-      await joinPublishers();
-      const code = errorCode(error);
-      if (unsaved && code === "delegation_cancel_incomplete") {
-        const hold = stopHoldProblem(unsaved, text(error), {
-          cascadeRunIds: cascadeRunIds.reverse(),
-        });
-        audit("control.rejected", hold.error);
-        ctx.json(res, 503, {
-          ...hold,
-          code,
-          retryable: false,
-          context: { holdCode: hold.code, ...hold.context },
-        });
-      } else {
-        audit("control.rejected", unsaved ? `${text(error)}; ${text(unsaved)}` : text(error));
-        ctx.requestError(res, error);
-      }
-      return true;
+      cascadeError = error ?? new Error("family cancellation failed");
     }
+    // Cancellation visits the snapshot in reverse, even on a partial failure.
+    cascadeRunIds.reverse();
   }
-  await joinPublishers();
+
+  // Hold and signal first. A failed extra read must neither lose known
+  // publishers nor replace the outcome of the cancellation.
+  let publicationReason: "check_failed" | "timeout" | "join_failed" | undefined;
+  if (ctx.daemon.waitForJob) {
+    if (settled === null) {
+      try {
+        pending(rec.id);
+      } catch {
+        publicationReason = "check_failed";
+      }
+    }
+    const join = await joinStopPublishers(
+      publishers,
+      ctx.daemon.waitForJob.bind(ctx.daemon),
+      deadline,
+    );
+    publicationReason ??= join;
+  }
+  const cascadeFailed = cascadeError !== undefined;
+  if (
+    cascadeFailed &&
+    !publicationReason &&
+    errorCode(cascadeError) !== "delegation_cancel_incomplete"
+  ) {
+    audit(
+      "control.rejected",
+      unsaved ? `${text(cascadeError)}; ${text(unsaved)}` : text(cascadeError),
+    );
+    ctx.requestError(res, cascadeError);
+    return true;
+  }
+  if (cascadeFailed || publicationReason) {
+    const publicationCode = "terminal_publication_incomplete";
+    const reason = [
+      ...(cascadeFailed ? [text(cascadeError)] : []),
+      ...(publicationReason
+        ? [`Stop could not confirm result publication (${publicationReason})`]
+        : []),
+    ].join("; ");
+    const hold = unsaved ? stopHoldProblem(unsaved, reason) : undefined;
+    const error = hold?.error ?? reason;
+    audit("control.rejected", error);
+    ctx.json(res, 503, {
+      code: cascadeFailed ? "delegation_cancel_incomplete" : (hold?.code ?? publicationCode),
+      error,
+      retryable: false,
+      requiredActions: hold?.requiredActions ?? [
+        "Check the run and draft state before deciding whether to stop again.",
+      ],
+      context: {
+        ...hold?.context,
+        ...(hold ? { holdCode: hold.code } : {}),
+        ...(followUp ? { held: followUp.held, deferredMessage: followUp.draft } : {}),
+        ...(publicationReason ? { publicationCode, publicationReason } : {}),
+        cascadeRunIds,
+      },
+    });
+    return true;
+  }
+  followUp ??= { held: false, draft: null };
   const count = cascadeRunIds.length;
   const requested =
     settled !== null

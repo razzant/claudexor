@@ -2775,13 +2775,16 @@ run stopped. For this or `delegation_cancel_incomplete`, read
 still needs a hold, retry Stop to save it.
 
 If the parent finishes during a cascade, Stop attempts the hold before
-waiting for descendants. The response waits for observed publishers, including
-their immediate repairs. A successful cascade lists cancellation requests
-in `cascadeRunIds` (under `context` on hold failure). HTTP 200 can name
-an accepted successor in `deferredMessage`. Stop it separately.
-On HTTP 503 `delegation_cancel_incomplete`, a failed hold adds `holdCode`
-and `cascadeRunIds` to `context`. An unexpected error checking a child's
-publication can return HTTP 400 without either field.
+waiting for descendants. Child polling and waiting for observed publishers
+share ten seconds from request handling. Expiry leaves publication running.
+HTTP 503 `terminal_publication_incomplete` reports `publicationReason` in
+`context` (timeout, failed check or failed join). If cancellation or holding
+also failed, its code takes precedence and `publicationCode` carries the
+publication error. Check run and draft status before another Stop.
+A successful Stop lists cancellations in `cascadeRunIds`. The 503 context
+retains these IDs and known draft facts (`held` and `deferredMessage`, or
+`holdCode` for a failed hold alongside another failure). Stop an accepted
+successor separately. A child lookup failure before cancellation can return HTTP 400.
 With nothing to stop or hold, HTTP 409 reports
 `next_message_dispatched` with the successor job and run in the problem's
 `deferredMessage` context field if dispatched, otherwise a plain conflict.

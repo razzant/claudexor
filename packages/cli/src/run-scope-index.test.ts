@@ -213,6 +213,36 @@ describe("DaemonRunScopeIndex", () => {
     },
   );
 
+  it("drains a running snapshot before disposal and admits no further checks", async () => {
+    const root = tempRoot();
+    const path = join(root, RUN_SCOPE_INDEX_FILE);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const snapshot = vi.fn(async () => {
+      await gate;
+      return [{ pid: 100, ppid: 1, pgid: 100, birth: T0 }];
+    });
+    const index = new DaemonRunScopeIndex({
+      path,
+      owner: async () => known(process.pid, "7"),
+      table: { snapshot, row: async () => null },
+      identity: fakeIdentity({ 100: known(100, "100") }),
+      roots: () => [fakeRoot(100, marker)],
+    });
+    const { marker } = await index.open("run-capture");
+    const capture = index.captureTick();
+    const closed = index.dispose();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    release();
+    await Promise.all([closed, capture]);
+    const next = new DaemonRunScopeIndex({ path, roots: () => [] });
+    expect(next.list()[0]?.captured).toEqual([{ pid: 100, pgid: 100, birth: T0 }]);
+    await index.captureTick();
+    expect(snapshot).toHaveBeenCalledOnce();
+    await expect(index.recheckFolder(root, new AbortController().signal)).rejects.toThrow(/closed/);
+    await next.dispose();
+  });
+
   it("captures a live root's descendants (pid, pgid, birth) and the scope start on the tick, persisted", async () => {
     const root = tempRoot();
     const rows: ProcessTableRow[] = [

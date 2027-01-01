@@ -431,6 +431,9 @@ async function recoveryQuery(
         case "next_message_hold_failed":
           effect = "Stop could not save the next message hold. The run may already have stopped.";
           break;
+        case "terminal_publication_incomplete":
+          effect = "Stop could not confirm result publication. The writer may still be running.";
+          break;
         case "delegation_cancel_incomplete":
           effect =
             "Cancellation is incomplete. The parent or some children may already have stopped.";

@@ -1,4 +1,5 @@
 import { LatencyHistogram, measureWork, processTiming, recordWorkSection } from "@claudexor/util";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -60,6 +61,10 @@ export interface StoreFacts {
 }
 
 export type SyncedListener = (generation: number, report: FlusherPassReport) => void;
+
+// A writer crosses file awaits between SQL reads and its final transaction.
+// Match the exact live promise so a later callback cannot reuse its admission.
+const publication = new AsyncLocalStorage<{ runId: string; work: Promise<void> }>();
 
 /**
  * The engine store adapter (SYNTHESIS_R5 §2, §4.5, §6.1): one `node:sqlite`
@@ -368,11 +373,11 @@ export class EngineStore {
   /** All partition views and repairs of a run share one file writer. Keep
    * its final mutation inside the lifetime of this connection and flusher. */
   publishTerminal(runId: string, write: () => Promise<void>): Promise<void> {
+    this.assertOpen(true);
     const current = this.publishing.get(runId);
     if (current) return current;
-    this.assertOpen();
-    const work = Promise.resolve()
-      .then(write)
+    const work: Promise<void> = Promise.resolve()
+      .then(() => publication.run({ runId, work }, write))
       .finally(() => this.publishing.delete(runId));
     this.publishing.set(runId, work);
     return work;
@@ -387,7 +392,6 @@ export class EngineStore {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     if (this.closed) return Promise.resolve();
-    if (this.publishing.size) return this.drainPublications().then(() => this.close());
     this.syncedListeners.clear();
     this.closing = this.closeConnections().finally(() => {
       this.closed = !this.connection.isOpen;
@@ -397,6 +401,7 @@ export class EngineStore {
   }
 
   private async closeConnections(): Promise<void> {
+    await this.drainPublications();
     let stopFailed = false;
     try {
       await this.flusher.stop();
@@ -430,8 +435,11 @@ export class EngineStore {
     return mapped;
   }
 
-  private assertOpen(): void {
+  private assertOpen(admittingPublisher = false): void {
     if (this.closed || this.closing) {
+      const writer = publication.getStore();
+      if (!admittingPublisher && writer && this.publishing.get(writer.runId) === writer.work)
+        return;
       throw new StoreError("store_closed", 503, false, "engine store is closed");
     }
   }

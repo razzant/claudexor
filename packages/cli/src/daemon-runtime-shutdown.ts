@@ -24,6 +24,8 @@ export interface DaemonRuntimeShutdownOptions {
   setup: RuntimeSetupParticipant;
   control: () => RuntimeStopParticipant | null;
   journal: RuntimeJournalParticipant;
+  /** Stop the snapshot timer and drain process records under the stop deadline. */
+  finalize?: () => Promise<void> | undefined;
   /** Shutdown diagnostics sink (must never throw); silent by default. */
   log?: (message: string) => void;
   /** One diagnostic at the instant a timer fires. Defaults to the normal log. */
@@ -195,6 +197,7 @@ export class DaemonRuntimeShutdown {
       }
       try {
         await this.options.journal.close();
+        await this.options.finalize?.();
       } catch (error) {
         this.settleFailure(error);
         return;

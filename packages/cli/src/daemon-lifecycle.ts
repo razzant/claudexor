@@ -152,8 +152,8 @@ export async function runStartupCrashGc(
  * windowed event-loop facts for daemon status (a measurably delayed window is
  * also a `loop_stall` diagnostic), and SIGTERM/SIGINT -> the
  * shutdown state machine (abort children, persist, close, bounded escalation).
- * Returns the finalizer for main()'s tail; it awaits any in-flight periodic
- * write before the final snapshot, so the final snapshot is the last word.
+ * The runtime finalizes periodic work before declaring a clean stop.
+ * In-flight writes land before the final snapshot.
  *
  * The snapshot timer is NOT armed here: with zero live children a snapshot
  * DELETES pids.json, and until stage-4 crash-GC has consumed the previous
@@ -223,17 +223,18 @@ export function armDaemonLifecycle(deps: LifecycleDeps): {
       const snapshotsWereArmed = pidsTimer !== null;
       if (pidsTimer) clearInterval(pidsTimer);
       pidsTimer = null;
-      signals.off("SIGTERM", onSigterm);
-      signals.off("SIGINT", onSigint);
       stopLoopFacts();
       await deps.scopeCapture?.dispose?.();
       // Graceful stop aborted all children; one final snapshot records any
       // that survived the grace window (SIGKILL escalation may be in flight).
       // Without armed snapshots there were no children to record, and the
       // previous life's pids.json must stay byte-untouched (C2).
-      if (!snapshotsWereArmed) return;
-      await pidsWriter.settled();
-      writeSnapshot();
+      if (snapshotsWereArmed) {
+        await pidsWriter.settled();
+        writeSnapshot();
+      }
+      signals.off("SIGTERM", onSigterm);
+      signals.off("SIGINT", onSigint);
     },
   };
 }

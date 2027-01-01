@@ -6728,15 +6728,16 @@ verdict and time stay fixed, with the next sequence after the final drain.
    Artifact lists hide the receipt. Decisions require publication. Raw reads
    of `final/` and `events.jsonl` return 409 `run_busy`. Publication ends the
    thread export and retirement hold. Retention and pruning protect the files
-   and command until the flusher confirms that generation. Store close waits
-   for in-flight publishers before stopping the flusher.
+   and command until the flusher confirms that generation. Store close bars
+   new work immediately. Admitted publishers can finish their transaction
+   before the flusher stops. A post-commit refusal leaves recovery pending.
 
 Startup replays open obligations and scans only `interrupted` commands for
 missing ones. A result matching `run_terminal` clears a stale
 `terminal_recovery_required` on an interrupted run before file repair.
 Other published runs ignore it. Failed repairs preserve published SQL results
-and obligations. They leave an incomplete export with a `run_tree_unreadable`
-gap until repair succeeds. Only an open obligation can restore a missing scoped terminal.
+and obligations. Failed immediate or startup repair leaves a
+`run_tree_unreadable` export gap. Only an open obligation can restore a missing scoped terminal.
 A same-key `discard` or `taken` retry that reaches the delivery journal replays
 the stored publication refusal while the record is retained. An active `agent`
 turn in the same thread returns `thread_busy` first.
@@ -8276,8 +8277,9 @@ not reaped either; a daemon that ended and was never collected runs no more.
 
 One settlement deadline covers records, names, owner reads, reaps and the writes of
 newly discovered folders and processes. Stop or expiry ends new reads and signals.
-The index publishes observations from stopped checks asynchronously. Disposal joins
-the checks and queued writes. A crash can leave the previous entry for the next startup.
+Shutdown stops new checks and drains folder checks, later reaps, live captures and
+their queued index writes within the 15-second stop deadline. Only a clean stop arms
+the two-second leaked-handle timer. A crash can leave the previous index on disk.
 
 Concurrent starts share each entry's check. Once its owner is known dead, a peer's
 list can supply matching individual births and contradict group ownership. At its own
@@ -9337,9 +9339,9 @@ does the same immediately after signalling the run. Both hold a waiting
 draft or take over a hold for unknown process custody. The daemon fences
 the draft in memory before saving the hold synchronously. Promotion rechecks
 the fence inside its acceptance transaction. Each Stop retries an unsaved
-hold. After the hold attempt and child drain, Stop waits for the runners it
-observed publishing, including immediate repair. A failed publication left
-for restart has no runner to wait for. Shutdown fences first, aborts and drains
+hold. Child polling and the subsequent wait for observed publishers (including
+immediate repair) share one ten-second deadline from request handling. Expiry
+reports incomplete Stop and leaves publication running. Shutdown fences first, aborts and drains
 runners even if its holds fail, and reports an unconfirmed drain in that case. See
 [Stop responses and draft recovery](INTEGRATIONS.md#observing-and-directing-an-existing-run).
 Live

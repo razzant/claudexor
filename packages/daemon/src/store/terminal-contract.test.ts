@@ -879,6 +879,91 @@ describe("two terminal commits", () => {
     expect(readThreadClosure(f.store, id)!.digest).toBe(closure.digest);
   });
 
+  it("fences new work on the first close while an admitted publisher retries and commits", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const f = await fixture(false, {}, () => gate);
+    f.setFault("twice");
+    const saved = f.commands.persistTerminal("job", terminal(), null);
+    if (saved.state === "pending") throw saved.error;
+    const first = f.store.close();
+    const second = f.store.close();
+    const extra = vi.fn(async () => {});
+    try {
+      expect.soft(second).toBe(first);
+      expect.soft(() => f.store.prepare("SELECT 1")).toThrow(/closed/);
+      expect.soft(() => f.store.publishTerminal("another", extra)).toThrow(/closed/);
+      expect.soft(() => f.store.publishTerminal("run", extra)).toThrow(/closed/);
+    } finally {
+      release();
+      await Promise.all([saved.completion, first, second]);
+    }
+    expect(extra).not.toHaveBeenCalled();
+    expect(f.writes.filter((name) => name === "run_facts.yaml")).toHaveLength(3);
+    const next = await runtime(f.root);
+    expect(next.commands.get("job")?.state).toBe("failed");
+    expect(next.files.pending("job")).toBe(false);
+    expect(readEvents(f.runDir).at(-1)).toEqual(terminal());
+  });
+
+  it("recovers without rollback when onCommitted starts close synchronously", async () => {
+    const f = await fixture();
+    let closing: Promise<void> | undefined;
+    f.log.setTerminalPersistence((event, t) =>
+      f.commands.persistTerminal("job", event, t, () => {
+        closing = f.store.close();
+      }),
+    );
+    await expect(f.log.emitTerminal("run.failed", terminal().payload)).rejects.toMatchObject({
+      code: "terminal_recovery_required",
+    });
+    expect(f.rollback).not.toHaveBeenCalled();
+    expect(closing).toBeDefined();
+    await closing;
+    const next = await runtime(f.root);
+    expect(next.files.pending("job")).toBe(true);
+    expect(storedTerminal(next.store, "run")?.type).toBe("run.failed");
+    expect((await next.obligations.completeOpen()).failed).toEqual([]);
+    expect(next.commands.get("job")?.state).toBe("failed");
+    expect(readEvents(f.runDir).map((event) => event.type)).toEqual(["run.created", "run.failed"]);
+  });
+
+  it("reports run_tree_unreadable before restart after publication and immediate repair both fail", async () => {
+    const f = await fixture(true);
+    f.setFault("ENOSPC");
+    await expect(f.log.emitTerminal("run.failed", terminal().payload)).rejects.toMatchObject({
+      code: "terminal_recovery_required",
+    });
+    expect(await f.commands.recoverDurableTerminal("job", "runner")).toMatchObject({
+      state: "interrupted",
+      errorCode: "terminal_recovery_required",
+    });
+    const id = f.threadId!;
+    const closure = readThreadClosure(f.store, id)!;
+    expect(closure.holds).toEqual([
+      expect.objectContaining({ code: "run_tree_unreadable", subject: "run" }),
+    ]);
+    expect(() =>
+      acceptRetirement(
+        f.threads,
+        f.obligations,
+        id,
+        {
+          operationId: "before-restart",
+          exportId: `sha256:${"e".repeat(64)}`,
+          closureDigest: closure.digest,
+          contentDigest: `sha256:${"c".repeat(64)}`,
+          laneDigest: `sha256:${"f".repeat(64)}`,
+        },
+        [],
+      ),
+    ).toThrow(expect.objectContaining({ code: "thread_export_incomplete", status: 409 }));
+    expect(f.threads.getThread(id)?.state).toBe("active");
+    f.setFault(null);
+    await f.commands.recoverDurableTerminal("job");
+    expect(readThreadClosure(f.store, id)!.holds).toEqual([]);
+  });
+
   it("keeps the writer open for a terminal publication already in flight at close", async () => {
     let enter!: () => void, release!: () => void;
     const started = new Promise<void>((resolve) => (enter = resolve));

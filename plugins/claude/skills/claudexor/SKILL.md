@@ -291,12 +291,13 @@ Stop by job handle, whether the predecessor returns 409
 `next_message_dispatched` or a successful cancellation returns
 HTTP 200 with `deferredMessage` naming that successor. On
 `next_message_hold_failed` the draft stays unsent even if cancellation
-succeeded. For this or `delegation_cancel_incomplete`, read
-`claudexor_run_status` before deciding whether to stop again. If the draft
-still needs a hold, retry Stop to save it. For HTTP 503 `delegation_cancel_incomplete`,
-check `context.holdCode` for a failed hold. The combined failure has
-`retryable: false`. An unexpected error checking a child's publication
-can return HTTP 400 without `holdCode`.
+succeeded. Check `claudexor_run_status` before another Stop after any
+partial failure. Retry Stop if the draft still needs a hold.
+HTTP 503 `terminal_publication_incomplete` leaves publication with its writer.
+On HTTP 503 `delegation_cancel_incomplete`, check `context.holdCode` for a
+failed hold. Combined failures have `retryable: false`. Check
+`context.publicationCode` if publication is also unconfirmed.
+A child lookup failure can return HTTP 400 without `holdCode`.
 There is no held retry/rearm command: after inspecting the
 predecessor result, clear the draft and, if a successor is still wanted, start
 it deliberately with `claudexor_run_continue`; a new draft on the same

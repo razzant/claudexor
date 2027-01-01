@@ -22,6 +22,8 @@ import { projectRuntimeDir } from "@claudexor/util";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertPlanAnswerSubmission } from "../../control-api/src/thread-plan-answer.js";
 import { reportPreRunRefusal, settleJobError } from "../../daemon/src/job-settlement.js";
+import { armDaemonLifecycle } from "./daemon-lifecycle.js";
+import { DaemonRuntimeShutdown } from "./daemon-runtime-shutdown.js";
 import { createDaemonAgentRunner } from "./daemon-agent-runner.js";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type { DaemonRunScopeIndex } from "./run-scope-index.js";
@@ -326,6 +328,61 @@ it("changes nothing where the host's processes cannot be looked through (#888)",
 });
 
 describe.skipIf(process.platform === "win32")("a start in a reused folder (#888)", () => {
+  it("drains a slow index write under the stop deadline before arming the leaked-handle timer", async () => {
+    const at = daemonOf();
+    at.restart([]);
+    let enter!: () => void, release!: () => void;
+    const writing = new Promise<void>((resolve) => (enter = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    stubs.beforeWrite.mockImplementationOnce(async () => {
+      enter();
+      await gate;
+    });
+    const opening = stubs.index.open("run-slow");
+    await writing;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const forceExit = vi.fn();
+    const capture = vi.spyOn(stubs.index, "captureTick");
+    const lifecycle = armDaemonLifecycle({
+      daemonDir: root,
+      beginShutdown: async () => {},
+      scopeCapture: stubs.index,
+      snapshot: () => {},
+      pidsWriter: { refresh: async () => {}, settled: async () => {} },
+    });
+    lifecycle.beginPidSnapshots();
+    const shutdown = new DaemonRuntimeShutdown({
+      daemon: { stop: async () => {} },
+      setup: { hasActiveWork: () => false, beginDrain: () => {}, shutdown: async () => {} },
+      control: () => null,
+      journal: { close: () => {} },
+      forceExit,
+      finalize: lifecycle.finalize,
+    });
+    const done = vi.fn();
+    const stopped = shutdown.beginShutdown("test").then(done);
+    try {
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(done).not.toHaveBeenCalled();
+      expect(forceExit).not.toHaveBeenCalled();
+      expect(capture).not.toHaveBeenCalled();
+      release();
+      await stopped;
+      expect(at.rows()).toMatchObject([{ run_id: "run-slow" }]);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(forceExit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(forceExit).toHaveBeenCalledWith(0);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(forceExit).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await Promise.all([opening, stopped]);
+      await lifecycle.finalize();
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["refused", "stopped"])(
     "drains the last index write before disposal of a %s plan start",
     async (how) => {
