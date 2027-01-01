@@ -40,12 +40,13 @@ on GitHub Releases.
        and its own permission to spend.
      - **Claude's weekly limits for Opus and Sonnet** now take part in the choice of an
        account, also when a default or an alias resolves to one of them.
-     - **Signing in during a run.** If the account of a run is signed in again, disabled
-       or removed, its next attempt does not start on that account. With no other
-       account the run ends there and keeps the work it has. A sign-in, even a
-       cancelled one, also hides what Claudexor knew about shared allowances, Extra
-       usage and bonus dates of the accounts it can change. It learns them again with
-       the next check, which can take five minutes or longer.
+     - **Signing in during a run.** If the account of a run is disabled, removed or signed
+       in again, a launch prepared for the old sign-in does not start. Codex and Claude
+       Code then choose again and can take the same account with its new sign-in. With
+       the other tools, or with no account left, the run can end there. It keeps the work
+       it has. A sign-in, even a cancelled one, also hides what Claudexor knew about
+       shared allowances, Extra usage and bonus dates of the accounts it can change. It
+       learns them again with the next check, which can take five minutes or longer.
      - **Removing accounts.** An empty `rotation_eligible` list lets Claudexor choose
        from every subscription it may pick on its own. Removing the last account on the
        list, or undoing its migration, is therefore refused with HTTP 409 `config_error`

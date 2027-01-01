@@ -157,7 +157,7 @@ export async function sweepProjectRuntimeArtifacts(input: {
         freedBytes += pruned.freedBytes;
         if (pruned.unread)
           input.errors.push(
-            `runtime cleanup ${join(runtime, "git-store")}: Git could not read every object still in use, so nothing was deleted. A damaged object repeats this on every pass.`,
+            `runtime cleanup ${join(runtime, "git-store")}: could not verify which Git objects are still in use, so nothing was deleted. A damaged object repeats this on every pass.`,
           );
       }
       if (!input.dryRun && input.proofCurrent()) {
