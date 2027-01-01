@@ -455,6 +455,26 @@ export interface AccountsRollbackReceipt {
   skipped_partitions: string[];
 }
 
+/** The harness's migration record, if it has one that can be reversed as things stand now. */
+function assertRollbackPossible(target: string) {
+  const file = readAccountsMigrationFileStrict();
+  const record = Object.prototype.hasOwnProperty.call(file, target) ? file[target] : undefined;
+  if (!record) return undefined;
+  const rowId = record.row_id;
+  const current = loadConfig(noProjectRepoRoot()).global;
+  const registered = current.credential_profiles.find(
+    (p) => p.harness_id === target && p.profile_id === rowId,
+  );
+  if (registered && !sameLocator(registered.isolation_locator, record.locator))
+    throw Object.assign(
+      new Error(`Cannot roll back '${target}/${rowId}': another registration now uses this id.`),
+      { status: 409, code: "config_error" },
+    );
+  if (registered) assertRemovalKeepsPool(current, target, rowId);
+  if (NATIVE_CREDIT_HARNESSES.includes(target)) readAccountCreditGrants();
+  return record;
+}
+
 /**
  * The supported downgrade path (run BEFORE installing 3.5.0): surgically
  * reverses every migration phase — sessions/checkpoints/lane homes return to
@@ -471,22 +491,13 @@ export function rollbackAccountsUnifiedMigration(
 ): AccountsRollbackReceipt[] {
   const receipts: AccountsRollbackReceipt[] = [];
   const targets = harnessId ? [harnessId] : Object.keys(readAccountsMigrationFileStrict());
+  // A refusal known beforehand names one harness, so it must not follow a finished reversal of another.
+  if (targets.length > 1) for (const target of targets) assertRollbackPossible(target);
   for (const target of targets) {
-    const file = readAccountsMigrationFileStrict();
-    const record = Object.prototype.hasOwnProperty.call(file, target) ? file[target] : undefined;
+    const record = assertRollbackPossible(target);
     if (!record) continue;
+    const file = readAccountsMigrationFileStrict();
     const rowId = record.row_id;
-    const current = loadConfig(noProjectRepoRoot()).global;
-    const registered = current.credential_profiles.find(
-      (p) => p.harness_id === target && p.profile_id === rowId,
-    );
-    if (registered && !sameLocator(registered.isolation_locator, record.locator))
-      throw Object.assign(
-        new Error(`Cannot roll back '${target}/${rowId}': another registration now uses this id.`),
-        { status: 409, code: "config_error" },
-      );
-    if (registered) assertRemovalKeepsPool(current, target, rowId);
-    if (NATIVE_CREDIT_HARNESSES.includes(target)) readAccountCreditGrants();
     // Phase ROLLING_BACK persists BEFORE the first reverse step: a crash
     // mid-rollback must not leave a record whose phase claims a completed
     // forward migration while continuity is half-reversed. The startup

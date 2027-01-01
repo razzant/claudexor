@@ -17,7 +17,7 @@ import { projectRuntimeDir } from "@claudexor/util";
 import { gitObserved, GitOperationError } from "./git-observed.js";
 import { throwIfCancelled } from "./git-run.js";
 import { probeFormat, repositoryObjectFormat, repositoryObjectFormatOrNull } from "./git-result.js";
-import { liveObjects } from "./object-store-reachability.js";
+import { liveObjects, type ObjectStorePrune } from "./object-store-reachability.js";
 import { liveRootRecords, retainedPairOf, writeRootRecord } from "./object-store-roots.js";
 import { clearStoreSkeleton, removePack, retireEmptyObjectStore } from "./object-store-retire.js";
 import {
@@ -425,7 +425,7 @@ export async function pruneProjectObjectStore(
     /** The staging release criterion (the daemon's also reads the scope's index row). */
     quiet?: PreparationQuietRead;
   },
-): Promise<{ freedBytes: number; yielded: boolean }> {
+): Promise<ObjectStorePrune> {
   const store = join(runtimeDir, "git-store");
   if (!existsSync(join(store, "objects"))) return { freedBytes: 0, yielded: false };
   return pruneObjectStore({
@@ -469,7 +469,7 @@ export async function pruneObjectStore(input: {
   retireEmpty?: boolean;
   /** A staging record's scope read (default: its marker census alone). */
   quiet?: PreparationQuietRead;
-}): Promise<{ freedBytes: number; yielded: boolean }> {
+}): Promise<ObjectStorePrune> {
   const { store } = input;
   if (!existsSync(join(store, "objects"))) return { freedBytes: 0, yielded: false };
   const hold = acquirePruneLock(store);
@@ -486,7 +486,7 @@ export async function pruneObjectStore(input: {
       ]),
     ];
     const live = await liveObjects(endpoint, roots, HASH_LENGTH[input.objectFormat]);
-    if (!live) return { freedBytes: 0, yielded: true };
+    if (!live) return { freedBytes: 0, yielded: true, unread: true };
     const cutoff = Date.now() - input.graceMs;
     let freedBytes = 0;
     const objectsDir = join(store, "objects");

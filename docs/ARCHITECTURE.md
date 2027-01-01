@@ -2117,7 +2117,8 @@ refuses with a typed 409 while a login job for that account is active. It also
 refuses (409 `config_error`, before any cleanup) to remove the last
 `rotation_eligible` entry while another enabled, non-`manual` account exists: an
 empty list admits every account, so the deletion would widen automatic routing.
-A migration rollback has the same guard. The same
+A migration rollback has the same guard and checks every selected harness before it
+reverses the first. The same
 daemon mutation clears every legacy scalar thread pin carrying that profile
 id, clears its harness's `rotation_eligible` entry and account rule, marks matching harness/profile
 native-session caches stale, and removes profile quota snapshots; deleting a
@@ -4013,6 +4014,8 @@ and strategy inputs. Auto prefers recovered included usage. Before keeping an
 unpinned thread's bound account, the engine checks current local quota, reserve,
 and credential refusals after its login probe. If selection opens the pool, it
 reuses that probe result. A pin stays on its named row.
+Named Claude lanes go through the same selection. Their login probe is a child
+process. When no account of the pool answers it, the later launch is refused (#953).
 
 The engine compares alternatives under the current paid policy, including after
 re-admission's login probe. Under `when_unavailable`, a verified included
@@ -13028,7 +13031,8 @@ code touching one of these areas must honor it or change it explicitly here.
   repository. Prune checks gaps against loose names and paired pack indexes.
   Git ignores either file alone. It can list a tree without reading it, so one
   `diff-tree --stdin` checks each tree's direct children against the walk.
-  A missed local object or read error defers deletion. A bad index header,
+  A missed local object or read error defers deletion, and the receipt lists it
+  as an error: a damaged object defers every later pass too. A bad index header,
   size or checksum fails the pass before the sweep.
   A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole

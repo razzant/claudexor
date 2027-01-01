@@ -293,7 +293,7 @@ describe("project object store (rev 12/14 D)", () => {
     // Young objects survive any prune.
     expect(await prune(2 * 3_600_000)).toEqual({ freedBytes: 0, yielded: false });
     const pending = await beginPendingRoots(store, [dead]);
-    expect((await prune()).yielded).toBe(true);
+    expect(await prune()).toEqual({ freedBytes: 0, yielded: true });
     endPendingRoots(pending);
     const pass = await prune();
     expect(pass.yielded).toBe(false);
@@ -313,13 +313,13 @@ describe("project object store (rev 12/14 D)", () => {
         ["rev-list reachable", paths.index],
       ] as const) {
         outOfReach = { during, path };
-        expect(await prune(), path).toEqual({ freedBytes: 0, yielded: true });
+        expect(await prune(), path).toEqual({ freedBytes: 0, yielded: true, unread: true });
         expect(files()).toEqual(before);
       }
       outOfReach = null;
       // Even a successful root probe with plausible stdout can report a read error.
       rootDiagnostic = true;
-      expect(await prune()).toEqual({ freedBytes: 0, yielded: true });
+      expect(await prune()).toEqual({ freedBytes: 0, yielded: true, unread: true });
       expect(files()).toEqual(before);
       // Once Git sees all of it, the garbage goes, and only the garbage.
       expect((await prune()).yielded).toBe(false);
@@ -335,7 +335,7 @@ describe("project object store (rev 12/14 D)", () => {
       // the directory as present, without a single '?' or error.
       for (const during of ["rev-list reachable", "diff-tree reachable"]) {
         outOfReach = { during, path: directory, dangling: true };
-        expect(await prune(), during).toEqual({ yielded: true, freedBytes: 0 });
+        expect(await prune(), during).toEqual({ yielded: true, freedBytes: 0, unread: true });
         expect(read()).toBe("saved");
         expect(holdsObject(store, dead, env)).toBe(true);
       }
@@ -422,7 +422,7 @@ describe("project object store (rev 12/14 D)", () => {
         const mode = statSync(path).mode & 0o777;
         chmodSync(path, 0o000);
         try {
-          expect(await prune(), path).toEqual({ freedBytes: 0, yielded: true });
+          expect(await prune(), path).toEqual({ freedBytes: 0, yielded: true, unread: true });
         } catch (error) {
           if (path !== paths.directory || !(error instanceof GitOperationError)) throw error;
           expect(error.code).toBe("capture_failed");

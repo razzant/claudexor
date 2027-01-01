@@ -1,5 +1,69 @@
 # @claudexor/daemon
 
+## 6.13.0
+
+### Minor Changes
+
+- 0c8fbc5: Allow new Claude Code text requests to use Extra usage after every eligible subscription for that model runs out, including reserves. A pin keeps its account and still checks the pool. Permission starts off. Use `claudexor account-credits` or the account's Resources on macOS to grant or revoke it for a verified payer. Other clients need their own grant and must approve each request.
+
+  On Team, remaining monthly member allowance permits an attempt when the shared balance is hidden. Anthropic can still refuse. Revocation leaves running sessions and provider billing settings unchanged. A run budget cannot cap provider credits, and a missing charge stays unknown.
+
+  Claude's Opus and Sonnet weekly limits now inform routing even with Extra usage off. When the picker resolves a default or alias, Claudexor checks limits for the selected model.
+
+  `claudexor profiles login claude <profile-id>` keeps the interactive login in your terminal. The daemon now tracks the sign-in so it can discard stale account information. To remove a managed Claude login or roll back its migration, Claudexor must be able to read the credit grant file and retire any grants first.
+
+- 5037739: Choose how Claudexor uses individual subscriptions. The new controls are off by default.
+
+  - `manual` requires a pin, even for a new turn in an existing thread. An eligible thread binding can stay on a `reserve` account. In the current pool order, even an ordinary account with a recent refusal ranks ahead of reserves.
+  - Keep a percentage of a managed Claude Code, Codex or Antigravity login's week. The account refuses new work, pins included, when that share or less remains or the current reading is missing. Allow a margin for ongoing work and delayed readings. Claude setup tokens support roles only.
+  - `prioritize_expiring_bonus` (Claude Code and Codex) orders unmarked accounts of one role by weekly bonus expiry. With `weekly_reset_first` enabled too, the earlier date wins. Redeeming a reset remains a separate action.
+  - `skip_extra_usage` (Claude Code) leaves accounts known to have paid extra usage enabled to explicit pins. It does not change billing permissions.
+
+  With or without these settings, Codex logins confirmed to share one allowance are judged together, and rotation skips the others after a usage limit. The highest weekly reserve saved on any of them applies to each, a disabled one included; roles, readings and dates come from enabled ones. Matching email addresses alone do not establish a shared allowance. A sign-in hides what polls had learned about the accounts it can change until a later poll.
+
+  Removing the last account in `rotation_eligible` now returns 409 if it would open the pool to other enabled subscriptions. The same check applies when undoing an account migration. Change the list or disable the other eligible accounts first.
+
+  The engine rechecks the harness's usage threshold before each new CLI launch. A retry that crosses it can move to another account or stop. When a reserve alone holds back included usage, Automatic does not switch to purchased credits, even on another account.
+
+  `claudexor review` applies saved account rules and shared allowances from the daemon's journaled polls without starting a daemon. Details: "Rules for single accounts" in `docs/ARCHITECTURE.md`.
+
+  Use `claudexor settings set harness.codex.account_policy '{"profileId":"work","role":"reserve","weeklyKeepPercent":20}'` or **Selection** in the macOS account row. Supply only the fields you want to change alongside `profileId`. Before downgrading to an engine without these rules, clear roles with `auto`, reserves with `0` and both switches with `false`; if it also predates account order, set that back to `default`. An engine rejects config keys it does not know.
+
+  Send `X-Claudexor-Account-Policy: 1` for `profilePolicySupport`, `accountPolicies` and supported switches in **both GET and POST** `/v2/settings` responses. Without it, both omit those fields, even when POST saves a rule. The same header requests `accountPools[].policy` independently of the order header. The CLI and read-only MCP tool `claudexor_accounts` request both on account reads.
+
+### Patch Changes
+
+- 56a6453: Run and catalog clients distinguish busy, stopping and absent daemons.
+  Explicit start waits for its child's address up to the startup deadline.
+  When both writer PIDs are known and differ, readiness needs a fresh handshake.
+  Once discovery proves the competing writer has gone, startup reports the
+  child's exit and captured stderr. A malformed address keeps its path and
+  repair advice through silence or a reset. Confirmed absence, a pending
+  endpoint or a fresh file assessment supersedes that diagnosis.
+  The CLI retains accepted IDs, flags stream loss and uses one checked detail
+  snapshot per turn for apply hints and plan questions. Without `runFacts`,
+  a failed detail for the same run after observed success exits 1 before either.
+  On HTTP 500 `run_observation_lost`, follow the accepted job. `follow` reports
+  unsent requests if discovery fails or every connection is refused.
+  `follow --json` writes one event per line. A discovery error can span several lines.
+
+  MCP checks for cancellation before submitting work. Explicit cancel and
+  answer calls distinguish unsent requests from lost replies. After a partial
+  Stop, check run status before acting again. Delegate's internal cancellation
+  bridge retains its existing retry behavior.
+
+- 04030b8: On Windows, a running daemon holds an exclusive empty SQLite lock on its data root across daemon generations, blocking a second writer while still allowing CLI attachment to a live answering endpoint. After an unclean exit, `daemon start` and standalone CLI autostart can recover a canonically tagged slot with damaged regular `owner.json` bytes or unavailable process birth once an existing lock is exclusively free under a valid barrier, and concurrent autostarts wait while a winning writer holds the lock before publishing its slot. Passive discovery, `rotate-token`, `status`, unaccepted `stop` and external ownership remain fail-closed, and accepted operator `Stop` passively confirms exit from lock release or lease absence without granting signal authority from a tag.
+- Updated dependencies [eb55a4d]
+- Updated dependencies [0c8fbc5]
+- Updated dependencies [23eda09]
+- Updated dependencies [1af9193]
+- Updated dependencies [5037739]
+- Updated dependencies [25ce410]
+  - @claudexor/workspace@6.13.0
+  - @claudexor/core@6.13.0
+  - @claudexor/schema@6.13.0
+  - @claudexor/util@6.13.0
+
 ## 6.12.1
 
 ### Patch Changes

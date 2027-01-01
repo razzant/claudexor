@@ -1,5 +1,63 @@
 # @claudexor/control-api
 
+## 6.13.0
+
+### Minor Changes
+
+- 5037739: Choose how Claudexor uses individual subscriptions. The new controls are off by default.
+
+  - `manual` requires a pin, even for a new turn in an existing thread. An eligible thread binding can stay on a `reserve` account. In the current pool order, even an ordinary account with a recent refusal ranks ahead of reserves.
+  - Keep a percentage of a managed Claude Code, Codex or Antigravity login's week. The account refuses new work, pins included, when that share or less remains or the current reading is missing. Allow a margin for ongoing work and delayed readings. Claude setup tokens support roles only.
+  - `prioritize_expiring_bonus` (Claude Code and Codex) orders unmarked accounts of one role by weekly bonus expiry. With `weekly_reset_first` enabled too, the earlier date wins. Redeeming a reset remains a separate action.
+  - `skip_extra_usage` (Claude Code) leaves accounts known to have paid extra usage enabled to explicit pins. It does not change billing permissions.
+
+  With or without these settings, Codex logins confirmed to share one allowance are judged together, and rotation skips the others after a usage limit. The highest weekly reserve saved on any of them applies to each, a disabled one included; roles, readings and dates come from enabled ones. Matching email addresses alone do not establish a shared allowance. A sign-in hides what polls had learned about the accounts it can change until a later poll.
+
+  Removing the last account in `rotation_eligible` now returns 409 if it would open the pool to other enabled subscriptions. The same check applies when undoing an account migration. Change the list or disable the other eligible accounts first.
+
+  The engine rechecks the harness's usage threshold before each new CLI launch. A retry that crosses it can move to another account or stop. When a reserve alone holds back included usage, Automatic does not switch to purchased credits, even on another account.
+
+  `claudexor review` applies saved account rules and shared allowances from the daemon's journaled polls without starting a daemon. Details: "Rules for single accounts" in `docs/ARCHITECTURE.md`.
+
+  Use `claudexor settings set harness.codex.account_policy '{"profileId":"work","role":"reserve","weeklyKeepPercent":20}'` or **Selection** in the macOS account row. Supply only the fields you want to change alongside `profileId`. Before downgrading to an engine without these rules, clear roles with `auto`, reserves with `0` and both switches with `false`; if it also predates account order, set that back to `default`. An engine rejects config keys it does not know.
+
+  Send `X-Claudexor-Account-Policy: 1` for `profilePolicySupport`, `accountPolicies` and supported switches in **both GET and POST** `/v2/settings` responses. Without it, both omit those fields, even when POST saves a rule. The same header requests `accountPools[].policy` independently of the order header. The CLI and read-only MCP tool `claudexor_accounts` request both on account reads.
+
+### Patch Changes
+
+- 56a6453: Run and catalog clients distinguish busy, stopping and absent daemons.
+  Explicit start waits for its child's address up to the startup deadline.
+  When both writer PIDs are known and differ, readiness needs a fresh handshake.
+  Once discovery proves the competing writer has gone, startup reports the
+  child's exit and captured stderr. A malformed address keeps its path and
+  repair advice through silence or a reset. Confirmed absence, a pending
+  endpoint or a fresh file assessment supersedes that diagnosis.
+  The CLI retains accepted IDs, flags stream loss and uses one checked detail
+  snapshot per turn for apply hints and plan questions. Without `runFacts`,
+  a failed detail for the same run after observed success exits 1 before either.
+  On HTTP 500 `run_observation_lost`, follow the accepted job. `follow` reports
+  unsent requests if discovery fails or every connection is refused.
+  `follow --json` writes one event per line. A discovery error can span several lines.
+
+  MCP checks for cancellation before submitting work. Explicit cancel and
+  answer calls distinguish unsent requests from lost replies. After a partial
+  Stop, check run status before acting again. Delegate's internal cancellation
+  bridge retains its existing retry behavior.
+
+- 25ce410: On Windows, Claudexor now runs commands inside native Job objects and refuses to launch them if Job setup fails. When leftover background processes are force-stopped after a command exits during a run or workspace preparation, timelines, CLI text output, and text `claudexor inspect` warn that files may be partial (not projected in `--json`, MCP, or ACP while wire schemas stay unchanged). Pending cleanup in one project no longer blocks provably disjoint projects or continuing a provably disjoint project's saved edits on the same boot, and daemon startup automatically archives proven previous-boot tickets. This does not make interrupted file writes atomic or provide a full process census.
+- Updated dependencies [eb55a4d]
+- Updated dependencies [0c8fbc5]
+- Updated dependencies [23eda09]
+- Updated dependencies [1af9193]
+- Updated dependencies [5037739]
+- Updated dependencies [25ce410]
+  - @claudexor/workspace@6.13.0
+  - @claudexor/schema@6.13.0
+  - @claudexor/delivery@6.13.0
+  - @claudexor/event-log@6.13.0
+  - @claudexor/secrets@6.13.0
+  - @claudexor/util@6.13.0
+
 ## 6.12.1
 
 ### Patch Changes

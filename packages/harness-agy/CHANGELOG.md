@@ -1,5 +1,22 @@
 # @claudexor/harness-agy
 
+## 6.13.0
+
+### Patch Changes
+
+- eb55a4d: Antigravity can open long tasks on managed subscriptions that drop wildcard permissions on macOS and Linux (`workspace_write` requires agy 1.5.22 or newer). When `workspace_write` copies only `allow`, a revoked or unverifiable profile rule stops launch.
+
+  Claudexor rejects answers when a requested input file stays unread, a reported file refusal leaves a part unread, or a failed directory read leaves all parts unread. Agent stops to avoid repeating actions. Explicit native Continue includes the full work order and undelivered follow-ups. If a continuation crashes before its first continuity receipt, the next native Continue may omit the original task.
+
+- 62bce38: When one account reaches its limit and another needs sign-in, Claudexor now names the login and keeps the known quota reset. Model calls in Auto return `auth_required` when every eligible account is confirmed signed out. Empty or disabled pools still return `credential_pool_exhausted`. A 100% weekly reserve stays visible without promising a reset.
+- 25ce410: On Windows, Claudexor now runs commands inside native Job objects and refuses to launch them if Job setup fails. When leftover background processes are force-stopped after a command exits during a run or workspace preparation, timelines, CLI text output, and text `claudexor inspect` warn that files may be partial (not projected in `--json`, MCP, or ACP while wire schemas stay unchanged). Pending cleanup in one project no longer blocks provably disjoint projects or continuing a provably disjoint project's saved edits on the same boot, and daemon startup automatically archives proven previous-boot tickets. This does not make interrupted file writes atomic or provide a full process census.
+- Updated dependencies [0c8fbc5]
+- Updated dependencies [5037739]
+- Updated dependencies [25ce410]
+  - @claudexor/core@6.13.0
+  - @claudexor/schema@6.13.0
+  - @claudexor/util@6.13.0
+
 ## 6.12.1
 
 ### Patch Changes
