@@ -28,6 +28,7 @@ import { createDaemonAgentRunner } from "./daemon-agent-runner.js";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type { DaemonRunScopeIndex } from "./run-scope-index.js";
 import { known, leftIn, machine, outcome, row } from "./test-support/scope-recheck-fakes.js";
+import { WindowsJobScopeBridge } from "./windows-job-reuse.js";
 
 const stubs = vi.hoisted(() => ({
   engine: vi.fn(),
@@ -127,10 +128,15 @@ function daemonOf() {
     thread,
     tree: treeOf(project, thread.id),
     /** An earlier daemon life left these rows; the next one starts on this machine. */
-    restart(entries: RunScopeEntry[], pc: Pick<Machine, "table" | "census" | "reap"> = machine()) {
+    restart(
+      entries: RunScopeEntry[],
+      pc: Pick<Machine, "table" | "census" | "reap"> = machine(),
+      windowsJobs?: string,
+    ) {
       writeFileSync(file, JSON.stringify({ schema_version: 1, entries }));
       stubs.index = new Index({
         path: file,
+        windowsJobs,
         owner: async () => known(process.pid, "me"),
         identity: { read: async (pid) => ({ status: "missing", pid, platform: "linux" }) },
         table: pc.table,
@@ -325,6 +331,59 @@ it("changes nothing where the host's processes cannot be looked through (#888)",
   expect(stubs.engine.mock.calls[0]![0].onAccessResolved).toBeUndefined();
   expect(at.rows()).toMatchObject([{ run_id: "run-old" }, { run_id: "run-new" }]);
   expect(at.rows()[1]!.folders).toBeUndefined();
+});
+
+it("drains an index write without waiting for a Windows folder read abandoned on Stop", async () => {
+  const at = daemonOf();
+  const other = row("run-other", { state: "open", folders: [] });
+  at.restart([other], machine(), at.folder("windows-jobs"));
+  const stop = new AbortController();
+  let finishRead!: () => void;
+  const check = vi
+    .spyOn(WindowsJobScopeBridge.prototype, "recheck")
+    .mockImplementationOnce(() => new Promise((resolve) => (finishRead = () => resolve([]))));
+  const start = at.start({ execution: live }, stop.signal);
+  expect(check).toHaveBeenCalledWith(at.project, stop.signal);
+  stop.abort("user_cancelled");
+  await expect(start).rejects.toMatchObject({ code: "user_cancelled" });
+  expect(stubs.engine).not.toHaveBeenCalled();
+
+  let enter!: () => void, release!: () => void;
+  const writing = new Promise<void>((resolve) => (enter = resolve));
+  stubs.beforeWrite.mockImplementationOnce(() => {
+    enter();
+    return new Promise<void>((resolve) => (release = resolve));
+  });
+  const folder = at.folder("other");
+  const write = stubs.index.recordWindowsFolder(other.marker, folder);
+  await writing;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const forceExit = vi.fn();
+  const shutdown = new DaemonRuntimeShutdown({
+    daemon: { stop: async () => {} },
+    setup: { hasActiveWork: () => false, beginDrain: () => {}, shutdown: async () => {} },
+    control: () => null,
+    journal: { close: () => {} },
+    finalize: () => stubs.index.dispose(),
+    forceExit,
+  });
+  const done = vi.fn();
+  const stopped = shutdown.beginShutdown("test").then(done);
+  try {
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(done).not.toHaveBeenCalled();
+    release();
+    await write;
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(forceExit).not.toHaveBeenCalledWith(1);
+    expect(done).toHaveBeenCalledOnce();
+    expect(at.rows()[0]?.folders).toEqual([folder]);
+  } finally {
+    release();
+    finishRead();
+    await Promise.all([write, stopped]);
+    vi.useRealTimers();
+  }
 });
 
 describe.skipIf(process.platform === "win32")("a start in a reused folder (#888)", () => {

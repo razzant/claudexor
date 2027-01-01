@@ -194,7 +194,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return () => this.retiredListeners.delete(listener);
   }
 
-  /** Stop intake first. Even a cancelled check can still publish observations. */
+  /** Stop intake first. Even a cancelled POSIX check can still publish observations. */
   dispose(): Promise<void> {
     if (this.disposing) return this.disposing;
     this.unsubscribe?.();
@@ -535,14 +535,9 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Another agent is about to get `folder`: end what a dead daemon's runs left in it. */
   recheckFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
     if (this.disposing) return Promise.reject(new Error("run-scope index is closed"));
-    const work = this.checkFolder(folder, signal, place);
-    this.rechecks.add(work);
-    return work.finally(() => this.rechecks.delete(work));
-  }
-
-  private checkFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
+    // Windows ticket and path reads cannot publish. Stop can leave them pending.
     if (this.winJobs) return this.winJobs.recheck(folder, signal);
-    return recheckRows(this.owner.earlier(), folder, {
+    const work = recheckRows(this.owner.earlier(), folder, {
       signal,
       deadlineMs: this.deadlineMs,
       place,
@@ -557,6 +552,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       publish: this.persistQuietly,
       log: this.log,
     });
+    this.rechecks.add(work);
+    return work.finally(() => this.rechecks.delete(work));
   }
 
   /** Retire or keep the entry (`retireOrKeepRow`); returns the disclosure. */

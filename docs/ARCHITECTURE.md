@@ -8277,9 +8277,10 @@ not reaped either; a daemon that ended and was never collected runs no more.
 
 One settlement deadline covers records, names, owner reads, reaps and the writes of
 newly discovered folders and processes. Stop or expiry ends new reads and signals.
-Shutdown stops new checks and drains folder checks, later reaps, live captures and
-their queued index writes within the 15-second stop deadline. Only a clean stop arms
-the two-second leaked-handle timer. A crash can leave the previous index on disk.
+Shutdown blocks new checks and drains POSIX folder checks, later reaps, live captures
+and queued index writes within 15 seconds. Windows ticket and path reads can outlast
+shutdown. Only a clean stop arms the two-second leaked-handle timer. A crash can
+leave the previous index on disk.
 
 Concurrent starts share each entry's check. Once its owner is known dead, a peer's
 list can supply matching individual births and contradict group ownership. At its own
@@ -9339,9 +9340,10 @@ does the same immediately after signalling the run. Both hold a waiting
 draft or take over a hold for unknown process custody. The daemon fences
 the draft in memory before saving the hold synchronously. Promotion rechecks
 the fence inside its acceptance transaction. Each Stop retries an unsaved
-hold. Child polling and the subsequent wait for observed publishers (including
-immediate repair) share one ten-second deadline from request handling. Expiry
-reports incomplete Stop and leaves publication running. Shutdown fences first, aborts and drains
+hold. Child polling and the wait for observed publishers (including immediate
+repair) share ten seconds from request handling. At expiry Stop starts no more
+polls and reports unconfirmed work. Reads in progress and publication can
+finish later. Shutdown fences first, aborts and drains
 runners even if its holds fail, and reports an unconfirmed drain in that case. See
 [Stop responses and draft recovery](INTEGRATIONS.md#observing-and-directing-an-existing-run).
 Live

@@ -269,6 +269,40 @@ it("reads the current run after a slow Stop body outlives publication", async ()
 });
 
 describe("cancelDelegationFamily", () => {
+  it("sends every cancel but starts no more polls after the first child uses ten seconds", async () => {
+    const children = ["a", "b", "c"].map((id) => ({ id, state: "running" }));
+    const cancelled: string[] = [];
+    const polled: string[] = [];
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      await expect(
+        cancelDelegationFamily({
+          parent,
+          descendantsAfterFence: async () => children,
+          daemon: {
+            async fenceDelegationParent() {},
+            async cancel(id) {
+              cancelled.push(id);
+            },
+            async status(id) {
+              polled.push(id);
+              if (polled.length === 1) vi.advanceTimersByTime(10_000);
+              return { id, state: "running" };
+            },
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "delegation_cancel_incomplete",
+        status: 503,
+        message: expect.stringContaining("terminal drain timed out"),
+      });
+      expect(cancelled).toEqual(["c", "b", "a", parent.id]);
+      expect(polled).toEqual(["c"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["snapshot", "drain"])(
     "does not wait on a child publishing its files at %s",
     async (phase) => {
@@ -280,17 +314,18 @@ describe("cancelDelegationFamily", () => {
         async cancel(id: string) {
           cancelled.push(id);
         },
-        async status() {
+        status: vi.fn(async () => {
           publishing = true;
           return child;
-        },
+        }),
       };
       const result = await cancelDelegationFamily({
         daemon,
         parent,
         descendantsAfterFence: async () => [child],
-        timeoutMs: 0,
+        timeoutMs: phase === "snapshot" ? 0 : undefined,
       });
+      expect(daemon.status).toHaveBeenCalledTimes(phase === "snapshot" ? 0 : 1);
       expect(cancelled).toEqual(phase === "snapshot" ? [parent.id] : [child.id, parent.id]);
       expect(result.descendants).toEqual(phase === "snapshot" ? [] : [child]);
     },

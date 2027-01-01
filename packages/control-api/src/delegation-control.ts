@@ -122,6 +122,10 @@ export async function cancelDelegationFamily(input: {
   const pollMs = input.pollMs ?? 25;
   for (const child of active) {
     for (;;) {
+      if (performance.now() >= deadline) {
+        failures.push(`child ${child.runId ?? child.id}: terminal drain timed out`);
+        break;
+      }
       try {
         const current = await input.daemon.status(child.id);
         if (settled(current)) break;
@@ -132,11 +136,8 @@ export async function cancelDelegationFamily(input: {
         break;
       }
       const remaining = deadline - performance.now();
-      if (remaining <= 0) {
-        failures.push(`child ${child.runId ?? child.id}: terminal drain timed out`);
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+      if (remaining > 0)
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
     }
   }
   if (failures.length > 0) {
