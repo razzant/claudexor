@@ -402,6 +402,43 @@ describe("unified-accounts startup migration (plan §K.6)", () => {
     },
   );
 
+  it.each([true, false])(
+    "undoes several migrations together or none of them (conflict: %s)",
+    (conflict) => {
+      seedCodexLogin();
+      seedClaudeLogin();
+      const { stores, calls } = stubStores();
+      runAccountsUnifiedMigration(stores);
+      const codex = registryRows().find((row) => row.harness_id === "codex")!;
+      const { config: before } = updateGlobalConfig((cfg) =>
+        GlobalConfig.parse({
+          ...cfg,
+          credential_profiles: [
+            ...cfg.credential_profiles,
+            { ...codex, profile_id: "other", isolation_locator: join(configDir, "other") },
+          ],
+          harnesses: {
+            ...cfg.harnesses,
+            codex: {
+              profile_policy: { rotation_eligible: conflict ? [codex.profile_id] : ["other"] },
+            },
+          },
+        }),
+      );
+      const records = readAccountsMigrationFile();
+      expect(Object.keys(records).sort()).toEqual(["claude", "codex"]);
+      if (!conflict) {
+        expect(rollbackAccountsUnifiedMigration(stores)).toHaveLength(2);
+        expect(readAccountsMigrationFile()).toEqual({});
+        return;
+      }
+      expect(() => rollbackAccountsUnifiedMigration(stores)).toThrow(/rotation_eligible/);
+      expect(calls.rolledBack).toEqual([]);
+      expect(registryRows()).toEqual(before.credential_profiles);
+      expect(readAccountsMigrationFile()).toEqual(records);
+    },
+  );
+
   it("case 10 (rollback): the row leaves the registry, its enabled state returns to the mirror, and the record clears", () => {
     seedCodexLogin();
     const { stores, calls } = stubStores();

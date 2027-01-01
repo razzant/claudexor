@@ -2117,7 +2117,8 @@ refuses with a typed 409 while a login job for that account is active. It also
 refuses (409 `config_error`, before any cleanup) to remove the last
 `rotation_eligible` entry while another enabled, non-`manual` account exists: an
 empty list admits every account, so the deletion would widen automatic routing.
-A migration rollback has the same guard. The same
+A migration rollback has the same guard and checks every selected harness before it
+reverses the first. The same
 daemon mutation clears every legacy scalar thread pin carrying that profile
 id, clears its harness's `rotation_eligible` entry and account rule, marks matching harness/profile
 native-session caches stale, and removes profile quota snapshots; deleting a
