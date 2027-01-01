@@ -148,7 +148,8 @@ describe("event stream finite bulk handoff", () => {
     expect(f.res.body).not.toContain("event: end");
     const ended = new Promise<void>((resolve) => f.res.once("close", resolve));
     // Repair can change byte offsets. Resume from the last delivered sequence.
-    writeFileSync(f.path, log.replace("{", "{    "));
+    const brace = log.indexOf("{");
+    writeFileSync(f.path, `${log.slice(0, brace + 1)}    ${log.slice(brace + 1)}`);
     pending = false;
     f.wake();
     await ended;
