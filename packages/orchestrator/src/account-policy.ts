@@ -351,9 +351,7 @@ export class AccountRules {
   }
 
   /** The usage readings that speak for this account: on a shared allowance every sharer's
-   * reads as its own. For quota questions only, never for a login or a credential refusal.
-   * What a sharer reported before its login was replaced or its usage was reset ("unknown" at
-   * admission) stays with that sharer: it may describe somebody else's allowance. */
+   * reads as its own. For quota questions only, never for a login or a credential refusal. */
   readings(
     snapshots: readonly QuotaAdmissionSnapshot[],
     profileId: string | null,
@@ -363,7 +361,6 @@ export class AccountRules {
     return snapshots.map((snapshot) =>
       snapshot.subject.harness === this.harnessId &&
       snapshot.subject.credential_route === "vendor_native" &&
-      snapshot.freshness !== "unknown" &&
       sharedWith.includes(snapshot.subject.subject_id ?? "")
         ? { ...snapshot, subject: { ...snapshot.subject, subject_id: profileId } }
         : snapshot,

@@ -180,7 +180,9 @@ on GitHub Releases.
   go on past the usage limit after a refused permission (#946). On Windows, a permission
   to spend that is taken back while the helper starts can come too late for that launch
   (#947). Extra usage can stay closed because of one account that the message does not
-  name (#948).
+  name (#948). When the login of a Codex account that ran into a limit is replaced by one
+  that another account already uses, that other account can be refused for some minutes,
+  for images longer (#952).
 - **v6.12.1** (candidate prepared 2026-12-30) — **This version deletes old data on
   its own**, from a minute after its first start: idle conversations of Claude Code
   and Antigravity in Claudexor's account folders, and untouched working copies of

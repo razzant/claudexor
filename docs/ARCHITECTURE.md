@@ -2676,8 +2676,6 @@ user and workspace. Email, plan, organization or workspace alone is insufficient
   that the recipient shares a limit seen in this attempt. A structural
   failure alone leaves sharers eligible.
 - A recorded reset retires all earlier readings for that allowance.
-- What a row reported before its login was replaced holds only that row. The
-  former login may have spent somebody else's allowance.
 
 Each row keeps its login, readiness, credential refusals and credit consent.
 Clearing the rule, deleting its row or losing proof ends an inherited reserve.
