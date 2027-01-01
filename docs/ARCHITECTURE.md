@@ -13034,7 +13034,8 @@ code touching one of these areas must honor it or change it explicitly here.
   repository. Prune checks gaps against loose names and paired pack indexes.
   Git ignores either file alone. It can list a tree without reading it, so one
   `diff-tree --stdin` checks each tree's direct children against the walk.
-  A missed local object or read error defers deletion. A bad index header,
+  A missed local object or read error defers deletion, and the receipt lists it
+  as an error: a damaged object defers every later pass too. A bad index header,
   size or checksum fails the pass before the sweep.
   A root record appears whole by one
   rename, so a crash or a full disk cannot leave one torn; a record that is whole

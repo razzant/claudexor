@@ -5,6 +5,15 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { gitObserved } from "./git-observed.js";
 import { packIndexObjectIds, type ObjectEndpoint } from "./object-transfer.js";
 
+export interface ObjectStorePrune {
+  freedBytes: number;
+  /** The pass deleted nothing, or stopped early. */
+  yielded: boolean;
+  /** It yielded because it could not tell what is still in use. Another import is not that;
+   * a damaged object is, and then every later pass yields as well. */
+  unread?: true;
+}
+
 /** Only roots and objects Git says it visited. Never probe the (often far more numerous)
  * missing blobs. A failed lookup can still exit zero, even at the roots. */
 async function inspect(store: ObjectEndpoint, ids: readonly string[]) {

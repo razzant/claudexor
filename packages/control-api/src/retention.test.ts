@@ -23,6 +23,7 @@ import {
 } from "@claudexor/workspace";
 import { writePatchObject } from "@claudexor/util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { writeRootRecord } from "../../workspace/src/object-store-roots.js";
 import {
   runRetentionPass,
   readRunTombstone,
@@ -540,6 +541,41 @@ describe("runRetentionPass", () => {
     expect(existsSync(patch)).toBe(true);
     expect(existsSync(object)).toBe(true);
   });
+
+  it.each([true, false])(
+    "names a store it cannot clean, because one saved object is damaged (damaged: %s)",
+    async (damaged) => {
+      const { project, root } = sandbox();
+      const old = new Date(NOW - 90 * DAY_MS);
+      const store = join(root, "git-store");
+      execFileSync("git", ["init", "--bare", "-q", store]);
+      const write = (text: string) => {
+        const id = execFileSync("git", ["--git-dir", store, "hash-object", "-w", "--stdin"], {
+          input: text,
+          encoding: "utf8",
+        }).trim();
+        const path = join(store, "objects", id.slice(0, 2), id.slice(2));
+        utimesSync(path, old, old);
+        return { id, path };
+      };
+      const saved = write("a saved result\n");
+      const garbage = write("nobody needs this\n");
+      // A root record of a live owner keeps the saved object. Each pass reads it first.
+      const owner = join(project.runsDir, "run-owner");
+      mkdirSync(owner, { recursive: true });
+      writeRootRecord(store, owner, [saved.id]);
+      if (damaged) {
+        chmodSync(saved.path, 0o600);
+        writeFileSync(saved.path, "");
+        utimesSync(saved.path, old, old);
+      }
+      const receipt = await runRetentionPass(POLICY, { dry_run: false }, deps(project));
+      expect(existsSync(saved.path)).toBe(true);
+      expect(existsSync(garbage.path)).toBe(damaged);
+      if (damaged) expect(receipt.errors).toEqual([expect.stringContaining("nothing was deleted")]);
+      else expect(receipt.errors).toEqual([]);
+    },
+  );
 
   it.each(["two runs", "last run", "two projects"])(
     "discloses truncation only when a bounded batch leaves work (%s)",
