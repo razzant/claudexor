@@ -13,6 +13,10 @@ import {
   type AccountPolicyFact,
   type QuotaSnapshot,
 } from "@claudexor/schema";
+import {
+  claudeProcessingCost,
+  prepareClaudeProcessing,
+} from "../../harness-claude/src/processing.js";
 import { poolExhaustionCandidates } from "./account-admission-refusal.js";
 import { AccountRules, heldByRule } from "./account-policy.js";
 import { credentialPoolExhausted } from "./credential-cooldown.js";
@@ -287,13 +291,16 @@ it.each(["manual", "disabled"])(
 
 it.each([
   { change: "no sign-in check answers any more", spawned: ["a", "a"] },
+  { change: "only the sign-in check of a gives no answer", spawned: ["a", "b"] },
   { change: "the week of a is spent", spawned: ["a", "b"] },
   { change: "a is made manual", spawned: ["a", "b"] },
   { change: "a is disabled", spawned: ["a", "b"] },
   { change: "the vendor rejects the login of a", spawned: ["a", "b"] },
+  { change: "a is signed out and b is disabled", spawned: ["a"] },
 ])("repairs on $spawned after changed files when $change", async ({ change, spawned }) => {
   // Without a permission to spend. The first attempt leaves changed files, so the rotation
-  // inside an attempt cannot move the work any more: only the next attempt's choice can.
+  // inside an attempt cannot move the work any more: only the next attempt's choice can. An
+  // answer about a login decides, silence does not end the run.
   let launched = 0;
   const { result, spawns } = await run({
     mode: "agent",
@@ -326,13 +333,17 @@ it.each([
           profile_id: profile.profile_id,
           harness_id: "claude",
           verification_source: "local_store",
-          ...(launched && change.includes("check")
-            ? { availability: "unknown", verification: "not_run", stale: true, stale_age_ms: 1000 }
-            : {
-                availability: "available",
-                verification: "passed",
-                last_verified_at: new Date().toISOString(),
-              }),
+          ...(launched &&
+          change.includes("check") &&
+          (profile.profile_id === "a" || !change.includes("only"))
+            ? { availability: "unknown", verification: "not_run" }
+            : launched && change.includes("signed out") && profile.profile_id === "a"
+              ? { availability: "unavailable", verification: "failed" }
+              : {
+                  availability: "available",
+                  verification: "passed",
+                  last_verified_at: new Date().toISOString(),
+                }),
         }),
     },
     input: {
@@ -354,15 +365,61 @@ it.each([
       if (change.includes("disabled")) {
         const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
         const cfg = JSON.parse(readFileSync(file, "utf8"));
-        cfg.credential_profiles[0].enabled = false;
+        cfg.credential_profiles[change.startsWith("a is disabled") ? 0 : 1].enabled = false;
         writeFileSync(file, JSON.stringify(cfg));
       }
       yield emit({ type: "message", text: `Attempt ${launched}`, final: true });
       yield emit({ type: "completed" });
     },
   });
-  expect(result.lifecycle, result.summary).toBe("succeeded");
   expect(spawns.map((spawn) => spawn.profile)).toEqual(spawned);
+  expect(result.lifecycle, result.summary).toBe(spawned.length === 2 ? "succeeded" : "failed");
+});
+
+it("gives a kept Claude account the spending policy saved during the first attempt", async () => {
+  const launches: unknown[] = [];
+  const { result, spawns } = await run({
+    mode: "agent",
+    harnessId: "claude",
+    profiles: ["a", "b"],
+    storeRoot: tempStoreRoot(),
+    adapterControls: {
+      async prepareProcessing({ model, preference, allowPaid }) {
+        const receipt = prepareClaudeProcessing(preference, undefined, allowPaid);
+        return { model, receipt, costBasis: claudeProcessingCost(receipt, true) };
+      },
+    },
+    deps: { accountCreditHarnesses: ["codex", "claude"] },
+    input: {
+      attempts: 2,
+      paidBudget: { kind: "unlimited" },
+      processingPreference: "fast",
+      tests: [
+        {
+          program: process.execPath,
+          args: ["-e", "process.exit(require('node:fs').existsSync('ready.txt') ? 0 : 3)"],
+          envAllowlist: [],
+        },
+      ],
+    },
+    *script({ spec, emit }) {
+      launches.push([spec.processing?.submitted, spec.extra["paidFallback"]]);
+      yield emit({ type: "started" });
+      writeFileSync(join(spec.cwd, launches.length === 1 ? "begun.txt" : "ready.txt"), "work");
+      const file = join(process.env.CLAUDEXOR_CONFIG_DIR!, "config.yaml");
+      const cfg = JSON.parse(readFileSync(file, "utf8"));
+      cfg.routing = { ...cfg.routing, paid_fallback: "never" };
+      writeFileSync(file, JSON.stringify(cfg));
+      yield emit({ type: "message", text: "done", final: true });
+      yield emit({ type: "completed" });
+    },
+  });
+  expect(result.lifecycle, result.summary).toBe("succeeded");
+  expect(spawns.map((spawn) => spawn.profile)).toEqual(["a", "a"]);
+  expect(launches).toEqual([
+    ["fast", "when_unavailable"],
+    ["standard", "never"],
+  ]);
 });
 
 it("reads both live rotation priorities from one rules snapshot when saved mid-run", async () => {

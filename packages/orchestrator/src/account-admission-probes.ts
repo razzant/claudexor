@@ -18,6 +18,24 @@ export function isFreshAskInput(input: RunInput): boolean {
   return !(from || adopt || planned || input.planRef || input.retryOf || input.delegatedFromRunId);
 }
 
+/** Logins without a current answer, tried only when no proven one can serve. `recent`: an
+ * ordinary Ask's login, confirmed before a local timeout. `silent`: a lane's own account, when
+ * the check for a later launch gave no answer. That launch checks the login again. An answer,
+ * or a refusal the engine already knows, leaves `observed` no silent row. */
+export function unprovenLogins(
+  observed: ReadonlyMap<string, CredentialProfileStatus>,
+  { ready, laneProfileId }: { ready: Iterable<string>; laneProfileId?: string | null },
+): { recent: Set<string>; silent: Set<string> } {
+  const lane = laneProfileId ? observed.get(laneProfileId) : undefined;
+  const silent = lane?.availability === "unknown" && lane.verification === "not_run";
+  return {
+    recent: new Set(
+      [...ready].filter((id) => observed.get(id)?.stale_basis === "last_positive_after_timeout"),
+    ),
+    silent: new Set(silent ? [lane.profile_id] : []),
+  };
+}
+
 /** One admission pass's probes. Normal billing reuses the selected raw status;
  * the dated Ask also binds the admission owner's local-only recheck. */
 export class AdmissionProfileProbes {
@@ -25,6 +43,10 @@ export class AdmissionProfileProbes {
   private readonly checks = new Map<string, RecentAskReadinessCheck>();
   private readonly chosen = new Map<string, RecentAskSelection>();
   private recentSent = false;
+
+  /** `laneProfileId`: the account its lane was admitted on, when a later launch chooses
+   * again (`unprovenLogins`). */
+  constructor(readonly laneProfileId: string | null = null) {}
 
   noteRecentSelection(status: CredentialProfileStatus): void {
     const key = keyOf(status);
