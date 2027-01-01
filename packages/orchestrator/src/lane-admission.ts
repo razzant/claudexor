@@ -308,12 +308,7 @@ export async function readmitNamedNativeLane(args: NativeLaneReadmission): Promi
   if (config.harnesses[id]?.enabled === false)
     throw new HarnessUnavailableError(`${id} is disabled in settings`);
   ledger.replacePoolQuotaSnapshots(id, "vendor_native", args.snapshots());
-  // Claude checks a login in a child process, which can stay silent. Work that may spend needs
-  // a current answer, so it names no account to keep.
-  const keepable = id === "claude" && !routed.readAccountCredits;
-  const probes = new AdmissionProfileProbes(
-    keepable ? (routed.quotaAdmission.profile?.profile_id ?? null) : null,
-  );
+  const probes = new AdmissionProfileProbes();
   const diagnosticGeneration = routed.diagnosticGeneration ?? "allowed";
   // The shared account selector probes the pool itself. A strict pin returns
   // its exact row there, so reuse its ordinary named readiness check first.

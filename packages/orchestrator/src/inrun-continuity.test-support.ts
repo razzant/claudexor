@@ -77,10 +77,7 @@ interface Scenario {
   snapshots?: QuotaSnapshot[];
   reviewers?: ReviewerSpec[];
   capabilities?: Partial<HarnessManifest["capabilities"]>;
-  adapterControls?: Pick<
-    HarnessAdapter,
-    "capabilityProfile" | "effortParameter" | "prepareProcessing"
-  >;
+  adapterControls?: Pick<HarnessAdapter, "capabilityProfile" | "effortParameter">;
   /** Further harnesses the engine knows, besides the scripted one. */
   others?: readonly HarnessAdapter[];
   /** The project of an earlier run to work in, instead of a new one. */

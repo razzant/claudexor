@@ -409,7 +409,8 @@ export class OrchestratorCredentials {
     model: string | null,
     log: AccountEventSink | undefined,
     defaultRoute: "local_session" | "api_key" | null,
-    /** The run's one sampled probe mode (readiness-probe.ts). Only a withheld $0 Ask reads it. */
+    /** The probe mode its run's admission sampled once (readiness-probe.ts), also for a later
+     * send's fresh choice: only a withheld $0 Ask's unbound pool choice reads it. */
     diagnosticGeneration?: DiagnosticGeneration,
     probes?: AdmissionProfileProbes,
     ledger?: BudgetLedger,
@@ -440,7 +441,6 @@ export class OrchestratorCredentials {
       ...(excludedProfileIds ? { excludedProfileIds } : {}),
       boundProfileId: input.threadAccountBindings?.[harnessId] ?? null,
       threadId: input.threadId ?? null,
-      laneProfileId: probes?.laneProfileId,
       model,
       ...credits,
       creditPool: credits?.creditAdmission ? new Set() : undefined,

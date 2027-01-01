@@ -1,4 +1,3 @@
-import { unprovenLogins } from "./account-admission-probes.js";
 import {
   pinnedQuotaRefusal,
   quotaRefusalWithScope,
@@ -109,8 +108,6 @@ export interface AccountResolutionContext {
   /** The thread's durable per-harness binding for unpinned turns (D-U1 order 2). */
   boundProfileId: string | null;
   threadId: string | null;
-  /** The account the lane was admitted on, when a later launch chooses again. */
-  laneProfileId?: string | null;
   model: string | null;
   requestKind?: QuotaRequestKind;
   /** Request-local eligibility and the winning (not merely considered) credit tier. */
@@ -484,10 +481,13 @@ export async function resolveAccountForRun(
   if (ctx.creditPool)
     for (const row of pool) if (readyProfileIds.has(row.profile_id)) ctx.creditPool.add(row);
   const poolQuota = readyQuota();
-  const { recent, silent } = unprovenLogins(observed, {
-    ready: recentAsk ? readyProfileIds : [],
-    laneProfileId: ctx.laneProfileId,
-  });
+  const recent = new Set(
+    recentAsk
+      ? [...readyProfileIds].filter(
+          (id) => observed.get(id)?.stale_basis === "last_positive_after_timeout",
+        )
+      : [],
+  );
   const selectionArgs = (ids: ReadonlySet<string>) => ({
     ...poolRankArgs({ ...ctx, ...poolEvidence }, poolQuota, ids),
     noteQuotaBlock: ctx.noteKnownPoolCause,
@@ -504,9 +504,8 @@ export async function resolveAccountForRun(
   let selection = select(freshIds);
   // A previously confirmed login does not prove present subscription
   // entitlement. A withheld $0 Ask still requires its ordinary fresh proof.
-  for (const ids of ctx.diagnosticGeneration === "forbidden" ? [] : [recent, silent]) {
-    if (selection.outcome === "selected" || !ids.size) continue;
-    const fallback = select(ids);
+  if (selection.outcome !== "selected" && recent.size && ctx.diagnosticGeneration !== "forbidden") {
+    const fallback = select(recent);
     if (fallback.outcome === "selected") selection = fallback;
   }
   const credit =

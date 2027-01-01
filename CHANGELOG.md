@@ -43,7 +43,7 @@ on GitHub Releases.
      - **Signing in during a run.** If the account of a run is disabled, removed or signed
        in again, a launch prepared for the old sign-in does not start. Codex and Claude
        Code can then choose again, also the same account with its new sign-in. Otherwise
-       the run ends there. It keeps the work it has. A sign-in, even a cancelled one, also
+       the run can end there. It keeps the work it has. A sign-in, even a cancelled one, also
        hides what Claudexor knew about shared allowances, Extra usage and bonus dates of
        the accounts it can change. It learns them again with the next check, which can
        take five minutes or longer.
@@ -183,7 +183,9 @@ on GitHub Releases.
   (#947). Extra usage can stay closed because of one account that the message does not
   name (#948). When the login of a Codex account that ran into a limit is replaced by one
   that another account already uses, that other account can be refused for some minutes,
-  for images longer (#952).
+  for images longer (#952). Before a later attempt of the same run, Claude Code is now
+  asked for the sign-in again. If no account answers within ten seconds, the run ends
+  there and keeps the work it has (#953).
 - **v6.12.1** (candidate prepared 2026-12-30) — **This version deletes old data on
   its own**, from a minute after its first start: idle conversations of Claude Code
   and Antigravity in Claudexor's account folders, and untouched working copies of
