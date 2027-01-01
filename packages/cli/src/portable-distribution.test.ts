@@ -142,7 +142,8 @@ describe("portable Agent Skill, Copilot plugin, and MCP distribution", () => {
         "503 `delegation_cancel_incomplete`",
         "`terminal_publication_incomplete`",
         "`context.holdCode`",
-        "HTTP 400 without `holdCode`",
+        "An invalid Stop request body returns HTTP 400.",
+        "If a descendant's publication check fails, Stop continues through the family.",
         "200 with `deferredMessage`",
         "Delegate/belt callers",
       ]) {

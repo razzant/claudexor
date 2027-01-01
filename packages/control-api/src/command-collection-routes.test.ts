@@ -276,6 +276,42 @@ describe("[INV-142:addressed-reads] collection routes with 1600 unrelated record
     },
   );
 
+  it("reports a child publication check failure and a parent publication timeout together", async () => {
+    const f = fixture();
+    f.source.state = f.child.state = "running";
+    f.daemon.waitForJob = vi.fn(async () => {
+      vi.advanceTimersByTime(10_001);
+    });
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      await withApi(
+        f,
+        async (request) => {
+          const response = await request("/runs/run-source/control", {
+            control: { kind: "cancel" },
+          });
+          expect(f.daemon.waitForJob).toHaveBeenCalledWith(f.source.id);
+          expect(response.status).toBe(503);
+          expect(await response.json()).toMatchObject({
+            code: "terminal_publication_incomplete",
+            retryable: false,
+            context: {
+              publicationReason: "check_failed",
+              publicationJoinReason: "timeout",
+              cascadeRunIds: [f.child.runId],
+            },
+          });
+        },
+        (id) => {
+          if (id === f.child.id) throw new Error("child publication check unavailable");
+          return id === f.source.id && f.child.state === "cancelled";
+        },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([0, 10_000])(
     "keeps a child's confirmed finish before signalling even when parent cancellation takes %i ms",
     async (elapsed) => {

@@ -394,11 +394,15 @@ HTTP 200 with `deferredMessage` naming that successor. On
 `next_message_hold_failed` the draft stays unsent even if cancellation
 succeeded. Check `claudexor_run_status` before another Stop after any
 partial failure. Retry Stop if the draft still needs a hold.
-HTTP 503 `terminal_publication_incomplete` leaves publication with its writer.
-On HTTP 503 `delegation_cancel_incomplete`, check `context.holdCode` for a
-failed hold. Combined failures have `retryable: false`. Check
-`context.publicationCode` if publication is also unconfirmed.
-A child lookup failure can return HTTP 400 without `holdCode`.
+An invalid Stop request body returns HTTP 400.
+If a descendant's publication check fails, Stop continues through the family.
+If only publication is unconfirmed, Stop returns HTTP 503
+`terminal_publication_incomplete`. Pending writers keep running.
+If Stop cannot reread a descendant's state before signalling it, that run
+may keep running. Unconfirmed family cancellation returns
+HTTP 503 `delegation_cancel_incomplete`. Check `context.holdCode` for a failed
+hold and `context.publicationCode` for unconfirmed publication. Combined
+failures have `retryable: false`.
 There is no held retry/rearm command: after inspecting the
 predecessor result, clear the draft and, if a successor is still wanted, start
 it deliberately with `claudexor_run_continue`; a new draft on the same

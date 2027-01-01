@@ -142,23 +142,23 @@ export async function handleRunControlRoute(
 
   // Hold and signal first. A failed extra read must neither lose known
   // publishers nor replace the outcome of the cancellation.
-  let publicationReason: "check_failed" | "timeout" | "join_failed" | undefined =
-    childCheckFailures.size ? "check_failed" : undefined;
+  let publicationCheckFailed = childCheckFailures.size > 0;
+  let publicationJoinReason: "timeout" | "join_failed" | undefined;
   if (ctx.daemon.waitForJob) {
     if (settled === null) {
       try {
         pending(rec.id);
       } catch {
-        publicationReason = "check_failed";
+        publicationCheckFailed = true;
       }
     }
-    const join = await joinStopPublishers(
+    publicationJoinReason = await joinStopPublishers(
       publishers,
       ctx.daemon.waitForJob.bind(ctx.daemon),
       deadline,
     );
-    publicationReason ??= join;
   }
+  const publicationReason = publicationCheckFailed ? "check_failed" : publicationJoinReason;
   const cascadeFailed = cascadeError !== undefined;
   if (
     cascadeFailed &&
@@ -195,6 +195,7 @@ export async function handleRunControlRoute(
         ...(hold ? { holdCode: hold.code } : {}),
         ...(followUp ? { held: followUp.held, deferredMessage: followUp.draft } : {}),
         ...(publicationReason ? { publicationCode, publicationReason } : {}),
+        ...(publicationCheckFailed && publicationJoinReason ? { publicationJoinReason } : {}),
         cascadeRunIds,
       },
     });

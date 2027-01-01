@@ -2774,17 +2774,28 @@ run stopped. For this or `delegation_cancel_incomplete`, read
 `claudexor_run_status` before deciding whether to stop again. If the draft
 still needs a hold, retry Stop to save it.
 
-If the parent finishes during a cascade, Stop attempts the hold before
-waiting for descendants. Child polling and waiting for observed publishers
-share ten seconds from request handling. Expiry leaves publication running.
-HTTP 503 `terminal_publication_incomplete` reports `publicationReason` in
-`context` (timeout, failed check or failed join). If cancellation or holding
-also failed, its code takes precedence and `publicationCode` carries the
-publication error. Check run and draft status before another Stop.
+An invalid Stop request body returns HTTP 400. If the parent finishes during
+a cascade, Stop attempts the hold before waiting for descendants. Ten seconds
+after request handling begins, Stop starts no new status polls or waits for
+observed publishers. Calls in progress can finish later.
+
+If a descendant's publication check fails, Stop continues through the family.
+If only publication is unconfirmed, Stop returns HTTP 503
+`terminal_publication_incomplete`. Pending writers keep running.
+In `context`, `publicationReason` reports `check_failed`, `timeout` or
+`join_failed`. If both the check and the wait fail, `publicationReason`
+stays `check_failed` and `publicationJoinReason` gives the wait's outcome
+(`timeout` or `join_failed`).
+
+If Stop cannot reread a descendant's state before signalling it, that run
+may keep running. Unconfirmed family cancellation returns HTTP 503
+`delegation_cancel_incomplete`, which takes precedence over a failed hold.
+Both take precedence over a publication error, which remains in
+`context.publicationCode`. Check run and draft status before another Stop.
 A successful Stop lists cancellations in `cascadeRunIds`. The 503 context
 retains these IDs and known draft facts (`held` and `deferredMessage`, or
 `holdCode` for a failed hold alongside another failure). Stop an accepted
-successor separately. A child lookup failure before cancellation can return HTTP 400.
+successor separately.
 With nothing to stop or hold, HTTP 409 reports
 `next_message_dispatched` with the successor job and run in the problem's
 `deferredMessage` context field if dispatched, otherwise a plain conflict.
