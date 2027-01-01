@@ -41,14 +41,19 @@ import {
   WorkspaceManager,
   absentPath,
   envelopePreparationVerdict,
+  envelopeTreeChanged,
+  hasVerifiedRetainedPointer,
   isReleasedEnvelope,
   processStartTime,
   readEnvelopeCustody,
+  readEnvelopeCustodyStrict,
   readEnvelopeOwner,
   readEnvelopeRecoveryRecord,
   recoverOrphanCustody,
   removeReleasedEnvelope,
+  withScopeMarker,
   type PreparationQuietRead,
+  type PreparationCleanupRunner,
 } from "@claudexor/workspace";
 import {
   canonicalProjectRoot,
@@ -56,6 +61,7 @@ import {
   ownedRuntimeNamespaceDir,
   userConfigDir,
 } from "@claudexor/util";
+import { windowsEnvelopeFolders } from "./windows-job-reuse.js";
 
 const RO_HOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -72,23 +78,73 @@ export interface OrphanSweep {
   orphans: OrphanRemoval[];
 }
 
+export interface WindowsJobSweepCheck {
+  pending: boolean;
+  /** Shared folder-disjointness rule: true when a pending ticket may touch `folder`. */
+  isBlocked?: (folder: string) => Promise<boolean>;
+  /** A comparison failed and may have left a ticket; refresh the sweep's snapshot. */
+  refreshPending?: () => Promise<boolean>;
+  runComparison?: PreparationCleanupRunner;
+}
+
+// Archiving a Windows ticket permits a sweep, not necessarily recovery of
+// every pointer. A recycled PID can still keep the only edited copy hidden.
+let deferred: Set<string> | undefined;
+let inventoryIncomplete = false;
+
+/** Hold a run whose unfinished copy could not be checked or retained before restart,
+ * so Continue refuses with 409 instead of silently starting on a fresh copy. */
+export function holdUnrecoveredRun(runId: string): void {
+  deferred ??= new Set();
+  deferred.add(runId);
+}
+
+export function assertRecoveryReady(runId: string): void {
+  if (!deferred || (!inventoryIncomplete && !deferred.has(runId))) return;
+  throw Object.assign(new Error("Workspace recovery incomplete; check startup logs and restart"), {
+    code: "workspace_still_in_use",
+    status: 409,
+    retryable: true,
+    context: { predecessor: runId, processes: [], omitted: 0 },
+    requiredActions: [
+      "Resolve any Job, owner or inventory hold, restart the daemon and retry Continue.",
+    ],
+  });
+}
+
 /** `quiet`: the release criterion of an unfinished preparation (with the scope index). */
-export async function sweepOrphanWorkspaces(quiet?: PreparationQuietRead): Promise<OrphanSweep> {
+export async function sweepOrphanWorkspaces(
+  quiet?: PreparationQuietRead,
+  pendingJobs?: boolean | WindowsJobSweepCheck,
+): Promise<OrphanSweep> {
+  const pending = typeof pendingJobs === "boolean" ? pendingJobs : pendingJobs?.pending;
+  deferred = pending === undefined ? undefined : new Set();
+  inventoryIncomplete = pending !== undefined;
   const sweep: OrphanSweep = { actions: [], orphans: [] };
   const { actions } = sweep;
-  for (const runtime of await occupiedNamespaces(actions)) {
+  const gaps: string[] = [];
+  const inventory: Inventory = {
+    ...(typeof pendingJobs === "object" ? pendingJobs : {}),
+    gaps,
+    holds: deferred,
+    only: !!pending,
+  };
+  for (const runtime of await occupiedNamespaces(gaps)) {
     // Before anything is read through it.
     const link = namespaceLink(runtime, "workspaces");
-    if (link) actions.push(`kept namespace ${runtime}: ${link}`);
-    else await sweepEnvelopeNamespace(runtime, sweep, quiet);
+    if (link) gaps.push(`kept namespace ${runtime}: ${link}`);
+    else await sweepEnvelopeNamespace(runtime, sweep, inventory, quiet);
   }
   // Explicitly ephemeral runs keep their envelopes in the one-shot namespace (#503).
   // Like retention, this never follows a linked store: it may hold another one's envelopes.
   const oneShot = oneShotRuntimeDir();
   const linked = [oneShot, join(oneShot, "workspaces")].find(presentButNotPlainDirectory);
-  if (linked) actions.push(`kept namespace ${linked}: not a plain directory`);
-  else await sweepEnvelopeNamespace(oneShot, sweep, quiet);
-  actions.push(...sweepReadOnlyHomes());
+  if (linked) gaps.push(`kept namespace ${linked}: not a plain directory`);
+  else await sweepEnvelopeNamespace(oneShot, sweep, inventory, quiet);
+  inventoryIncomplete = pending !== undefined && gaps.length > 0;
+  for (const gap of gaps) actions.push(gap);
+  if (inventory.only) sweep.orphans.length = 0;
+  else actions.push(...sweepReadOnlyHomes());
   return sweep;
 }
 
@@ -161,29 +217,61 @@ function presentButNotPlainDirectory(path: string): boolean {
   }
 }
 
+interface Inventory extends Omit<WindowsJobSweepCheck, "pending"> {
+  gaps: string[];
+  holds: Set<string> | undefined;
+  only: boolean;
+}
+
+function holdUnrecovered(base: string, { holds, gaps }: Inventory): void {
+  if (!holds) return;
+  try {
+    const custody = readEnvelopeCustodyStrict(base);
+    if (custody && custody.continuation_eligible !== false) holds.add(custody.holder_run_id);
+  } catch (error) {
+    gaps.push(`cannot inventory envelope ${base}: ${messageOf(error)}`);
+  }
+}
+
 /** Envelopes of one engine runtime namespace. */
 async function sweepEnvelopeNamespace(
   runtimeRoot: string,
   { actions, orphans }: OrphanSweep,
+  inventory: Inventory,
   quiet?: PreparationQuietRead,
 ): Promise<void> {
+  const { gaps } = inventory;
   const workspacesDir = join(runtimeRoot, "workspaces");
-  for (const taskId of listed(workspacesDir, actions)) {
+  for (const taskId of listed(workspacesDir, gaps)) {
     const taskDir = join(workspacesDir, taskId);
     // Every path below this one is read, recovered or removed, so a link here would
     // carry all of that into whatever it reaches (#503). Checked before anything is.
     if (presentButNotPlainDirectory(taskDir)) {
-      actions.push(`kept envelope ${taskId} under ${runtimeRoot}: not a plain directory`);
+      gaps.push(`kept envelope ${taskId} under ${runtimeRoot}: not a plain directory`);
       continue;
     }
-    for (const attemptId of listed(taskDir, actions)) {
-      // One envelope that cannot be read or repaired stays, and stops no other.
-      const verdict = await sweepEnvelope(runtimeRoot, taskId, attemptId, quiet).catch(
-        (error: unknown) =>
-          `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`,
-      );
+    for (const attemptId of listed(taskDir, gaps)) {
+      const base = join(taskDir, attemptId);
+      if (presentButNotPlainDirectory(base)) {
+        gaps.push(
+          `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`,
+        );
+        continue;
+      }
+      const hold = () => holdUnrecovered(base, inventory);
+      const verdict = await sweepEnvelope(
+        runtimeRoot,
+        taskId,
+        attemptId,
+        hold,
+        inventory,
+        quiet,
+      ).catch((error: unknown) => {
+        hold();
+        return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: ${messageOf(error)}`;
+      });
       if (typeof verdict === "string") actions.push(verdict);
-      else orphans.push(verdict);
+      else if (verdict) orphans.push(verdict);
     }
   }
 }
@@ -198,16 +286,19 @@ function listed(dir: string, actions: string[]): string[] {
   }
 }
 
-/** Keep or repair one envelope, saying which and why, or release it as an orphan. */
+/** Keep or repair one envelope, saying which and why, or release it as an orphan.
+ * Under pending Windows Jobs (`inventory.only`), global deletion protection stays on
+ * (no orphan is released or removed), while envelopes provably disjoint from pending
+ * tickets still recover their continuation custody pointers. */
 async function sweepEnvelope(
   runtimeRoot: string,
   taskId: string,
   attemptId: string,
+  hold: () => void,
+  inventory: Inventory,
   quiet?: PreparationQuietRead,
-): Promise<string | OrphanRemoval> {
+): Promise<string | OrphanRemoval | null> {
   const base = join(runtimeRoot, "workspaces", taskId, attemptId);
-  if (presentButNotPlainDirectory(base))
-    return `kept envelope ${taskId}/${attemptId} under ${runtimeRoot}: not a plain directory`;
   const removal = (under: string): OrphanRemoval => {
     const envelope = `orphan envelope ${taskId}/${attemptId} under ${under}`;
     return async (signal) =>
@@ -215,21 +306,42 @@ async function sweepEnvelope(
         ? `disposed ${envelope}`
         : `left the rest of ${envelope} to the next start`;
   };
-  if (isReleasedEnvelope(base)) return removal(runtimeRoot);
+  if (isReleasedEnvelope(base)) return inventory.only ? null : removal(runtimeRoot);
   const recovery = readEnvelopeRecoveryRecord(base);
   const execRoot = recovery?.executionRoot ?? null;
-  const kept = (reason: string): string =>
-    `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${reason}`;
+  const kept = (reason: string): string => {
+    hold();
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${reason}`;
+  };
+  // A tree behind a link may be another store's: never resolve it for ticket matching.
+  const link = execRoot && linkedStoreRoot(execRoot);
+  if (link) return kept(link);
+  if (inventory.only) {
+    if (!inventory.isBlocked) {
+      hold();
+      return null;
+    }
+    const custody = readEnvelopeCustodyStrict(base);
+    if (!custody) return null;
+    if (await inventory.isBlocked(custody.envelope.worktree_path))
+      return kept("pending Windows Job may still write to this workspace");
+  }
   // LIVE-OWNER GUARD: an envelope created by a still-running process
   // (in-process CLI run, MCP/ACP serve, another daemon) is NOT an orphan.
   // The startup premise "nothing can own an envelope" only covers
   // daemon-tracked jobs; owner.json (pid + start time)
   // covers everyone else. Fail-safe: a live-looking owner means KEEP.
   const owner = liveOwnerReason(base);
-  if (owner) return kept(owner);
-  // A tree behind a link may be another store's: nothing of it is recovered or removed.
-  const link = execRoot && linkedStoreRoot(execRoot);
-  if (link) return kept(link);
+  if (owner) {
+    // With no conflicting tickets, an unconfirmed (e.g. recycled) PID
+    // still protects the envelope from disposal, but does not block Continue
+    // when valid retained custody and its matching run pointer are ALREADY
+    // proven on disk and neither a linked root nor pending preparation exists.
+    const alreadyRecovered =
+      !owner.confirmed && !owner.preparationPending && verifiedRetainedPointer(base);
+    if (!alreadyRecovered) hold();
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: ${owner.reason}`;
+  }
   // An unfinished preparation (owner.json `preparing`) is read before any
   // change: while what its stop left may still run, the base stays (r10 C),
   // and where no read can prove its end only an operator's confirmation frees it.
@@ -238,7 +350,16 @@ async function sweepEnvelope(
     return kept(
       `its stopped preparation may still run (${preparation.reasons.join("; ")})${preparation.operatorMayConfirm ? "; 'claudexor gc preparations' shows it, and releases it once you confirm its processes ended" : ""}`,
     );
-  const held = await recoverOrphanCustody(base);
+  // A private clone or directory copy left no worktree registration in the project.
+  const selfContained =
+    (recovery?.workspaceKind === "directory" && recovery.workspaceMode === "isolated") ||
+    existsSync(join(base, "private-clone-v1"));
+  // Windows supplies a Job inventory even when it has no pending tickets.
+  const legacyWindows =
+    inventory.holds !== undefined && !selfContained && recovery?.workspaceMode !== "in_place";
+  const held = await recoverOrphanCustody(base, (envelope) =>
+    compareOrphanTree(envelope, inventory, legacyWindows),
+  );
   if (held) {
     // A capture-refused source is kept for inspection only, not continuation.
     const purpose =
@@ -247,13 +368,15 @@ async function sweepEnvelope(
         : "for continueFrom";
     return `${held === "kept" ? "kept retained" : "retained interrupted"} envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot} ${purpose}`;
   }
+  if (inventory.only)
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot ?? runtimeRoot}: deferred while Windows Job cleanup is pending`;
   if (!execRoot) return kept("no execution root");
+  // Legacy Git removes the actual working tree before its Job could settle.
+  if (legacyWindows)
+    return `kept envelope ${taskId}/${attemptId} under ${execRoot}: legacy linked worktree needs manual cleanup on Windows`;
   // An in-place envelope, a live directory's included, may still own a folder in a missing
   // root, which may be a disk that is away. A private clone or a directory copy left nothing
   // there, and a one-shot run's root was temporary from the start.
-  const selfContained =
-    (recovery?.workspaceKind === "directory" && recovery.workspaceMode === "isolated") ||
-    existsSync(join(base, "private-clone-v1"));
   if (!selfContained && runtimeRoot !== oneShotRuntimeDir() && !existsSync(execRoot))
     return kept("execution root is not there");
   const manager = new WorkspaceManager(execRoot, { runtimeRoot });
@@ -266,9 +389,57 @@ async function sweepEnvelope(
   return `disposed orphan envelope ${taskId}/${attemptId} under ${execRoot}`;
 }
 
+async function compareOrphanTree(
+  envelope: Parameters<typeof envelopeTreeChanged>[0],
+  inventory: Inventory,
+  legacyWindows: boolean,
+): Promise<boolean | null> {
+  const { isBlocked, runComparison } = inventory;
+  const tree = envelope.worktree_path;
+  let folders = [tree];
+  if (legacyWindows) {
+    if (!lstatSync(tree, { throwIfNoEntry: false })) return null;
+    if (!runComparison)
+      throw new Error("no Windows Job scope for legacy linked worktree comparison");
+    folders = windowsEnvelopeFolders(envelope);
+    // The pending check already covered the tree itself.
+    for (const folder of folders.slice(1)) {
+      if (await isBlocked?.(folder))
+        throw new Error("pending Windows Job may still write to its legacy worktree repository");
+    }
+  }
+  if (!runComparison) return envelopeTreeChanged(envelope);
+  let changed: boolean | null = null;
+  try {
+    await runComparison(async (marker) => {
+      if (legacyWindows && !marker)
+        throw new Error("no Windows Job scope for legacy linked worktree comparison");
+      changed = await envelopeTreeChanged(
+        envelope,
+        legacyWindows && marker ? withScopeMarker(undefined, marker) : undefined,
+      );
+    }, folders);
+  } catch (error) {
+    // A Job born during this sweep is invisible to the initial snapshot.
+    if (await inventory.refreshPending?.()) inventory.only = true;
+    throw error;
+  }
+  return changed;
+}
+
+function verifiedRetainedPointer(base: string): boolean {
+  try {
+    return hasVerifiedRetainedPointer(base);
+  } catch {
+    return false;
+  }
+}
+
 /** A clock jump can age even the newest edit. Missing or different `ps` text
  * (locale, time zone) cannot establish that a live pid was recycled either. */
-function liveOwnerReason(base: string): string | null {
+function liveOwnerReason(
+  base: string,
+): { reason: string; confirmed: boolean; preparationPending: boolean } | null {
   const owner = readEnvelopeOwner(base);
   const pid = owner?.pid;
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
@@ -278,9 +449,16 @@ function liveOwnerReason(base: string): string | null {
     // EPERM also means the process exists.
     if ((error as NodeJS.ErrnoException)?.code !== "EPERM") return null;
   }
-  return typeof owner?.started === "string" && processStartTime(pid) === owner.started
-    ? `live owner pid ${pid}`
-    : `possible live owner pid ${pid} (start time unconfirmed)`;
+  const confirmed = typeof owner?.started === "string" && processStartTime(pid) === owner.started;
+  const preparationPending =
+    owner?.preparation?.preparing === true || owner?.preparation?.held !== undefined;
+  return {
+    confirmed,
+    preparationPending,
+    reason: confirmed
+      ? `live owner pid ${pid}`
+      : `possible live owner pid ${pid} (start time unconfirmed)`,
+  };
 }
 
 /** Read-only scoped homes and verify worktree dirs leak on crash; ro homes can hold injected API-route material. */

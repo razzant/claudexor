@@ -560,7 +560,14 @@ cleanup:
   return helper_exit;
 }
 
+#include "run-job.h"
+#include "job-boot.h"
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && wcscmp(argv[1], L"--job-boot") == 0) return job_boot(argv[2]);
+  if (argc == 2 && wcscmp(argv[1], L"--probe-run-job") == 0) return probe_run_job();
+  if (argc >= 2 && wcscmp(argv[1], L"--run-job") == 0) return run_job(argc, argv);
+
   ConPtyApi api;
   if (argc == 2 && wcscmp(argv[1], L"--probe") == 0) {
     if (!load_conpty_api(&api)) {

@@ -6,7 +6,8 @@ import {
   type QuotaRefusal,
   type QuotaRequestKind,
 } from "@claudexor/schema";
-import type { QuotaBlock } from "./credential-cooldown.js";
+import type { AccountLimits, AccountRule } from "./account-policy.js";
+import { fullWeeklyHold, quotaRefusalResetsAt, type QuotaBlock } from "./credential-cooldown.js";
 import {
   effectiveLimitAction,
   limitSubjectRoute,
@@ -46,14 +47,38 @@ export function quotaRefusalBasis(
   };
 }
 
-/** When the refusal's controlling evidence says to recheck: the block's own
- * release when a provider block decides, else the breaching window's reset.
- * An earliest recheck instant, not a promise the whole account is ready then. */
-export function quotaRefusalResetsAt(
+export { quotaRefusalResetsAt };
+
+/** A full weekly reserve has a zero usage threshold even without a reading. */
+export function reserveActions(refusal?: QuotaRefusal, resetsAt?: string | null): string[] {
+  if (refusal?.basis !== "owner_reserve") return [];
+  if (resetsAt != null)
+    return [
+      "Your saved quota reserve (headroom_threshold or the account's weekly reserve) holds the account back, not a provider limit; wait for the reset, choose another account, or change the reserve in Settings",
+    ];
+  // A race also drops window and usage when its candidates disagree.
+  if (refusal.threshold !== 0 && refusal.usedRatio === null && refusal.constraintId === null)
+    return [
+      "Check the saved reserves in Settings. If weekly usage is unknown, check again after a fresh poll",
+    ];
+  return [
+    "Your reserve leaves no quota for new work. Choose another account or change the reserve in Settings",
+  ];
+}
+
+/** What a person reads about an account its own rules hold back, or null when none does. */
+export function heldByRule(
+  rule: Pick<AccountRule, "excluded"> & { weeklyKeepPercent?: number },
   breach: HeadroomBreach | null,
-  block: QuotaBlock | null,
 ): string | null {
-  return block ? block.resets_at : (breach?.resets_at ?? null);
+  if (rule.weeklyKeepPercent === 100 || breach?.weekly_keep_percent === 100)
+    return fullWeeklyHold.held;
+  if (rule.excluded === "manual_only") return "manual only; pin it to use it";
+  if (rule.excluded === "extra_usage_enabled") return "paid extra usage is on; pin it to use it";
+  if (!breach?.weekly_keep_percent) return null;
+  return breach.used_ratio === null
+    ? `current weekly usage is unknown, so its ${breach.weekly_keep_percent}% weekly reserve cannot be checked`
+    : `weekly reserve of ${breach.weekly_keep_percent}% reached${breach.resets_at ? `; resets ${breach.resets_at}` : ""}`;
 }
 
 /** What a person reads about the usage that keeps an account from new work: the provider's
@@ -188,7 +213,52 @@ export function endsPendingLimit(ev: HarnessEvent): boolean {
 const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
 
 /** A quota refusal carrying its typed basis (null only when none applies). */
-export type QuotaRefusalError = Error & { quotaRefusal: QuotaRefusal | null };
+export type QuotaRefusalError = Error & {
+  quotaRefusal: QuotaRefusal | null;
+  resetsAt: string | null;
+};
+
+/** D-U6: a strict pin refuses a fresh spent window with its reset if known.
+ * Unknown or stale usage alone cannot refuse (D3). A live block still can
+ * because its deadline is absolute (A4). Of the per-account rules only a
+ * weekly reserve binds a pin, even when the week cannot be read. */
+export function pinnedQuotaRefusal(
+  profileId: string,
+  harnessId: string,
+  rule: AccountRule,
+  { breach, block }: AccountLimits,
+): QuotaRefusalError | null {
+  // A provider block outranks the owner's reserve whatever the threshold
+  // (#318): a spent window is never relabelled as a discretionary reserve.
+  if ((breach || block) && rule.weeklyKeepPercent === 100)
+    return fullWeeklyReserveRefusal(profileId, harnessId, breach, block);
+  if (block) return pinnedWindowBlocked(profileId, harnessId, block, breach);
+  return breach ? subscriptionWindowExhausted(profileId, harnessId, breach) : null;
+}
+
+/** Preserve the admission basis and the hold separately for later catalog and family folds. */
+export function fullWeeklyReserveRefusal(
+  profileId: string,
+  harnessId: string,
+  breach: HeadroomBreach | null,
+  block: QuotaBlock | null,
+): QuotaRefusalError {
+  return Object.assign(
+    new Error(
+      `credential profile "${profileId}" (${harnessId}): ${fullWeeklyHold.held}, even when pinned`,
+    ),
+    {
+      code:
+        block?.reopening === "unknown"
+          ? REOPENING_UNKNOWN_REFUSAL_CODE
+          : "subscription_window_exhausted",
+      category: "harness_unavailable",
+      resetsAt: null,
+      accountHold: fullWeeklyHold,
+      quotaRefusal: quotaRefusalBasis(breach, block),
+    },
+  );
+}
 
 /** A pin never rotates. Typed code, reset and basis reach final/failure.yaml;
  * consumers do not recover scope, reset times or the basis from this message. */
@@ -274,6 +344,7 @@ export function quotaRefusalWithScope(
     code?: string;
     resetsAt?: string | null;
     problem?: ControlProblem;
+    accountHold?: typeof fullWeeklyHold;
     quotaRefusal?: QuotaRefusal | null;
   };
   typed.problem = ControlProblem.parse({
@@ -288,6 +359,13 @@ export function quotaRefusalWithScope(
       requestKind: scope.requestKind ?? "text",
       ...(scope.constraintId ? { constraint_id: scope.constraintId } : {}),
       ...(typed.quotaRefusal ? { refusal_basis: typed.quotaRefusal.basis } : {}),
+      ...(typed.accountHold && scope.profileId
+        ? {
+            heldAccounts: [
+              { credentialProfileId: scope.profileId, reason: typed.accountHold.held },
+            ],
+          }
+        : {}),
     },
   });
   return typed;

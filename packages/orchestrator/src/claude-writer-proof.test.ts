@@ -212,6 +212,19 @@ it("fix8 explicit legacy resume dispatch before init has its own exit obligation
       payload: { exit_code: 0 },
     });
     expect(recordedClaudeWritersGone(check)).toBe(true);
+    await log.emitLanded("harness.event", {
+      ...base,
+      session_id: "a3",
+      type: "started",
+      payload: { native_session_id: "sid" },
+    });
+    await log.emitLanded("harness.event", {
+      ...base,
+      session_id: "a3",
+      type: "completed",
+      payload: { exit_code: 0, process_exit_observed: true, windows_job_pending: true },
+    });
+    expect(recordedClaudeWritersGone(check)).toBe(false);
   } finally {
     log.dispose();
   }

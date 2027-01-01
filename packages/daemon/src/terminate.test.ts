@@ -861,4 +861,72 @@ describe("awaitDaemonTermination", () => {
       classifyCollisionCalls: 0,
     });
   });
+
+  it("refuses unknown on POSIX and passively waits on Windows after accepted stop", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const withPlatform = async (value: NodeJS.Platform, run: () => Promise<void>) => {
+      Object.defineProperty(process, "platform", { ...descriptor, value });
+      try {
+        await run();
+      } finally {
+        Object.defineProperty(process, "platform", descriptor);
+      }
+    };
+
+    await withPlatform("linux", async () => {
+      const kill = vi.fn();
+      const posix = sequenceAuthority([unknownLease(), absent()]);
+      await expect(
+        awaitDaemonTermination(
+          SOCKET_PATH,
+          { allowSigkill: false, requireNoSuccessor: false, deadlineMs: 500, pollMs: 100 },
+          deterministicDeps(kill),
+          posix.authority,
+        ),
+      ).resolves.toEqual({
+        outcome: "still_alive",
+        detail: "daemon activity is unknown (owner_malformed)",
+      });
+      expect(posix.inspectCalls()).toBe(1);
+      expect(posix.classified).toEqual([]);
+      expect(kill).not.toHaveBeenCalled();
+    });
+
+    await withPlatform("win32", async () => {
+      const kill = vi.fn();
+      const exited = sequenceAuthority([unknownLease(), unknownLease(), absent()]);
+      await expect(
+        awaitDaemonTermination(
+          SOCKET_PATH,
+          { allowSigkill: false, requireNoSuccessor: false, deadlineMs: 500, pollMs: 100 },
+          deterministicDeps(kill),
+          exited.authority,
+        ),
+      ).resolves.toMatchObject({ outcome: "exited", detail: "daemon released its lease" });
+      expect(exited.inspectCalls()).toBe(3);
+      expect(exited.classified).toEqual([]);
+      expect(kill).not.toHaveBeenCalled();
+
+      const superseded = sequenceAuthority([
+        unknownLease(),
+        owned(SUCCESSOR, identityMatch(SUCCESSOR)),
+      ]);
+      await expect(
+        awaitDaemonTermination(
+          SOCKET_PATH,
+          {
+            allowSigkill: false,
+            requireNoSuccessor: false,
+            deadlineMs: 300,
+            killAfterMs: 0,
+            pollMs: 100,
+          },
+          deterministicDeps(kill),
+          superseded.authority,
+        ),
+      ).resolves.toMatchObject({ outcome: "still_alive" });
+      expect(superseded.classified).toEqual([]);
+      expect(kill).not.toHaveBeenCalled();
+    });
+  });
 });

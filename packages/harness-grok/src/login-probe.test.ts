@@ -146,6 +146,21 @@ describe.skipIf(!posix)("Grok login probe outcomes (real process capture)", () =
     expect(probe).toMatchObject({ authenticated: false, failed: true });
   });
 
+  it("reports a local route failure without claiming a missing login", async () => {
+    const adapter = createGrokAdapter({
+      probeLogin: async () => {
+        throw new Error("unexpected vendor probe");
+      },
+    });
+    expect(
+      await adapter.probeCredentialProfile!({ ...profile(), credential_kind: "api_key" }),
+    ).toMatchObject({
+      availability: "unavailable",
+      verification: "failed",
+      verification_source: "local_store",
+    });
+  });
+
   it("projects the outcomes onto distinct profile statuses", async () => {
     authFile(RECOGNIZED_AUTH);
     const adapter = createGrokAdapter();

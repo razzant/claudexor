@@ -1,5 +1,12 @@
 import { ControlProblem } from "@claudexor/schema";
-import { heldAccountsText, type AccountPoolCause } from "@claudexor/orchestrator";
+import {
+  heldAccountsText,
+  orderedSignInAccounts,
+  signInAccountsText,
+  type AccountPoolCause,
+  type HeldAccount,
+  type SignInAccount,
+} from "@claudexor/orchestrator";
 
 /** Preserve precise pool causes: catalog absence is not quota and unknown reset stays unknown. */
 export function modelError(code: string, message: string, status = 409): Error {
@@ -65,18 +72,21 @@ export const poolExhausted = (
     error && typeof error === "object" && "problem" in error ? error.problem : null,
   ).data?.context;
   const poolCauses = Array.isArray(context?.poolCauses) ? context.poolCauses : [];
-  // The resolver names them with the owner's rule: no quota or sign-in stops these accounts.
-  const heldAccounts: Parameters<typeof heldAccountsText>[0] = Array.isArray(context?.heldAccounts)
-    ? context.heldAccounts
+  // The resolver names each hold by its rule, even when the account is also out of quota.
+  const heldAccounts: HeldAccount[] = Array.isArray(context?.heldAccounts)
+    ? [...context.heldAccounts]
     : [];
-  const unmet = [...catalogRefusals.values()].filter(
-    (refusal) => refusal.code === "input_requirements_unmet",
-  );
+  const signIns: SignInAccount[] = Array.isArray(context?.signInAccounts)
+    ? [...context.signInAccounts]
+    : [];
+  const catalog = [...catalogRefusals].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const refusals = catalog.map(([, refusal]) => refusal);
+  const unmet = refusals.filter((refusal) => refusal.code === "input_requirements_unmet");
   const unmetAccounts = unmet.map((refusal) => ({
     credentialProfileId: refusal.context.credentialProfileId,
     inputRequirement: refusal.context.inputRequirement,
   }));
-  const tried = [...catalogRefusals.values()].filter((refusal) => !unmet.includes(refusal));
+  const tried = refusals.filter((refusal) => !unmet.includes(refusal));
   if (tried.length && tried.every((refusal) => refusal.context.cause === "network")) {
     const errorCode = tried[0]!.context.errorCode;
     return modelRefusal({
@@ -89,14 +99,44 @@ export const poolExhausted = (
   const causes = new Set(poolCauses);
   const resets: Array<string | null> = [];
   if (causes.has("quota"))
-    resets.push(typeof context?.resetsAt === "string" ? context.resetsAt : null);
-  for (const refusal of catalogRefusals.values()) {
-    const cause = accountCause(refusal);
+    resets.push(typeof context?.quotaResetsAt === "string" ? context.quotaResetsAt : null);
+  for (const [credentialProfileId, refusal] of catalog) {
+    // A live recheck of an excluded account can find a new permanent reserve.
+    // Its pin code still describes admission, but no reset can release it.
+    const held = refusal.context.heldAccounts;
+    if (
+      refusal.context.refusal_basis &&
+      Array.isArray(held) &&
+      held.length === 1 &&
+      held[0]?.credentialProfileId === credentialProfileId &&
+      typeof held[0].reason === "string"
+    ) {
+      heldAccounts.push({ credentialProfileId, reason: held[0].reason });
+      continue;
+    }
+    // A pin's refusal code alone proves no limit when its week could not be read.
+    const cause =
+      refusal.code === "subscription_window_exhausted" &&
+      refusal.context.refusal_basis === "owner_reserve" &&
+      !refusal.context.constraint_id
+        ? "unavailable"
+        : accountCause(refusal);
     if (cause) causes.add(cause);
+    if (cause === "auth") signIns.push({ credentialProfileId, state: "required" });
+    if (refusal.code === "credential_probe_failed")
+      signIns.push({ credentialProfileId, state: "unknown" });
     if (cause === "quota")
       resets.push(typeof refusal.context.resetsAt === "string" ? refusal.context.resetsAt : null);
   }
-  const unavailableAccounts = [...catalogRefusals]
+  heldAccounts.sort((a, b) =>
+    a.credentialProfileId < b.credentialProfileId
+      ? -1
+      : a.credentialProfileId > b.credentialProfileId
+        ? 1
+        : 0,
+  );
+  const signInAccounts = orderedSignInAccounts(signIns);
+  const unavailableAccounts = catalog
     .filter(([, refusal]) => refusal.code === "model_account_unavailable")
     .map(([id]) => id);
   if (causes.size === 0 && unmet.length > 0 && unavailableAccounts.length === 0)
@@ -134,20 +174,27 @@ export const poolExhausted = (
       : poolCause === "auth"
         ? "Every available model account requires sign-in"
         : "No managed account can currently serve this model request";
-  const resetsAt =
-    poolCause !== "unavailable" &&
+  const quotaResetsAt =
     resets.length > 0 &&
     resets.every((at): at is string => at !== null && Number.isFinite(Date.parse(at)))
       ? resets.reduce((earliest, at) => (Date.parse(at) < Date.parse(earliest) ? at : earliest))
       : null;
   return modelRefusal({
     code,
-    message: message + heldAccountsText(heldAccounts),
+    message:
+      message +
+      (poolCause !== "quota" && resets.length
+        ? `; at least one account has reached a quota limit${quotaResetsAt ? ` (recheck ${quotaResetsAt})` : ""}`
+        : "") +
+      signInAccountsText(signInAccounts) +
+      heldAccountsText(heldAccounts),
     retryable: false,
     context: {
       source: sourceId,
       poolCause,
-      resetsAt,
+      resetsAt: poolCause === "unavailable" ? null : quotaResetsAt,
+      ...(poolCause === "unavailable" && resets.length ? { quotaResetsAt } : {}),
+      ...(signInAccounts.length > 0 ? { signInAccounts } : {}),
       ...(heldAccounts.length > 0 ? { heldAccounts } : {}),
       ...(unmetAccounts.length > 0 ? { unmetAccounts } : {}),
       ...(unavailableAccounts.length > 0 ? { unavailableAccounts } : {}),

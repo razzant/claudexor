@@ -56,7 +56,8 @@ export class InRunContinuity {
   private holderOnly = false;
   private holderRoute: HarnessEvent["credential_route"]; // as the capsule's `started` was stamped
   private holderLimit: LimitEvidenceState | null = null;
-  private readonly triedProfiles: Set<string>;
+  private readonly triedProfiles = new Set<string>();
+  private readonly inheritedRefusals: ReadonlySet<string>;
   private sameAccountTries = 0;
   private lastCause: ResumableCause | null = null;
   private limit: LimitEvidenceState | null = null;
@@ -91,7 +92,7 @@ export class InRunContinuity {
     this.capsule = readSessionCapsule(deps.attemptDir);
     this.holderRoute = deps.seed?.holderRoute;
     this.acted = deps.seed?.acted === true;
-    this.triedProfiles = new Set(deps.route?.refusedLogins);
+    this.inheritedRefusals = new Set(deps.route?.refusedLogins);
     this.pending = deps.seed?.continued ?? null;
     this.sessionMemory =
       this.pending?.carrier === "fresh" && !this.pending.freshAfterMove
@@ -510,6 +511,7 @@ export class InRunContinuity {
         triedProfiles: this.triedProfiles,
         limitedProfiles: (facts.telemetry.limitedProfiles ??= new Set()),
       },
+      refusedLogins: this.inheritedRefusals,
       limit: this.limit,
       poolEvidence: this.poolEvidence,
       forceEligible,

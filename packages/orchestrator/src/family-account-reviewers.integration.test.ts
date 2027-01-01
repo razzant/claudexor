@@ -156,7 +156,7 @@ function reviewer(
         harness_id: "carrier",
         availability: out ? "unavailable" : "available",
         verification: out ? "failed" : "passed",
-        verification_source: "local_store",
+        verification_source: out ? "vendor" : "local_store",
         ...(out ? { detail: "not signed in" } : {}),
         last_verified_at: new Date().toISOString(),
       };
@@ -621,6 +621,7 @@ describe("explicit diff review: a known exhausted family pool (H3)", () => {
       await expect(run).rejects.toMatchObject({
         code: "credential_pool_exhausted",
         resetsAt: reset,
+        message: expect.stringContaining('"b" needs sign-in'),
       });
       expect(seat.sent).toEqual([]);
       expect(other.sent).toEqual([]);

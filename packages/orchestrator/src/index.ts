@@ -40,7 +40,14 @@ export {
 } from "./account-resolution.js";
 export * from "./credential-execution.js";
 export * from "./account-evidence.js";
-export { heldAccountsText, profileQuotaBlock } from "./credential-cooldown.js";
+export {
+  heldAccountsText,
+  orderedSignInAccounts,
+  profileQuotaBlock,
+  signInAccountsText,
+  type HeldAccount,
+  type SignInAccount,
+} from "./credential-cooldown.js";
 export { usageRefusalText } from "./quota-refusal-scope.js";
 export {
   limitSubjectRoute,

@@ -37,7 +37,7 @@ import {
 } from "./retained-envelopes.js";
 
 /** Synchronous `node:fs` calls made by any module of this test while counting. */
-const sync = vi.hoisted(() => ({ counting: false, calls: [] as string[] }));
+const sync = vi.hoisted(() => ({ counting: false, calls: [] as string[], locked: "" }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const patched: Record<string, unknown> = {};
@@ -45,6 +45,8 @@ vi.mock("node:fs", async (importOriginal) => {
     if (name.endsWith("Sync") && typeof value === "function")
       patched[name] = (...args: unknown[]) => {
         if (sync.counting) sync.calls.push(name);
+        if (name === "rmSync" && sync.locked && args[0] === sync.locked)
+          throw Object.assign(new Error("pointer locked"), { code: "EPERM" });
         return (value as (...callArgs: unknown[]) => unknown)(...args);
       };
   return { ...actual, ...patched, default: { ...actual, ...patched } };
@@ -248,6 +250,24 @@ describe("retained envelopes (A9 custody)", () => {
     // A live (adopted) envelope that finishes is disposed as before.
     await wsm.dispose(adopted);
     expect(existsSync(base)).toBe(false);
+  });
+
+  it("returns live custody when the stale predecessor pointer cannot be unlinked", async () => {
+    const runDir = temp("locked");
+    const { env } = await createKept(initRepo(), runDir);
+    const custody = retainForContinuation(env, { runId: "run-p", runDir }, "cancelled");
+    const successor = { runId: "run-s", runDir: temp("successor") };
+    sync.locked = join(runDir, RETAINED_ENVELOPE_POINTER);
+    try {
+      const adopted = adoptRetainedEnvelope(custody, successor);
+      expect(existsSync(sync.locked)).toBe(true);
+      expect(retainedEnvelopeOfRun(runDir, "run-p", { strict: true })).toBeNull();
+      retainForContinuation(adopted, successor, "cancelled");
+      expect(retainedEnvelopeOfRun(successor.runDir, successor.runId)?.envelope.id).toBe(env.id);
+      expect(readFileSync(join(adopted.worktree_path, "a.txt"), "utf8")).toBe("edited\n");
+    } finally {
+      sync.locked = "";
+    }
   });
 
   it("releases a kept envelope and its run pointer on disposition", async () => {

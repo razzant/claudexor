@@ -2,28 +2,16 @@
  * The daemon's durable run-scope index (`daemon/run-scopes.json`) records
  * live captures and identifies processes to settle after a crash.
  *
- * One entry per run, and per thread turn's worktree preparation (which has no
- * run: `thread-preparation:<jobId>`): the marker, the id, the daemon identity that opened
- * it (measured birth — a stale "running" row of a dead generation is never a
- * live owner), the run's recorded descendants `(pid, pgid, birth)` and the
- * birth floor of its scope. Written BEFORE the first launch; an entry is
- * retired only after a verified settlement (every census source succeeded,
- * nothing survived or stayed unreadable) and is otherwise kept as
- * `unresolved` with its outcome. Daemon start settles or discloses every
- * entry whose owner is not provably live BEFORE the workspace sweep, and never
- * touches a grammar-shaped marker that is not in this index (the embedding
- * host carries its own installation marker). Cooperative shutdown never
- * erases the file: unresolved entries are the next start's duty. While this
- * daemon stays live, its finished runs' unresolved entries get separately bounded
- * later attempts. Compact, coalesced writes still wait for each change's publication.
- *
- * Each 2 s pids tick takes one async snapshot and records descendants by
- * PPID while the chain is intact, even across a shell's setsid.
+ * Open before launch; publish durable ownership and capture descendants
+ * on the daemon pids tick. Retain unresolved rows across shutdown. See
+ * docs/ARCHITECTURE.md, Run process scope, for retirement and host limits.
  */
 import { join } from "node:path";
 import {
   compareProcessBirth,
   compareProcessIdentity,
+  WINDOWS_JOB_UNCONFIRMED,
+  pendingWindowsJobs,
   createProcessTableReader,
   createScopeCensusReader,
   defaultAsyncProcessIdentityReader,
@@ -41,6 +29,7 @@ import {
   type ProcessTableReader,
   type ScopeReapOutcome,
 } from "@claudexor/core";
+import { WINDOWS_JOB_DESCENDANTS_STOPPED_REASON } from "@claudexor/schema";
 import type { RunScopeCustodian } from "@claudexor/orchestrator";
 import {
   earlierBirth,
@@ -64,6 +53,10 @@ import { nameFolder, recheckRows, type PlaceUnrecorded } from "./run-scope-reche
 import { LateScopeSettlement, type LaterSettlementListener } from "./run-scope-late-settlement.js";
 import { daemonDir, logPath } from "@claudexor/daemon";
 import { logLine } from "./log-line.js";
+import { ScopeSeeds } from "./run-scope-seeds.js";
+import { WindowsJobScopeBridge } from "./windows-job-reuse.js";
+import { threadPreparationScope } from "./thread-preparation-scope.js";
+import type { WindowsJobSweepCheck } from "./orphan-sweeper.js";
 
 export const RUN_SCOPE_INDEX_FILE = "run-scopes.json";
 
@@ -84,6 +77,8 @@ export interface DaemonRunScopeIndexOptions {
   now?: () => string;
   /** Later bounded attempts for finished runs this daemon owns (#613); the daemon index sets it. */
   laterAttempts?: boolean;
+  /** Production Windows daemon only. No Job is inferred from an inherited marker. */
+  windowsJobs?: string;
 }
 
 export class DaemonRunScopeIndex implements RunScopeCustodian {
@@ -100,17 +95,14 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   private readonly reap: ScopeReap;
   private readonly roots: () => ReadonlyArray<LiveChildProcess>;
   private readonly deadlineMs: number;
-  /** In-flight seed refinements per marker (a settle waits only for its own run's). */
-  private readonly seeding = new Map<string, Set<Promise<void>>>();
-  /** Markers whose settlement stopped waiting while refinements were still pending. */
-  private readonly expiredSeeds = new Set<string>();
+  private readonly seeds = new ScopeSeeds();
   /** Registrations whose own group was proven empty (in memory): a late seed adds nothing. */
   private readonly emptied = new WeakSet<LiveChildProcess>();
   /** Per capture pass in flight: the groups proven empty since its snapshot began. */
   private readonly capturePasses = new Set<Set<number>>();
   private unsubscribe: (() => void) | null = null;
-  /** False where the host's processes cannot be looked through (Windows): no folder is recorded. */
-  readonly checksFolders = createScopeCensusReader() !== null;
+  readonly checksFolders: boolean;
+  private readonly winJobs?: WindowsJobScopeBridge;
   /** Observers of rows retired once settled (run-deadline/1 keeps them in the run's record). */
   private readonly retiredListeners = new Set<(entry: RunScopeEntry) => void>();
   /** Set when the index file had to be preserved aside; surfaced as a startup action. */
@@ -119,6 +111,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   private readonly now: () => string;
 
   constructor(private readonly options: DaemonRunScopeIndexOptions) {
+    this.checksFolders = !!options.windowsJobs || createScopeCensusReader() !== null;
     this.identity = options.identity ?? defaultAsyncProcessIdentityReader;
     this.table =
       options.table ?? (process.platform === "win32" ? null : createProcessTableReader());
@@ -133,6 +126,18 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       this.log,
     );
     this.owner = new RunScopeOwner(this.identity, () => this.load(), options.owner);
+    if (options.windowsJobs)
+      this.winJobs = new WindowsJobScopeBridge(options.windowsJobs, {
+        load: () => this.load(),
+        remove: (marker) => {
+          this.entries = this.load().filter((item) => item.marker !== marker);
+        },
+        own: (entry) => this.owner.own(entry),
+        owner: () => this.owner.self(),
+        now: this.now,
+        publish: this.persistQuietly,
+        log: this.log,
+      });
     this.late = new LateScopeSettlement({
       entries: () => this.load(),
       owner: () => this.owner.self(),
@@ -195,17 +200,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     await this.publisher.close();
   }
 
-  /**
-   * A root that closed by itself left its own group proven empty (the registry's
-   * ESRCH probe): that group stops being a membership basis for this engine and
-   * for a host of any age reading the file, so the basis is REMOVED, not flagged.
-   * Only THIS registration's row (pid, group, spawn-time leader identity) goes; a
-   * later one under the same numbers, or a row with no measured identity, stays.
-   * Captured rows naming the group keep pid and birth and lose the group
-   * (`NO_GROUP_BASIS`); an older snapshot's pass may add such rows, never the
-   * group. The index holds the bases in force, not a history. Changed in memory
-   * at once (before anything is awaited); resolves once persisted.
-   */
+  /** Remove an emptied root group basis from this entry and in-flight captures. */
   async retireRootGroup(child: LiveChildProcess): Promise<void> {
     this.emptied.add(child);
     const entry = this.load().find((item) => item.marker === child.scopeMarker);
@@ -225,28 +220,13 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     await this.persistQuietly(`emptied group of ${child.pid}`);
   }
 
-  /**
-   * Record a freshly spawned harness root's own process group (pgid, leader
-   * pid, leader birth) and the scope floor BEFORE any capture tick, so a root
-   * that exits within milliseconds still leaves its group on record and a
-   * same-group leftover (a platform binary started with `&` by that shell) is
-   * ended at the barrier. The root's measured identity is checked against the
-   * registry's spawn-time handle first; a pid that no longer is that process
-   * seeds nothing. Resolves once the seed is persisted (or found impossible).
-   */
+  /** Seed a freshly spawned harness root's process group before any capture tick. */
   seedRoot(child: LiveChildProcess): Promise<void> {
     const job = (async () => {
       try {
         if (!child.scopeMarker || this.emptied.has(child)) return;
         const entry = this.load().find((item) => item.marker === child.scopeMarker);
         if (!entry || entry.state !== "open") return;
-        // SYNCHRONOUS seed from the registry handle (fix round 2 item 10): the
-        // group id and the leader's measured identity are known the moment
-        // the root is registered, so a root that exits within milliseconds
-        // still leaves its group on record; the floor is `opened_at` until a
-        // birth is known.
-        // This registration's row: the same pid AND leader identity (a row from an
-        // older engine has none). A later root under a reused pid gets its own row.
         const group: RunScopeRootGroup = entry.root_groups.find(
           (g) =>
             g.leader_pid === child.pid &&
@@ -271,7 +251,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
         // group was proven empty is gone, and a late read never brings it back.
         const marker = child.scopeMarker;
         const waited = (): boolean =>
-          !this.expiredSeeds.has(marker) &&
+          this.seeds.waiting(marker) &&
           !this.emptied.has(child) &&
           entry.root_groups.includes(group);
         if (!waited() || !(await this.rootStillSame(child)) || !waited()) return;
@@ -292,19 +272,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
         );
       }
     })();
-    if (child.scopeMarker) {
-      const marker = child.scopeMarker;
-      const jobs = this.seeding.get(marker) ?? new Set<Promise<void>>();
-      jobs.add(job);
-      this.seeding.set(marker, jobs);
-      void job.finally(() => {
-        jobs.delete(job);
-        if (jobs.size === 0 && this.seeding.get(marker) === jobs) {
-          this.seeding.delete(marker);
-          this.expiredSeeds.delete(marker);
-        }
-      });
-    }
+    this.seeds.track(child.scopeMarker, job);
     return job;
   }
 
@@ -321,33 +289,6 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       return false;
     }
   };
-
-  /**
-   * Awaited by settle so THIS run's seed refinement in flight (the optional
-   * birth/identity read that follows the synchronous group record) is never
-   * raced by the reap — for at most the budget remainder: a refinement hung
-   * on a `ps -p` or identity read (bounded by their own longer timeouts) must
-   * not extend the cancel path, and the reap then runs on what is recorded;
-   * a refinement still pending then starts no read and records nothing more.
-   * Another run's seeds are never awaited (Astra R3).
-   */
-  private async seedsSettled(marker: string, deadlineMs: number): Promise<void> {
-    const jobs = this.seeding.get(marker);
-    if (!jobs || jobs.size === 0) return;
-    let timer: NodeJS.Timeout | undefined;
-    const expiry = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, deadlineMs);
-      timer.unref?.();
-    });
-    try {
-      await Promise.race([Promise.allSettled([...jobs]), expiry]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    // Settlement waits no longer: what of this run still refines is cut off
-    // (`seeding` keeps a marker only while one of its refinements is pending).
-    if (this.seeding.has(marker)) this.expiredSeeds.add(marker);
-  }
 
   /** The registry handle's measured leader identity still owns the pid. */
   private async rootStillSame(child: LiveChildProcess): Promise<boolean> {
@@ -366,6 +307,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   ): Promise<{ marker: string }> {
     const marker = mintRunScopeMarker();
     const owner = await this.owner.self();
+    if (this.winJobs) await this.winJobs.open(marker);
     const entry = this.owner.own({
       marker,
       run_id: runId,
@@ -377,15 +319,14 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       captured: [],
     });
     this.load().push(entry);
-    // Durable BEFORE the first launch. A persistence failure degrades to
-    // in-process custody for this run (the barrier still reaps) and is
-    // disclosed in the daemon log; it never fails the run.
+    // Only ordinary POSIX runs can degrade to in-process custody.
     try {
       await this.persist();
     } catch (error) {
       // A preparation scope promises its record before its first spawn: without
       // it, nothing is spawned (the entry is withdrawn and the refusal thrown).
-      if (options.requireDurable) {
+      if (options.requireDurable || this.winJobs) {
+        await this.winJobs?.abortOpen(marker);
         this.entries = this.load().filter((item) => item.marker !== marker);
         throw error;
       }
@@ -399,13 +340,13 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   }
 
   async settle(runId: string, marker: string): Promise<ScopeReapOutcome> {
-    // ONE absolute settlement budget starts HERE, when the custodian enters
-    // settlement for this run: this run's own seed refinement wait consumes
-    // part of it and the reap gets the remainder (every census, identity and
-    // table read and every signal race it; expiry is disclosed by the reap as
-    // `incomplete`). Other runs' seeds are never awaited.
+    // One deadline for this run's Jobs, seed refinements, then census and
+    // signals. Never wait for another run's seeds.
     const started = Date.now();
-    await this.seedsSettled(marker, this.deadlineMs);
+    const { empty: jobsEmpty, pruned } = this.winJobs
+      ? await this.winJobs.settle(marker, this.deadlineMs)
+      : { empty: true, pruned: false };
+    await this.seeds.wait(marker, Math.max(0, this.deadlineMs - (Date.now() - started)));
     const entry = this.load().find((item) => item.marker === marker);
     const options = {
       deadlineMs: Math.max(0, this.deadlineMs - (Date.now() - started)),
@@ -414,8 +355,20 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     const outcome = await (entry
       ? reapRow(entry, this.reap, options)
       : this.reap({ marker, ...options }));
+    if (pruned) outcome.prunedDescendants = true;
+    if (pruned && jobsEmpty) {
+      outcome.completenessReason = WINDOWS_JOB_DESCENDANTS_STOPPED_REASON;
+    } else if (!jobsEmpty) {
+      outcome.incomplete = true;
+      outcome.settled = false;
+      outcome.completeness = "not_provable";
+      outcome.completenessReason = WINDOWS_JOB_UNCONFIRMED;
+    }
     if (entry) {
-      this.log(this.retireOrKeep(entry, outcome));
+      if (!jobsEmpty) {
+        entry.state = "unresolved";
+        this.log(`Windows Job termination not confirmed for ${runId}`);
+      } else this.log(this.retireOrKeep(entry, outcome));
       try {
         await this.persist();
       } catch (error) {
@@ -505,27 +458,31 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     await this.persistQuietly("capture");
   }
 
-  /**
-   * Daemon start: settle or disclose every entry whose owner is not provably
-   * live (its recorded daemon identity no longer matches a live process; an
-   * unreadable or unrecorded owner is not proof of life either — a root
-   * authority lease admits one daemon per root, so a previous generation's
-   * run cannot still be running). Markers absent from the index are never
-   * touched (`run-scope-start.ts`). Returns the disclosed actions for the
-   * startup diagnostics.
-   */
+  /** Under root authority, settle or disclose indexed scopes without a
+   * provably live owner. Outstanding Windows tickets outlive the daemon
+   * and even the index; they still hold their workspaces. */
   async settleDeadOwners(): Promise<string[]> {
     const actions: string[] = [];
     const entries = this.load();
     if (this.unreadableNotice) actions.push(this.unreadableNotice);
     if (entries.length === 0) return actions;
+    const pending = this.options.windowsJobs
+      ? await pendingWindowsJobs(this.options.windowsJobs)
+      : new Set<string>();
+    if (pending.size)
+      actions.push(
+        `Windows Job cleanup pending for ${pending.size} scope(s); their workspaces are held`,
+      );
     actions.push(
-      ...(await settleRowsAtStart([...entries], {
-        ownerLive: this.owner.liveness(),
-        reap: keepingProven(this.reap, () => this.load(), this.persistQuietly),
-        table: this.table,
-        record: (entry, outcome) => this.retireOrKeep(entry, outcome),
-      })),
+      ...(await settleRowsAtStart(
+        entries.filter((entry) => !pending.has(entry.marker)),
+        {
+          ownerLive: this.owner.liveness(),
+          reap: keepingProven(this.reap, () => this.load(), this.persistQuietly),
+          table: this.table,
+          record: (entry, outcome) => this.retireOrKeep(entry, outcome),
+        },
+      )),
     );
     try {
       await this.persist();
@@ -540,11 +497,43 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Record a folder that the run works in and a later start may be given. */
   recordFolder(marker: string, folder: string): Promise<void> | undefined {
     const entry = this.checksFolders && this.load().find((item) => item.marker === marker);
-    return entry ? nameFolder(entry, folder, this.persistQuietly) : undefined;
+    if (this.winJobs && (!entry || entry.state !== "open"))
+      return Promise.reject(new Error("No open Windows Job scope for workspace placement"));
+    return entry ? nameFolder(entry, folder, this.persistQuietly, !!this.winJobs) : undefined;
+  }
+
+  /** Windows only: record every execution root and envelope folder before commands run. */
+  recordWindowsFolder(marker: string, folder: string): Promise<void> | undefined {
+    return this.winJobs ? this.recordFolder(marker, folder) : undefined;
+  }
+
+  /** Windows only: recheck and record an uninitialized root before auto-init mutates it. */
+  async beforeAutoInit(marker: string, folder: string, signal?: AbortSignal): Promise<void> {
+    if (!this.winJobs) return;
+    await this.winJobs.recheck(folder, signal ?? new AbortController().signal);
+    await this.recordFolder(marker, folder);
+  }
+
+  async recoverJobTickets(): Promise<void> {
+    await this.winJobs?.recover(this.log);
+  }
+  async hasPendingWindowsJobs(): Promise<boolean | undefined> {
+    return this.winJobs?.pendingOutsideActive();
+  }
+  async windowsJobCheck(): Promise<WindowsJobSweepCheck | undefined> {
+    if (!this.winJobs) return undefined;
+    return {
+      ...(await this.winJobs.sweepCheck()),
+      runComparison: threadPreparationScope(this, "orphan-recovery").runCleanup,
+    };
+  }
+  windowsJobsDir(): string | undefined {
+    return this.winJobs?.directory;
   }
 
   /** Another agent is about to get `folder`: end what a dead daemon's runs left in it. */
   recheckFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
+    if (this.winJobs) return this.winJobs.recheck(folder, signal);
     const work = recheckRows(this.owner.earlier(), folder, {
       signal,
       deadlineMs: this.deadlineMs,
@@ -591,6 +580,7 @@ let shared: DaemonRunScopeIndex | null = null;
 export function daemonRunScopeIndex(): DaemonRunScopeIndex {
   shared ??= new DaemonRunScopeIndex({
     path: join(daemonDir(), RUN_SCOPE_INDEX_FILE),
+    ...(process.platform === "win32" ? { windowsJobs: join(daemonDir(), "windows-jobs") } : {}),
     log: (message) => logLine(logPath(), message),
     laterAttempts: true,
   });

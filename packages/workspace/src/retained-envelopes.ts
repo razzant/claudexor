@@ -4,9 +4,8 @@
  * release (discard, apply, or the successor finishing). The custody record in
  * the envelope base is the authority (`envelope-custody.ts`); the run-dir
  * pointer is only its address, so an absent or stale pointer reads as
- * "nothing retained". Only the destructive owners (file GC, command pruning,
- * explicit discard) read strictly: an unreadable or invalid pointer or custody
- * record is reported to them, never read as nothing retained.
+ * "nothing retained". Adoption and destructive owners read strictly:
+ * unreadable or invalid records cannot prove there is nothing to keep.
  */
 import {
   existsSync,
@@ -31,7 +30,6 @@ import {
   envelopeBaseOf,
   envelopeTreeChanged,
   liveEnvelopeCustody,
-  readEnvelopeCustody,
   readEnvelopeCustodyStrict,
   releaseEnvelopeCustody,
   retainEnvelopeCustody,
@@ -105,15 +103,37 @@ export function retainedEnvelopeBase(runDir: string, attemptId?: string): string
   }
 }
 
-/** The envelope `runId` holds in retained custody, or null. */
-export function retainedEnvelopeOfRun(runDir: string, runId: string): EnvelopeCustody | null {
-  const base = retainedEnvelopeBase(runDir);
-  const custody = base === null ? null : readEnvelopeCustody(base);
-  return custody?.state === "retained" &&
-    custody.holder_run_id === runId &&
-    custody.continuation_eligible !== false
-    ? custody
-    : null;
+/** Only projections may treat a failed lookup as an unavailable result. */
+export function retainedEnvelopeOfRun(
+  runDir: string,
+  runId: string,
+  options: { strict?: boolean } = {},
+): EnvelopeCustody | null {
+  try {
+    const base = pointerBaseStrict(runDir);
+    const custody = base === null ? null : readEnvelopeCustodyStrict(base);
+    return custody?.state === "retained" &&
+      custody.holder_run_id === runId &&
+      custody.continuation_eligible !== false
+      ? custody
+      : null;
+  } catch (error) {
+    if (options.strict) throw error;
+    return null;
+  }
+}
+
+/** True only when `base` already holds valid `retained` continuation custody at
+ * its own canonical location AND its holder run's pointer already exists, parses
+ * strictly, and addresses this exact base. Throws if custody or an existing
+ * pointer is unreadable or corrupt; never mutates anything. */
+export function hasVerifiedRetainedPointer(base: string): boolean {
+  const custody = readEnvelopeCustodyStrict(base);
+  if (!custody || custody.state !== "retained" || custody.continuation_eligible === false)
+    return false;
+  if (!samePlace(envelopeBaseOf(custody.envelope), base)) return false;
+  const pointed = pointerBaseStrict(custody.holder_run_dir);
+  return pointed !== null && samePlace(pointed, base);
 }
 
 /** Keep `env` for continuation under `holder` (custody first, then the
@@ -180,14 +200,8 @@ export function retainedInspectionEnvelopes(runDir: string, runId: string): Enve
  * read as nothing held; an unreadable or invalid pointer or custody record
  * throws, so the caller holds and reports instead of reading it as released. */
 export function retainedSourcesOfRun(runDir: string, runId: string): EnvelopeCustody[] {
-  const base = pointerBaseStrict(runDir);
-  const custody = base === null ? null : readEnvelopeCustodyStrict(base);
-  const singleton =
-    custody?.state === "retained" &&
-    custody.holder_run_id === runId &&
-    custody.continuation_eligible !== false
-      ? [custody]
-      : [];
+  const custody = retainedEnvelopeOfRun(runDir, runId, { strict: true });
+  const singleton = custody ? [custody] : [];
   const found = new Map<string, EnvelopeCustody>(
     [...singleton, ...retainedInspectionEnvelopes(runDir, runId)].map((source) => [
       source.envelope.id,
@@ -242,7 +256,12 @@ export function adoptRetainedEnvelope(
     }) + "\n",
   );
   writeEnvelopeCustody(base, liveEnvelopeCustody(env, successor));
-  dropPointer(custody);
+  try {
+    dropPointer(custody);
+  } catch {
+    // The old address is already stale by holder id. Return the live copy
+    // to its new owner so it can settle it even when unlink was refused.
+  }
   return env;
 }
 
@@ -280,7 +299,10 @@ export async function releaseRetainedEnvelope(
  * orphan the sweeper disposes as before. What cannot be read or compared throws:
  * the sweeper keeps it and asks again at the next start.
  */
-export async function recoverOrphanCustody(base: string): Promise<"kept" | "retained" | null> {
+export async function recoverOrphanCustody(
+  base: string,
+  compare: typeof envelopeTreeChanged = envelopeTreeChanged,
+): Promise<"kept" | "retained" | null> {
   // Strict: a record that cannot be read may name the only copy, and `null` disposes.
   const custody = readEnvelopeCustodyStrict(base);
   if (!custody) return null;
@@ -300,7 +322,7 @@ export async function recoverOrphanCustody(base: string): Promise<"kept" | "reta
   if (!present(custody.holder_run_dir)) return null;
   const session = holderSession(custody.holder_run_dir);
   if (!session.found) {
-    const changed = await envelopeTreeChanged(custody.envelope);
+    const changed = await compare(custody.envelope);
     // A clone borrows its objects from the project: with that disk away Git cannot
     // answer, and a tree nobody could compare may hold the run's only edits.
     if (changed === null && present(custody.envelope.worktree_path))

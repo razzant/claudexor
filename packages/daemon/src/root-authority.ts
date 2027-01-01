@@ -34,36 +34,37 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import type { ProcessIdentityReader } from "@claudexor/core";
 import { compareRuntimeSemver, isRuntimeSemver } from "@claudexor/util";
+import {
+  ROOT_AUTHORITY_EPOCH,
+  ROOT_AUTHORITY_SCHEMA_VERSION,
+  readRootAuthority,
+  type RootAuthorityRecord,
+} from "./root-authority-reader.js";
+export {
+  ROOT_AUTHORITY_EPOCH,
+  ROOT_AUTHORITY_SCHEMA_VERSION,
+  readRootAuthority,
+  type RootAuthorityRecord,
+  type RootAuthorityStatus,
+} from "./root-authority-reader.js";
 import { canonicalDefaultSocketPath } from "./token.js";
+import { WindowsWriterLock } from "./windows-writer-lock.js";
 import {
   acquireDaemonWriterLease,
   inspectDaemonWriterLease,
   resolveWriterLeaseFilesystem,
+  sameDaemonLeaseOwnerRecord,
   writerLeaseAnchorPath,
+  writerLeasePath,
   ROOT_AUTHORITY_MARKER_FILE,
   type DaemonLeaseOwner,
   type DaemonWriterLease,
   type DaemonWriterLeaseDependencies,
   type DaemonWriterLeaseFilesystem,
 } from "./writer-lease.js";
-
-export const ROOT_AUTHORITY_SCHEMA_VERSION = 2;
-/** First fixed writer-protocol epoch. Pre-fix runtimes have no epoch at all;
- * a record with a lower OR higher epoch than this build supports is refused. */
-export const ROOT_AUTHORITY_EPOCH = 2;
-
-export interface RootAuthorityRecord {
-  schemaVersion: typeof ROOT_AUTHORITY_SCHEMA_VERSION;
-  epoch: number;
-  /** `vacant` until some fixed runtime proved it could serve this root;
-   * `served` afterwards (with `floor` recording that runtime's version). */
-  state: "vacant" | "served";
-  /** Semantic version of the last fixed runtime that proved it could serve. */
-  floor?: string;
-}
 
 export type RootAuthorityRefusalCode =
   | "root_authority_unreadable"
@@ -79,78 +80,6 @@ function rootAuthorityRefusal(
   return Object.assign(new Error(message), { code, status: 409 });
 }
 
-export type RootAuthorityStatus =
-  | { status: "absent"; markerPath: string }
-  | { status: "valid"; markerPath: string; record: RootAuthorityRecord }
-  | { status: "invalid"; markerPath: string; reason: string };
-
-function parseRootAuthorityRecord(raw: string): RootAuthorityRecord | string {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return "marker is not valid JSON";
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return "marker is not a JSON object";
-  }
-  const record = value as Record<string, unknown>;
-  if (record.schemaVersion !== ROOT_AUTHORITY_SCHEMA_VERSION) {
-    return `marker schemaVersion is not ${ROOT_AUTHORITY_SCHEMA_VERSION}`;
-  }
-  if (!Number.isSafeInteger(record.epoch) || (record.epoch as number) <= 0) {
-    return "marker epoch is not a positive integer";
-  }
-  if (record.state !== "vacant" && record.state !== "served") {
-    return "marker state is not vacant/served";
-  }
-  if (record.floor !== undefined && !isRuntimeSemver(record.floor)) {
-    return "marker floor is not an x.y.z semver";
-  }
-  return {
-    schemaVersion: ROOT_AUTHORITY_SCHEMA_VERSION,
-    epoch: record.epoch as number,
-    state: record.state,
-    ...(record.floor !== undefined ? { floor: record.floor as string } : {}),
-  };
-}
-
-/** Fail-closed barrier read: only a physically missing marker is `absent`.
- * C9c: the marker is validated like the startup-diagnostics target — a
- * symlink, a multi-linked file, a foreign uid, or group/other-accessible
- * permissions cannot carry root authority. */
-export function readRootAuthority(anchorPath: string): RootAuthorityStatus {
-  const markerPath = join(anchorPath, ROOT_AUTHORITY_MARKER_FILE);
-  let raw: string;
-  try {
-    const stat = lstatSync(markerPath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      return { status: "invalid", markerPath, reason: "marker is not a regular file" };
-    }
-    if (stat.nlink !== 1) {
-      return { status: "invalid", markerPath, reason: "marker is not singly linked" };
-    }
-    if (process.platform !== "win32") {
-      const uid = process.getuid?.();
-      if (uid !== undefined && stat.uid !== uid) {
-        return { status: "invalid", markerPath, reason: "marker has a foreign uid" };
-      }
-      if ((stat.mode & 0o077) !== 0) {
-        return { status: "invalid", markerPath, reason: "marker permissions are not private" };
-      }
-    }
-    raw = readFileSync(markerPath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { status: "absent", markerPath };
-    }
-    return { status: "invalid", markerPath, reason: "marker is unreadable" };
-  }
-  const record = parseRootAuthorityRecord(raw);
-  if (typeof record === "string") return { status: "invalid", markerPath, reason: record };
-  return { status: "valid", markerPath, record };
-}
-
 /** D2 admission: refuse foreign epochs and strictly lower semantic versions. */
 export function assertRootAuthorityAdmits(record: RootAuthorityRecord, version: string): void {
   if (record.epoch !== ROOT_AUTHORITY_EPOCH) {
@@ -159,6 +88,18 @@ export function assertRootAuthorityAdmits(record: RootAuthorityRecord, version: 
       record.epoch < ROOT_AUTHORITY_EPOCH
         ? `root authority epoch ${record.epoch} predates the supported writer epoch ${ROOT_AUTHORITY_EPOCH}`
         : `root authority epoch ${record.epoch} is newer than the supported writer epoch ${ROOT_AUTHORITY_EPOCH}`,
+    );
+  }
+  if (record.state === "served" && record.floor === undefined) {
+    throw rootAuthorityRefusal(
+      "root_authority_unreadable",
+      "root authority barrier is marked served without a recorded floor",
+    );
+  }
+  if (record.state === "vacant" && record.floor !== undefined) {
+    throw rootAuthorityRefusal(
+      "root_authority_unreadable",
+      `root authority barrier is marked vacant with unexpected floor ${record.floor}`,
     );
   }
   if (record.floor === undefined) return;
@@ -182,7 +123,7 @@ export function assertRootAuthorityAdmits(record: RootAuthorityRecord, version: 
 function writeRootAuthorityRecord(anchorPath: string, record: RootAuthorityRecord): void {
   const markerPath = join(anchorPath, ROOT_AUTHORITY_MARKER_FILE);
   const temp = join(anchorPath, `.${ROOT_AUTHORITY_MARKER_FILE}.${process.pid}-${randomUUID()}`);
-  writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: "wx" });
+  writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: "wx", flush: true });
   try {
     renameSync(temp, markerPath);
   } catch (error) {
@@ -303,8 +244,9 @@ function migrateStaleFlatGenerationInPlace(
   anchorPath: string,
   canonical: string,
   deps: DaemonWriterLeaseDependencies,
+  guard?: WindowsWriterLock,
 ): void {
-  const status = inspectDaemonWriterLease(canonical, deps);
+  const status = inspectDaemonWriterLease(canonical, deps, guard);
   if (status.path !== anchorPath) return; // a barrier already resolved the nested slot
   const fs = resolveWriterLeaseFilesystem(deps);
   try {
@@ -362,12 +304,32 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
   }
   const canonical = input.canonicalSocketPath ?? canonicalDefaultSocketPath();
   const anchorPath = writerLeaseAnchorPath(canonical);
+  const guard = WindowsWriterLock.take(anchorPath, () =>
+    Object.assign(new Error(`another claudexor daemon owns ${writerLeasePath(canonical)}`), {
+      code: "daemon_writer_busy",
+      status: 409,
+    }),
+  );
+  try {
+    return claimRoot(input, canonical, anchorPath, guard);
+  } catch (error) {
+    guard?.release();
+    throw error;
+  }
+}
+
+function claimRoot(
+  input: AcquireRootAuthorityInput,
+  canonical: string,
+  anchorPath: string,
+  guard?: WindowsWriterLock,
+): RootAuthorityGrant {
   const effectiveDeps: DaemonWriterLeaseDependencies = {
     identity: input.identity,
     ...(input.deps ?? {}),
   };
   const acquireClaim = (socketPath: string): DaemonWriterLease =>
-    acquireDaemonWriterLease(socketPath, { identity: input.identity }, input.deps ?? {});
+    acquireDaemonWriterLease(socketPath, { identity: input.identity }, input.deps ?? {}, guard);
 
   const before = readRootAuthority(anchorPath);
   if (before.status === "invalid") {
@@ -376,10 +338,13 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
       `root authority barrier at ${before.markerPath} is unusable (${before.reason}); refusing to serve this data root`,
     );
   }
-  let record: RootAuthorityRecord | null = null;
   if (before.status === "valid") {
     assertRootAuthorityAdmits(before.record, input.version);
-    record = before.record;
+  } else if (lstatSync(join(anchorPath, "active.writer"), { throwIfNoEntry: false })) {
+    throw rootAuthorityRefusal(
+      "root_authority_unreadable",
+      `root authority marker at ${before.markerPath} is missing from an initialized barrier; refusing to serve this data root`,
+    );
   } else if (isMigrationSentinel(anchorPath)) {
     // A previous fixed candidate crashed between neutralizing the owner and
     // publishing the marker. The address stayed opaque throughout; finish the
@@ -389,7 +354,20 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
     // C4: a PROVEN-STALE flat generation migrates in place BEFORE any claim,
     // so the shared quarantine's rename-away/recreate absence window never
     // opens on the legacy-visible address.
-    migrateStaleFlatGenerationInPlace(anchorPath, canonical, effectiveDeps);
+    migrateStaleFlatGenerationInPlace(anchorPath, canonical, effectiveDeps, guard);
+    // Never expose a bare mkdir on a fresh Windows root. A competing old
+    // daemon wins or loses this directory rename; either way it sees a barrier.
+    if (guard && !lstatSync(anchorPath, { throwIfNoEntry: false })) {
+      const staging = join(dirname(anchorPath), `.install-${randomUUID()}`);
+      resolveWriterLeaseFilesystem(effectiveDeps).createLeaseDirectory(staging);
+      try {
+        completeBarrierInstallation(staging);
+        renameSync(staging, anchorPath);
+      } catch (error) {
+        rmSync(staging, { recursive: true, force: true });
+        throw error;
+      }
+    }
   }
 
   // Claim the canonical root address. With a barrier installed the lease
@@ -416,29 +394,43 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
     }
     rootClaim = acquireClaim(canonical);
   }
-  if (record === null) {
+  // An older binary can advance the floor between preflight and claim.
+  let record: RootAuthorityRecord;
+  let socketLease: DaemonWriterLease | null;
+  try {
     const installed = readRootAuthority(anchorPath);
     if (installed.status !== "valid") {
-      rootClaim.release();
       throw rootAuthorityRefusal(
         "root_authority_unreadable",
         `root authority barrier at ${anchorPath} did not settle after installation`,
       );
     }
-    try {
-      assertRootAuthorityAdmits(installed.record, input.version);
-    } catch (error) {
-      rootClaim.release();
-      throw error;
-    }
+    assertRootAuthorityAdmits(installed.record, input.version);
     record = installed.record;
+    // D4: a custom endpoint also needs its own socket-adjacent lease.
+    const sameEndpoint =
+      input.socketPath === canonical ||
+      (guard && relative(anchorPath, writerLeaseAnchorPath(input.socketPath)) === "");
+    socketLease = sameEndpoint ? null : acquireClaim(input.socketPath);
+  } catch (error) {
+    rootClaim.release();
+    throw error;
   }
-
-  // D4: a custom socket spelling still serves under the canonical root
-  // authority; its own socket-adjacent lease is claimed in addition.
-  const socketLease = input.socketPath === canonical ? null : acquireClaim(input.socketPath);
   const lease = socketLease ?? rootClaim;
   let released = false;
+  const readAdmittedBarrier = (): RootAuthorityRecord => {
+    const current = readRootAuthority(anchorPath);
+    if (current.status !== "valid") {
+      throw rootAuthorityRefusal(
+        "root_authority_unreadable",
+        current.status === "absent"
+          ? `root authority marker at ${current.markerPath} disappeared; refusing to recreate it during floor advancement`
+          : `root authority marker at ${current.markerPath} is unusable (${current.reason}); refusing to overwrite it during floor advancement`,
+      );
+    }
+    assertRootAuthorityAdmits(current.record, input.version);
+    return current.record;
+  };
   return {
     lease,
     record,
@@ -447,42 +439,37 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
       // C9a generation fence: only the LIVE writer of the root address may
       // promote the floor. A released grant, or one superseded by a newer
       // generation, refuses instead of clobbering the successor's authority.
-      if (released) {
+      if (released || (guard && !guard.covers(anchorPath))) {
         throw rootAuthorityRefusal(
           "root_authority_grant_stale",
           "root authority grant was released; refusing to advance the serving floor",
         );
       }
-      // C9a: missing/corrupt current state is a typed refusal, never a
-      // silent rewrite — the barrier record is authority evidence. Checked
-      // BEFORE the lease fence: a vanished marker also breaks the nested
-      // address resolution, and the honest cause is the marker itself.
-      const current = readRootAuthority(anchorPath);
-      if (current.status !== "valid") {
-        throw rootAuthorityRefusal(
-          "root_authority_unreadable",
-          current.status === "absent"
-            ? `root authority marker at ${current.markerPath} disappeared; refusing to recreate it during floor advancement`
-            : `root authority marker at ${current.markerPath} is unusable (${current.reason}); refusing to overwrite it during floor advancement`,
-        );
-      }
-      const claim = inspectDaemonWriterLease(canonical, effectiveDeps);
+      // C9a: missing/corrupt/inconsistent/foreign state is a typed refusal,
+      // never a silent rewrite — checked BEFORE the lease fence and AGAIN after
+      // classification so a slow Windows birth read never overwrites a barrier
+      // that became damaged or foreign meanwhile.
+      readAdmittedBarrier();
+      const claim = inspectDaemonWriterLease(canonical, effectiveDeps, guard);
       if (
         claim.status !== "owned" ||
         claim.path !== rootClaim.path ||
-        claim.owner.pid !== rootClaim.owner.pid ||
-        claim.owner.token !== rootClaim.owner.token
+        (guard
+          ? claim.capability.status === "proven_stale" ||
+            !sameDaemonLeaseOwnerRecord(claim.owner, rootClaim.owner)
+          : claim.owner.pid !== rootClaim.owner.pid || claim.owner.token !== rootClaim.owner.token)
       ) {
         throw rootAuthorityRefusal(
           "root_authority_grant_stale",
           `root authority grant is no longer the live writer of ${rootClaim.path}; refusing to advance the serving floor`,
         );
       }
+      const currentRecord = readAdmittedBarrier();
       // Monotonic floor: input.version is a proven semver (C9b admission).
       const floor =
-        current.record.floor !== undefined &&
-        compareRuntimeSemver(current.record.floor, input.version) >= 0
-          ? current.record.floor
+        currentRecord.floor !== undefined &&
+        compareRuntimeSemver(currentRecord.floor, input.version) >= 0
+          ? currentRecord.floor
           : input.version;
       const next: RootAuthorityRecord = {
         schemaVersion: ROOT_AUTHORITY_SCHEMA_VERSION,
@@ -496,8 +483,15 @@ export function acquireRootAuthority(input: AcquireRootAuthorityInput): RootAuth
     release: () => {
       if (released) return;
       released = true;
-      socketLease?.release();
-      rootClaim.release();
+      try {
+        socketLease?.release();
+      } finally {
+        try {
+          rootClaim.release();
+        } finally {
+          guard?.release();
+        }
+      }
     },
   };
 }

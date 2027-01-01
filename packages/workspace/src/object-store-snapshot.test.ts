@@ -107,7 +107,9 @@ function dirtyRepository(): string {
   git(repo, ["init", "-q", "-b", "main"]);
   put(repo, "tracked.txt", "committed\n");
   git(repo, ["add", "-A"]);
-  git(repo, ["commit", "-qm", "base"]);
+  // Finish fixture maintenance before userObjects inventories every file,
+  // including Git 2.55's transient objects/maintenance.lock (see #565).
+  git(repo, ["-c", "maintenance.autoDetach=false", "commit", "-qm", "base"]);
   put(repo, "tracked.txt", "edited\n");
   put(repo, "untracked.txt", "only on disk\n");
   return repo;
@@ -146,7 +148,7 @@ describe("a snapshot in the project store", () => {
     put(repo, ".gitignore", "*.log\n");
     put(repo, "gone.txt", "committed\n");
     git(repo, ["add", ".gitignore", "gone.txt"]);
-    git(repo, ["commit", "-qm", "more"]);
+    git(repo, ["-c", "maintenance.autoDetach=false", "commit", "-qm", "more"]);
     rmSync(join(repo, "gone.txt"));
     put(repo, "kept.log", "ignored, and accepted\n");
     put(repo, "noise.log", "ignored\n");
@@ -212,7 +214,7 @@ describe("a snapshot in the project store", () => {
   it("does not open the store for a clean tree", async () => {
     const repo = dirtyRepository();
     git(repo, ["add", "-A"]);
-    git(repo, ["commit", "-qm", "all of it"]);
+    git(repo, ["-c", "maintenance.autoDetach=false", "commit", "-qm", "all of it"]);
 
     expect(await storeSnapshot(repo, custody(repo))).toBeNull();
 

@@ -12,6 +12,7 @@ import {
   type WindowsConsolePolicy,
 } from "./runtime-env.js";
 import { spawnRunOwned } from "./run-spawn.js";
+import { afterWindowsJob, cancelWindowsJob, pendingWriter } from "./windows-run-job.js";
 import {
   reapProcessTree,
   WINDOWS_TREE_DEATH_PROOF_UNAVAILABLE,
@@ -152,7 +153,13 @@ export type ProcEvent =
    * stdout/stderr open, and the bounded post-exit drain force-closed them so the
    * run reaches its terminal barrier. The output captured up to then is complete.
    */
-  | { type: "exit"; code: number | null; signal: NodeJS.Signals | null; drain?: "truncated" }
+  | {
+      type: "exit";
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      drain?: "truncated";
+      jobPending?: true;
+    }
   /**
    * QA-027 fail-closed death-proof disclosure: the process was cancelled and the
    * whole-tree reap could NOT confirm death — a process or group is proven alive
@@ -198,7 +205,7 @@ export async function* spawnProcess(
       // POSIX: the child leads its own process group so a cancel/timeout signals the
       // WHOLE tree (harnesses start shell tools and MCP servers that would otherwise
       // leak, keep writing to the worktree, or hang the run). Windows: an invisible
-      // console the child's console programs inherit; the tree kill is taskkill /T.
+      // console the child's console programs inherit, with a Job for daemon runs.
       ...backgroundSpawnShape(process.platform, opts.windowsConsole),
     },
     { register: cmd, onLaunched: opts.onLaunched },
@@ -228,13 +235,8 @@ export async function* spawnProcess(
     resolveClosed();
   });
 
-  // Seed the DIRECT group identity NOW, while the child is provably alive and is
-  // its own group leader (POSIX detached => pgid == pid). If the direct child later
-  // exits before the cancel-time tree snapshot but a grandchild survives in the
-  // SAME pgid, that pgid is no longer reachable by ppid BFS (its chain to the
-  // root is gone) and would never be enumerated — so reapProcessTree could
-  // falsely report `confirmed` (round-2 #3). A seeded handle keeps the direct
-  // group tracked (and raw-probeable) until it is proven empty.
+  // Seed the POSIX leader identity before it exits. A grandchild in the
+  // same group remains addressable even after the parent chain is gone.
   const groupService = opts.processGroups ?? defaultProcessGroupService;
   let directGroupHandle: ProcessGroupHandle | undefined;
   if (process.platform !== "win32" && typeof child.pid === "number") {
@@ -249,18 +251,8 @@ export async function* spawnProcess(
 
   recordChildLaunch(performance.now() - launchStarted);
 
-  // Identity-proven-only direct-group belt (round-4 #1). A raw
-  // `process.kill(-child.pid, signal)` — including the delayed SIGKILL fallback —
-  // could signal an UNRELATED group if the child exited and its PID/PGID was
-  // reused before the escalation fires. So we signal ONLY through the captured,
-  // identity-verified handle: `ProcessGroupService.signal` re-checks the recorded
-  // leader identity and refuses (never signalling) when the group is gone,
-  // recycled, or unreadable. When capture never succeeded (no proven handle) we
-  // do not signal at all — the whole-tree reap remains the fail-closed disclosure
-  // channel (it reports `unconfirmed` for a group it cannot identity-prove).
-  // On win32 there is never a proven handle (no POSIX identity source); the
-  // whole tree kill lives in the reap `requestCancel` always kicks first
-  // (taskkill /T /F inside reapProcessTree's windows leg).
+  // A raw pgid could have been reused. Signal only a captured identity;
+  // the primary stop below owns the Job or whole-tree reap.
   const killTree = (signal: NodeJS.Signals): void => {
     if (!directGroupHandle) return;
     groupService.signal(directGroupHandle, signal);
@@ -274,44 +266,47 @@ export async function* spawnProcess(
     child.stdin.write(opts.input);
   }
   if (opts.keepStdinOpen) {
-    opts.onSpawn?.({
-      write: (data: string) => {
-        try {
-          child.stdin.write(data);
-        } catch {
-          /* child already gone; exit event carries the outcome */
-        }
-      },
-      send: (data: string) => {
-        if (child.exitCode !== null || child.signalCode !== null)
-          return Promise.resolve({ outcome: "not_written", reason: "exited" });
-        if (child.stdin.writableEnded || child.stdin.destroyed)
-          return Promise.resolve({ outcome: "not_written", reason: "ended" });
-        return new Promise<ChildStdinSend>((resolve) => {
-          const failed = (error: unknown): void =>
-            resolve({
-              outcome: "not_written",
-              reason: "failed",
-              error: error instanceof Error ? error.message : String(error),
-            });
+    const announce = () =>
+      opts.onSpawn?.({
+        write: (data: string) => {
           try {
-            child.stdin.write(data, (error) =>
-              error ? failed(error) : resolve({ outcome: "written" }),
-            );
-          } catch (error) {
-            failed(error);
+            child.stdin.write(data);
+          } catch {
+            /* child already gone; exit event carries the outcome */
           }
-        });
-      },
-      end: () => {
-        try {
-          child.stdin.end();
-        } catch {
-          /* already closed */
-        }
-      },
-      closed,
-    });
+        },
+        send: (data: string) => {
+          if (child.exitCode !== null || child.signalCode !== null)
+            return Promise.resolve({ outcome: "not_written", reason: "exited" });
+          if (child.stdin.writableEnded || child.stdin.destroyed)
+            return Promise.resolve({ outcome: "not_written", reason: "ended" });
+          return new Promise<ChildStdinSend>((resolve) => {
+            const failed = (error: unknown): void =>
+              resolve({
+                outcome: "not_written",
+                reason: "failed",
+                error: error instanceof Error ? error.message : String(error),
+              });
+            try {
+              child.stdin.write(data, (error) =>
+                error ? failed(error) : resolve({ outcome: "written" }),
+              );
+            } catch (error) {
+              failed(error);
+            }
+          });
+        },
+        end: () => {
+          try {
+            child.stdin.end();
+          } catch {
+            /* already closed */
+          }
+        },
+        closed,
+      });
+    if (child.pid) announce();
+    else child.once("spawn", announce);
   } else {
     child.stdin.end();
   }
@@ -363,10 +358,12 @@ export async function* spawnProcess(
     drain.clear();
     await lines.drained;
     if (releasedRead) return; // The bounded reader owns its own I/O completion.
+    const job = pendingWriter(child);
     push({
       type: "exit",
       code,
       signal,
+      ...(job && (await job) ? { jobPending: true as const } : {}),
       ...(drain.truncated ? { drain: "truncated" as const } : {}),
     });
     finished = true;
@@ -379,13 +376,8 @@ export async function* spawnProcess(
   let timer: NodeJS.Timeout | undefined;
 
   let killTimer: NodeJS.Timeout | undefined;
-  // The whole-tree death proof (QA-027). A vendor tool can setsid into a NEW
-  // process group and reparent to pid 1; group-killing only the direct child
-  // leaks it. On the FIRST cancel we snapshot the tree while its ppid chain is
-  // still intact, then reap every owned group (TERM -> bounded KILL) with the
-  // identity-proven ProcessGroupService and probe to death. The generator's
-  // finally awaits this so an AWAITING consumer only observes completion once
-  // the tree is dead (or bounded-unconfirmed).
+  // Start whole-tree termination once, before the direct group belt.
+  // Await the bounded result even when the reader broke early (QA-027).
   let cancelReap: Promise<ProcessTreeTerminationOutcome> | null = null;
   const requestCancel = (coopSignal?: NodeJS.Signals, graceOverrideMs?: number): void => {
     const coop = coopSignal ?? opts.cancelSignal ?? "SIGINT";
@@ -396,20 +388,27 @@ export async function* spawnProcess(
     // group is torn down is what catches an ESCAPED descendant group while its
     // ppid chain is still intact — the QA-027 orphan.
     const rootPid = child.pid;
+    const job = !cancelReap
+      ? cancelWindowsJob(child, opts.cancelDeadlineMs ?? killDelay + 4000)
+      : undefined;
+    if (job && rootPid === undefined) cancelReap = job;
     if (!cancelReap && rootPid !== undefined) {
-      cancelReap = (opts.reap ?? reapProcessTree)({
-        rootPid,
-        cooperativeSignal: coop,
-        graceMs: killDelay,
-        deadlineMs: opts.cancelDeadlineMs ?? killDelay + 4_000,
-        // Seed the direct group so a surviving same-pgid grandchild is proven
-        // dead even if the direct child's ppid chain is already gone, and bind
-        // the reap to the root's original identity so a mid-deadline PID reuse
-        // cannot enroll an unrelated replacement tree (round-4 #2).
-        ...(directGroupHandle
-          ? { seedHandles: [directGroupHandle], rootIdentity: directGroupHandle.leader }
-          : {}),
-      }).then((outcome) => {
+      cancelReap = (
+        job ??
+        (opts.reap ?? reapProcessTree)({
+          rootPid,
+          cooperativeSignal: coop,
+          graceMs: killDelay,
+          deadlineMs: opts.cancelDeadlineMs ?? killDelay + 4_000,
+          // Seed the direct group so a surviving same-pgid grandchild is proven
+          // dead even if the direct child's ppid chain is already gone, and bind
+          // the reap to the root's original identity so a mid-deadline PID reuse
+          // cannot enroll an unrelated replacement tree (round-4 #2).
+          ...(directGroupHandle
+            ? { seedHandles: [directGroupHandle], rootIdentity: directGroupHandle.leader }
+            : {}),
+        })
+      ).then((outcome) => {
         if (
           opts.allowUnconfirmedReadEnd &&
           !finished &&
@@ -534,7 +533,7 @@ export async function* spawnProcess(
         !releasedRead &&
         (child.exitCode !== null || child.signalCode !== null))
     )
-      opts.onTerminationConfirmed?.();
+      if (opts.onTerminationConfirmed) afterWindowsJob(child, opts.onTerminationConfirmed);
     if (
       !disclosedUnconfirmed &&
       outcome?.state === "unconfirmed" &&

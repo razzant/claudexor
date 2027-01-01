@@ -194,13 +194,29 @@ export function vendorCredentialObservation(
  * equal, older or undated one is not, nor is any other status. */
 export function refusalOutdatesRevocation(
   status: CredentialProfileStatus,
-  observation: VendorCredentialObservation | null,
+  observation: Pick<VendorCredentialObservation, "outcome" | "observed_at"> | null,
 ): boolean {
   return (
     observation?.outcome === "revoked" &&
     isUnsupportedLocationStatus(status) &&
     Date.parse(status.last_verified_at ?? "") > Date.parse(observation.observed_at)
   );
+}
+
+/** A newer location refusal supersedes an earlier failed check or poll, never
+ * a stream refusal. Use the same marks for the probe and both pool diagnoses. */
+export function poolCredentialMarks(
+  marks: readonly CredentialUnusableObservation[] | undefined,
+  status?: CredentialProfileStatus,
+) {
+  if (!status || !isUnsupportedLocationStatus(status)) return marks;
+  const at = Date.parse(status.last_verified_at ?? "");
+  return marks?.filter((mark) => {
+    if (mark.profile_id !== status.profile_id || mark.harness_id !== status.harness_id) return true;
+    const poll = mark.source === "vendor_poller" && mark.code === "auth_revoked";
+    const probe = mark.source === "local_probe" && mark.code === "verification_failed";
+    return !((poll || probe) && at > Date.parse(mark.observed_at));
+  });
 }
 
 /**

@@ -309,6 +309,9 @@ jobs:
       - name: Build native ConPTY fixture
         run: pnpm --filter @claudexor/core build:win32-fixtures
 
+      - name: Windows run Jobs (built daemon and detached writer)
+        run: node scripts/test-win32-run-job.mjs
+
       # The Windows-shaped surfaces, and only suites whose fixtures are
       # portable: the absolute-path contract, win32 process identity and
       # termination, and the legacy reader whose separator bug reproduces
@@ -323,11 +326,17 @@ jobs:
         run: >
           pnpm vitest run packages/schema/src/schema.test.ts
           packages/schema/src/platform-auth-policy.test.ts
+          packages/schema/src/process-scope-descendants-stopped.test.ts
           packages/core/src/process-identity.test.ts
           packages/core/src/process-tree.test.ts
           packages/core/src/proc-windows-hide.test.ts
           packages/core/src/capabilities.test.ts
           packages/core/src/win32-conpty-helper.test.ts
+          packages/core/src/windows-run-job.test.ts
+          packages/harness-agy/src/windows-job.test.ts
+          packages/orchestrator/src/windows-terminal-jobs.test.ts
+          packages/cli/src/windows-job-preparation.test.ts
+          packages/cli/src/windows-job-reuse.test.ts
           packages/harness-agy/src/conformance.test.ts
           packages/harness-agy/src/win32-print-acceptance.test.ts
           packages/cli/src/setup-login-capability.test.ts
@@ -444,6 +453,9 @@ jobs:
           CLAUDEXOR_VITEST_FORK_DIAGNOSTICS: "1"
         run: >
           pnpm vitest run packages/daemon/src/writer-lease-pid-reuse.test.ts
+          packages/daemon/src/windows-writer-lock.test.ts
+          packages/cli/src/windows-writer-probe.test.ts
+          packages/cli/src/ops-commands-daemon-stop.test.ts
           packages/cli/src/claudexord-writer-birth.test.ts
 
       - name: Reproduce Codex cleanup control loss on the known broken control (Windows, no credentials)

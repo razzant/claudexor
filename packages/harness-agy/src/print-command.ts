@@ -10,6 +10,7 @@ import type { Readable, Writable } from "node:stream";
 import { getSystemErrorMap } from "node:util";
 import {
   composeBaseEnv,
+  cancelWindowsJob,
   defaultProcessGroupService,
   reapProcessTree,
   registerChildProcess,
@@ -296,8 +297,7 @@ export async function runAgyPrintCommand(
     | { kind: "exit"; code: number | null; signal: NodeJS.Signals | null }
     | { kind: "error"; error: Error }
     | { kind: "unconfirmed_wait" };
-  // The child can exit during the pipe drain or the reaper wait, after the
-  // cancellation deadline won the race. Only its exit event supplies these facts.
+  // Only an exit event supplies exit facts, even after the cancel deadline.
   let observedExit: Extract<Terminal, { kind: "exit" }> | undefined;
   let cancellationDeadlineTimer: NodeJS.Timeout | undefined;
   let resolveCancellationDeadline!: (terminal: Terminal) => void;
@@ -315,6 +315,8 @@ export async function runAgyPrintCommand(
         options.cancelDeadlineMs ?? AGY_PRINT_CANCEL_DEADLINE_MS,
       );
     }
+    reap ??=
+      cancelWindowsJob(child, options.cancelDeadlineMs ?? AGY_PRINT_CANCEL_DEADLINE_MS) ?? null;
     if (reap || typeof pid !== "number") {
       try {
         child.kill("SIGKILL");
@@ -370,7 +372,9 @@ export async function runAgyPrintCommand(
     };
     child.once("error", (error) => {
       unregisterExitedChild();
-      settle({ kind: "error", error });
+      if ((error as NodeJS.ErrnoException).code === "windows_job_unconfirmed")
+        settle({ kind: "unconfirmed_wait" });
+      else settle({ kind: "error", error });
     });
     child.once("exit", (code, signal) => {
       unregisterExitedChild();
@@ -463,9 +467,8 @@ export async function runAgyPrintCommand(
       stderr: capturedErr,
     };
   }
-  // A natural exit racing the deadline is an exit, including when the child
-  // emitted a typed auth refusal. Only an observed kill, empty drained pipes
-  // and proof that the owned tree ended constitute the quiet local timeout.
+  // An auth refusal racing a timeout remains a natural exit. Only a proven
+  // kill with empty drained pipes can be a quiet local timeout.
   const naturallyExited =
     requested === "timeout" && outcome.code !== null && outcome.signal === null;
   if (requested && !naturallyExited) {

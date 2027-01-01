@@ -283,7 +283,11 @@ export const UNCONFIRMED_WRITER_NOTE =
 export function unconfirmedMoveExit(ev: Pick<HarnessEvent, "type" | "payload">): boolean {
   return (
     ev.type === "completed" &&
-    Boolean(ev.payload?.["termination_unconfirmed"] || ev.payload?.["output_drain"] === "truncated")
+    Boolean(
+      ev.payload?.["windows_job_pending"] ||
+      ev.payload?.["termination_unconfirmed"] ||
+      ev.payload?.["output_drain"] === "truncated",
+    )
   );
 }
 

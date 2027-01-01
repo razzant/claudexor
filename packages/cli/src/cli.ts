@@ -33,6 +33,7 @@ import {
   type ModeKind,
   type ProviderFamily,
   RunFailure,
+  RunProcessScopeOutcome,
   RunTelemetry,
   StructuredOutputConformance,
   TaskContract,
@@ -119,6 +120,7 @@ import {
 import { readRunFactsArtifact } from "./run-facts-projection.js";
 import { resolveRunStore, type ResolvedRunStore } from "./run-store-lookup.js";
 import {
+  inspectProcessScopeWarnings,
   projectTerminalRunOutput,
   terminalRunRequiredActionLines,
   terminalRunDetailLines,
@@ -1154,6 +1156,13 @@ async function dispatch(args: ParsedArgs, outputMode: CliOutputMode): Promise<nu
         for (const action of failure.nextActions) print(`next action: ${action}`);
         const inventory = failure.captureFailure?.inventory;
         if (inventory) for (const line of captureInventoryLines(inventory)) print(line);
+      }
+      {
+        const processScope = RunProcessScopeOutcome.safeParse(
+          store.readYaml(join(paths.finalDir, "process_scope.yaml")),
+        );
+        if (processScope.success)
+          for (const line of inspectProcessScopeWarnings(processScope.data)) print(line);
       }
       {
         // Structured-output contract receipt (only present when the run was

@@ -39,6 +39,15 @@ import { gitCommonDir, worktreeRepository } from "./git.js";
 import { git } from "./git-run.js";
 import type { ThreadPreparationRecord } from "./preparation-hold.js";
 
+/** Cleanup must settle its own commands before releasing the preparation record. */
+export type PreparationCleanupRunner = (
+  work: (
+    marker?: string,
+    noteFolder?: (folder: string) => Promise<void> | undefined,
+  ) => Promise<void>,
+  folders: readonly string[],
+) => Promise<void>;
+
 /** The common Git directory kept before cleanup loses the worktree's .git
  * pointer. Its inode distinguishes a replacement at that path after a restart;
  * null where the filesystem has none. Shared by preparation and purge. */

@@ -236,7 +236,8 @@ export async function probeAgyCredentialProfile(
     return CredentialProfileStatusSchema.parse({
       ...base,
       availability: "unavailable",
-      verification: "not_run",
+      verification: "failed",
+      verification_source: "local_store",
       detail: route.refusal,
     });
   let keychainSetupWarning: string | null = null;
@@ -246,7 +247,7 @@ export async function probeAgyCredentialProfile(
     if (isAgyProfileKeychainUnsafe(error)) {
       return CredentialProfileStatusSchema.parse({
         ...base,
-        availability: "unavailable",
+        availability: "unknown",
         verification: "not_run",
         detail: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300),
       });

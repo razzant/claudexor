@@ -68,14 +68,17 @@ export function preflightDefaultSubject(args: {
   if (!breach && !block) return null;
   // One controlling evidence: a provider block outranks the reserve (#318).
   const refusal = quotaRefusalBasis(breach, block);
+  const evidence = {
+    constraint_id: refusal?.constraintId ?? null,
+    used_ratio: refusal?.usedRatio ?? null,
+    resets_at: quotaRefusalResetsAt(breach, block),
+  };
   emit("route.profile.headroom_exceeded", {
     harness_id: harnessId,
     profile_id: null,
     action,
-    constraint_id: refusal?.constraintId ?? null,
-    used_ratio: refusal?.usedRatio ?? null,
+    ...evidence,
     threshold: policy.headroom_threshold,
-    resets_at: quotaRefusalResetsAt(breach, block),
     basis: refusal?.basis ?? null,
   });
   const next = nextEligibleProfile(
@@ -111,7 +114,7 @@ export function preflightDefaultSubject(args: {
         profileId: null,
         reason: "profile_headroom_preflight",
         candidates,
-        subjectLimit: { resets_at: block.resets_at },
+        subjectLimit: block,
       });
     }
     return null;
@@ -121,9 +124,7 @@ export function preflightDefaultSubject(args: {
     from_profile_id: null,
     to_profile_id: next.profile_id,
     reason: "profile_headroom_preflight",
-    constraint_id: breach?.constraint_id ?? block?.constraint_id ?? null,
-    used_ratio: breach?.used_ratio ?? null,
-    resets_at: block?.reopening ? null : (breach?.resets_at ?? block?.resets_at ?? null),
+    ...evidence,
   });
   return next;
 }

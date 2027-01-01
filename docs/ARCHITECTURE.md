@@ -1529,21 +1529,26 @@ whose only proof was withheld (`not_run`), and with none left the run fails
 ledger then refuses an admitted route's send whose billing is unknown or
 metered (`finite_zero` at a $0 limit). Plan, Agent, Deep Scan, review and the
 manual `doctor` and `auth` probes stay full.
-An absent/logged-out source is `unavailable + not_run`; a probe failure that
-cannot decide source presence is `unknown + not_run`; present but wrong or
-unusable source material is `available + failed`. A vendor's exactly recognized
-reason for refusing a signed-in account adds `verification_reason`
-(`unsupported_location`, #793): no login cures it, so a reason-aware client
-shows it and offers management instead of a sign-in prompt. Engine readers
-honour it only beside `available + failed` from `vendor` on a status that is
-not stale (`isUnsupportedLocationStatus`), the macOS app only beside those
-three values. HTTP readers
-receive it only with `x-claudexor-profile-reasons: 1` (`Vary`; profile listing,
-snapshot, create and update); without it the status keeps its earlier exact
-shape, which earlier readers still decode but some present as a sign-in
-prompt. The Antigravity entry of the
-[harness stream reference](INTEGRATIONS.md#harness-stream-reference) gives the
-deployment order.
+
+### Sign-in states
+
+| Availability + verification | Meaning |
+| --- | --- |
+| `available + passed` | Passed the stated check. Only `vendor` confirms acceptance. |
+| `available + not_run` | Present, unverified |
+| `unavailable + not_run` | Missing login |
+| `unknown + not_run` | Inconclusive check |
+| `unavailable + failed` | `vendor` logout (Antigravity or Grok) or `local_store` route failure |
+| `available + failed` | Wrong or unusable credential, or location refusal |
+
+The stock Grok probe leaves unconfirmed logins unknown. On an exact
+`verification_reason: unsupported_location` (#793), offer account management.
+The account is signed in. Both macOS and the engine require `available + failed`
+from `vendor`. The engine also requires a non-stale status (`isUnsupportedLocationStatus`).
+Profile list, snapshot, create and update expose the reason only with
+`x-claudexor-profile-reasons: 1` (`Vary`). Older clients retain the old shape
+and may suggest sign-in. See [deployment order](INTEGRATIONS.md#harness-stream-reference).
+
 Claude's native `auth status` probe keeps that distinction under transient
 child-process or Keychain transport failure: concurrent reads of one exact
 store with matching launcher, program, provider selectors and working directory
@@ -1711,7 +1716,7 @@ flag beside `DETACHED_PROCESS`): the child owns an invisible console, and every
 console program it or its descendants start without flags of their own (shells,
 `git`, MCP servers, the native program behind an npm wrapper) inherits that
 console instead of opening a window. A descendant that detaches again or asks
-for a new console is outside it. The Windows tree kill is
+for a new console is outside it. Outside a daemon run Job (see [run process scope](#run-process-scope)), the Windows tree kill is
 `taskkill /PID <root> /T /F` (`process-tree.ts`), which follows parent links and
 needs no process group; the child also joins libuv's kill-on-close Job, so it
 normally ends with the daemon process. Its descendants never join that Job: they
@@ -2257,13 +2262,13 @@ the atomic snapshot, whose admission read comes from the same refresh cycle as
 its response and cursor) and model-operation account selection use the same
 admission projection, so `next_up` never names a row run admission refuses; the
 quota display, the Accounts cards and refresh demand keep aggregate freshness.
-A refusal's window, usage and recheck time describe its controlling evidence: a
-provider block's own window and release when one decides, else the breaching
-window, which is a provider-spent (100%) window whenever one breaches. Usage
-observed on a different window is omitted rather than attached. Within one
-snapshot a block names the window that owns its earliest release, with that
-window's kind. The release is a recheck instant, not a promise that the whole
-account is ready then. A typed usage refusal with no reopening time (#558) is
+A refusal reports one limit's window, usage and recheck time. An active,
+applicable `reopening: "unknown"` in the registry or current try takes priority.
+Otherwise use the registry's provider block, then the try's typed limit, then
+the breaching window (provider-spent first). Omit other windows' usage and
+leave undated limits without a reset. Within a snapshot the earliest release
+determines the window and its kind. Recheck then, as other windows may still
+block the account. A typed usage refusal with no reopening time (#558) is
 not known to be a window a timer reopens: Codex's one code also covers a
 workspace out of credits. It enters the existing reactive cooldown under the
 engine-owned identity `cooldown:reopening_unknown` with no measured usage
@@ -2632,13 +2637,12 @@ poll's repeat time (`usage_at`) for up to five minutes. All applicable windows
 must still pass `headroom_threshold`. Stored times decide provider exhaustion.
 A repeat cannot unlock native credits.
 
-A missing week or 100% reserve stops new work. Allow for poll lag and ongoing
-runs. Provider blocks outrank reserves. In Auto, a ready login's `owner_reserve`
-bars credits through rotation, even for a binding outside the list. The first
-paid send rechecks holds on visited accounts, excluding rejected logins.
-A Codex pin checks only its
-login and shared allowance. A Claude pin still requires
-[pool exhaustion](#native-credit-admission) to spend.
+A missing week stops new work. Allow for poll lag and ongoing runs. Provider
+blocks outrank reserves for admission. In Auto, a ready login's `owner_reserve`
+bars credits through rotation, even on a binding outside the list. The first
+paid send rechecks holds on visited logins except rejected ones.
+A Codex pin checks only its login and shared allowance. A Claude pin still
+requires [pool exhaustion](#native-credit-admission) to spend.
 
 **Bonus reset.** Only a granted, active, unspent reset that clears the week
 and names its expiry counts, for five minutes from the poll.
@@ -2698,11 +2702,15 @@ harnesses and proven Codex sharers supply readings. An absent journal leaves
 weekly reserves closed. An unreadable required journal fails review. Review starts no daemon, refreshes no vendor quota and has
 no live login generations, marks or credit grants.
 
-A refused pin keeps `subscription_window_exhausted` with basis `owner_reserve`, and the
-`route.profile.headroom_exceeded` event adds `weekly_keep_percent`. When no account is
-left, the `credential_pool_exhausted` problem lists those held back by these rules in
-`heldAccounts`. An ordinary `route.account.pool_selected` adds `bonus_expires_at` (or
-null) under `prioritize_expiring_bonus`.
+On a pin, a weekly reserve alone gives `subscription_window_exhausted` with
+basis `owner_reserve`. Only then does `route.profile.headroom_exceeded` add
+`weekly_keep_percent`. Even at 100%, a provider block keeps its basis and
+a binding collective threshold (e.g. 0.8 with no weekly reading) keeps its value.
+Model pool refusals list holds in `heldAccounts`. A pin or late catalog check
+adds only a full reserve, which prevents new work even after a reset. Outside
+shared outages it adds no pool cause or date, even on catalog or family rechecks.
+Accounts shows it on spent windows too. With `prioritize_expiring_bonus`, ordinary
+`route.account.pool_selected` adds `bonus_expires_at` (or null).
 
 `quota.policy.poll` stores each row's extra-usage state, bonus expiries and a
 one-way digest of the confirmed allowance. Only a fresh usage poll repeating the stored
@@ -3555,9 +3563,9 @@ including thread worktrees and directory scans; one waiter cannot stop shared
 store initialization. `harness.started` marks entry into the execution path.
 
 Preparation Git, snapshots and copies carry the run's stop. Hooks and filters
-(`core.fsmonitor=false`) join its scope, or `thread-preparation:<job>`, opened before
-a new tree's first Git step (first of all for a job with a run deadline); every
-successful preparation settles it. Raw-record seeding stays
+(`core.fsmonitor=false`) join its scope or `thread-preparation:<job>`. A deadline
+opens the latter first, Windows before Git preflight, ordinary POSIX turns
+before checkout or initialization. Preparation settles before handover. Raw-record seeding stays
 inside envelope preparation, before handover, for candidates and synthesis.
 A caller Stop cancels preparation and releases its lease uncharged. A failure
 without that Stop stays failed with its existing unknown-cost settlement.
@@ -4946,37 +4954,37 @@ generation, not dispatch, and a Standard follow-up is the caller's separate
 request and reservation. No engine retry is added; generic auth/quota failures,
 timeouts, unknown outcomes and in-stream failures provide no such proof.
 
-The operation catalog and generated endpoint reference below are the wire SSOT.
-Account Auto reuses the existing compatible pool, preferring the prior suitable
-profile; an explicit pin never rotates. A typed catalog refusal excludes that
-account for the rest of the selection epoch and hands selection to the next
-candidate, while a pin refuses with that same typed refusal. A failed quota
-observation feeds the pool's existing quota owner, with no second retry planner
-or account store. Cooldown evidence is written only when the vendor named a reset
-time or retry delay; a refusal carrying neither creates no cooldown rather than a
-block until an invented time. The exception is a refusing Claude Code window,
-which records the undated cooldown a native Claude session records, scoped to
-the models that window binds. Pool refusal is projected
-from typed per-account causes: an all-quota pool is
-`subscription_window_exhausted`, an all-authentication pool is `auth_required`,
-and a mixed, unknown, empty or disabled pool stays unavailable with compact
-`poolCause` evidence; `credential_pool_exhausted` alone does not prove quota
-exhaustion. A selection in which every account it tried failed to connect to the
-provider is a network outage, not an exhausted pool: retryable
-`catalog_unavailable` with `poolCause: network`, the connection `errorCode`, and the
-causes of the accounts it could not try in `poolCauses`. A DNS failure that names
-that endpoint's own host proves the outage for this source: the refusal carries
-`networkScope: "shared_endpoint"`. The selection stops catalog reads and account
-picks for that operation. An already-read fallback keeps its priority and live
-recheck; generation additionally needs a bound account and an available probe.
-The adapter still verifies the account before using that catalog. Neither a
-blocked handoff nor a later generation refusal starts another catalog sweep;
-the shared refusal preserves known causes, including model-scoped refusals and
-a local probe's confirmed missing login. It does not infer a reason for an unknown or unprobed account.
-A failure scoped to one account (its own route, proxy or credential) leaves the
-remaining accounts eligible. Legacy selected-account catalog reads obey the same current quota admission
-without starting a generation. The opt-in account view enumerates enabled
-inventories separately, as described [above](#processing-and-account-catalogs).
+The operation catalog and generated endpoint reference define the protocol.
+Auto prefers a suitable prior profile. A typed catalog refusal excludes that
+account for the rest of the selection epoch. Auto tries the next compatible one.
+Pins return their refusal without rotating. The pool handles quota read failures
+without a separate retry planner or store. Cooldowns need a vendor reset or retry
+delay to avoid an invented reopening time. Claude Code's undated cooldown applies
+only to the refused window's models.
+
+Pool refusal alone proves no quota limit. Model calls in Auto report
+`subscription_window_exhausted` for quota (`poolCause: quota`), `auth_required`
+for missing logins (`auth`) and `credential_pool_exhausted` for both (`mixed`),
+keeping the quota `resetsAt`. Only ready accounts date the pool. Unknown, empty
+or disabled pools give `poolCause: unavailable` and null `resetsAt`. Only then
+do proven limits add `quotaResetsAt` (earliest reset, null if any is undated).
+`signInAccounts` orders eligible logins (no keys or tokens) by `state` (`required`
+before `unknown`), then `credentialProfileId`. Run and rotation failures keep the
+message, `code`, `resetsAt`, `quotaRefusal`, `credentialReadiness` and `nextActions`.
+Only model responses expose `poolCauses`, `quotaResetsAt`, `signInAccounts` and
+`heldAccounts` as fields.
+
+If all catalog connections fail, retryable `catalog_unavailable` carries
+`poolCause: network`, `errorCode` and untried accounts' known `poolCauses`.
+DNS failure (`networkScope: "shared_endpoint"`) ends catalog reads and account
+picks for this operation only. Shared outages keep model-specific refusals and
+admission causes in `poolCauses`. Confirmed local logout counts as `unavailable`,
+an unspent 100% reserve as `quota`. Prior fallback reads keep priority and live recheck.
+Adapters verify accounts before catalog use. Generation needs a bound account
+and an available probe. Blocked handoffs and generation refusals never restart
+discovery. Route, proxy or credential failures affect one account. Legacy selected-account
+reads check quota without generation. The opt-in view lists enabled
+[inventories separately](#processing-and-account-catalogs).
 
 A failed or interrupted operation, or one cancelled before starting, names its
 requested model as problem context `requestedModel` when known; `route.model`
@@ -7208,23 +7216,83 @@ proof remain fail-closed. Recovery never signals the stale owner. Acquisition
 moves the exact stale generation to a deterministic, nonempty tombstone keyed
 by pid and a digest of its token, then preserves that tombstone so a delayed
 contender cannot quarantine a live successor. Acquisition is the only
-quarantine mutator and tombstones have no automatic GC.
+quarantine mutator and tombstones have no automatic GC. On Windows the
+following additional proof applies to generations published under the new lock.
+
+#### Windows root writer lock
+
+Before reading or installing the barrier, the Windows daemon takes an OS file
+lock in its private daemon directory via Node's built-in SQLite.
+`BEGIN EXCLUSIVE` on `root-writer-lock.sqlite` holds Windows byte-range locks;
+the file stays 0 bytes and singly linked with an in-memory rollback journal. It
+is not the engine store: never remove, move or replace it. Acquisition uses a
+short bounded SQLite `busy_timeout` (`200 ms`) to ride out brief read-probe
+overlap while passive probes stay non-blocking (`busy_timeout=0`); held locks
+refuse contenders without retrying OS errors, unsafe lock files or junction
+directories fail closed without a PID-only fallback, and a missing lock file is
+never created over any existing tagged slot. The handle stays open until the
+last claim releases or the process dies. A read-only probe prevents a missing or
+stale slot from establishing absence while the lock is held.
+
+For compatibility a daemon still occupies the legacy address, publishing each
+nested or same-directory custom slot with one directory rename and an empty
+canonical lowercase `win32-lock-v1.<pid>.<token>` tag (non-canonical letter case
+or duplicate tags fail closed as `lease_unstable`; tag files must be singly
+linked). A symbolic link, junction or other non-regular entry at `owner.json`
+classifies as `invalid_lease_path` on Windows; regular `owner.json` is not
+checked for hard links. Only a successor holding an already-existing
+`root-writer-lock.sqlite` under a valid canonical barrier (also verified under
+the held lock for direct custom pipes, while unbarriered standalone direct pipes
+still work without tag recovery) may recover a slot carrying one unambiguous
+canonical tag when `owner.json` is damaged regular bytes (`owner_missing` or
+`owner_malformed`) or a matching `pid`/`token` has unavailable birth
+(`identity_unavailable`, `presence_unknown` or tagged PID-only
+`legacy_process_present`): it re-reads `owner.json` and the tag after
+classification so a concurrent replacement, conflict or unsafe slot is never
+moved, then preserves the whole slot at its deterministic tombstone
+(`writerLeaseTombstonePath`, shortening only when a custom basename exceeds 255
+characters), failing with stale-replacement refusal if occupied and propagating
+foreign I/O errors. Disagreement of any surviving readable key (`pid`, `token`
+or `identity.pid`), a live `identity_match` owner, untagged slots, junctions and
+damaged or foreign barriers (which `advanceFloor` also refuses to overwrite)
+refuse takeover. While a live writer's endpoint answers, CLI callers attach to
+it and any second writer is refused. Once unanswered, `daemon start` and
+standalone `ensureDaemon` check `recoverableWindowsWriterLease` under a
+non-blocking exclusive lock on the existing `root-writer-lock.sqlite` and
+re-verify under `acquireRootAuthority` (waiting within the startup deadline if a
+concurrent autostart exits pre-claim while another writer holds that lock),
+whereas passive `connectDaemonIfRunning`, `waitForDaemonReady` without a launch,
+`rotate-token`, `status`, unaccepted `stop` and external ownership never take
+the exclusive lock and stay `daemon_busy`. After a launch, socket refusal plus
+a free existing lock and a damaged slot tagged for the previously answering
+writer invalidates its saved recovery handshake; the wait cannot start or
+recover another daemon. After an accepted `claudexor.shutdown` RPC on Windows,
+operator `Stop` passively waits for pinned-generation lock release or lease
+absence (POSIX keeps immediate refusal on initial `unknown`); a tag never grants
+signal authority, raises the floor, repairs a broken marker or proves child
+processes gone. An equal-version pre-lock 6.x runtime admitted by the serving
+floor does not inspect `root-writer-lock.sqlite`: live or damaged `owner.json`
+blocks it, whereas external deletion of the live slot or replacement with a
+readable `proven_stale` record allows it to enter until a higher release
+advances the floor. Use one local, canonical data directory.
 
 Windows daemon leases opt into the kernel birth reader and record FILETIME at
 acquisition, so a reused PID is rejected by exact identity comparison rather
 than treated as a live legacy owner. Core defaults are unchanged. A birth read
 that fails at acquisition still writes a PID-only record with the legacy limits
-below. A recorded birth that cannot be read later stays
-`identity_unavailable` while the pid is present or inaccessible, so it blocks
-instead of proving anything. Existing PID-only records cannot acquire a
-historical identity retrospectively: file timestamps are not process identity
-(a clock correction can reverse their ordering). Their recovery requires the
-independently established operator evidence described under
-[Legacy PID-only writer records](#legacy-pid-only-writer-records); neither age
-nor timestamp ordering authorizes automatic quarantine. Direct legacy inspection
-skips PowerShell. Windows discovery uses the asynchronous birth reader even for
-PID-only records and rechecks the generation. The helper retains its
-30-second bound. Canary cleanup allows two such reads plus overhead for its
+below for untagged generations. A recorded birth that cannot be read later stays
+`identity_unavailable` while the pid is present or inaccessible, so on untagged
+legacy records it blocks instead of proving anything. Existing PID-only records
+cannot acquire a historical identity retrospectively: file timestamps are not
+process identity (a clock correction can reverse their ordering). Untagged
+recovery requires the independently established operator evidence described
+under [Legacy PID-only writer records](#legacy-pid-only-writer-records); neither
+age nor timestamp ordering authorizes automatic quarantine. Direct legacy
+inspection skips PowerShell. Windows discovery validates the raw lease strictly
+(`inspectRawDaemonWriterLease`) before invoking the asynchronous birth reader
+(including for valid PID-only records), rechecks the exact owner record and tag
+afterwards, and never falls back to synchronous PowerShell. The helper retains
+its 30-second bound. Canary cleanup allows two such reads plus overhead for its
 lease probe and adds that allowance to its `daemon stop` budget, because the
 stop makes the same inspection before its shutdown request.
 
@@ -7264,8 +7332,9 @@ nonzero. The current global generation must be ready;
 a logically damaged project generation stays isolated while healthy projects
 serve. Physical corruption closes product admission for the whole store.
 `daemon start` and standalone `ensureDaemon` allow 20s to attach, 90s overall
-for launch, `pending` or recovery. External attach gets 10s. Windows identity
-checks can outlast attachment (30s helper within the overall deadline).
+for launch, `pending` or recovery. External attach gets 10s. A positive Windows
+tagged recovery check started within attachment may finish in the overall
+deadline (30s birth helper); attachment silence keeps its original bound.
 A missing address gets 10s within budget or the rest of an explicit launch.
 Caller cancellation wins, then child exit unless another socket PID or live
 lease proves a winner. Polling reserves up to 50ms to schedule the last probe.
@@ -7800,13 +7869,12 @@ do. MCP `claudexor_run_wait` and CLI `follow` deliver it to a waiting client
 like any other journal event, as recorded and without guaranteed delay; run
 detail (MCP `claudexor_run_result`) carries no timeline, so it does not
 appear there.
-Route-scoped auth that Claudexor
-itself seeds in that home (the Codex API-key `auth.json`, the Claude Keychain
-bridge link) is removed when it is kept; the adapters re-create it on the next
-spawn. A kept envelope ends when a successor adopts it (custody moves, the tree is
-never deleted), when the run's result is applied, or with the `discard` decision;
-disk retention keeps a run tree that holds one. Once it has been kept for
-`runs_max_age_days`, the retention pass also releases one proven to hold nothing
+When keeping a home, Claudexor removes its seeded Codex API-key `auth.json`
+and Claude Keychain bridge link. The adapters recreate them at next launch.
+Adoption transfers custody in place. A predecessor pointer that could not
+be removed becomes stale as soon as the holder changes. Apply or `discard`
+releases the copy. Retention preserves its holder's run tree. After
+`runs_max_age_days`, retention also releases a copy proven to hold nothing
 beyond its checkout: no Git object of its own, loose or packed after the clone, and a
 tree unchanged against its base by the check that decided to keep it. Where the
 project's Git objects it borrows are gone, with the folder or without it, Git cannot
@@ -7982,8 +8050,145 @@ The daemon's own runs are settled without this record, at their terminal and in 
 what is found is signalled at once, also while the index cannot be written. A process that then
 drops the marker and leaves the group is known to a later attempt only if the entry already had
 it by pid and birth.
+**Windows run Jobs.** In a Windows daemon scope `spawnRunOwned` uses the shipped
+Windows x64 helper in `--run-job` mode, not a pseudoconsole. A separate helper per
+launch pins the daemon by process handle before asking it for permission over fd 3.
+It holds an anonymous, non-inheritable kill-on-close Job with neither breakaway flag.
+The target is created suspended with the Job in `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+and only the three standard handles on the inheritance list. Once the child is
+created (having inherited the requested working directory), the helper moves its
+own working directory to System32 before reporting `started`. The helper can
+then wait for descendants without keeping a temporary workspace or verification
+tree open itself. If the move fails, the helper stops the suspended child through
+the Job, observes termination and reports a supervision fault. The
+async launch notification gives its actual PID before execution. The caller's
+streams connect directly to the target. Failure to establish this boundary
+refuses that launch; there is no uncontained fallback. A missing, invalid, or
+unlaunchable helper raises a typed `WindowsJobHelperError` so callers such as
+Git capability probing report a helper failure (`git_failed`) rather than a
+missing target binary (`git_missing`). Setup, explicit shared launches and
+embedders without the daemon's index are unchanged. The launch command includes
+the helper and ticket paths, so the Windows command-line limit can be reached
+earlier.
+
+A target exit and pipe drain can finish one command while its descendants remain
+in the run. Cancellation stops that launch's Job. At the run barrier the daemon
+closes scope admission, requests termination of remaining Jobs and awaits their
+zero active-process counts within the same settlement budget, keeping the scope's
+active registration until settlement completes. The helper also terminates on
+daemon loss or control disconnect. Losing the host above a surviving daemon is
+not such a disconnect. A service that starts work outside this process lineage is
+not covered. A zero count proves neither that the intended files were finished nor
+that a capture made inside the run was quiescent. In particular a delayed second
+write can be prevented, leaving only the first. The helper reports descendants
+it stopped after root exit during a run or its successful thread preparation.
+Pruning is confirmed only by that helper's own `empty` frame, even if another
+Job in the scope loses supervision. After `empty`, the helper keeps its
+control pipe open until the daemon closes it (bounded, with no live target),
+so a racing Stop cannot discard the final proof.
+`final/process_scope.yaml` records that work may be partial, alongside any
+unconfirmed run Job in `completeness_reason`. Right before
+deferred terminal commit the run emits one best-effort engine-owned
+`harness.event` warning (`type: status`, `source: claudexor`,
+`phase: process_scope.descendants_stopped`, with null `harnessId`/`attemptId`).
+`claudexor inspect <id>` (text mode) reads `final/process_scope.yaml` directly
+regardless of timeline length; `GET /v2/runs/:id` `timeline` (bounded to the
+last 500 eligible rows, where end-of-run emission places the notice at the
+tail), live SSE streams, `--json-stream`, CLI text runs, `follow` and compact
+terminal summaries surface the event. `claudexor inspect --json`, CLI `--json`
+terminal output, MCP (`claudexor_run_status`, `claudexor_run_result`,
+`claudexor_inspect`) and ACP do not project this warning because the strict
+`ControlProcessScope` wire schema stays unchanged and those surfaces do not
+render `harness.event` status rows. Settlement does not
+change the command verdict or make deferred messages eligible on Windows. A
+command in the CLI stream can report `windows_job_pending` beside its actual exit:
+that exit alone is not sufficient to release a Claude session writer, and pending
+post-exit confirmations are retired on settlement or timeout so they never fire
+after terminal commit. Supervision loss after launch is not a failed spawn or
+evidence of direct exit. After the barrier, Git checks of an unfinished copy and
+its disposal each use a fresh bounded Job scope (`withinTerminalJobs`) that
+records its known folder placement before launch and retires on clean settlement.
+Late callbacks inside a settled run scope are refused without falling back outside
+Job protection. Windows waits for the index write covering each execution root
+and copy before launching there, including concurrent starts and retries.
+Direct admission probes get their own short scope. A thread's Git preflight,
+checkout and final HEAD read share one scope even on a reused tree.
+Failed checkout cleanup (turn, explicit release or purge retry) and startup
+comparison of a crashed copy each get a short placed Job. Both comparison and
+adoption of a legacy linked copy check and record its tree, project root and
+common Git directory, read from its registration without invoking Git. Restoring
+a retained or capsule-backed pointer needs no Git; Continue checks live tickets
+before reuse, including tickets left since startup. If the repository or a settled
+comparison cannot be established, the copy stays and its unrecovered holder
+cannot Continue. Startup keeps legacy linked orphans for manual cleanup: `git
+worktree remove` would delete the tree before the Job's end could be confirmed.
+Verify the old processes have stopped before manual inspection or removal.
+The cleanup marker invalidates the previous release basis before Git; clearing
+a ticket cannot restore it. Completion-only release needs no Git.
+Both isolated-thread auto-init (`beforeProjectMutation`, pre-binding 409
+`workspace_still_in_use`) and fresh-envelope auto-init (`beforeAutoInit`,
+post-binding `workspace_unavailable` forwarding typed `requiredActions`) recheck
+uninitialized roots before `git init` (healthy Git repos and POSIX are unchanged).
+
+Before permission to create the target the helper exclusively creates a unique
+`daemon/windows-jobs/<marker>.<nonce>[.<boot>.<checksum>].pending`. The name
+carries any boot evidence at creation, with no second write. The helper retires it only on
+non-launch or after measuring zero; a pause or folder rename never clears a ticket.
+Unknown termination leaves the scope incomplete; a lost helper can trigger kernel
+cleanup without clearing the ticket. Both folder reuse and startup Continue
+custody recovery share one folder-comparison rule: tickets outside live scopes are
+checked against recorded folders using native realpath resolution, directory
+device/inode identity and conservative Windows case/short-name handling. Startup
+sweeps refresh the ticket snapshot after a failed comparison Job and otherwise
+bound unplaced-ticket refreshes to once per snapshot. A newly pending ticket stops
+orphan deletion even if removals were already queued. Live reuse refreshes on each
+check. A provably different target, including a not-yet-created
+isolated thread worktree (`ENOENT`) when the pending ticket's existing directory
+is elsewhere or another project's copy, is allowed. A matching alias (symlink,
+junction, case), dangling link, unresolved parent traversal, missing placement,
+disappeared/renamed user folder (even one whose suffix mimics a runtime path
+outside this daemon's canonical config directory) or unreadable comparison refuses
+reuse (`workspace_still_in_use`) until cleanup; only absent engine-owned runtime
+trees strictly under this daemon's resolved config directory can be distinguished
+from another path. An unconfirmed Job holds preparation handoff and release. While
+earlier tickets remain, global deletion protection stays on: startup workspace
+sweep releases or deletes no orphans, skips read-only tmp-home deletion, and
+thread purge defers even unrelated cleanup because not all envelopes or lanes
+retain their scope marker. At such a startup, the sweep still recovers
+continuation pointers for dead owners in folders provably disjoint from all
+pending tickets. In such a folder an unconfirmed (possibly recycled) owner
+PID protects the files but permits Continue if canonical retained custody
+and its existing pointer agree. Confirmed live owners, pending preparation,
+linked roots and uncertain locations still hold. Windows keeps unrecovered
+holders in memory until a successful startup sweep, even after a ticket
+disappears. An unreadable inventory or custody record holds all chains.
+
+Adoption reads each predecessor pointer and its addressed custody strictly,
+newest first. A missing or stale address permits looking further. An I/O or
+parse failure refuses the start before binding. Projections remain best effort.
+Settlement also reads custody strictly. If Git cannot compare an existing
+tree with its base, the copy stays and Windows holds Continue until recovery
+(`holdUnrecoveredRun`). A genuinely absent tree permits cleanup.
+
+Under root authority, before purge replay and the sweep, the daemon measures
+one Windows boot stamp for recovery and new launches. It archives a ticket in
+`windows-jobs/previous-boot-*` only if its name and checksum validate, the
+Windows and ticket directories have the same local volume and file identities
+(as a combined digest), the kernel telemetry `BootId` advanced and the System
+process creation time changed. The loader counts attempts; its counter alone
+is not proof. Neither clock adjustments, elapsed time nor restarting this daemon
+are release criteria. The native probe checks the process layout against its
+own creation time. If Windows does not supply these observations, the daemon
+logs the gap and can still use Jobs with unstamped tickets. Old, uncertain or
+unmovable tickets remain barriers. Even a reboot may not suffice if the counter
+was reused or the profile moved. Verify termination independently before manually
+archiving a remaining ticket with the daemon stopped. Do not remove live tickets.
+This assumes an intact private local directory, stable names and no cloned or
+rolled-back running systems. Checksums detect damage, not hostile modification.
+No deleted evidence, missing writes or processes predating this protocol are recovered.
+
 Limits are disclosed, never failures: Windows has no environment census
-(`tree_only`, and such entries are retired after disclosure); on macOS SIP
+(`tree_only`, entries without pending Jobs retire after disclosure); on macOS SIP
 hides Apple platform-binary environments, so a system binary started in the
 background by a shell that exited before any capture cannot be ruled out —
 `completeness` is `not_provable` there even when settled, and `complete` only
@@ -8094,7 +8299,7 @@ folder before launch and adds the canonical name when available.
   the Stop's reason (`user_cancelled` if it named none). A start that holds a deadline is never
   replayed, so a turn it refused, or that was stopped during the check, offers no Retry and can
   be sent again: a plan takes new answers.
-- If the check cannot confirm a leftover or determine who used the folder, the entry
+- On macOS and Linux, if the check cannot confirm a leftover or determine who used the folder, the entry
   stays and the start proceeds. Before any executor starts, the engine warns observers
   of the new run (`workspace.previous_run_unconfirmed`). The warning is absent from the
   executor prompt. See [who receives it](INTEGRATIONS.md#refused-turns).
@@ -8105,9 +8310,7 @@ read-only and writing since the check, the start is refused with a retryable 409
 `access_default_changed` before the run is announced, a kept envelope is adopted or an
 agent starts; the next start goes by the new default.
 
-The check does not reach everything. Windows has no census, so there is none of this: its
-entries retire at daemon start without proof, no folder is recorded, and no start is warned
-about or refused. Only the same folder counts, so work in a subfolder is not checked. An
+The check does not reach everything. Windows has no census; its separate Job ticket check is described above. Only the same folder counts, so work in a subfolder is not checked. An
 entry is not found by another name of its folder while the disk does not tell what that is
 called: the start goes on with the warning, and the daemon log names the folder. An entry
 that still has a link as the given name follows it to where it leads now. An entry without
@@ -8131,6 +8334,9 @@ remain explicitly unknown beside the recognized rows; only an unusable file is
 moved aside. An
 `unresolved` entry's `outcome` carries `incomplete`, `completeness_reason` and
 `duration_ms`, and later attempts add `late_attempts` and `last_attempt_at`.
+On Windows an unconfirmed Job can leave an `unresolved` entry without an
+`outcome` or `settled_at`. Its pending ticket, not the presence of a summary,
+holds folder reuse.
 Its compact schema, in the field names the daemon writes:
 `{ "schema_version": 1, "entries": [ ... ] }`; per entry `run_id`
 (`thread-preparation:<job id>` for a thread's worktree preparation), `marker`,
@@ -8146,11 +8352,11 @@ recorded individually during settlement. When two live checks of a pid disagree 
 its kernel birth, its old capture no longer counts, even if `lstart` matches. A replaced
 root loses its duplicate even if it changed groups. A measured root needs no extra
 copy under a shifted clock. Rows without a group basis precede those with one so older
-readers still find the latest group leader last. Only group ids above 1 count. Optional
-`folders` (absolute paths of the folders the run works in that a later start may be given,
-each by its canonical name, or as it was given until the disk told that; empty when a check
-found that an older engine's run had none; absent when the run has only fresh copies, on
-Windows, and on rows no check has placed), with `copies_unread` (`true`) while an older
+readers still find the latest group leader last. Only group ids above 1 count.
+Optional `folders` lists absolute paths, canonical when resolved. Windows records execution
+roots and fresh copies too. POSIX runs with only fresh copies and unplaced
+older rows may omit the list. An empty list means a check found none.
+An entry has `copies_unread` (`true`) while an older
 engine's run has files that could not be read for the copies it worked in; every
 birth is `ps -o lstart=` text under the C locale in local time
 (`Mon Oct 12 14:08:47 2026`, 1 s resolution) and is only ever compared with
@@ -8287,7 +8493,7 @@ the generation to its tombstone, with nothing to do by hand. There is no recover
 command and no automatic release, because no safe signal distinguishes that writer
 from whatever now holds its pid.
 
-This section covers only records without `identity`. A record that carries one
+This section covers only untagged records without `identity`. An untagged record that carries one
 and refuses is held, with no manual step: either its process is alive with that
 birth, or the birth cannot be read (`identity_unavailable`). The next start
 replaces it once that pid is free or its holder's different birth can be read.
@@ -12623,8 +12829,10 @@ code touching one of these areas must honor it or change it explicitly here.
   it came from, and nothing there is read as this tree's or repaired. Such an envelope
   is neither repaired nor removed by any later start. None stops the sweep of the
   others. Admission waits for these verdicts, for the custody repairs and for what an
-  orphan left in the project (an in-place run's marked artifact folder; an old engine's
-  worktree and branch, removed with the whole envelope), not for the orphan's own files.
+  orphan left in the project (an in-place run's marked artifact folder; on POSIX,
+  a legacy linked worktree and its branch, removed with the whole envelope; see the
+  [Windows exception](#run-process-scope)). For other orphans admission does not wait
+  for deletion of their own files.
   Those, its scoped home among them, are deleted after normal admission, one envelope at
   a time: nothing adopts an envelope without retained custody. The verdict is durable
   first, by renaming the envelope's `owner.json` to `released.json`, which the deletion

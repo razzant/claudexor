@@ -17,6 +17,7 @@ import { rankAccountPool } from "./account-pool.js";
 import { unanimousDeclaredFailure } from "./candidateEvidence.js";
 import { profileQuotaBlock } from "./credential-cooldown.js";
 import { preflightDefaultSubject } from "./credential-preflight.js";
+import { reserveActions } from "./quota-refusal-scope.js";
 import type { DeclaredFailure } from "./runTerminalResults.js";
 
 const in1h = new Date(Date.now() + 3600_000).toISOString();
@@ -169,6 +170,24 @@ describe("provider block and owner reserve on different windows", () => {
     });
   });
 
+  it("a successful default rotation keeps the provider window from preflight", () => {
+    const events: Array<[string, Record<string, unknown>]> = [];
+    preflightDefaultSubject({
+      harnessId: "claude",
+      policy: { limit_action: "rotate", rotation_eligible: [], headroom_threshold: 0.9 },
+      registry: [row("a")],
+      snapshots: [mixed(null)],
+      readyProfileIds: new Set(["a"]),
+      defaultRoute: "local_session",
+      emit: (type, payload) => events.push([type, payload]),
+    });
+    const evidence = { constraint_id: "cooldown", used_ratio: null, resets_at: in2h };
+    expect(events).toMatchObject([
+      ["route.profile.headroom_exceeded", evidence],
+      ["route.profile.rotated", { ...evidence, to_profile_id: "a" }],
+    ]);
+  });
+
   it("the same window blocking and breaching keeps its own usage", async () => {
     const same = snapshot("a", [window({ id: "five_hour", used_ratio: 1, resets_at: in1h })]);
     const { error, event } = await pinnedRefusal([same]);
@@ -211,13 +230,25 @@ describe("a provider-spent window with an unknown reset after a softer reserve",
 });
 
 describe("multi-candidate reduction keeps only shared refusal details", () => {
-  const limited = (quotaRefusal: QuotaRefusal, resetsAt: string) => ({
+  const limited = (quotaRefusal: QuotaRefusal, resetsAt: string | null) => ({
     declaredFailure: {
       category: "harness_unavailable",
       code: "subscription_window_exhausted",
       resetsAt,
       quotaRefusal,
     } satisfies DeclaredFailure,
+  });
+
+  it("does not diagnose an unread week when measured reserves disagree", () => {
+    const basis = "owner_reserve";
+    const failure = unanimousDeclaredFailure([
+      limited({ basis, constraintId: "five_hour", usedRatio: 0.95, threshold: 0.9 }, null),
+      limited({ basis, constraintId: "seven_day", usedRatio: 0.85, threshold: 0.8 }, in1h),
+    ]);
+    expect(failure?.quotaRefusal).toMatchObject({ constraintId: null, usedRatio: null });
+    expect(reserveActions(failure?.quotaRefusal, failure?.resetsAt)[0]).toMatch(
+      /if .*weekly usage/i,
+    );
   });
 
   it.each([

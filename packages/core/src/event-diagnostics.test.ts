@@ -223,6 +223,16 @@ describe("no harness-event journal writer bypasses the seam", () => {
         projected++;
         continue;
       }
+      // The Job notice is built solely from schema constants. No adapter data
+      // can enter through this zero-argument status factory.
+      if (
+        argument &&
+        ts.isCallExpression(argument) &&
+        argument.expression.getText() === "processScopeDescendantsStopped" &&
+        argument.arguments.length === 0 &&
+        location(call).startsWith("orchestrator/src/runScope.ts:")
+      )
+        continue;
       // These three notices originate in the engine, outside the adapter stream.
       if (
         argument &&
