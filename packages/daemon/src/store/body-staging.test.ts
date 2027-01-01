@@ -138,7 +138,7 @@ describe("large bodies are written off the request thread before their synchrono
       ),
     );
     // The fixture's store is the built package's; the helper is typed from source.
-    settleDeferredPredecessor(commands as never, "job-1", runDir);
+    await settleDeferredPredecessor(commands as never, "job-1", runDir);
     const daemon = f.server({
       deferredStart: () => ({ capture: async () => start, validate: async () => {} }),
     });

@@ -25,17 +25,20 @@ export interface PreparedTerminalEvent {
   rollback?: () => void;
 }
 
-/** A synchronous replacement for terminal persistence and file finalization.
+/** Commit synchronously. A publishing result owns file finalization until its
+ * completion resolves. Rejection has the same recovery contract as pending.
  * A throw means no authority committed; pending means it committed and repair
  * remains owed. The event log never repeats the sink's file writes. */
 export type TerminalPersistenceHook = (
   event: RunEvent,
   telemetry: RunTelemetry | null,
-) => { state: "materialized" } | { state: "pending"; error: unknown };
+) =>
+  | { state: "materialized" }
+  | { state: "publishing"; completion: Promise<void> }
+  | { state: "pending"; error: unknown };
 
-/** Writes a prepared terminal's durable bytes off the request thread before
- * its synchronous commit, which then adopts them; anything not staged the
- * commit writes itself. */
+/** Best-effort write of prepared bytes before the synchronous commit.
+ * Publication checks staged bytes against the committed terminal. */
 export type TerminalStagingHook = (
   event: RunEvent,
   telemetry: RunTelemetry | null,

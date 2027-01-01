@@ -5,6 +5,8 @@
  * post-commit callbacks — for a run's terminal (`persistTerminal`) and for a
  * terminal an update commits (a Stop of a queued job).
  */
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { sqlDaemon, terminalEvent, until } from "./test-support/run-deadline-daemon.js";
 import { frozenClock, removeTemps, temp, type Clock } from "./test-support/run-deadline-faults.js";
@@ -48,6 +50,7 @@ describe("run-deadline/1: a terminal's facts are taken at its SQL commit", () =>
     const slow = slowPublication(time);
     const deadlineAt = time.iso(2_000);
     const runDir = temp();
+    mkdirSync(join(runDir, "final"));
     let persisted: unknown;
     const d = await sqlDaemon(time, (sql) => async (_params, ctx) => {
       slow.install(sql.store as unknown as Observed);
@@ -55,11 +58,14 @@ describe("run-deadline/1: a terminal's facts are taken at its SQL commit", () =>
       ctx.onRunStart({ runId, taskId: `task-${ctx.jobId}`, runDir });
       time.advance(1_000);
       slow.arm(); // the terminal's own mutation publishes slowly
-      persisted = sql.graph.commands
+      const saved = sql.graph.commands
         .findById(ctx.jobId)!
         .persistTerminal(ctx.jobId, terminalEvent(runId, ctx.jobId), null, () =>
           ctx.deadlineScope?.terminalCommitted(),
         );
+      persisted = saved;
+      if (saved.state === "pending") throw saved.error;
+      await saved.completion;
       return { lifecycle: "succeeded" };
     });
     try {
@@ -72,7 +78,7 @@ describe("run-deadline/1: a terminal's facts are taken at its SQL commit", () =>
         (r) => finished(r.state),
       );
       expect(result.state).toBe("succeeded");
-      expect(persisted).toMatchObject({ state: "materialized" });
+      expect(persisted).toMatchObject({ state: "publishing" });
       expect(slow.fired(), "the terminal's publication was slow").toBe(true);
       expect(await d.client.runDeadline(job.id, { action: "read" })).toMatchObject({
         state: "closed",

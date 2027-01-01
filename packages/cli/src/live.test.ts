@@ -1,15 +1,18 @@
 import { createServer, type Server } from "node:http";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createSocketServer } from "node:net";
+import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runCaptureRaw } from "@claudexor/core";
 import {
   makeOutcomeFacts,
   previousRunUnconfirmed,
   processScopeDescendantsStopped,
   RunEvent,
 } from "@claudexor/schema";
-import { DaemonClient } from "@claudexor/daemon";
+import { canonicalDefaultSocketPath, DaemonClient } from "@claudexor/daemon";
 import { followCommand } from "./ops-commands.js";
 import { CLAUDEXOR_VERSION } from "@claudexor/util";
 import { captureText } from "./test-support/command-output.js";
@@ -27,6 +30,7 @@ import {
 /** Stub control API speaking just enough SSE for the follow contract. */
 function sseServer(
   handler: (lastEventId: number, res: import("node:http").ServerResponse) => void,
+  handle = "run-f",
 ): Promise<{ server: Server; port: number }> {
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
@@ -43,12 +47,12 @@ function sseServer(
         );
         return;
       }
-      expect(req.url).toBe("/v2/runs/run-f/events");
+      expect(req.url).toBe(`/v2/runs/${handle}/events`);
       expect(req.headers["x-claudexor-protocol-major"]).toBe("3");
       expect(req.headers["x-claudexor-capabilities"]).toBe("1");
       expect(req.headers["x-claudexor-continuity-degraded"]).toBe("1");
       const lastEventId = Number(req.headers["last-event-id"] ?? 0);
-      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.setHeader("content-type", "text/event-stream");
       handler(lastEventId, res);
     });
     server.listen(0, "127.0.0.1", () => {
@@ -624,6 +628,38 @@ describe("claudexor follow", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  it.each(["SSE", "HTTP 503"])(
+    "surfaces terminal recovery without reconnecting via %s",
+    async (site) => {
+      const problem = {
+        code: "terminal_recovery_required",
+        message: "ENOSPC. Restore storage and restart.",
+        retryable: false,
+        context: { runId: "run-f", lifecycle: "succeeded", reason: "ENOSPC" },
+        fieldErrors: {},
+        requiredActions: [],
+        evidenceRefs: [],
+      };
+      let attempts = 0;
+      await expect(
+        follow((_last, res) => {
+          if (++attempts > 1) return void res.end("event: end\ndata: {}\n\n");
+          if (site === "SSE") res.end(`event: error\ndata: ${JSON.stringify(problem)}\n\n`);
+          else {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify(problem));
+          }
+        }),
+      ).rejects.toMatchObject({
+        code: problem.code,
+        message: problem.message,
+        context: problem.context,
+        retryable: false,
+      });
+      expect(attempts).toBe(1);
+    },
+  );
 
   it("resumes after a mid-stream drop via Last-Event-ID and exits 0 on the terminal", async () => {
     let first = true;
@@ -1390,6 +1426,76 @@ describe("follow surfaces typed refusals through the projector (#93 R1)", () => 
       } finally {
         stderr.restore();
         vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["SSE", "reconnect 503", "initial 503", "text"])(
+    "renders recovery through the follow command (%s)",
+    async (site) => {
+      const problem = {
+        code: "terminal_recovery_required",
+        message: "Restore storage and restart the daemon.",
+        retryable: false,
+        context: { runId: "run-f" },
+      };
+      const cursors: number[] = [];
+      const { server, port } = await sseServer((last, res) => {
+        cursors.push(last);
+        if (site === "initial 503" || last) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify(problem));
+          return;
+        }
+        res.write(frame(1, "run.created"));
+        if (site === "reconnect 503") res.end();
+        else res.end(`event: error\ndata: ${JSON.stringify(problem)}\n\n`);
+      }, "job-f");
+      // The built CLI probes the socket before it reads the Control API address.
+      const health = createSocketServer((socket) => {
+        createInterface({ input: socket }).once("line", (line) => {
+          const request = JSON.parse(line);
+          expect(request.method).toBe("claudexor.health");
+          socket.end(JSON.stringify({ id: request.id, result: { ok: true } }) + "\n");
+        });
+      });
+      try {
+        writePointer(JSON.stringify({ host: "127.0.0.1", port }));
+        const socket =
+          process.platform === "win32" ? canonicalDefaultSocketPath() : join(dir, "rpc.sock");
+        await new Promise<void>((done, fail) => {
+          health.once("error", fail);
+          health.listen(socket, done);
+        });
+        const args = [join(import.meta.dirname, "../dist/cli.js"), "follow", "job-f"];
+        if (site !== "text") args.push("--json");
+        const result = await runCaptureRaw(process.execPath, args, {
+          env: { CLAUDEXOR_CONFIG_DIR: dir, CLAUDEXOR_DAEMON_SOCK: socket },
+          timeoutMs: 20_000,
+        });
+        expect(result.code, result.stderr).toBe(1);
+        expect(cursors).toEqual(site === "reconnect 503" ? [0, 1] : [0]);
+        if (site === "text") {
+          expect(result.stderr).toContain(problem.message);
+          expect(result.stderr).toContain(problem.code);
+          expect(result.stderr).toContain(problem.context.runId);
+        } else if (site === "initial 503") {
+          expect(result.stdout).toMatch(/^\{\n/);
+          expect(JSON.parse(result.stdout)).toMatchObject(problem);
+        } else {
+          const rows = result.stdout
+            .trimEnd()
+            .split("\n")
+            .map((line) => JSON.parse(line));
+          expect(rows).toEqual([
+            expect.objectContaining({ seq: 1, type: "run.created" }),
+            expect.objectContaining({ ...problem, ok: false, exitCode: 1 }),
+          ]);
+          expect(result.stderr).toBe("");
+        }
+      } finally {
+        if (health.listening) await new Promise<void>((done) => health.close(() => done()));
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     },
   );

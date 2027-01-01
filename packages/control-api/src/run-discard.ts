@@ -25,6 +25,7 @@ import { readFailure } from "./run-card-facts.js";
 import { continuationSummary } from "./run-continuation-projection.js";
 import { runOutcomeFacts } from "./run-projection.js";
 import type { DaemonRunRecord } from "./run-record.js";
+import { requirePublishedResult } from "./run-apply-routes.js";
 import { TERMINAL_STATES } from "./sse-shared.js";
 
 export async function discardRunResult(rec: DaemonRunRecord): Promise<ControlRunDecisionResponse> {
@@ -32,17 +33,14 @@ export async function discardRunResult(rec: DaemonRunRecord): Promise<ControlRun
   // this decision's own failure (reported to the caller before anything is
   // released), never "nothing held" and never a partial discard of the
   // readable sources only.
-  const terminal = TERMINAL_STATES.has(rec.state);
-  const sources =
-    terminal && rec.runDir && rec.runId ? retainedSourcesOfRun(rec.runDir, rec.runId) : [];
+  requirePublishedResult(rec);
+  const sources = rec.runDir && rec.runId ? retainedSourcesOfRun(rec.runDir, rec.runId) : [];
   // One run can hold both: a best-of directory run keeps a refused candidate's
   // copy beside its winner's pending files. The decision gives up everything held.
   const files = readFilesWorkProduct(rec);
   const state = controlRunResult(rec).applyState;
   const pendingFiles =
-    terminal &&
-    files?.manifest.isolation === "envelope" &&
-    (state === "not_applied" || state === "discarded")
+    files?.manifest.isolation === "envelope" && (state === "not_applied" || state === "discarded")
       ? files
       : null;
   if (!sources.length && !pendingFiles)
@@ -113,6 +111,7 @@ export async function takeRunResult(
       "Only a terminal run's patch result can be acknowledged as taken",
     );
 
+  requirePublishedResult(rec);
   const decision = safeReadStructuredArtifact(rec, "arbitration/decision.yaml", DecisionRecord);
   const facts = runOutcomeFacts(rec, decision, readFailure(rec));
   // Retention keeps blocked-review/failed-check evidence regardless of takenAt.

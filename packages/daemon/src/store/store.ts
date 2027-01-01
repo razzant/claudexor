@@ -1,4 +1,5 @@
 import { LatencyHistogram, measureWork, processTiming, recordWorkSection } from "@claudexor/util";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -61,6 +62,10 @@ export interface StoreFacts {
 
 export type SyncedListener = (generation: number, report: FlusherPassReport) => void;
 
+// A writer crosses file awaits between SQL reads and its final transaction.
+// Match the exact live promise so a later callback cannot reuse its admission.
+const publication = new AsyncLocalStorage<{ runId: string; work: Promise<void> }>();
+
 /**
  * The engine store adapter (SYNTHESIS_R5 §2, §4.5, §6.1): one `node:sqlite`
  * connection on the request thread — the single row writer — plus the flusher
@@ -80,6 +85,7 @@ export class EngineStore {
   private readonly statements = new Map<string, StatementSync>();
   private readonly flusher: FlusherController;
   private readonly syncedListeners = new Set<SyncedListener>();
+  private readonly publishing = new Map<string, Promise<void>>();
   /** Clock for rows the store itself stamps (obligations, meta); injectable. */
   readonly now: () => Date;
   private readonly monotonicNow: () => number;
@@ -364,6 +370,25 @@ export class EngineStore {
     return this.closed;
   }
 
+  /** All partition views and repairs of a run share one file writer. Keep
+   * its final mutation inside the lifetime of this connection and flusher. */
+  publishTerminal(runId: string, write: () => Promise<void>): Promise<void> {
+    this.assertOpen(true);
+    const current = this.publishing.get(runId);
+    if (current) return current;
+    const work: Promise<void> = Promise.resolve()
+      .then(() => publication.run({ runId, work }, write))
+      .finally(() => this.publishing.delete(runId));
+    this.publishing.set(runId, work);
+    return work;
+  }
+
+  /** Admission stops first. A failed write belongs to its caller and leaves
+   * a pending obligation for recovery. Closing never repeats the write. */
+  async drainPublications(): Promise<void> {
+    while (this.publishing.size) await Promise.allSettled(this.publishing.values());
+  }
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     if (this.closed) return Promise.resolve();
@@ -376,6 +401,7 @@ export class EngineStore {
   }
 
   private async closeConnections(): Promise<void> {
+    await this.drainPublications();
     let stopFailed = false;
     try {
       await this.flusher.stop();
@@ -409,8 +435,11 @@ export class EngineStore {
     return mapped;
   }
 
-  private assertOpen(): void {
+  private assertOpen(admittingPublisher = false): void {
     if (this.closed || this.closing) {
+      const writer = publication.getStore();
+      if (!admittingPublisher && writer && this.publishing.get(writer.runId) === writer.work)
+        return;
       throw new StoreError("store_closed", 503, false, "engine store is closed");
     }
   }

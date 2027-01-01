@@ -65,6 +65,14 @@ async function settled(client: DaemonLocalClient, id: string) {
 }
 
 describe("DaemonLocalClient", () => {
+  it("keeps dispatch-only adapters usable without a runner join", async () => {
+    const client = new DaemonLocalClient(() => ({
+      dispatch: async () => ({ id: "job", state: "running" }),
+    }));
+    await expect(client.status("job")).resolves.toMatchObject({ id: "job" });
+    await expect(client.waitForJob("job")).resolves.toBeUndefined();
+  });
+
   it("answers exactly like the socket client: success, typed problem, validation error, unknown method, thrown exception", async () => {
     const { socket, local } = await daemon();
     const request = { mode: "agent", prompt: "equivalence" };

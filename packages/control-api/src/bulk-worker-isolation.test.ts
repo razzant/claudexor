@@ -79,7 +79,9 @@ it("serves admission, inbox attention and control requests, then stops while a r
           "delegatedFromRunId" in query
             ? []
             : "ids" in query
-              ? records.filter((r) => query.ids.includes(r.runId!))
+              ? records.filter(
+                  (r) => query.ids.includes(r.id) || (r.runId && query.ids.includes(r.runId)),
+                )
               : records,
         ),
       fenceDelegationParent: async () => ({}),

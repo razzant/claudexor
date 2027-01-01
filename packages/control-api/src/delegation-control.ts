@@ -1,17 +1,59 @@
-import type { CancelReasonCode } from "@claudexor/schema";
+import {
+  isRunResultPublished,
+  needsTerminalRecovery,
+  type CancelReasonCode,
+} from "@claudexor/schema";
 export interface DelegationControlRecord {
   id: string;
   runId?: string;
   state: string;
+  errorCode?: string;
 }
 
 export interface DelegationControlDaemon {
   status(id: string): Promise<DelegationControlRecord>;
-  cancel(id: string, reasonCode?: CancelReasonCode): Promise<unknown>;
+  /** A fresh pre-signal read can already prove that execution ended. */
+  cancel(id: string, reasonCode?: CancelReasonCode): Promise<"settled" | void>;
   fenceDelegationParent?(runId: string): Promise<unknown>;
+  terminalFilesPending?(id: string): boolean;
 }
 
-const terminal = (state: string): boolean => state !== "queued" && state !== "running";
+/** One monotonic deadline for the family drain and the local publisher join. */
+export const stopDeadline = (timeoutMs = 10_000) => performance.now() + timeoutMs;
+
+/** Timed out requests leave the running jobs with their original owner. */
+export async function joinStopPublishers(
+  ids: ReadonlySet<string>,
+  waitForJob: (id: string) => Promise<void>,
+  deadline: number,
+): Promise<"timeout" | "join_failed" | undefined> {
+  if (!ids.size) return;
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) return "timeout";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.ceil(remaining));
+  });
+  try {
+    const joins = Promise.allSettled([...ids].map(async (id) => waitForJob(id)));
+    const results = await Promise.race([joins, expired]);
+    if (!results || performance.now() >= deadline) return "timeout";
+    if (results.some((result) => result.status === "rejected")) return "join_failed";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Stop waits for execution to end. Publishing files keeps the command active
+ * for readers, but its process and delegated budget have already settled. */
+export function settledForStop(
+  record: DelegationControlRecord,
+  terminalFilesPending?: (id: string) => boolean,
+): string | null {
+  if (isRunResultPublished(record)) return record.state;
+  if (needsTerminalRecovery(record)) return "awaiting result recovery";
+  return terminalFilesPending?.(record.id) ? "publishing its result" : null;
+}
 
 /** Fence admission, cancel the whole family, and wait for child settlement.
  * Every cancel is attempted even after another fails; the collected failure is
@@ -21,11 +63,13 @@ export async function cancelDelegationFamily(input: {
   parent: DelegationControlRecord;
   descendantsAfterFence: () => Promise<DelegationControlRecord[]>;
   timeoutMs?: number;
+  deadline?: number;
   pollMs?: number;
   /** Typed cancellation class, forwarded to every family member's abort so
    * the terminal writers stop coercing host cancels into user_cancelled. */
   reasonCode?: CancelReasonCode;
 }): Promise<{ descendants: DelegationControlRecord[] }> {
+  const deadline = input.deadline ?? stopDeadline(input.timeoutMs);
   const parentRunId = input.parent.runId ?? input.parent.id;
   const failures: string[] = [];
   let parentSignalled = false;
@@ -53,15 +97,19 @@ export async function cancelDelegationFamily(input: {
   } catch (error) {
     failures.push(`descendant snapshot: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const active = descendants.filter((record) => !terminal(record.state)).reverse();
+  const settled = (record: DelegationControlRecord) =>
+    settledForStop(record, input.daemon.terminalFilesPending) !== null;
+  const active = descendants.filter((record) => !settled(record)).reverse();
+  const toDrain: DelegationControlRecord[] = [];
   for (const child of active) {
     try {
-      await input.daemon.cancel(child.id, input.reasonCode);
+      if ((await input.daemon.cancel(child.id, input.reasonCode)) === "settled") continue;
     } catch (error) {
       failures.push(
         `child ${child.runId ?? child.id}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    toDrain.push(child);
   }
   if (!parentSignalled) {
     try {
@@ -74,24 +122,25 @@ export async function cancelDelegationFamily(input: {
     }
   }
 
-  const deadline = Date.now() + (input.timeoutMs ?? 10_000);
   const pollMs = input.pollMs ?? 25;
-  for (const child of active) {
+  for (const child of toDrain) {
     for (;;) {
+      if (performance.now() >= deadline) {
+        failures.push(`child ${child.runId ?? child.id}: terminal drain timed out`);
+        break;
+      }
       try {
         const current = await input.daemon.status(child.id);
-        if (terminal(current.state)) break;
+        if (settled(current)) break;
       } catch (error) {
         failures.push(
           `child ${child.runId ?? child.id} status: ${error instanceof Error ? error.message : String(error)}`,
         );
         break;
       }
-      if (Date.now() >= deadline) {
-        failures.push(`child ${child.runId ?? child.id}: terminal drain timed out`);
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      const remaining = deadline - performance.now();
+      if (remaining > 0)
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
     }
   }
   if (failures.length > 0) {

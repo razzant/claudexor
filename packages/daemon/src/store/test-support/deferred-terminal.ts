@@ -1,8 +1,15 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { RunFacts, SCHEMA_VERSION, makeOutcomeFacts } from "@claudexor/schema";
 import type { SqlCommandStore } from "../commands.js";
 
 /** Ordinary persisted terminal receipt, shared by the review regressions. */
-export function settleDeferredPredecessor(commands: SqlCommandStore, id: string, runDir: string) {
+export async function settleDeferredPredecessor(
+  commands: SqlCommandStore,
+  id: string,
+  runDir: string,
+) {
+  mkdirSync(join(runDir, "final"), { recursive: true });
   const runId = `run-${id}`,
     taskId = `task-${id}`;
   commands.update(id, { state: "running", runId, taskId, runDir });
@@ -25,7 +32,7 @@ export function settleDeferredPredecessor(commands: SqlCommandStore, id: string,
     required_actions: [],
     generated_at: new Date().toISOString(),
   });
-  commands.persistTerminal(
+  const saved = commands.persistTerminal(
     id,
     {
       seq: 1,
@@ -37,4 +44,6 @@ export function settleDeferredPredecessor(commands: SqlCommandStore, id: string,
     },
     null,
   );
+  if (saved.state === "pending") throw saved.error;
+  await saved.completion;
 }

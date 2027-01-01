@@ -423,7 +423,7 @@ export function defaultClaudexorTools(runner: RunnerFn): McpTool[] {
     {
       name: "claudexor_run_cancel",
       description:
-        "Cancel a daemon-owned run and hold its pending next message, even after the run ends. Success requires a durable acknowledgement. next_message_dispatched names the accepted successor, which keeps running. For next_message_hold_failed or delegation_cancel_incomplete, check claudexor_run_status before deciding whether to act again.",
+        "Cancel a daemon-owned run and hold its pending next message, even after the run ends. Success requires a durable acknowledgement. next_message_dispatched names the accepted successor, which keeps running. For next_message_hold_failed, delegation_cancel_incomplete or terminal_publication_incomplete, check claudexor_run_status before acting again.",
       inputSchema: runIdSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
       handler: async (args, ctx) => {

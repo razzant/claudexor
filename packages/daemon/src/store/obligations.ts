@@ -33,7 +33,7 @@ export interface ObligationEffects {
 export type ObligationHandler = (
   obligation: ObligationRow,
   effects: ObligationEffects,
-) => void | Promise<void>;
+) => void | Promise<void | "materialized">;
 
 export interface ObligationCompletionReceipt {
   completed: Array<{ kind: ObligationKind; key: string }>;
@@ -217,10 +217,11 @@ export class Obligations {
         continue;
       }
       try {
-        await handler(obligation, {
+        const result = await handler(obligation, {
           register: (dir) => this.registerEffect(obligation.kind, obligation.key, dir),
         });
-        this.materialize(obligation.kind, obligation.key);
+        // A composed handler committed its own generation with the projection.
+        if (result !== "materialized") this.materialize(obligation.kind, obligation.key);
         receipt.completed.push({ kind: obligation.kind, key: obligation.key });
       } catch (error) {
         receipt.failed.push({

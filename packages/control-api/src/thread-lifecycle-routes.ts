@@ -1,6 +1,7 @@
 import { runDeliverableOf } from "./run-object-delivery.js";
 import { readCommandIds } from "./command-reads.js";
 import type { CommandListQuery } from "@claudexor/schema";
+import { requirePublishedResult } from "./run-apply-routes.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   ControlThread,
@@ -241,6 +242,7 @@ export async function handleThreadLifecycleRoutes(
           });
         }
         // An object result (#535) is evidence by its trees; its view may be absent.
+        requirePublishedResult(record);
         const delivery = runDeliverableOf(record);
         if (delivery === null) {
           throw Object.assign(new Error(`thread run ${runId} is missing required patch evidence`), {

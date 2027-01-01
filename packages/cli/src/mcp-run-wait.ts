@@ -6,6 +6,7 @@ import {
   McpRunWaitInput,
   McpRunWaitResult,
 } from "@claudexor/schema";
+import { CliError } from "./cli-error.js";
 import { connectDaemonIfRunning } from "./daemon-run.js";
 import { interruptibleRead } from "./interruptible-read.js";
 import type { ControlApiAddress } from "./live.js";
@@ -131,7 +132,8 @@ export async function runWaitQuery(
       try {
         latest = await snapshot(connection.addr, input.runId, signal);
         result.snapshotPhase = "after_wait";
-      } catch {
+      } catch (error) {
+        if (error instanceof CliError && error.code === "terminal_recovery_required") throw error;
         result.snapshotProblem = "snapshot_unavailable";
       }
     }

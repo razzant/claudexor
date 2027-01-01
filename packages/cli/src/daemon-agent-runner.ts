@@ -299,9 +299,10 @@ export function createDaemonAgentRunner(deps: {
     return orchestrator
       .run({
         ...oneShotRunInput(p),
-        onTerminalPersist: deps.terminalPersistence?.(ctx.jobId, () =>
-          ctx.deadlineScope?.terminalCommitted(),
-        ),
+        onTerminalPersist: deps.terminalPersistence?.(ctx.jobId, () => {
+          timeLimit.dispose();
+          ctx.deadlineScope?.terminalCommitted();
+        }),
         onTerminalStage: deps.terminalStaging?.(ctx.jobId),
         onEventPersist: (event) => {
           // The owning journal partition is the durable terminal

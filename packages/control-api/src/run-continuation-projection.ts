@@ -17,6 +17,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
+  isRunResultPublished,
   RunContinuityReceipt,
   RunResumable,
   resumeNeedsRecordedFile,
@@ -36,7 +37,6 @@ import {
 } from "@claudexor/workspace";
 import { safeReadStructuredArtifact } from "./run-artifact-read.js";
 import { paramsRecord, type DaemonRunRecord } from "./run-record.js";
-import { TERMINAL_STATES } from "./sse-shared.js";
 
 function inPlaceRoot(params: Record<string, unknown>): string | null {
   const execution = params["execution"] as Record<string, unknown> | undefined;
@@ -82,7 +82,7 @@ export function continuationSummary(
       ? events.continuity
       : events.flatMap((event) => continuityReceiptOf(event) ?? []);
   const base = { continueFrom, ...(continuity ? { continuity } : {}) };
-  if (!rec.runDir || !TERMINAL_STATES.has(rec.state)) {
+  if (!rec.runDir || !isRunResultPublished(rec)) {
     return { ...base, resumable: null, retainedEnvelope: null };
   }
   const kept = retainedEnvelopeOfRun(rec.runDir, rec.runId ?? rec.id);

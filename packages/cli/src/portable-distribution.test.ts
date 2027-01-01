@@ -106,6 +106,9 @@ describe("portable Agent Skill, Copilot plugin, and MCP distribution", () => {
         "`problems` response keeps healthy summaries",
         "`not_found` against store/receipts/group",
         "`snapshot_unavailable` with bounded backoff",
+        "`terminal_recovery_required`",
+        "restore storage, restart the daemon, keep the run ID",
+        "never resubmit the work",
         "`not_observed` for",
         "MCP-server host",
         "`{idempotencyKey,request:{kind,mime,name,sizeBytes}}`",
@@ -136,6 +139,12 @@ describe("portable Agent Skill, Copilot plugin, and MCP distribution", () => {
         "terminal predecessor does not resolve the draft",
         "HTTP429/willRetry",
         "Held edits do not rearm",
+        "503 `delegation_cancel_incomplete`",
+        "`terminal_publication_incomplete`",
+        "`context.holdCode`",
+        "An invalid Stop request body returns HTTP 400.",
+        "If a descendant's publication check fails, Stop continues through the family.",
+        "200 with `deferredMessage`",
         "Delegate/belt callers",
       ]) {
         expect(generated).toContain(reference);

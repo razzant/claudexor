@@ -22,10 +22,13 @@ import { projectRuntimeDir } from "@claudexor/util";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertPlanAnswerSubmission } from "../../control-api/src/thread-plan-answer.js";
 import { reportPreRunRefusal, settleJobError } from "../../daemon/src/job-settlement.js";
+import { armDaemonLifecycle } from "./daemon-lifecycle.js";
+import { DaemonRuntimeShutdown } from "./daemon-runtime-shutdown.js";
 import { createDaemonAgentRunner } from "./daemon-agent-runner.js";
 import type { RunScopeEntry } from "./run-scope-index-rows.js";
 import type { DaemonRunScopeIndex } from "./run-scope-index.js";
 import { known, leftIn, machine, outcome, row } from "./test-support/scope-recheck-fakes.js";
+import { WindowsJobScopeBridge } from "./windows-job-reuse.js";
 
 const stubs = vi.hoisted(() => ({
   engine: vi.fn(),
@@ -33,7 +36,23 @@ const stubs = vi.hoisted(() => ({
   /** Told each tree that is prepared: the first thing the start changes. */
   prepares: vi.fn(),
   index: undefined as unknown as DaemonRunScopeIndex,
+  beforeWrite: vi.fn<(text: string) => Promise<void>>(),
+  renamed: vi.fn<() => void>(),
 }));
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async writeFile(...args: Parameters<typeof fs.writeFile>) {
+      if (String(args[0]).endsWith("run-scopes.json.tmp")) await stubs.beforeWrite(String(args[1]));
+      return fs.writeFile(...args);
+    },
+    async rename(...args: Parameters<typeof fs.rename>) {
+      await fs.rename(...args);
+      if (String(args[1]).endsWith("run-scopes.json")) stubs.renamed();
+    },
+  };
+});
 vi.mock("./run-orchestrator.js", () => ({ buildRunOrchestrator: () => ({ run: stubs.engine }) }));
 vi.mock("./request-preflight.js", () => ({ preflightRunGitRequirement: async () => {} }));
 vi.mock("./run-scope-index.js", async (original) => ({
@@ -53,6 +72,7 @@ type Command = NonNullable<ReturnType<Commands["getByRunId"]>>;
 type BeforeUse = (tree: string) => Promise<void>;
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "claudexor-reused-")));
+const indexes: DaemonRunScopeIndex[] = [];
 afterAll(() => rmSync(root, { recursive: true, force: true }), 0);
 let nth = 0;
 /** The address of the tree a writing turn of an isolated thread gets, by where the project's
@@ -108,10 +128,15 @@ function daemonOf() {
     thread,
     tree: treeOf(project, thread.id),
     /** An earlier daemon life left these rows; the next one starts on this machine. */
-    restart(entries: RunScopeEntry[], pc: Pick<Machine, "table" | "census" | "reap"> = machine()) {
+    restart(
+      entries: RunScopeEntry[],
+      pc: Pick<Machine, "table" | "census" | "reap"> = machine(),
+      windowsJobs?: string,
+    ) {
       writeFileSync(file, JSON.stringify({ schema_version: 1, entries }));
       stubs.index = new Index({
         path: file,
+        windowsJobs,
         owner: async () => known(process.pid, "me"),
         identity: { read: async (pid) => ({ status: "missing", pid, platform: "linux" }) },
         table: pc.table,
@@ -119,6 +144,7 @@ function daemonOf() {
         reap: (opts) => pc.reap({ ...opts, census: pc.census }),
         roots: () => [],
       });
+      indexes.push(stubs.index);
     },
     rows: () => (JSON.parse(readFileSync(file, "utf8")) as { entries: RunScopeEntry[] }).entries,
     recorded(runId: string, params: object, over: Partial<Command> = {}) {
@@ -266,7 +292,8 @@ beforeEach(() => {
     },
   );
 });
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(indexes.splice(0).map((index) => index.dispose()));
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -306,7 +333,159 @@ it("changes nothing where the host's processes cannot be looked through (#888)",
   expect(at.rows()[1]!.folders).toBeUndefined();
 });
 
+it("drains an index write without waiting for a Windows folder read abandoned on Stop", async () => {
+  const at = daemonOf();
+  const other = row("run-other", { state: "open", folders: [] });
+  at.restart([other], machine(), at.folder("windows-jobs"));
+  const stop = new AbortController();
+  let finishRead!: () => void;
+  const check = vi
+    .spyOn(WindowsJobScopeBridge.prototype, "recheck")
+    .mockImplementationOnce(() => new Promise((resolve) => (finishRead = () => resolve([]))));
+  const start = at.start({ execution: live }, stop.signal);
+  expect(check).toHaveBeenCalledWith(at.project, stop.signal);
+  stop.abort("user_cancelled");
+  await expect(start).rejects.toMatchObject({ code: "user_cancelled" });
+  expect(stubs.engine).not.toHaveBeenCalled();
+
+  let enter!: () => void, release!: () => void;
+  const writing = new Promise<void>((resolve) => (enter = resolve));
+  stubs.beforeWrite.mockImplementationOnce(() => {
+    enter();
+    return new Promise<void>((resolve) => (release = resolve));
+  });
+  const folder = at.folder("other");
+  const write = stubs.index.recordWindowsFolder(other.marker, folder);
+  await writing;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const forceExit = vi.fn();
+  const shutdown = new DaemonRuntimeShutdown({
+    daemon: { stop: async () => {} },
+    setup: { hasActiveWork: () => false, beginDrain: () => {}, shutdown: async () => {} },
+    control: () => null,
+    journal: { close: () => {} },
+    finalize: () => stubs.index.dispose(),
+    forceExit,
+  });
+  const done = vi.fn();
+  const stopped = shutdown.beginShutdown("test").then(done);
+  try {
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(done).not.toHaveBeenCalled();
+    release();
+    await write;
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(forceExit).not.toHaveBeenCalledWith(1);
+    expect(done).toHaveBeenCalledOnce();
+    expect(at.rows()[0]?.folders).toEqual([folder]);
+  } finally {
+    release();
+    finishRead();
+    await Promise.all([write, stopped]);
+    vi.useRealTimers();
+  }
+});
+
 describe.skipIf(process.platform === "win32")("a start in a reused folder (#888)", () => {
+  it("drains a slow index write under the stop deadline before arming the leaked-handle timer", async () => {
+    const at = daemonOf();
+    at.restart([]);
+    let enter!: () => void, release!: () => void;
+    const writing = new Promise<void>((resolve) => (enter = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    stubs.beforeWrite.mockImplementationOnce(async () => {
+      enter();
+      await gate;
+    });
+    const opening = stubs.index.open("run-slow");
+    await writing;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const forceExit = vi.fn();
+    const capture = vi.spyOn(stubs.index, "captureTick");
+    const lifecycle = armDaemonLifecycle({
+      daemonDir: root,
+      beginShutdown: async () => {},
+      scopeCapture: stubs.index,
+      snapshot: () => {},
+      pidsWriter: { refresh: async () => {}, settled: async () => {} },
+    });
+    lifecycle.beginPidSnapshots();
+    const shutdown = new DaemonRuntimeShutdown({
+      daemon: { stop: async () => {} },
+      setup: { hasActiveWork: () => false, beginDrain: () => {}, shutdown: async () => {} },
+      control: () => null,
+      journal: { close: () => {} },
+      forceExit,
+      finalize: lifecycle.finalize,
+    });
+    const done = vi.fn();
+    const stopped = shutdown.beginShutdown("test").then(done);
+    try {
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(done).not.toHaveBeenCalled();
+      expect(forceExit).not.toHaveBeenCalled();
+      expect(capture).not.toHaveBeenCalled();
+      release();
+      await stopped;
+      expect(at.rows()).toMatchObject([{ run_id: "run-slow" }]);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(forceExit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(forceExit).toHaveBeenCalledWith(0);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(forceExit).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await Promise.all([opening, stopped]);
+      await lifecycle.finalize();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["refused", "stopped"])(
+    "drains the last index write before disposal of a %s plan start",
+    async (how) => {
+      const at = daemonOf();
+      const here = row("run-old", { folders: [at.project] });
+      const pc = machine({ 300: { marker: here.marker, on: "EPERM" } });
+      const stop = new AbortController();
+      const census = async (markers: readonly string[]) => {
+        if (how === "stopped") stop.abort("user_cancelled");
+        return pc.census.census(markers);
+      };
+      at.restart([here], { ...pc, census: { ...pc.census, census } });
+      let enter!: () => void, release!: () => void, landed!: () => void;
+      const writing = new Promise<void>((resolve) => (enter = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const renamed = new Promise<void>((resolve) => (landed = resolve));
+      const order: string[] = [];
+      stubs.beforeWrite.mockImplementation(async (text) => {
+        // A refused start also writes proof *before* signalling. Gate only the outcome.
+        if (how === "refused" && !JSON.parse(text).entries[0].outcome) return;
+        stubs.renamed.mockImplementationOnce(() => {
+          order.push("renamed");
+          landed();
+        });
+        enter();
+        await gate;
+      });
+      try {
+        await expect(at.start({ ...message, mode: "plan" }, stop.signal)).rejects.toMatchObject({
+          code: how === "stopped" ? "user_cancelled" : "workspace_still_in_use",
+        });
+        await writing;
+        expect(stubs.engine).not.toHaveBeenCalled();
+        const disposed = Promise.resolve(stubs.index.dispose()).then(() => order.push("disposed"));
+        release();
+        await Promise.all([renamed, disposed]);
+        expect(order).toEqual(["renamed", "disposed"]);
+      } finally {
+        release();
+        stubs.beforeWrite.mockReset();
+      }
+    },
+  );
+
   describe.each(Object.entries(routes))("%s", (_name, route) => {
     it("ends what an earlier run left there, then goes on and records the folder", async () => {
       const at = daemonOf();
@@ -522,7 +701,7 @@ describe.skipIf(process.platform === "win32")("a start in a reused folder (#888)
     const job: JobRecord = { id: "job-next", state: "running", params: message, createdAt: "" };
     const turns: Array<Record<string, unknown>> = [];
     reportPreRunRefusal(
-      settleJobError({
+      await settleJobError({
         thrown,
         record: job,
         aborted: stop.signal.aborted,

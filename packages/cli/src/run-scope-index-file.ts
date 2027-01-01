@@ -108,6 +108,7 @@ export class RunScopeIndexPublisher {
   private published = 0;
   private lastPublishedText: string | undefined;
   private writing = false;
+  private closed = false;
   /** The last write failed: its changes are unpublished. */
   private failing = false;
   private waiters: Array<{ revision: number; settle: (error?: unknown) => void }> = [];
@@ -125,6 +126,7 @@ export class RunScopeIndexPublisher {
   }
 
   publish(revision = this.revision): Promise<void> {
+    if (this.closed) return Promise.reject(new Error("run-scope index is closed"));
     if (revision <= this.published) return Promise.resolve();
     const receipt = new Promise<void>((resolve, reject) =>
       this.waiters.push({
@@ -134,6 +136,16 @@ export class RunScopeIndexPublisher {
     );
     void this.drain();
     return receipt;
+  }
+
+  /** Join the queued revisions without starting a write or retrying a failed one.
+   * A late folder-name lookup can no longer start another publication. */
+  close(): Promise<void> {
+    this.closed = true;
+    if (!this.writing) return Promise.resolve();
+    return new Promise((resolve) =>
+      this.waiters.push({ revision: this.revision, settle: () => resolve() }),
+    );
   }
 
   /**

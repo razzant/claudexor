@@ -63,6 +63,8 @@ export interface DaemonFacadeClient {
   /** Required addressed selection before projection. */
   list(query: CommandListQuery): Promise<DaemonRunRecord[]>;
   cancel(id: string, reasonCode?: CancelReasonCode): Promise<unknown>;
+  /** In-process join, separate from sending cancellation or holding a draft. */
+  waitForJob?(id: string): Promise<void>;
   runTimeLimit?(id: string, request: RunTimeLimitRequest): Promise<RunTimeLimitSnapshot>;
   /** run-deadline/1 read, read-only projection (`peek`: no transition), or set
    * (absent on an engine without the capability). */

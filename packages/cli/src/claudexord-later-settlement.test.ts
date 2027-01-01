@@ -101,7 +101,7 @@ import {
 const root = process.env.FIXTURE_ROOT;
 const record = (name, value) => writeFileSync(join(root, name), JSON.stringify(value));
 
-function terminal(deps, jobId, runId, taskId, lifecycle) {
+async function terminal(deps, jobId, runId, taskId, lifecycle) {
   const facts = RunFacts.parse({
     schema_version: SCHEMA_VERSION,
     run_id: runId,
@@ -122,7 +122,7 @@ function terminal(deps, jobId, runId, taskId, lifecycle) {
     generated_at: new Date().toISOString(),
   });
   facts.required_actions = requiredActionsFor(facts.outcome, facts.apply.operator_decision_present);
-  deps.terminalPersistence(jobId)(
+  const saved = deps.terminalPersistence(jobId)(
     {
       run_id: runId,
       task_id: taskId,
@@ -133,6 +133,8 @@ function terminal(deps, jobId, runId, taskId, lifecycle) {
     },
     null,
   );
+  if (saved.state === "pending") throw saved.error;
+  await saved.completion;
   return deps.commands.getByRunId(runId).result;
 }
 

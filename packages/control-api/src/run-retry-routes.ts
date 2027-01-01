@@ -1,6 +1,7 @@
 import { deadlineReplayRefusal, heldDeadline } from "./run-start-receipt.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  isRunResultPublished,
   ControlRunAgainDraft,
   RecordedControlRunStartRequest,
   ControlRunRetryResponse,
@@ -87,6 +88,13 @@ async function exactRetry(
   if (source.state === "queued" || source.state === "running") {
     return ctx.json(res, 409, { error: `run is still ${source.state}` });
   }
+  if (!isRunResultPublished(source))
+    return ctx.json(res, 409, {
+      code: source.errorCode,
+      error: source.error,
+      context: source.errorContext,
+      retryable: false,
+    });
   const deadlineRefusal = await deadlineReplayRefusal(ctx.daemon, source, "Exact Retry");
   if (deadlineRefusal) return ctx.json(res, 409, deadlineRefusal);
   let idempotencyKey: string;

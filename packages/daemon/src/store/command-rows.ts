@@ -1,11 +1,17 @@
-import { continuedRunOf, delegatedParentOf, HarnessMaintenanceEvidence } from "@claudexor/schema";
+import {
+  continuedRunOf,
+  delegatedParentOf,
+  HarnessMaintenanceEvidence,
+  isRunResultPublished,
+} from "@claudexor/schema";
 import { compactCommandRecord } from "../command-list-projection.js";
 import { isNeedsDecision } from "../command-retention.js";
 import { validateCommandRecord } from "../command-store.js";
 import type { JobRecord } from "../job-record.js";
 import { BlobFiles, type BodyRef } from "./blob-files.js";
-import { mutationOf, requireTransaction, type SqlWriteContext } from "./mutation.js";
+import { mutationOf, requireTransaction, runMutation, type SqlWriteContext } from "./mutation.js";
 import { commandKind, type CommandKind } from "./retention.js";
+import type { EngineStore } from "./store.js";
 
 export type CommandRow = {
   id: string;
@@ -99,12 +105,20 @@ export function prepareCommandRow(
   prepareBody: (bytes: Uint8Array) => BodyRef,
 ): PreparedCommandRow {
   validateCommandRecord(record);
+  const previous = input.previous;
   const params = object(record.params);
-  const kind = input.previous?.kind ?? commandKind(record.id, record.params);
+  const kind = previous?.kind ?? commandKind(record.id, record.params);
   const summary = compactCommandRecord(record);
-  summary.params = Object.fromEntries(
-    Object.keys(object(summary.params)).map((key) => [key, params[key]]),
-  );
+  // The request and its indexed links belong to acceptance. A terminal
+  // update can rebuild the outcome without opening the original request.
+  if (previous && kind === "product") {
+    const prior = commandSummary(previous);
+    summary.params = prior.params;
+    summary.promptPreview = prior.promptPreview;
+  } else
+    summary.params = Object.fromEntries(
+      Object.keys(object(summary.params)).map((key) => [key, params[key]]),
+    );
   // Internal scheduling needs the command family; product collections already
   // exclude these rows, so no model request or account binding crosses them.
   if (kind !== "product") summary.params = { ...object(summary.params), kind: params.kind };
@@ -131,11 +145,15 @@ export function prepareCommandRow(
       run_id: record.runId ?? null,
       task_id: record.taskId ?? null,
       run_dir: record.runDir ?? null,
-      thread_id: text(params.threadId),
-      turn_id: text(params.turnId),
-      delegated_from: delegatedParentOf(record.params),
-      continue_from: continuedRunOf(record.params),
-      scope_root: object(params.scope).kind === "project" ? text(object(params.scope).root) : null,
+      thread_id: previous ? previous.thread_id : text(params.threadId),
+      turn_id: previous ? previous.turn_id : text(params.turnId),
+      delegated_from: previous ? previous.delegated_from : delegatedParentOf(record.params),
+      continue_from: previous ? previous.continue_from : continuedRunOf(record.params),
+      scope_root: previous
+        ? previous.scope_root
+        : object(params.scope).kind === "project"
+          ? text(object(params.scope).root)
+          : null,
       created_at: record.createdAt,
       started_at: record.startedAt ?? null,
       finished_at: record.finishedAt ?? null,
@@ -205,24 +223,60 @@ export function commandRow(
     .get(...(pid === undefined ? [id] : [id, pid])) as CommandRow | undefined;
 }
 
-export function commandSummary(row: Pick<CommandRow, "summary">): JobRecord {
-  return JSON.parse(Buffer.from(row.summary).toString("utf8")) as JobRecord;
+function clearRecoveryError(record: JobRecord): void {
+  delete record.error;
+  delete record.errorCode;
+  delete record.errorStatus;
+  delete record.errorRetryable;
+  delete record.errorRequiredActions;
+  delete record.errorContext;
 }
 
-/** Full bodies are hydrated only for an addressed detail, retry or mutation. */
-export function hydrateCommand(row: CommandRow, blobs: Pick<BlobFiles, "read">): JobRecord {
-  const {
-    promptPreview: _preview,
-    result: _summaryResult,
-    ...metadata
-  } = commandSummary(row) as JobRecord & {
-    promptPreview?: string;
-  };
-  const record: JobRecord = metadata;
-  record.params = JSON.parse(blobs.read(row.params_sha).toString("utf8")) as unknown;
+/** A delivery command has no run binding. Its refusal is the replay receipt. */
+function withoutStaleRecoveryError(record: JobRecord): JobRecord {
+  if (
+    record.runId &&
+    record.errorCode === "terminal_recovery_required" &&
+    isRunResultPublished(record)
+  )
+    clearRecoveryError(record);
+  return record;
+}
+
+/** Once the interrupted result matches SQL, clear both old error projections
+ * before file I/O. Keep the runner's exact result and the original events. */
+export function clearPublishedRecoveryError(store: EngineStore, row: CommandRow): void {
+  const summary = commandSummary(row);
+  clearRecoveryError(summary);
+  runMutation(store, (tx) => {
+    tx.prepare("UPDATE command SET error=NULL, summary=? WHERE id=?").run(encoded(summary), row.id);
+    tx.changes.observationChanged(row.id, row.run_id);
+  });
+}
+
+export function commandSummary(
+  row: Pick<CommandRow, "summary">,
+): JobRecord & { promptPreview?: string } {
+  return withoutStaleRecoveryError(JSON.parse(Buffer.from(row.summary).toString("utf8")));
+}
+
+/** Display fields never belong in command.updated. */
+export function commandMetadata(row: CommandRow): JobRecord {
+  const { promptPreview: _preview, result: _summaryResult, ...metadata } = commandSummary(row);
+  return metadata;
+}
+
+export function hydrateCommand(
+  row: CommandRow,
+  blobs: Pick<BlobFiles, "read">,
+  bodies: "all" | "result" = "all",
+): JobRecord {
+  const record = commandMetadata(row);
+  if (bodies === "all")
+    record.params = JSON.parse(blobs.read(row.params_sha).toString("utf8")) as unknown;
   if (row.result_sha !== null)
     record.result = JSON.parse(blobs.read(row.result_sha).toString("utf8")) as unknown;
   if (row.error !== null)
     Object.assign(record, JSON.parse(Buffer.from(row.error).toString("utf8")) as unknown);
-  return record;
+  return withoutStaleRecoveryError(record);
 }

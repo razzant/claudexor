@@ -1,3 +1,5 @@
+import { terminalTypeOf } from "@claudexor/event-log";
+import { expectedRunFacts } from "./run-facts-projection.js";
 import type { IncomingHttpHeaders, ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
 import { open, type FileHandle } from "node:fs/promises";
@@ -185,7 +187,10 @@ export async function handleRunEventPartRoute(
     ctx.json(res, 410, expiredRunBody(reclaimed));
     return true;
   }
-  if (found === null) {
+  if (
+    found === null ||
+    (found !== "invalid" && terminalTypeOf(found.event.type) && expectedRunFacts(rec).unpublished)
+  ) {
     ctx.json(res, 404, { error: `run has no event ${seq}`, code: "run_event_not_found" });
     return true;
   }

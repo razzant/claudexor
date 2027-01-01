@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { setImmediate as yieldToAdmission } from "node:timers/promises";
 import {
   RunObservationRecord,
+  needsTerminalRecovery,
   type RunWaitManyBlockingSummary,
   type RunWaitManySummary,
 } from "@claudexor/schema";
@@ -14,9 +15,7 @@ function observationToken(facts: readonly unknown[]): string {
   return createHash("sha256").update(JSON.stringify(facts)).digest("base64url");
 }
 
-function unavailable(
-  problem: "not_found" | "snapshot_unavailable" | "not_observed",
-): RunWaitManySummary {
+function unavailable(problem: NonNullable<RunWaitManySummary["problem"]>): RunWaitManySummary {
   return { status: null, pending: null, token: null, problem };
 }
 
@@ -88,7 +87,7 @@ export async function readRunObservations(
     // Keep a malformed row's addresses so it is unknown, never a fabricated miss.
     byJob.set(raw.jobId, record);
     if (raw.runId !== null) byRun.set(raw.runId, record);
-    if (record && record.runId !== null) runIds.add(record.runId);
+    if (record && record.runId !== null && !needsTerminalRecovery(record)) runIds.add(record.runId);
   }
 
   let snapshots = new Map<string, PendingIdentityDigest | Error>();
@@ -113,6 +112,10 @@ export async function readRunObservations(
     }
     if (record === null) {
       summaries[i] = unavailable("snapshot_unavailable");
+      continue;
+    }
+    if (needsTerminalRecovery(record)) {
+      summaries[i] = unavailable("terminal_recovery_required");
       continue;
     }
     const pending = record.runId === null ? empty : snapshots.get(record.runId);

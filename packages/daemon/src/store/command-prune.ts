@@ -74,7 +74,7 @@ export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly Prune
   requireTransaction(sql);
   const released: string[] = [];
   for (const row of rows) {
-    if (draftRetainsCommand(sql, row.id)) continue;
+    if (draftRetainsCommand(sql, row.id) || ownsTerminalFiles(sql, row.run_id)) continue;
     const keys = [`c:${row.id}:a`, `c:${row.id}:u`];
     const drafts = sql
       .prepare(
@@ -108,9 +108,6 @@ export function applyCommandPruneInTx(sql: SqlWriteContext, rows: readonly Prune
         .prepare("DELETE FROM operator_decision WHERE run_id=? AND pid=?")
         .run(row.run_id, row.pid);
       sql.prepare("DELETE FROM run_terminal WHERE run_id=? AND pid=?").run(row.run_id, row.pid);
-      sql
-        .prepare("DELETE FROM effect_obligation WHERE kind='terminal_files' AND key=? AND pid=?")
-        .run(row.run_id, row.pid);
       deleteTargetIdempotencyInTx(sql, "decision", row.pid, row.run_id);
     }
     released.push(...deleteEventKeysInTx(sql, row.pid, keys), row.params_sha);
@@ -198,6 +195,7 @@ export class SqlCommandPruner {
           after: this.productCursor,
           exempt: (candidate) =>
             draftRetainsCommand(this.store, candidate.id) ||
+            ownsTerminalFiles(this.store, candidate.runId) ||
             !!(
               candidate.runDir &&
               candidate.runId &&
@@ -428,6 +426,15 @@ export class SqlCommandPruner {
   private collect(digests: readonly string[]): void {
     collectReleasedBodies(this.store, this.blobs, digests, this.options.log);
   }
+}
+
+function ownsTerminalFiles(sql: Pick<SqlWriteContext, "prepare">, runId?: string | null): boolean {
+  return (
+    !!runId &&
+    !!sql
+      .prepare("SELECT 1 FROM effect_obligation WHERE kind='terminal_files' AND key=?")
+      .get(runId)
+  );
 }
 
 function draftRetainsCommand(sql: Pick<SqlWriteContext, "prepare">, id: string): boolean {

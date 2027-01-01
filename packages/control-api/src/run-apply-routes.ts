@@ -6,6 +6,7 @@ import {
   verifyAndDeliver,
 } from "@claudexor/delivery";
 import {
+  isRunResultPublished,
   ControlApplyCheckRequest,
   ControlApplyCheckResponse,
   ControlApplyRequest,
@@ -15,6 +16,7 @@ import {
   type RunApplyState,
   type WorkspaceFilesManifest,
 } from "@claudexor/schema";
+import { safeProblemMessage } from "@claudexor/util";
 import type { DaemonRunRecord } from "./daemon-server.js";
 import { requiredIdempotencyKey, validateAbsoluteRepoRoot } from "./run-start.js";
 import { readFilesWorkProduct } from "./files-work-product.js";
@@ -164,6 +166,17 @@ export interface RunApplyRouteContext {
   deliveredApplyState(record: DaemonRunRecord): RunApplyState;
 }
 
+/** Refuse before submitting verification work or recording a delivery. */
+export function requirePublishedResult(record: DaemonRunRecord) {
+  if (isRunResultPublished(record)) return;
+  const message = safeProblemMessage(record.error ?? "The run has not published its result.");
+  throw Object.assign(new Error(message), {
+    code: record.errorCode ?? "run_busy",
+    status: 409,
+    context: record.errorContext,
+  });
+}
+
 /** Own the generic manual run apply/check routes outside the daemon server shell. */
 export async function handleRunApplyRoutes(
   ctx: RunApplyRouteContext,
@@ -182,6 +195,7 @@ export async function handleRunApplyRoutes(
     try {
       const raw = await ctx.readBody(req);
       const body = ControlApplyCheckRequest.parse(raw);
+      requirePublishedResult(record);
       if (readFilesWorkProduct(record)) {
         const root = ctx.targetRoot(body.target, record);
         if (!root || validateAbsoluteRepoRoot(root))
@@ -265,6 +279,7 @@ export async function handleRunApplyRoutes(
     const key = requiredIdempotencyKey(req);
     const raw = await ctx.readBody(req);
     const body = ControlApplyRequest.parse(raw);
+    requirePublishedResult(record);
     if (readFilesWorkProduct(record)) {
       const root = ctx.targetRoot(body.target, record);
       if (!root || validateAbsoluteRepoRoot(root))

@@ -142,10 +142,12 @@ async function withServer(
   records: DaemonRunRecord[],
   services: DaemonControlApiOptions["services"] | undefined,
   fn: (base: string) => Promise<void>,
+  terminalFilesPending?: (id: string) => boolean,
 ): Promise<void> {
   const server = new DaemonControlApiServer({
     token,
     daemon: facade(records),
+    terminalFilesPending,
     pollMs: 5,
     services,
   });
@@ -182,6 +184,31 @@ function sendStub(delivery: LiveMessageDelivery) {
 const TEXT = "Switch to MANGO and stop after step 3.";
 
 describe("POST /v2/runs/:id/messages transport facts (HTTP)", () => {
+  it("refuses a new live message during publication and replays a previous receipt", async () => {
+    const send = sendStub({ outcome: "delivered" });
+    const record = runRecord();
+    let pending = false;
+    const key = { "Idempotency-Key": "before" };
+    await withServer(
+      [record],
+      { ...ledger(), sendRunMessage: send },
+      async (base) => {
+        const previous = await (await post(base, record.id, { text: TEXT }, key)).json();
+        const prior = rows(record);
+        pending = true;
+        expect(await (await post(base, record.id, { text: TEXT }, key)).json()).toEqual(previous);
+        const response = await post(base, record.id, { text: TEXT });
+        expect(await response.json()).toMatchObject({
+          outcome: "not_active",
+          reason: "run_terminal",
+        });
+        expect(rows(record)).toEqual(prior);
+        expect(send).toHaveBeenCalledTimes(1);
+      },
+      () => pending,
+    );
+  });
+
   it("answers 404 for an unknown run and 501 when the engine build has no live-message service", async () => {
     await withServer([runRecord()], { ...ledger() }, async (base) => {
       const missing = await post(base, "run-nope", { text: TEXT });
@@ -594,6 +621,7 @@ describe("a live message that lands while the run's terminal commits (#704)", ()
         void handleRunMessageRoute(
           {
             services: { ...ledger(), sendRunMessage: send } as never,
+            daemon: facade([record]),
             findRun: async () => record,
             readBody: async () => ({ text: TEXT }),
             json: (_res: unknown, status: number) => {

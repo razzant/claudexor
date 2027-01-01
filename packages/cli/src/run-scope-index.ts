@@ -1,8 +1,6 @@
 /**
- * The daemon's durable run-scope index (`daemon/run-scopes.json`): the
- * discovery record a crashed daemon's next life needs to end what its runs
- * left running, and the live-capture store the directive's second membership
- * source writes to.
+ * The daemon's durable run-scope index (`daemon/run-scopes.json`) records
+ * live captures and identifies processes to settle after a crash.
  *
  * Open before launch; publish durable ownership and capture descendants
  * on the daemon pids tick. Retain unresolved rows across shutdown. See
@@ -88,7 +86,10 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Rows this engine cannot parse, kept verbatim in the file (unknown obligations). */
   private unrecognized: Array<{ index: number; value: unknown }> = [];
   private readonly publisher: RunScopeIndexPublisher;
+  private readonly rechecks = new Set<Promise<unknown>>();
   private readonly late: LateScopeSettlement;
+  private later?: Promise<void>;
+  private disposing?: Promise<void>;
   private readonly owner: RunScopeOwner;
   private capturing: Promise<void> | null = null;
   private readonly identity: AsyncProcessIdentityReader;
@@ -193,10 +194,15 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return () => this.retiredListeners.delete(listener);
   }
 
-  /** Stop observing registrations (tests; the daemon's index lives as long as the daemon). */
-  dispose(): void {
+  /** Stop intake first. Even a cancelled POSIX check can still publish observations. */
+  dispose(): Promise<void> {
+    if (this.disposing) return this.disposing;
     this.unsubscribe?.();
     this.unsubscribe = null;
+    this.disposing = Promise.allSettled([this.capturing, this.later, ...this.rechecks]).then(() =>
+      this.publisher.close(),
+    );
+    return this.disposing;
   }
 
   /** Remove an emptied root group basis from this entry and in-flight captures. */
@@ -381,14 +387,10 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
     return outcome;
   }
 
-  /**
-   * One capture pass (the daemon's pids tick calls it): record every live
-   * harness root's descendants into its run's entry. Coalesced: a tick that
-   * arrives while one runs is skipped, never queued.
-   */
+  /** Each tick joins the current capture. Later attempts coalesce independently. */
   captureTick(): Promise<void> {
-    // A later settlement attempt rides the same tick but is never waited for here.
-    if (this.options.laterAttempts) void this.late.tick();
+    if (this.disposing) return Promise.resolve();
+    if (this.options.laterAttempts) this.later = this.late.tick();
     this.publisher.repeat();
     if (this.capturing) return this.capturing;
     // A group proven empty after this pass's snapshot began is no basis for what
@@ -509,7 +511,7 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
   /** Windows only: recheck and record an uninitialized root before auto-init mutates it. */
   async beforeAutoInit(marker: string, folder: string, signal?: AbortSignal): Promise<void> {
     if (!this.winJobs) return;
-    await this.winJobs.recheck(folder, signal ?? new AbortController().signal);
+    await this.recheckFolder(folder, signal ?? new AbortController().signal);
     await this.recordFolder(marker, folder);
   }
 
@@ -532,8 +534,10 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
 
   /** Another agent is about to get `folder`: end what a dead daemon's runs left in it. */
   recheckFolder(folder: string, signal: AbortSignal, place?: PlaceUnrecorded) {
+    if (this.disposing) return Promise.reject(new Error("run-scope index is closed"));
+    // Windows ticket and path reads cannot publish. Stop can leave them pending.
     if (this.winJobs) return this.winJobs.recheck(folder, signal);
-    return recheckRows(this.owner.earlier(), folder, {
+    const work = recheckRows(this.owner.earlier(), folder, {
       signal,
       deadlineMs: this.deadlineMs,
       place,
@@ -548,6 +552,8 @@ export class DaemonRunScopeIndex implements RunScopeCustodian {
       publish: this.persistQuietly,
       log: this.log,
     });
+    this.rechecks.add(work);
+    return work.finally(() => this.rechecks.delete(work));
   }
 
   /** Retire or keep the entry (`retireOrKeepRow`); returns the disclosure. */

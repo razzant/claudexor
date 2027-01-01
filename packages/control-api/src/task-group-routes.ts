@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  CONTROL_OBSERVATION_RECOVERY_HEADER,
   ControlHandshakeResponse,
   ControlRunState,
   TaskGroupRunsInput,
@@ -8,6 +9,7 @@ import {
   TASK_GROUP_RUNS_RESULT_BYTES,
   decodeTaskGroupCursor,
   encodeTaskGroupCursor,
+  projectObservationProblems,
   type TaskGroupPage,
   type TaskGroupPageQuery,
   type RunWaitManySummary,
@@ -224,6 +226,10 @@ export async function handleTaskGroupRunsRoute(
         (input.expectedStoreId !== undefined && parsed.data.storeId !== input.expectedStoreId)
       )
         throw invalidResponse();
+      projectObservationProblems(
+        parsed.data.members.map((m) => m.observation),
+        req.headers[CONTROL_OBSERVATION_RECOVERY_HEADER],
+      );
       if (!requestGone(req, res)) ctx.json(res, 200, parsed.data);
     }
   } catch (error) {

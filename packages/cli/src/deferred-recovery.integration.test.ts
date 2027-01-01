@@ -101,7 +101,7 @@ async function fixture(ttl?: "1h") {
   });
   const owner = router.deferredFor(created.draft.draftId)!;
   const promote = async () => {
-    settleDeferredPredecessor(commands, "p", root);
+    await settleDeferredPredecessor(commands, "p", root);
     active = false;
     await coordinator.settled("p");
     const successor = owner.get(created.draft.draftId)!.successorJobId!;

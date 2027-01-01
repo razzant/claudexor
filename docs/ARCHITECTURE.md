@@ -5210,8 +5210,8 @@ reads and hashing within measured scans. Disk waits can occur without fsync.
 Scope persistence measures synchronous serialization, not its asynchronous file writes. These
 samples may overlap and do not identify the cause of a delay. A `store.external_write`
 sample gets a separate log line only when it enters the lifetime `worstSync`
-list of 32 spans. The line reports purpose (`blob_body`, `terminal_receipt`,
-`terminal_log`, `import`), byte count and the available timings for metadata,
+list of 32 spans. The line reports purpose (`blob_body` or `import`), byte count
+and the available timings for metadata,
 `O_DSYNC` open/write/close and publication. The status schema is unchanged.
 `store.commit` also exposes lifetime `p50_ms`/`p99_ms` using the same histogram precision.
 Older engines omit the new optional fields. The catalog still points to the
@@ -6329,7 +6329,7 @@ There is no content or name masking of anything else (INV-146).
 
 Anything the export cannot carry or prove is a named gap, and a gap makes the
 export `partial`: unfinished work or a pending interaction, deferred message,
-final-file effect or operator decision anywhere in the closure, a command the
+file publication or operator decision anywhere in the closure, a command the
 thread names but retention already removed, a closure command in a partition this
 engine does not serve, a missing, expired or unreadable run tree, an attachment
 whose bytes are missing or resized, an unreadable start record or a start record
@@ -6676,20 +6676,17 @@ failure is dropped, a control audit and the run's best-effort lines, and the lin
 terminal does not restate); progress outside that set
 does not enter the SQL sink.
 `GET /v2/runs/:id` captures `lastSeq` before reading pending interactions and
-projections. Those reads can already reflect later events. Apply stream updates
-to snapshot fields above that fence. For journal-only text, resume
-`GET /v2/runs/:id/events` from the last delivered SSE ID. Deduplicate events
-by sequence and resolve questions by interaction ID. The live writer supplies
-its last landed sequence from memory. Other cursor lookups, including legacy
-and oversized last lines, run in the bulk executor. Never attach a later
-cursor to earlier projection bytes.
-The per-run stream replays from `events.jsonl`, the complete per-run event record;
-the SQL ledger holds only the lifecycle subset above and cannot rebuild full
-progress. Resume seeks backward to the cursor in finite byte batches, without
-parsing the retained prefix for normal monotonic seq logs. Pre-seq lines retain
-line-number ids; ambiguous legacy/mixed logs conservatively count/scan in finite
-worker jobs. UTF-8 and incomplete-line carry remain across batches. Frames
-carry whole exact events, never arbitrary text fragments. The stream is
+projections, which can reflect later events. Apply updates above that fence.
+For journal-only text on `GET /v2/runs/:id/events`, resume and deduplicate by
+explicit `seq` only. A positional SSE ID on a `malformed` line can match a
+later terminal's `seq`. Resolve questions by interaction ID. The live writer
+reports its last landed sequence from memory. The bulk executor handles
+other cursors, including legacy and oversized lines.
+Never attach a later cursor to earlier projection bytes.
+Replay seeks backward through `events.jsonl` in bounded batches. Legacy line
+numbers can require a full count and scan. Like offsets and partial UTF-8
+lines, they belong to one file (device and inode). After replacement, replay
+resumes after the last explicit `seq` sent or the initial cursor. The stream is
 push-driven by the daemon's in-process run-event bus, with a file-tail poll as
 fallback. A quiet tail does no I/O: a replay batch goes to the bulk worker only
 while the live writer's in-memory seq is ahead of what the client holds, or
@@ -6712,41 +6709,49 @@ with no required action, because reconnecting cannot bring that log back. `outpu
 has applied the terminal event provably has the output. The EventLog's
 once-only terminal-preparation hook also builds and validates the immutable
 `RunFacts` receipt in memory and embeds that exact object in the terminal
-event. One SQL transaction commits the command result, immutable `run_terminal`
-event, scoped event copies and a `pending` terminal-files obligation. The file
-owner then materializes the canonical `final/run_facts.yaml` receipt and the
-per-run terminal line before best-effort live publication; it does not write or
-rebuild `final/telemetry.yaml`, whose per-attempt evidence remains owned by the
-orchestrator. A queued run log first lets every ordered append under its run
-directory land ([Main thread and disk waits](#main-thread-and-disk-waits)).
-Before that synchronous commit, a held
-or fallback terminal is prepared once (canonical type, receipt and outcome frozen)
-and its durable bytes are staged off the request thread: large command and
-journal bodies as content-addressed files, the receipts and any needed per-run
-log rewrite as fresh `O_DSYNC` temps in the body directory. The stage reads only
-the log's tail; the usual log, ending in a canonical line before the terminal,
-gets the terminal appended by the commit, and only another tail makes the stage
-read the whole log and stage its rewrite. The commit hydrates the command once
-more on the request thread, as before staging (measured at 0.009 ms for a
-100-byte prompt and 1.1 ms for a 1 MiB one). Right after its SQL
-commit, in the same synchronous section, the file owner renames each staged file
-whose bytes still match into place and writes anything else itself. While staging
-awaits, ordinary events (control audits, live-message receipts) append before the
-terminal, which then takes the next seq and keeps its prepared time and verdict;
-another terminal is refused, and a cancel arriving then does not change that
-verdict. A crash before the commit leaves neither terminal nor receipt, and the
-orphan sweep reclaims the staged temps and unowned bodies after the next start.
-A file error leaves the SQL terminal
-and its obligation intact; immediate reconciliation or startup retries those
-same file effects without another generation or a second terminal authority.
-The obligation becomes `materialized` only after every effect completed, then
-is removed after its registered generation passes the flusher barrier. Per-run
-SSE does not emit `end` while it is `pending`, even if a terminal line is already
-present in the file. An absent or materialized obligation permits the existing
-file/terminal end rule. There is no separate terminal-recovery flag.
-Once a terminal commits, EventLog refuses every later terminal or engine emit
-for that run; post-terminal control audit events continue the monotonic file
-sequence.
+event. Once processes and budgets settle, the log drains ordered appends
+and stages large SQL bodies. Ordinary events can still land. The prepared
+verdict and time stay fixed, with the next sequence after the final drain.
+
+1. SQLite commits the immutable `run_terminal` event and a pending file
+   obligation. The deadline closes and a delegated child releases its ledger.
+   A crash before this commit interrupts the command without replay.
+   Stop skips settled processes but can still hold the next message.
+   It omits audit lines during publication.
+   A new live message gets `not_active` with reason `run_terminal`.
+2. One publisher per run writes `final/run_facts.yaml`, validates the log and
+   appends or repairs its terminal line. Replacements use write-through
+   sibling temps hidden by `/runs/:id/artifacts` even after a crash.
+   Thread export walks the run tree and can list them in a partial export.
+   Each pool write takes a slot. Both directories go to the flusher.
+   If either is gone, the publisher skips both files and registers neither.
+3. SQLite publishes the result, scoped `command.updated` and `run.event`
+   copies and the obligation's `materialized` generation together. Until then
+   previews remain readable. SSE replays progress and holds the terminal.
+   Artifact lists hide the receipt. Decisions require publication. Raw reads
+   of `final/` and `events.jsonl` return 409 `run_busy`. Publication ends the
+   thread export and retirement hold. Retention and pruning protect the files
+   and command until the flusher confirms that generation. Store close bars
+   new work immediately. Admitted publishers can finish their transaction
+   before the flusher stops. A post-commit refusal leaves recovery pending.
+
+Startup replays open obligations and scans only `interrupted` commands for
+missing ones. A result matching `run_terminal` clears a stale
+`terminal_recovery_required` on an interrupted run before file repair.
+Other published runs ignore it. Failed repairs preserve published SQL results
+and obligations. Failed immediate or startup repair leaves a
+`run_tree_unreadable` export gap. Only an open obligation can restore a missing scoped terminal.
+A same-key `discard` or `taken` retry that reaches the delivery journal replays
+the stored publication refusal while the record is retained. An active `agent`
+turn in the same thread returns `thread_busy` first.
+If publication retries run out, SQLite keeps the verdict and tries to save
+`interrupted`. Detail and new subscriptions return HTTP 503. Open streams
+and resumes with an explicit cursor and a bound directory replay readable
+progress after the cursor, then send one non-retryable `event: error` and
+close without a terminal or `end`. Both responses report the recovery code
+and, when known, run ID, original lifecycle and cause. A failed detail read
+preserves the observed code and known run ID. Restore storage and restart.
+SQL, log validation and unstaged bodies can stall requests.
 
 The terminal event TYPE is derived from the validated outcome facts, never
 taken from the emitter's original choice. Every non-succeeded lifecycle
@@ -7046,9 +7051,9 @@ takes the synchronous terminal path. It then:
 3. waits again;
 4. freezes the rollback boundary;
 5. runs `beforeTerminal`, which reads the complete file;
-6. stages the terminal's bytes, while ordinary events may still append, and waits
+6. stages SQL bodies while ordinary events may still append, then waits
    again until the log's own queue is empty;
-7. runs the unchanged synchronous commit, which appends the terminal line itself.
+7. commits the verdict and awaits file publication and the public command commit.
 
 Each wait loops on the barrier until the log's own queue is empty, and the step it
 guards (preparing the terminal, committing it) runs in the same synchronous segment
@@ -7057,8 +7062,8 @@ reused. Only the log's own queue is rechecked: a side journal appended after the
 last barrier may still be in flight at the commit, and no reader of it depends on
 the terminal.
 
-It drains even when no staging hook is set; an inline log without one still commits
-before its first yield. A terminal that fails is rolled back with nothing in flight,
+An inline log without a persistence or staging hook commits before its first yield.
+Only a failure before the verdict commit rolls preparation back,
 so the rollback only truncates landed bytes past the frozen boundary. A synchronous
 terminal `emit` on a queued log with a line in flight throws
 `terminal_writes_in_flight`; with the deferral no engine path reaches it.
@@ -8275,8 +8280,10 @@ not reaped either; a daemon that ended and was never collected runs no more.
 
 One settlement deadline covers records, names, owner reads, reaps and the writes of
 newly discovered folders and processes. Stop or expiry ends new reads and signals.
-The index keeps observations from a stopped check. It publishes outcomes asynchronously,
-so a crash before publication leaves the previous entry for the next startup.
+Shutdown blocks new checks and waits for POSIX folder checks, later reaps, live
+captures and queued index writes. After 15 seconds the daemon can force an exit.
+Windows ticket and path reads can outlast shutdown. Only a clean stop arms the
+two-second leaked-handle timer. A crash can leave the previous index on disk.
 
 Concurrent starts share each entry's check. Once its owner is known dead, a peer's
 list can supply matching individual births and contradict group ownership. At its own
@@ -9329,24 +9336,20 @@ state.
 `POST /v2/runs/:id/control` is capability-based. The implemented verb is `cancel`:
 daemon abort closes the active harness stream and the process helper sends a
 cooperative interrupt with hard-kill fallback. (The former `interrupt` control
-kind was deleted as a fake knob — it mapped to the same daemon cancel.) For a
-run that already ended, the route asks the daemon (`deferredMessageStop`) to
-hold the run's waiting next message, or to take over as its own a hold kept only
-for unknown process custody; for a live run the daemon cancel does it right after
-the ordinary stop and returns the same report. Both answer `applied`, naming the
-next message as now held. The hold is one
-synchronous step that promotion rechecks inside its acceptance transaction. The
-daemon fences the draft in memory before it writes the hold, so a hold that
-cannot be saved never sends the draft: a live run is still signalled, a restart
-holds the draft, and the route answers 503 `next_message_hold_failed` instead
-of reporting it held. Every Stop or cancel retries a hold that is not saved
-yet. Daemon shutdown sets its closing fence first, aborts and drains runners
-even when its own holds cannot be saved, and reports such a hold as an
-unconfirmed drain. A
-held draft is reported as `deferredMessage`; a dispatched one makes a terminal
-run answer 409 `next_message_dispatched` with the successor handles, and that
-successor is not cancelled. Without a pending draft a terminal run keeps the
-plain 409. Live
+kind was deleted as a fake knob — it mapped to the same daemon cancel.)
+On seeing a finished parent, even mid-cascade, the route calls
+`deferredMessageStop` before waiting for children. For live runs the daemon
+does the same immediately after signalling the run. Both hold a waiting
+draft or take over a hold for unknown process custody. The daemon fences
+the draft in memory before saving the hold synchronously. Promotion rechecks
+the fence inside its acceptance transaction. Each Stop retries an unsaved
+hold. Child polling and the wait for observed publishers (including immediate
+repair) share ten seconds from request handling. At expiry Stop starts no more
+polls and reports unconfirmed work. Reads in progress and publication can
+finish later. Shutdown fences first, aborts and drains
+runners even if its holds fail, and reports an unconfirmed drain in that case. See
+[Stop responses and draft recovery](INTEGRATIONS.md#observing-and-directing-an-existing-run).
+Live
 input into a running attempt is its own typed surface,
 `POST /v2/runs/:id/messages`, described under "Live messages into a running run"
 below; the former `/runs/:id/input` endpoint and `RunInput` DTO stay deleted (a
@@ -9621,9 +9624,8 @@ terminal commit (the adapter answered late) is file-tail-stamped into
 `events.jsonl` (`message.*` rows are in the post-terminal audit allowlist next
 to `control.*`, so terminal-authority validation accepts them) — durable and
 visible on the next timeline read, but the live SSE push for that row is
-missed; a closing row that arrives WHILE the terminal is being committed
-answers `500 message_receipt_unavailable` (the replay stays 500; the message
-may have landed); and a consumed steer is not inactivity-watchdog progress until the
+missed. A closing row waits for publication. A failure to record it answers
+`500 message_receipt_unavailable` even if the message landed. A consumed steer is not inactivity-watchdog progress until the
 model's next output, so a message into a stalled session does not prevent its
 timeout.
 
@@ -11322,14 +11324,14 @@ diagnostic primary output, and a declared primary file that is missing or blank
 yields an explicit diagnostic at the declared path rather than a false empty
 success. Only legacy runs whose RunFacts predates `presentation` fall back
 to artifact/failure inference. Terminal run detail also carries `runFacts`, read
-as the exact validated value from `final/run_facts.yaml`; it is null while the
-run is active and for legacy runs without the receipt. Terminal CLI JSON and
-JSON-stream output project that same run-detail value, while artifact-only
-`claudexor inspect --json` reads the canonical file directly. None of these
-surfaces reconstructs shared terminal facts. For an invalid HTTP 200 after
-acceptance the CLI reports a typed failure with `retryable: false`. Retry
-the read with `claudexor follow`. Never resubmit the run. MCP/ACP retain the
-handle and report a redacted detail problem. `summary.webEvidence` and
+from the validated `final/run_facts.yaml`. It is null before publication or
+when the receipt is absent. Terminal CLI JSON and JSON-stream output project
+the same value. Offline `inspect --json` reads the receipt directly, even
+before publication. None of these surfaces reconstructs shared terminal facts.
+The CLI checks HTTP 200 against `ControlRunDetail`. Invalid detail after
+acceptance gives a typed failure with `retryable: false`. Retry the read
+with `claudexor follow`. Never resubmit the run. MCP/ACP retain the handle
+and report a redacted detail problem. `summary.webEvidence` and
 tool-error rollups are projections of the engine-owned
 `final/telemetry.yaml` (the orchestrator is the single evidence owner); runs
 that predate that artifact report `available: false` instead of recomputed
@@ -11479,7 +11481,7 @@ configured tests presented as both `not_configured` and passed, or required
 actions that disagree with the terminal outcome. The orchestrator sanitizes
 and validates this object once. The terminal event carries that exact value;
 the terminal-files owner materializes it into the standalone receipt through
-its obligation after the SQL terminal commit. `RunTelemetry.run_facts` remains
+its obligation between the two SQL commits. `RunTelemetry.run_facts` remains
 a nullable legacy-compatible field: the orchestrator may read existing
 telemetry with that mirror nulled for the terminal contract, but terminal-files
 neither projects `RunFacts` into it nor rewrites `telemetry.yaml`.

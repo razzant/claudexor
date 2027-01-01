@@ -34,6 +34,7 @@ import { SqlDeferredMessages } from "./store/deferred-messages.js";
 import { StoreCorruptError, StoreFullError } from "./store/errors.js";
 import { DaemonLocalClient } from "./daemon-local-client.js";
 import { DaemonControlApiServer } from "../../control-api/src/daemon-server.js";
+import { EventLog } from "../../event-log/dist/index.js";
 import { afterEachClosed } from "../../cli/src/test-support/after-each-closed.js";
 import {
   DaemonRuntimeShutdown,
@@ -185,24 +186,20 @@ async function fixture(
           : needsOperatorAttention(facts.outcome, false)
             ? "run.blocked"
             : "run.completed";
-      sql.graph.commands.persistTerminal(
-        ctx.jobId,
-        {
-          run_id: runId,
-          task_id: taskId,
-          seq: 1,
-          ts: new Date().toISOString(),
-          type,
-          payload: {
-            run_facts: facts,
-            facts: facts.outcome,
-            lifecycle,
-            reason: facts.outcome.reason,
-          },
-        },
-        null,
-        () => ctx.deadlineScope?.terminalCommitted(),
+      // Share the control API's writer. A Stop audit may already own seq 1,
+      // and later audits must respect the terminal publication fence.
+      const log = new EventLog(join(runDir, "events.jsonl"), runId, taskId);
+      log.setTerminalPersistence((event, telemetry) =>
+        sql.graph.commands.persistTerminal(ctx.jobId, event, telemetry, () =>
+          ctx.deadlineScope?.terminalCommitted(),
+        ),
       );
+      await log.emitTerminal(type, {
+        run_facts: facts,
+        facts: facts.outcome,
+        lifecycle,
+        reason: facts.outcome.reason,
+      });
       return sql.graph.commands.findById(ctx.jobId)!.get(ctx.jobId)!.result;
     },
   });
@@ -721,10 +718,11 @@ describe("deferred promotion in the existing daemon queue", () => {
 describe("public Stop of a predecessor with a next message", () => {
   type Fixture = Awaited<ReturnType<typeof fixture>>;
   // The real HTTP control route, not the raw daemon cancel RPC.
-  async function publicStop(f: Fixture) {
+  async function publicStop(f: Fixture, daemon = new DaemonLocalClient(() => f.daemon)) {
     const control = new DaemonControlApiServer({
       token: "fixture",
-      daemon: new DaemonLocalClient(() => f.daemon),
+      daemon,
+      terminalFilesPending: (id) => f.sql.graph.terminalFiles.pending(id),
     });
     const { host, port } = await control.start();
     cleanups.push(() => control.stop());
@@ -747,6 +745,43 @@ describe("public Stop of a predecessor with a next message", () => {
     f.sql.graph.commands.queries.select({ ids: [id] })[0]?.state;
   const commands = (f: Fixture) =>
     (f.sql.store.prepare("SELECT count(*) n FROM command").get() as { n: number }).n;
+
+  it.each(["restart", "stop"])(
+    "keeps the next message waiting through publication failure until %s",
+    async (action) => {
+      const f = await fixture();
+      const { draft } = await f.create();
+      const fault = vi
+        .spyOn(f.sql.graph.terminalFiles, "materialize")
+        .mockRejectedValue(Object.assign(new Error("unwritable receipt"), { code: "EIO" }));
+      f.done.release();
+      await vi.waitFor(() => expect(f.daemon.admission(f.initial.id)).toBeNull());
+      await f.daemon.deferred.drained();
+      fault.mockRestore();
+      expect(f.sql.records()[0]).toMatchObject({
+        state: "interrupted",
+        errorCode: "terminal_recovery_required",
+        errorContext: { lifecycle: "succeeded" },
+      });
+      expect.soft(f.read(draft.draftId)).toMatchObject({ state: "waiting", hold: null });
+      if (action === "stop") {
+        const stop = await publicStop(f);
+        expect.soft(await stop(f.initial.id)).toMatchObject({
+          status: 200,
+          body: { status: "applied", deferredMessage: { hold: { code: "stop_requested" } } },
+        });
+      }
+      expect(await f.sql.graph.recoverAfterStartup()).toMatchObject({ failed: [] });
+      expect(f.sql.records().map((row) => row.state)).toEqual(["succeeded"]);
+      expect(f.read(draft.draftId)).toMatchObject({
+        state: "held",
+        hold: { code: action === "stop" ? "stop_requested" : "restart_requires_controller" },
+        successorJobId: null,
+      });
+      expect(f.validate).not.toHaveBeenCalled();
+      expect(f.started).toHaveLength(1);
+    },
+  );
 
   it("holds a live predecessor's waiting draft before any dispatch validation", async () => {
     const f = await fixture();
@@ -936,6 +971,96 @@ describe("public Stop of a predecessor with a next message", () => {
     retryable: true,
     context: { deferredMessage: { draftId, state: "waiting" } },
   });
+
+  it.each(["none", "child status", "hold and child status"])(
+    "holds the publishing parent's draft before draining a child (failure: %s)",
+    async (failure) => {
+      const f = await fixture();
+      const { draft } = await f.create();
+      const client = new DaemonLocalClient(() => f.daemon);
+      const stop = await publicStop(f, client);
+      const publishing = barrier();
+      const resume = barrier();
+      cleanups.push(resume.release);
+      const files = f.sql.graph.terminalFiles;
+      const materialize = files.materialize.bind(files);
+      vi.spyOn(files, "materialize").mockImplementationOnce(async (...args) => {
+        publishing.release();
+        await resume.promise;
+        return materialize(...args);
+      });
+
+      // Only the Delegate family is synthetic. The parent's result commits
+      // during the child cancel and remains unpublished through the drain.
+      const child = {
+        id: "job-child",
+        runId: "run-child",
+        state: "running",
+        params: { delegatedFromRunId: draft.predecessorRunId },
+      };
+      client.fenceDelegationParent = async (runId) => ({ runId, fenced: true });
+      const list = client.list.bind(client);
+      client.list = async (query) =>
+        "delegatedDescendantsOf" in query || ("ids" in query && query.ids.includes(child.id))
+          ? [child]
+          : list(query);
+      const cancel = vi.spyOn(client, "cancel").mockImplementation(async () => {
+        f.done.release();
+        await publishing.promise;
+      });
+      const hold = vi.spyOn(client, "deferredMessageStop");
+      const failHold = failure === "hold and child status";
+      if (failHold) failHoldOnce();
+      let atDrain: string | undefined;
+      client.status = async () => {
+        atDrain = f.read(draft.draftId).state;
+        if (failure !== "none") throw new Error("child status unavailable");
+        return { ...child, state: "cancelled" };
+      };
+      const joining = barrier();
+      const waitForJob = client.waitForJob.bind(client);
+      vi.spyOn(client, "waitForJob").mockImplementation((job) => {
+        joining.release();
+        return waitForJob(job);
+      });
+      const stopping = stop(f.initial.id);
+      await joining.promise;
+      expect.soft(atDrain).toBe(failHold ? "waiting" : "held");
+      expect.soft(hold.mock.calls).toEqual([[f.initial.id]]);
+      if (failHold) expect(stopFence(f).has(draft.draftId)).toBe(true);
+      resume.release();
+      const result = await stopping;
+      expect(cancel.mock.calls.map(([id]) => id)).toEqual([child.id]);
+      if (failure === "none")
+        expect(result).toMatchObject({ status: 200, body: { status: "applied" } });
+      else
+        expect(result).toMatchObject({
+          status: 503,
+          body: {
+            code: "delegation_cancel_incomplete",
+            message: expect.stringContaining("child status unavailable"),
+          },
+        });
+      if (failHold) {
+        expect(result.body).toMatchObject({
+          message: expect.stringContaining("out of space"),
+          context: {
+            holdCode: "next_message_hold_failed",
+            deferredMessage: { draftId: draft.draftId },
+          },
+          requiredActions: ["Check the run and draft state before deciding whether to stop again."],
+        });
+      }
+      expect(f.daemon.admission(f.initial.id)).toBeNull();
+      await f.daemon.deferred.drained();
+      expect(f.read(draft.draftId)).toMatchObject({
+        state: "held",
+        hold: { code: "stop_requested" },
+        successorJobId: null,
+      });
+      expect(f.started).toHaveLength(1);
+    },
+  );
 
   it("still stops a live predecessor when its Stop hold cannot be saved", async () => {
     const f = await fixture();

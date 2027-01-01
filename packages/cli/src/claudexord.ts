@@ -301,6 +301,7 @@ export async function main(): Promise<void> {
         },
       },
       control: () => control,
+      finalize: () => lifecycle?.finalize(),
       journal: {
         close: async () => {
           quotaPoller.stop();
@@ -393,7 +394,6 @@ export async function main(): Promise<void> {
       }
     }
     await shutdown.wait();
-    await lifecycle.finalize();
     diagnostics.recordStage("shutdown_complete", "claudexord shut down");
   } catch (error) {
     log(`daemon lifecycle FAILED: ${redactSecrets(String(error))}`);
@@ -401,7 +401,6 @@ export async function main(): Promise<void> {
     if (shutdown) {
       try {
         await shutdown.beginShutdown("startup failure");
-        await lifecycle?.finalize();
         diagnostics.recordStage("shutdown", "daemon cleanup completed after lifecycle failure");
       } catch (cause) {
         cleanupSucceeded = false;

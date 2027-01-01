@@ -20,6 +20,7 @@ import { createRootLedger } from "./root-ledger.js";
 import { announcedRunContext, type AnnouncedRunContext } from "./runTerminalContext.js";
 
 interface RunEventLogInput {
+  delegatedFromRunId?: string | null;
   threadId?: string;
   onEventPersist?: (event: RunEvent) => void;
   onTerminalPersist?: TerminalPersistenceHook;
@@ -48,6 +49,7 @@ export function createRunEventLog(
   runId: string,
   taskId: string,
   input: RunEventLogInput,
+  authority?: DelegationBudgetAuthority,
 ): EventLog {
   const log = new EventLog(
     eventsPath,
@@ -58,7 +60,15 @@ export function createRunEventLog(
     input.onEvent,
     { queued: true },
   );
-  if (input.onTerminalPersist) log.setTerminalPersistence(input.onTerminalPersist);
+  const persist = input.onTerminalPersist;
+  if (persist)
+    log.setTerminalPersistence((event, telemetry) => {
+      const saved = persist(event, telemetry);
+      // A returned sink has committed. The child's ledger has settled and
+      // no file latency belongs in the parent drain. releaseRun is idempotent.
+      if (input.delegatedFromRunId) authority?.releaseRun(runId);
+      return saved;
+    });
   if (input.onTerminalStage) log.setTerminalStaging(input.onTerminalStage);
   return log;
 }
@@ -124,7 +134,7 @@ export async function beginAnnouncedRun(
 }> {
   const { input, contract, quotaSnapshots, store, authority, runId, taskId, mode, phase } = start;
   const paths = store.createRun(runId);
-  const log = createRunEventLog(paths.eventsPath, runId, taskId, input);
+  const log = createRunEventLog(paths.eventsPath, runId, taskId, input, authority);
   const ledger = await prepareRunAnnouncement(log, async () => {
     const preparedLedger = createRootLedger({
       input,

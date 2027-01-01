@@ -184,7 +184,7 @@ export function asyncDelivery(value: unknown): boolean {
 
 /** `claudexor follow`'s answer step for one announced question: prompt only while
  * the daemon still lists it, then post the typed answer. */
-export async function answerInteractionFromTty(
+async function answerInteractionFromTty(
   fetchControlApi: typeof controlApiFetch,
   addr: ControlApiAddress,
   runId: string,
@@ -257,4 +257,79 @@ export async function answerInteractionFromTty(
     const detail = await res.text().catch(() => "");
     print(`(answer not delivered: ${res.status}${detail ? ` ${truncate(detail, 120)}` : ""})`);
   }
+}
+
+/** Serialize TTY questions across reconnects without blocking the event stream. */
+export function createInteractionQueue(
+  fetchControlApi: typeof controlApiFetch,
+  addr: ControlApiAddress,
+  runId: string,
+) {
+  const promptControllers = new Map<
+    string,
+    { controller: AbortController; ev: Record<string, unknown>; async: boolean }
+  >();
+  let promptTail = Promise.resolve();
+  const stop = () => {
+    for (const prompt of promptControllers.values()) prompt.controller.abort();
+    return promptTail;
+  };
+  const queueInteractionPrompt = (ev: Record<string, unknown>) => {
+    const interactionId = eventInteractionId(ev);
+    if (!interactionId || promptControllers.has(interactionId)) return;
+    const async = asyncDelivery(ev["payload"]);
+    // Set aside async prompts while a blocking question owns stdin.
+    const setAside: Record<string, unknown>[] = [];
+    if (!async)
+      for (const [id, open] of promptControllers) {
+        if (!open.async) continue;
+        promptControllers.delete(id);
+        open.controller.abort({ kind: "yield_to_blocking" });
+        setAside.push(open.ev);
+      }
+    const controller = new AbortController();
+    promptControllers.set(interactionId, { controller, ev, async });
+    const runPrompt = async () => {
+      try {
+        if (!controller.signal.aborted) {
+          await answerInteractionFromTty(fetchControlApi, addr, runId, ev, controller.signal);
+        }
+      } catch {
+        // Prompt delivery is best effort. Keep following the run.
+      } finally {
+        if (promptControllers.get(interactionId)?.controller === controller) {
+          promptControllers.delete(interactionId);
+        }
+      }
+    };
+    promptTail = promptTail.then(runPrompt, runPrompt);
+    for (const later of setAside) queueInteractionPrompt(later);
+  };
+  function observe(ev: Record<string, unknown>) {
+    const type = ev["type"];
+    // A discard reports a lost reply. It can arrive after the next prompt opens.
+    if (
+      type === "interaction.answered" ||
+      type === "interaction.timeout" ||
+      type === "interaction.withdrawn"
+    ) {
+      const interactionId = eventInteractionId(ev);
+      if (interactionId) {
+        promptControllers
+          .get(interactionId)
+          ?.controller.abort({ kind: "interaction_resolved", event: type });
+      }
+    }
+    if (type === "interaction.requested") {
+      queueInteractionPrompt(ev);
+    }
+  }
+  return { observe, stop };
+}
+
+function eventInteractionId(ev: Record<string, unknown>): string | null {
+  const payload = ev["payload"];
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const interactionId = (payload as Record<string, unknown>)["interaction_id"];
+  return typeof interactionId === "string" && interactionId.length > 0 ? interactionId : null;
 }

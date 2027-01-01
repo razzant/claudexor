@@ -78,13 +78,20 @@ it.each(["abort", "broken", "empty", "evidence"])(
   },
 );
 describe("operator MCP next-message boundary", () => {
-  it.each(["delegation_cancel_incomplete", "next_message_hold_failed"])(
+  const stopFailures = [
+    "delegation_cancel_incomplete",
+    "next_message_hold_failed",
+    "terminal_publication_incomplete",
+  ];
+  it.each(stopFailures)(
     "reports partial cancellation (%s) in MCP text and structured failure",
     async (code) => {
       const hold = code === "next_message_hold_failed";
       const message = hold
         ? "cancel requested; hold failed"
-        : "child run-2: terminal drain timed out";
+        : code === "terminal_publication_incomplete"
+          ? "Stop could not confirm result publication (timeout)"
+          : "child run-2: terminal drain timed out";
       const requiredActions = hold ? ["Repeat Stop to hold the next message."] : [];
       connected({});
       vi.mocked(controlApiFetch).mockResolvedValueOnce(

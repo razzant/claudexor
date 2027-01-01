@@ -2,11 +2,13 @@ import type { ServerResponse } from "node:http";
 import type { ControlRunDecisionRequest, ControlRunDecisionResponse } from "@claudexor/schema";
 import { runIdempotentDelivery, type DeliveryCommandServices } from "./run-apply-routes.js";
 import { discardRunResult, takeRunResult } from "./run-discard.js";
-import type { DaemonRunRecord } from "./run-record.js";
+import { currentCommand } from "./command-reads.js";
+import type { DaemonFacadeClient, DaemonRunRecord } from "./run-record.js";
 
 /** Run the caller-owned taken or discard decision through the same mutation and durable
  * delivery receipt owners as apply, revert, and discard. */
 export function runResultDisposition(input: {
+  daemon: Pick<DaemonFacadeClient, "list">;
   services?: DeliveryCommandServices;
   record: DaemonRunRecord;
   body: ControlRunDecisionRequest;
@@ -19,10 +21,13 @@ export function runResultDisposition(input: {
       key: input.key,
       operation: input.body.action === "taken" ? "run.decision.taken" : "run.decision.discard",
       request: { runId: input.record.runId ?? input.record.id, body: input.body },
-      work: () =>
-        input.body.action === "taken"
-          ? takeRunResult(input.record, input.body.reason ?? "captured_result")
-          : discardRunResult(input.record),
+      work: async () => {
+        const fresh = await currentCommand(input.daemon, input.record.id);
+        const record = { ...fresh, params: input.record.params };
+        return input.body.action === "taken"
+          ? takeRunResult(record, input.body.reason ?? "captured_result")
+          : discardRunResult(record);
+      },
     }),
   );
 }

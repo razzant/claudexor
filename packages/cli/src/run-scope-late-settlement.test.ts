@@ -117,6 +117,43 @@ async function ticks(subject: DaemonRunScopeIndex, count: number) {
   }
 }
 
+it("persists observations from an in-flight late reap before disposal after listener removal", async () => {
+  const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);
+  let enter!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => (enter = resolve));
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let first = true;
+  const subject = index(
+    path,
+    async (opts) => {
+      if (first) {
+        first = false;
+        return expired;
+      }
+      enter();
+      await gate;
+      opts.evidence!.uncertain.add(100);
+      return expired;
+    },
+    noLog,
+    () => "2020-01-01T00:00:00.000Z",
+  );
+  const { marker } = await subject.open("late");
+  await subject.settle("late", marker);
+  expect(readIndex(path).entries[0]).toMatchObject({ state: "unresolved" });
+  const off = subject.onLaterSettlement(noLog);
+  await subject.captureTick();
+  await started;
+  off();
+  const closed = subject.dispose();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  release();
+  await closed;
+  const next = index(path, async () => expired);
+  expect(next.list()).toMatchObject([{ marker, state: "unresolved", uncertain_leaders: [100] }]);
+  await next.dispose();
+});
+
 describe("compact coalesced run-scope publication (#613)", () => {
   it("carries every change made during a write in the next one and answers each receipt", async () => {
     const path = join(tempRoot(), RUN_SCOPE_INDEX_FILE);

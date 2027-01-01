@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunEvent } from "@claudexor/schema";
 import { afterEach, describe, expect, it } from "vitest";
-import { EventLog, appendRunEvent } from "./index.js";
+import { EventLog, appendRunEvent, appendRunEventLanded, liveRunEventSeq } from "./index.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -108,6 +108,48 @@ describe("a terminal's durable bytes are staged before its synchronous commit", 
     await committing;
   });
 
+  it("holds the writer until publication, then stamps a late message after the terminal", async () => {
+    const f = fixture();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.log.setTerminalPersistence((event) => ({
+      state: "publishing",
+      completion: gate.then(() => appendFileSync(f.path, JSON.stringify(event) + "\n")),
+    }));
+    const committing = f.log.commitDeferredTerminal();
+    f.log.dispose();
+    const late = appendRunEventLanded(f.path, "run-1", "task-1", "message.delivered");
+    expect(liveRunEventSeq(f.path)).toBe(1);
+    expect(f.log.terminalCommitted()).toBe(false);
+    expect(() => new EventLog(f.path, "run-1", "task-1")).toThrow(/already owns/);
+    expect(() => f.log.emit("run.failed")).toThrow(/already in progress/);
+    release();
+    await expect(committing).resolves.toMatchObject({ seq: 2 });
+    await expect(late).resolves.toMatchObject({ seq: 3 });
+    expect(f.events()).toEqual([
+      [1, "run.created"],
+      [2, "run.completed"],
+      [3, "message.delivered"],
+    ]);
+    expect(liveRunEventSeq(f.path)).toBeNull();
+  });
+
+  it("refuses a synchronous terminal before the sink can commit", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claudexor-inline-"));
+    dirs.push(dir);
+    const inline = new EventLog(join(dir, "events.jsonl"), "run-1", "task-1");
+    let commits = 0;
+    inline.setTerminalPersistence(() => {
+      commits++;
+      return { state: "materialized" };
+    });
+    expect(() => inline.emit("run.completed")).toThrow(/requires emitTerminal/);
+    expect(commits).toBe(0);
+    inline.dispose();
+  });
+
   it("keeps events appended while staging when the commit rolls back, and stays committable", async () => {
     const f = fixture({ failCommits: 1 });
     let audits = 0;
@@ -124,4 +166,25 @@ describe("a terminal's durable bytes are staged before its synchronous commit", 
     await f.log.emitTerminal("run.failed", { lifecycle: "failed" });
     expect(f.events().at(-1)).toEqual([3, "run.failed"]);
   });
+});
+
+it("remembers dispose while staging even when the commit fails", async () => {
+  const f = fixture({ failCommits: 1 });
+  f.log.setTerminalStaging(async () => {
+    f.log.dispose();
+  });
+  await expect(f.log.commitDeferredTerminal()).rejects.toThrow(/unavailable/);
+  expect(liveRunEventSeq(f.path)).toBeNull();
+});
+
+it("does not surrender a failed SQL publication to a complete JSON value without its newline", async () => {
+  const f = fixture();
+  f.log.setTerminalPersistence((event) => {
+    appendFileSync(f.path, JSON.stringify(event));
+    return { state: "pending", error: new Error("EIO") };
+  });
+  await expect(f.log.commitDeferredTerminal()).rejects.toMatchObject({
+    code: "terminal_recovery_required",
+  });
+  expect(() => appendRunEvent(f.path, "run-1", "task-1", "control.requested")).toThrow();
 });

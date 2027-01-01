@@ -137,6 +137,7 @@ describe("SQL observationRecords addressed scalar selection", () => {
         partition: "global",
         epoch: EPOCH,
         state: "succeeded",
+        errorCode: null,
         createdAt: TIME,
       },
       {
@@ -145,6 +146,7 @@ describe("SQL observationRecords addressed scalar selection", () => {
         partition: "global",
         epoch: EPOCH,
         state: "running",
+        errorCode: null,
         createdAt: TIME,
       },
       {
@@ -153,6 +155,7 @@ describe("SQL observationRecords addressed scalar selection", () => {
         partition: "project:fixture",
         epoch: "22222222222222222222222222222222",
         state: "running",
+        errorCode: null,
         createdAt: TIME,
       },
       {
@@ -161,6 +164,7 @@ describe("SQL observationRecords addressed scalar selection", () => {
         partition: "global",
         epoch: EPOCH,
         state: "queued",
+        errorCode: null,
         createdAt: TIME,
       },
     ]);
@@ -170,7 +174,11 @@ describe("SQL observationRecords addressed scalar selection", () => {
       .filter((sql) => /\bFROM\s+command\b/i.test(sql));
     expect(commandReads).toHaveLength(1);
     const projection = commandReads[0]!.split(/\bFROM\b/i)[0]!;
-    expect(projection).not.toMatch(/\*|\b(summary|params_sha|result_sha|error|run_dir)\b/i);
+    // The diagnostic blob is only an input to the guarded scalar extraction.
+    const withoutCode = projection
+      .replace("json_valid(CAST(c.error AS TEXT))", "")
+      .replace("json_extract(CAST(c.error AS TEXT),'$.errorCode')", "");
+    expect(withoutCode).not.toMatch(/\*|\b(summary|params_sha|result_sha|error|run_dir)\b/i);
     expect(commandReads[0]).toMatch(/\bJOIN\s+partition\b/i);
   });
 

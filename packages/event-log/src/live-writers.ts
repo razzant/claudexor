@@ -101,6 +101,8 @@ export async function appendRunEventLanded(
   type: Exclude<RunEventType, TerminalRunEventType>,
   payload: Record<string, unknown> = {},
 ): Promise<RunEvent> {
+  const publication = activeEventLogs.get(path)?.terminalPublication();
+  if (publication) await publication;
   const live = liveEventLog(path);
   return live
     ? new Promise((landed, refused) =>

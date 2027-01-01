@@ -163,14 +163,19 @@ describe("RunWaitManyInput", () => {
 });
 
 describe("RunWaitManySummary and RunWaitManyResult", () => {
-  it("accepts every lifecycle and the three explicit unknown reasons", () => {
+  it("accepts every lifecycle and the explicit unknown reasons", () => {
     for (const status of ["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]) {
       for (const pending of [true, false]) {
         const row = { status, pending, token: TOKEN, problem: null };
         expect(RunWaitManySummary.parse(row)).toEqual(row);
       }
     }
-    for (const problem of ["not_found", "snapshot_unavailable", "not_observed"]) {
+    for (const problem of [
+      "not_found",
+      "snapshot_unavailable",
+      "not_observed",
+      "terminal_recovery_required",
+    ]) {
       const row = { status: null, pending: null, token: null, problem };
       expect(RunWaitManySummary.parse(row)).toEqual(row);
     }

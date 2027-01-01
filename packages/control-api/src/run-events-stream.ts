@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
+import { isRunResultPublished, needsTerminalRecovery } from "@claudexor/schema";
 import { liveRunEventSeq } from "@claudexor/event-log";
 import type { DaemonRunRecord } from "./run-record.js";
 import { TERMINAL_STATES } from "./sse-shared.js";
@@ -32,6 +33,16 @@ export interface StreamEventsCtx {
   sseClients: Set<ServerResponse>;
 }
 
+function publicationFailure(record: DaemonRunRecord | null | undefined): Error | undefined {
+  if (record && needsTerminalRecovery(record))
+    return Object.assign(new Error(record.error), {
+      status: 503,
+      code: record.errorCode,
+      context: record.errorContext,
+      retryable: false,
+    });
+}
+
 /**
  * GET /runs/:id/events — replay + live tail of the run's events.jsonl as SSE
  * (snapshot-then-subscribe with durable seq cursors, drain-await
@@ -48,12 +59,16 @@ export interface StreamEventsCtx {
 export async function streamRunEvents(
   ctx: StreamEventsCtx,
   id: string,
-  lastEventId: number,
+  resumeFrom: number | undefined,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
   const rec = await ctx.findRun(id);
   if (!rec) return ctx.json(res, 404, { error: "no such run" });
+  // A resume can still recover progress. Keep the initial HTTP refusal otherwise.
+  let recovery = publicationFailure(rec);
+  if (recovery && (!rec.runDir || resumeFrom === undefined)) throw recovery;
+  const lastEventId = resumeFrom ?? 0;
   // A QUEUED job has no runDir yet — that is a wait, not a 404:
   // the stream opens with heartbeats and binds the events file once the
   // run starts, so `follow <jobId>` works from enqueue time. 404 stays for
@@ -74,10 +89,14 @@ export async function streamRunEvents(
   let changes = 0;
   let readFrom = 0;
   let missedChanges = 0;
-  // The highest seq this client holds: its resume cursor, then every frame sent.
+  // Line numbers count for a quiet tail, but only persisted seqs survive a rewrite.
   let sent = lastEventId;
+  let persisted = lastEventId;
+  let heldPosition: EventReplayRequest["held"];
   const lifetime = new AbortController();
-  const pendingTerminalFiles = () => ctx.opts.terminalFilesPending?.(rec.runId ?? rec.id) === true;
+  const pendingTerminalFiles = () =>
+    recovery !== undefined ||
+    (!isRunResultPublished(rec) && ctx.opts.terminalFilesPending?.(runId ?? rec.id) === true);
   let unsubscribe: (() => void) | undefined;
   let unobserve: (() => void) | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -97,12 +116,21 @@ export async function streamRunEvents(
   });
   req.on("aborted", cleanup);
   res.on("close", cleanup);
-  const readBatch = () => {
+  const readBatch = async () => {
     readFrom = changes;
-    return ctx.readBatch({ path: eventsPath!, lastEventId, cursor }, lifetime.signal);
+    try {
+      return await ctx.readBatch(
+        { path: eventsPath!, lastEventId: persisted, cursor, held: heldPosition },
+        lifetime.signal,
+      );
+    } catch (error) {
+      // Publication may have failed while the worker was reading the log.
+      if (closed) throw error;
+      throw recovery ?? publicationFailure(await ctx.findRun(rec.id).catch(() => null)) ?? error;
+    }
   };
   // A first-job failure can still return the executor's typed HTTP problem.
-  let nextBatch = eventsPath ? await readBatch() : undefined;
+  let nextBatch = eventsPath && !recovery ? await readBatch() : undefined;
   if (closed || res.writableEnded || res.destroyed) return cleanup();
   res.writeHead(200, {
     "content-type": "text/event-stream",
@@ -133,23 +161,44 @@ export async function streamRunEvents(
   const claimLifecycle = () => {
     lifecycleDirty = !notices;
   };
-  // The job state, or null when no source answered (the next pass asks again);
-  // a terminal state seen at open stays an answer, because it is final.
-  const readLifecycle = async (): Promise<string | null> => {
+  // Return a publication failure for the drain to deliver after the log.
+  // Null means no source answered and the next pass must ask again.
+  const readLifecycle = async (): Promise<string | Error | null> => {
     if (ctx.opts.runObservations) {
+      let row;
       try {
-        const [row] = await ctx.opts.runObservations([rec.id], lifetime.signal);
-        if (row && row.problem === null) return row.status;
+        [row] = await ctx.opts.runObservations([rec.id], lifetime.signal);
       } catch {
         // No body-free answer: the addressed status below decides.
       }
       if (closed) return null;
+      if (row?.problem === null) return row.status;
+      if (row?.problem === "terminal_recovery_required") {
+        let latest;
+        try {
+          latest = await ctx.findRun(rec.id);
+        } catch {
+          // Detail can add the original lifecycle and cause. The observation
+          // already established the publication failure without them.
+        }
+        if (!latest)
+          return Object.assign(
+            new Error(
+              "Run result saved but files need recovery. Restore storage and restart the daemon.",
+            ),
+            { code: row.problem },
+          );
+        return publicationFailure(latest) ?? latest.state;
+      }
     }
+    let latest;
     try {
-      return (await ctx.opts.daemon.status(rec.id)).state;
+      latest = await ctx.opts.daemon.status(rec.id);
     } catch {
       return TERMINAL_STATES.has(rec.state) ? rec.state : null;
     }
+    runId ??= latest.runId;
+    return publicationFailure(latest) ?? latest.state;
   };
   // A terminal whose log is gone cannot be delivered: say why (retryably, unless
   // retention reclaimed it).
@@ -190,16 +239,19 @@ export async function streamRunEvents(
             lifecycleDirty = true;
           }
           if (closed || res.writableEnded || res.destroyed) return cleanup();
-          if (TERMINAL_STATES.has(latest.state)) lifecycleDirty = true;
           runId ??= latest.runId;
+          if (TERMINAL_STATES.has(latest.state)) lifecycleDirty = true;
+          recovery = publicationFailure(latest);
           if (latest.runDir) {
             eventsPath = join(latest.runDir, "events.jsonl");
-          } else if (TERMINAL_STATES.has(latest.state) && !pendingTerminalFiles()) {
-            res.write("event: end\ndata: {}\n\n");
-            res.end();
-            cleanup();
-            return;
           } else {
+            if (recovery) throw recovery;
+            if (TERMINAL_STATES.has(latest.state) && !pendingTerminalFiles()) {
+              res.write("event: end\ndata: {}\n\n");
+              res.end();
+              cleanup();
+              return;
+            }
             if (pending) continue;
             return;
           }
@@ -212,7 +264,7 @@ export async function streamRunEvents(
           ? changes !== missedChanges || (live !== null && live > missedAt)
           : live === null || live > sent;
         let batch: EventReplayResult | undefined;
-        if (nextBatch !== undefined || terminalSeen || due) {
+        if (recovery || nextBatch !== undefined || terminalSeen || due) {
           batch = nextBatch ?? (await readBatch());
           nextBatch = undefined;
           if (closed || res.writableEnded || res.destroyed) return cleanup();
@@ -223,9 +275,18 @@ export async function streamRunEvents(
           }
         }
         if (batch && !logMissing) {
-          cursor = batch.cursor;
-          terminalSeen ||= batch.terminalSeen;
+          // Backward seek sees the terminal before it locates earlier progress.
+          // Hold only a deliverable terminal, then resume by id after a rewrite.
+          const held = batch.frames.some((frame) => frame.terminal) && pendingTerminalFiles();
+          if ((cursor?.fileId ?? heldPosition?.fileId) !== batch.cursor?.fileId) sent = persisted;
+          heldPosition = undefined;
+          if (!held) {
+            if (cursor?.fileId !== batch.cursor?.fileId) terminalSeen = false;
+            cursor = batch.cursor;
+            terminalSeen ||= batch.terminalSeen;
+          }
           for (const { seq, type, data, terminal } of batch.frames) {
+            if (held && terminal) break;
             // Backpressure: a large replay into a slow client must not balloon
             // the socket buffer — pause the tail until the kernel drains it
             // (or the client goes away, which resolves via `close`).
@@ -250,10 +311,17 @@ export async function streamRunEvents(
               return;
             }
           }
+          if (batch.progressSeq !== undefined) persisted = Math.max(persisted, batch.progressSeq);
           // A productive pass may have surfaced only a PREFIX of the tail: loop to
           // re-read from the advanced cursor before deciding anything.
-          if (batch.progressed) continue;
+          if (held) {
+            if (batch.cursor) heldPosition = { fileId: batch.cursor.fileId, after: sent };
+            cursor = undefined;
+            lifecycleDirty = true;
+            if (!pendingTerminalFiles()) continue;
+          } else if (batch.progressed) continue;
         }
+        if (recovery) throw recovery;
         if (!lifecycleDirty && !terminalSeen) {
           if (pending) continue;
           return;
@@ -261,10 +329,19 @@ export async function streamRunEvents(
         claimLifecycle();
         const state = await readLifecycle();
         if (closed || res.writableEnded || res.destroyed) return cleanup();
+        // Progress can land during either status read. Drain again even if
+        // the live writer has gone away or the wake has not arrived yet.
+        if (state instanceof Error) {
+          recovery = state;
+          continue;
+        }
         if (state === null) lifecycleDirty = true;
         if (terminalSeen || (state !== null && TERMINAL_STATES.has(state))) {
           lifecycleDirty = true;
-          if (!pendingTerminalFiles()) {
+          if (pendingTerminalFiles()) {
+            recovery = publicationFailure(await ctx.findRun(rec.id));
+            if (recovery) continue;
+          } else {
             // A materialized run commits SQL terminal state with a file-publication
             // obligation. Its cleared obligation proves the canonical terminal is
             // readable after publication. Re-check the file
@@ -288,16 +365,20 @@ export async function streamRunEvents(
       if (!closed && !res.writableEnded && !res.destroyed) {
         const code = thrownProblemCode(error);
         // Retention reclaimed the log for good: reconnecting cannot deliver it.
-        const permanent = code === "run_expired_by_retention";
+        const recovery = code === "terminal_recovery_required";
+        const permanent = recovery || code === "run_expired_by_retention";
         res.write(
           `event: error\ndata: ${JSON.stringify({
             code,
-            message: "Run event stream could not be read.",
+            message:
+              recovery && error instanceof Error
+                ? error.message
+                : "Run event stream could not be read.",
             retryable: !permanent,
-            fieldErrors: [],
+            fieldErrors: {},
             requiredActions: permanent ? [] : ["reconnect"],
             evidenceRefs: [],
-            context: {},
+            context: recovery ? { runId, ...(error as { context?: object }).context } : {},
           })}\n\n`,
         );
         res.end();

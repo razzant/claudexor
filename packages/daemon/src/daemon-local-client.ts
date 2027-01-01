@@ -24,8 +24,15 @@ import type { DaemonServer } from "./server.js";
  * server it serves exists.
  */
 export class DaemonLocalClient extends DaemonRpcMethods {
-  constructor(private readonly server: () => Pick<DaemonServer, "dispatch">) {
+  constructor(
+    private readonly server: () => Pick<DaemonServer, "dispatch"> &
+      Partial<Pick<DaemonServer, "waitForJob">>,
+  ) {
     super();
+  }
+
+  async waitForJob(id: string): Promise<void> {
+    await this.server().waitForJob?.(id);
   }
 
   async call<T = unknown>(method: string, params?: unknown): Promise<T> {

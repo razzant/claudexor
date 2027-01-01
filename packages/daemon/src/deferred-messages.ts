@@ -6,7 +6,7 @@ import {
   DeferredMessageMutation,
   RunProcessScopeLater,
   RunProcessScopeOutcome,
-  isTerminalLifecycle,
+  isRunResultPublished,
   DeferredMessageProjection,
   type CapturedRunStart,
   type DeferredMessageHold,
@@ -217,7 +217,7 @@ export class DeferredMessages {
     const draft = owner?.get(id);
     if (!owner || draft?.state !== "waiting") return;
     const predecessor = this.record(draft.predecessorJobId);
-    if (this.deps.active(predecessor.id) || !isTerminalLifecycle(predecessor.state)) return;
+    if (this.deps.active(predecessor.id) || !isRunResultPublished(predecessor)) return;
     const hold = owner.outcomeHold(id) ?? this.fence(predecessor, id);
     if (hold) {
       owner.hold(id, hold);

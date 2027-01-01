@@ -29,6 +29,10 @@ type SummaryRow = {
   summary: Uint8Array;
 };
 const COLUMNS = "c.id,c.pid,c.run_id,c.created_at,c.summary";
+// Only interrupted rows can represent a failed publication. Extract just the
+// code in SQLite, without loading diagnostics or the command summary into JS.
+const INTERRUPTION_CODE = `CASE WHEN c.state='interrupted' AND json_valid(CAST(c.error AS TEXT))
+  THEN json_extract(CAST(c.error AS TEXT),'$.errorCode') END`;
 
 /** Exact resource custody, distinct from the existence of a historical receipt. */
 export interface ModelResourceQueries {
@@ -119,8 +123,10 @@ export class SqlCommandQueries implements CommandQueries, ModelResourceQueries {
       );
     // Membership is canonical; accepted params keep the caller's spelling.
     const bindings: Array<string | number> = [input.taskGroupId.toLowerCase()];
-    const state = input.state === null ? "" : " AND c.state=?";
+    let state = input.state === null ? "" : " AND c.state=?";
     if (input.state !== null) bindings.push(input.state);
+    if (input.state === "interrupted")
+      state += ` AND ${INTERRUPTION_CODE} IS NOT 'terminal_recovery_required'`;
     const keyset = input.cursor ? " AND (c.created_at,c.id) < (?,?)" : "";
     if (input.cursor) bindings.push(input.cursor.last.createdAt, input.cursor.last.id);
     bindings.push(input.limit + 1);
@@ -144,7 +150,8 @@ export class SqlCommandQueries implements CommandQueries, ModelResourceQueries {
     return this.store
       .prepare(
         `SELECT c.id AS jobId,c.run_id AS runId,p.name AS partition,p.epoch,
-          c.state,c.created_at AS createdAt FROM command c JOIN partition p ON p.id=c.pid
+          c.state,${INTERRUPTION_CODE} AS errorCode,c.created_at AS createdAt
+        FROM command c JOIN partition p ON p.id=c.pid
         WHERE c.live=1 AND c.kind='product' AND
           (c.id IN (SELECT value FROM json_each(?1)) OR c.run_id IN (SELECT value FROM json_each(?1)))`,
       )

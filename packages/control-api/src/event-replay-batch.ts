@@ -22,13 +22,17 @@ type CountCursor = {
   nonempty: boolean;
   resume: ReadCursor | SeekCursor;
 };
-export type EventReplayCursor = ReadCursor | SeekCursor | CountCursor;
+type Position = ReadCursor | SeekCursor | CountCursor;
+// All nested positions (including count.resume and seek.selected) share this file.
+export type EventReplayCursor = Position & { fileId: string; after: number };
 
 /** Plain records cross the bulk executor boundary; it never owns a live stream. */
 export interface EventReplayRequest {
   path: string;
   lastEventId: number;
   cursor?: EventReplayCursor;
+  /** A held terminal restarts the search. Line numbers still count in the same file. */
+  held?: { fileId: string; after: number };
 }
 export interface EventReplayFrame {
   seq: number;
@@ -39,6 +43,8 @@ export interface EventReplayFrame {
 export interface EventReplayResult {
   cursor?: EventReplayCursor;
   frames: EventReplayFrame[];
+  /** Only persisted progress before the first deliverable terminal survives repair. */
+  progressSeq?: number;
   terminalSeen: boolean;
   /** Another finite batch can make progress without waiting for a producer. */
   progressed: boolean;
@@ -46,12 +52,9 @@ export interface EventReplayResult {
 }
 
 const empty = () => new Uint8Array();
+type Step = Omit<EventReplayResult, "cursor"> & { cursor: Position };
 const fromStart = (): ReadCursor => ({ phase: "read", offset: 0, carry: empty(), lineNo: 0 });
-const result = (
-  cursor: EventReplayCursor,
-  progressed: boolean,
-  terminalSeen = false,
-): EventReplayResult => ({
+const result = (cursor: Position, progressed: boolean, terminalSeen = false): Step => ({
   cursor,
   frames: [],
   terminalSeen,
@@ -74,7 +77,7 @@ function readBytes(fd: number, start: number, length: number): Buffer {
  * legacy/mixed log may require a full backward scan; only a persisted seq is a
  * safe fence for an earlier durable event.
  */
-function seek(fd: number, cursor: SeekCursor, lastEventId: number): EventReplayResult {
+function seek(fd: number, cursor: SeekCursor, lastEventId: number): Step {
   const start = Math.max(0, cursor.before - Math.max(EVENT_REPLAY_BYTES, cursor.carry.length));
   const bytes = Buffer.concat([readBytes(fd, start, cursor.before - start), cursor.carry]);
   let end = bytes.length;
@@ -153,7 +156,7 @@ function seek(fd: number, cursor: SeekCursor, lastEventId: number): EventReplayR
   return result(fromStart(), true);
 }
 
-function countLines(fd: number, cursor: CountCursor): EventReplayResult {
+function countLines(fd: number, cursor: CountCursor): Step {
   const bytes = readBytes(
     fd,
     cursor.offset,
@@ -175,12 +178,7 @@ function countLines(fd: number, cursor: CountCursor): EventReplayResult {
   );
 }
 
-function readTail(
-  fd: number,
-  size: number,
-  cursor: ReadCursor,
-  lastEventId: number,
-): EventReplayResult {
+function readTail(fd: number, size: number, cursor: ReadCursor, lastEventId: number): Step {
   if (size === cursor.offset) return result(cursor, false);
   const bytes = Buffer.concat([
     cursor.carry,
@@ -200,10 +198,12 @@ function readTail(
   const carry = bytes.subarray(lastNewline + 1);
   let lineNo = cursor.lineNo;
   const frames: EventReplayFrame[] = [];
+  let progressSeq: number | undefined;
   let terminalSeen = false;
   for (const raw of rawLines) {
     if (lineNo !== null) lineNo += 1;
-    const { seq, type } = streamLineIdentity(raw, lineNo ?? Number.NaN);
+    const { seq: persisted, type } = streamLineIdentity(raw, Number.NaN);
+    const seq = Number.isFinite(persisted) ? persisted : (lineNo ?? Number.NaN);
     if (!Number.isFinite(seq)) {
       return result(
         {
@@ -218,12 +218,16 @@ function readTail(
       );
     }
     const terminal = isTerminal(type);
+    if (seq > lastEventId) {
+      if (!terminal && !terminalSeen && Number.isFinite(persisted)) progressSeq = seq;
+      frames.push({ seq, type, terminal, data: sseDataLine(raw) });
+    }
     terminalSeen ||= terminal;
-    if (seq > lastEventId) frames.push({ seq, type, terminal, data: sseDataLine(raw) });
   }
   return {
     cursor: { phase: "read", offset: nextOffset, carry, lineNo },
     frames,
+    progressSeq,
     terminalSeen,
     progressed: rawLines.length > 0 || nextOffset < size,
   };
@@ -247,18 +251,33 @@ export function readEventReplayBatch(request: EventReplayRequest): EventReplayRe
     throw error;
   }
   try {
-    const size = fstatSync(fd).size;
-    let cursor: EventReplayCursor =
-      request.cursor ??
-      (request.lastEventId > 0 && size > 0
+    // Repair can rename a log of the same size over this path between jobs.
+    // Identify the descriptor we read, preserving the full Windows file id.
+    const stat = fstatSync(fd, { bigint: true });
+    const size = Number(stat.size);
+    const fileId = `${stat.dev}:${stat.ino}`;
+    let prior = request.cursor;
+    if (
+      prior &&
+      (prior.fileId !== fileId || size < (prior.phase === "read" ? prior.offset : prior.end))
+    )
+      prior = undefined;
+    // Within one file legacy line numbers can fall below a preceding durable
+    // seq. Advance the resume fence only when starting a fresh search.
+    const after =
+      prior?.after ?? (request.held?.fileId === fileId ? request.held.after : request.lastEventId);
+    const cursor: Position =
+      prior ??
+      (after > 0 && size > 0
         ? { phase: "seek", before: size, end: size, carry: empty(), trailing: true, lineNo: null }
         : fromStart());
-    // Rotation discards both the old byte offset and its incomplete codepoint.
-    const end = cursor.phase === "read" ? cursor.offset : cursor.end;
-    if (size < end) cursor = fromStart();
-    if (cursor.phase === "seek") return seek(fd, cursor, request.lastEventId);
-    if (cursor.phase === "count") return countLines(fd, cursor);
-    return readTail(fd, size, cursor, request.lastEventId);
+    const step =
+      cursor.phase === "seek"
+        ? seek(fd, cursor, after)
+        : cursor.phase === "count"
+          ? countLines(fd, cursor)
+          : readTail(fd, size, cursor, after);
+    return { ...step, cursor: { ...step.cursor, fileId, after } };
   } finally {
     closeSync(fd);
   }

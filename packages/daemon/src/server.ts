@@ -109,7 +109,7 @@ export class DaemonServer {
   private readonly controllers = new Map<string, JobAbortController>();
   private readonly timeLimits = new RunTimeLimits();
   readonly deadlines: rd.SchedulerDeadlines;
-  private readonly activeTasks = new Set<Promise<void>>();
+  private readonly activeTasks = new Map<string, Promise<void>>();
   private readonly taskFailures: unknown[] = [];
   private readonly commands: CommandBackend;
   private readonly pruneCoalescer = new TerminalPruneCoalescer(() => this.pruneHistory(), {
@@ -119,9 +119,6 @@ export class DaemonServer {
     onError: (error) => this.opts.onMaintenanceError?.(error),
   });
   readonly deferred: DeferredMessages;
-  private get active(): number {
-    return this.activeJobs.size;
-  }
   private readonly startedAt = Date.now();
   private stopping = false;
   private startPromise?: Promise<void>;
@@ -216,20 +213,21 @@ export class DaemonServer {
       for (const controller of this.controllers.values()) controller.shutdown(sender);
     });
 
-    const settled = await Promise.allSettled([...this.activeTasks, this.deferred.drained()]);
+    const tasks = this.activeTasks.values();
+    const settled = await Promise.allSettled([...tasks, this.deferred.drained()]);
     const rejected = settled.filter(
       (entry): entry is PromiseRejectedResult => entry.status === "rejected",
     );
     const failures = [...rejected.map((entry) => entry.reason), ...this.taskFailures, ...unsaved];
     if (
-      this.active !== 0 ||
+      this.activeJobs.size !== 0 ||
       failures.some((error) => !recoverStore || !storageOnlyFailure(error))
     ) {
       const first =
         rejected[0]?.reason ??
         this.taskFailures[0] ??
         unsaved[0] ??
-        new Error(`daemon still owns ${this.active} active runner(s)`);
+        new Error(`daemon still owns ${this.activeJobs.size} active runner(s)`);
       throw Object.assign(
         new Error(
           `daemon shutdown drain failed: ${first instanceof Error ? first.message : String(first)}`,
@@ -311,7 +309,7 @@ export class DaemonServer {
     const shutdown = dispatchShutdownRpc(
       method,
       params,
-      this.queue.length + this.active + this.activeTasks.size,
+      this.queue.length + this.activeJobs.size + this.activeTasks.size,
       () => this.commands.queries.active(),
       this.opts.onShutdownRequested ?? ((sender) => this.stop(sender)),
       this.opts.onRuntimeReplacementRequested,
@@ -325,7 +323,7 @@ export class DaemonServer {
       const health = daemonHealth(
         this.startedAt,
         this.queue.length,
-        this.active,
+        this.activeJobs.size,
         servingMode === "normal" ? this.commands.queries.count() : 0,
         this.stopping,
         servingMode,
@@ -397,8 +395,7 @@ export class DaemonServer {
 
   private readonly concurrency: RuntimeConcurrencyCaps;
 
-  /** One synchronous observation for the exact operation; never inferred by a
-   * client from aggregate health. Missing means this scheduler owns no live job. */
+  /** Addressed scheduler state. Aggregate health cannot identify an active job. */
   admission(id: string): JobAdmission | null {
     const running = this.activeJobs.get(id);
     if (running) return { class: running.class, phase: "active", blockers: [] };
@@ -406,6 +403,11 @@ export class DaemonServer {
     // Held jobs count as about to run, as in `nextAdmission` (the one asked about excepted).
     const ahead = [...this.activeJobs.values(), ...holdingJobs(this.queue, this.holds.held, id)];
     return queued ? queuedAdmission(queued, ahead, this.concurrency, this.stopping) : null;
+  }
+
+  /** Join settlement only. taskFailures owns errors, including a failed draft hold. */
+  async waitForJob(id: string): Promise<void> {
+    await this.activeTasks.get(id)?.catch(() => {});
   }
 
   /** Daemon-owned cancel for RPC and the Delegate drain barrier. Safe to repeat: a durable terminal
@@ -491,8 +493,7 @@ export class DaemonServer {
   private drain(): void {
     if (this.stopping || servingModeOf(this.opts.servingMode) !== "normal") return;
     while (this.queue.length > 0) {
-      // Existing child precedence and one overflow remain; a blocked ordinary
-      // class never prevents the next eligible job of another class from running.
+      // Keep child precedence and admit another class past a blocked job.
       const active = this.activeJobs.values();
       const job = nextAdmission(this.queue, this.holds.held, active, this.concurrency);
       if (!job) break;
@@ -510,11 +511,11 @@ export class DaemonServer {
       if (!rec) continue;
       this.activeJobs.set(id, job);
       const task = outsideRunScope(() => this.runJob(id, rec)); // never an enqueuer's scope
-      this.activeTasks.add(task);
+      this.activeTasks.set(id, task);
       void task.then(
-        () => this.activeTasks.delete(task),
+        () => this.activeTasks.delete(id),
         (error) => {
-          this.activeTasks.delete(task);
+          this.activeTasks.delete(id);
           this.taskFailures.push(error);
         },
       );
@@ -545,7 +546,7 @@ export class DaemonServer {
       await commandStoreForId(this.commands, id)?.stageUpdate?.(id, patch);
       rec = this.updateRecord(rec, patch);
     } catch (thrown) {
-      rec = settleJobError({
+      rec = await settleJobError({
         thrown: this.deadlines.unboundExpiryError(controller.signal, rec) ?? thrown,
         record: rec,
         aborted: controller.signal.aborted,
