@@ -1126,6 +1126,22 @@ describe("accounts proven to spend one allowance", () => {
     );
   });
 
+  it("leave a limit from before a login was replaced with that login alone", async () => {
+    // b was somebody else until its login was replaced; now it is a's person. What the former
+    // person used up ("unknown" since the change) says nothing about the shared allowance.
+    const spent = (over: Partial<QuotaAdmissionSnapshot>) => [usage("b", [week(1)], over)];
+    const former = spent({ freshness: "unknown" });
+    expect(await resolve({ snapshots: former, facts }).run({ pinned: "a" })).toBe("a");
+    await expect(resolve({ snapshots: former, facts }).run({ pinned: "b" })).rejects.toMatchObject({
+      code: "subscription_window_exhausted",
+    });
+    // An old reading of the same login still counts until its window ends.
+    for (const freshness of ["fresh", "stale"] as const)
+      await expect(
+        resolve({ snapshots: spent({ freshness }), facts }).run({ pinned: "a" }),
+      ).rejects.toMatchObject({ code: "subscription_window_exhausted" });
+  });
+
   it("reach a weekly reserve on either login's fresh reading, not only on the newest", async () => {
     // The two logins are polled apart: a's answer is two minutes older, and stricter.
     const newest = usage("b", [week(0.1)]);
