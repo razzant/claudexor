@@ -57,6 +57,8 @@ export const CODEX_PROGRAM = defineHarnessProgram({
     "XDG_STATE_HOME",
     "CODEX_HOME",
     "CODEX_INSTALL_DIR",
+    // An npm-installed Codex can delegate `update` to npm install -g.
+    "NPM_CONFIG_PREFIX",
   ],
   legacyNpmPackage: "@openai/codex",
   platforms: {

@@ -518,7 +518,10 @@ A host invokes
 `node claudexor.bundle.cjs harness install <harness> --yes --json` with explicit
 user authorization. The engine uses adapter-declared vendor installers under
 the real installation HOME, preserving declared installation inputs. The host
-supplies the tested Node runtime; vendor maintenance requires no host npm.
+supplies the tested Node runtime. The engine does not require npm to install
+Codex, but an existing npm copy can run npm during its own Update. If the
+installation relies on `NPM_CONFIG_PREFIX`, start the engine with that setting;
+Codex maintenance preserves it without checking that it matches the selected copy.
 Runs, doctor, login and inventory share selected-program resolution, including
 exact overrides, declared vendor folders and existing standard Windows npm
 entrypoints. The receipt identifies the vendor program, with its interpreter
