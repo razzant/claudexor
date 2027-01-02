@@ -485,6 +485,42 @@ describe("adapter vendor declarations", () => {
       expect(launches).toEqual(["winget"]);
     },
   );
+  it.each([
+    ["win32", "Npm_Config_Prefix"],
+    ["linux", "NPM_CONFIG_PREFIX"],
+    ["win32", null],
+  ] as const)("keeps only the npm prefix for Codex Update (%s, %s)", async (platform, key) => {
+    const w = vendorFixture();
+    roots.push(w.home);
+    const program = programs.find((p) => p.id === "codex")!;
+    const prefix = join(w.home, "custom npm");
+    const selected = join(prefix, platform === "win32" ? "codex.exe" : "bin/codex");
+    if (platform === "win32") image(selected);
+    else executable(selected);
+    const updates: NodeJS.ProcessEnv[] = [];
+    const receipt = await runHarnessUpdate("codex", undefined, {
+      ...w.options,
+      program,
+      platform,
+      sourceEnv: {
+        ...w.options.sourceEnv,
+        [program.overrideEnv]: selected,
+        ...(key ? { [key]: prefix } : {}),
+        NPM_CONFIG_REGISTRY: "https://example.invalid",
+        NPM_TOKEN: "fixture",
+      },
+      spawn: ((bin: string, args: readonly string[] = [], opts: SpawnSyncOptions = {}) => {
+        if (asksVersion(program, args)) return result("codex-cli 1.0.0");
+        expect([bin, ...args]).toEqual([selected, "update"]);
+        updates.push(opts.env!);
+        return result();
+      }) as typeof spawnSync,
+    });
+    expect(receipt.ok).toBe(true);
+    expect(updates).toHaveLength(1);
+    const npm = Object.entries(updates[0]!).filter(([name]) => /^npm_/i.test(name));
+    expect(npm).toEqual(key ? [["NPM_CONFIG_PREFIX", prefix]] : []);
+  });
   it("honors the vendor's custom Codex installation directory in execution and subsequent resolution", async () => {
     const w = vendorFixture();
     roots.push(w.home);

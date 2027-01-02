@@ -11964,7 +11964,11 @@ which `--yes` does not cover: the question shows them, or
 `installer_effects_not_accepted`, with the effects and both commands, before any
 recovery, cleanup, download or start. Maintenance uses the real installation
 HOME and the clean runtime environment, preserving declared installation inputs
-such as CODEX_HOME and XDG roots. On Windows the vendor command's own PATH, after
+such as CODEX_HOME and XDG roots. Codex also keeps `NPM_CONFIG_PREFIX`: its
+own updater can invoke `npm install -g`, which could otherwise write to a
+different prefix. This passes through the host setting (case-insensitive on
+Windows, exact spelling on POSIX); it neither infers a prefix from a launcher
+nor changes program selection. On Windows the vendor command's own PATH, after
 its declared values, starts with SystemRoot's System32, Windows, Wbem and Windows
 PowerShell folders; the inherited entries follow in order, without duplicates of
 those. A bare utility that a vendor script names, such as `tar` in Codex's
